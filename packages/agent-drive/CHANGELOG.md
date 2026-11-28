@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.1 (2026-11-28)
+
+- Live-workspace mounts (`agent-drive connect`) now support atomic overwrites of existing regular files with optimistic version checks (`ESTALE` + recovery file on concurrent edits) and preserve original file permissions. Closing an unmodified read/write handle leaves the remote file untouched.
+- Trace capture (`agent-drive capture`) now decompresses `br` (Brotli), `zstd`, and `deflate` (zlib and raw) responses in addition to `gzip`, with the same per-direction decompression size limit, so modern Anthropic and OpenAI SDK responses are saved as readable JSON/SSE traces.
+
 ## 0.6.0 (2026-11-28)
 
 - `credentials export --drive ID --recovery-file PATH` writes one drive's key as a console recovery file. `credentials import` now accepts that file as well as a credentials bundle.
