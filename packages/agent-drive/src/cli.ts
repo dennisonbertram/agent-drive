@@ -63,6 +63,13 @@ import { defaultAgentName, deviceLogin, grantLogin, shouldOpenBrowser } from './
 import { getFile, putFile } from './node-transfer.js';
 import { getPipe, parsePipeSize, putPipe } from './cli-pipes.js';
 import { consoleFolderUrl } from './console-link.js';
+import {
+  getCommandHelp,
+  hasCommandHelp,
+  KNOWN_TOP_LEVEL_COMMANDS,
+  TOP_LEVEL_HELP,
+  unknownCommandMessage,
+} from './cli-help.js';
 
 // Resolves to the package root from both src/ and dist/.
 const { version: cliVersion } = createRequire(import.meta.url)('../package.json') as {
@@ -127,6 +134,7 @@ function parse(raw: string[]) {
       'wake-on-access': { type: 'boolean' },
       'no-wake-on-access': { type: 'boolean' },
       persist: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
     },
     allowPositionals: true,
     strict: true,
@@ -278,30 +286,62 @@ function requiredDrive(args: ReturnType<typeof parse>) {
   return id;
 }
 
+function parsePositiveInt(flag: string, value: string | undefined) {
+  if (value === undefined) return undefined;
+  if (!/^[0-9]+$/u.test(value)) throw new Error(`${flag} must be a positive integer.`);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 1)
+    throw new Error(`${flag} must be a positive integer.`);
+  return parsed;
+}
+
 function limit(value: string | undefined) {
-  return value === undefined ? undefined : Number(value);
+  return parsePositiveInt('--limit', value);
+}
+
+function validateRemotePath(path: string, label = 'Remote paths') {
+  if (!path || !path.startsWith('/'))
+    throw new Error(`${label} start with /, for example /notes.md.`);
+  if (/[\u0000-\u001f\u007f]/u.test(path))
+    throw new Error(`${label} must not contain control characters.`);
+}
+
+function validateNonEmptyOption(flag: string, value: string | undefined) {
+  if (value !== undefined && !value.trim()) throw new Error(`${flag} must not be empty.`);
+}
+
+function validateCommandOptions(
+  commandLabel: string,
+  args: ReturnType<typeof parse>,
+  allowed: readonly string[],
+  options: { singleDrive?: boolean; singleTag?: boolean; helpTopic?: string } = {},
+) {
+  const allowedSet = new Set(allowed);
+  const unknown = Object.keys(args.values).filter((name) => !allowedSet.has(name));
+  if (unknown.length) {
+    const suffix = options.helpTopic
+      ? ` Run 'agent-drive ${options.helpTopic} --help' for usage.`
+      : '';
+    throw new Error(
+      `Unsupported ${commandLabel} option${unknown.length === 1 ? '' : 's'}: ${unknown.map((name) => `--${name}`).join(', ')}.${suffix}`,
+    );
+  }
+  if (options.singleDrive && (args.values.drive?.length ?? 0) > 1)
+    throw new Error('Pass only one --drive ID.');
+  if (options.singleTag && (args.values.tag?.length ?? 0) > 1)
+    throw new Error(`Pass only one --tag for ${commandLabel}.`);
 }
 
 function validateJobOptions(args: ReturnType<typeof parse>, allowed: readonly string[]) {
-  const unknown = Object.keys(args.values).filter((name) => !allowed.includes(name));
-  if (unknown.length)
-    throw new Error(
-      `Unsupported jobs option${unknown.length === 1 ? '' : 's'}: ${unknown.map((name) => `--${name}`).join(', ')}.`,
-    );
-  if ((args.values.drive?.length ?? 0) > 1) throw new Error('Pass only one --drive ID.');
+  validateCommandOptions('jobs', args, allowed, { singleDrive: true });
 }
 
 function validateMountsOptions(args: ReturnType<typeof parse>, allowed: readonly string[]) {
-  const unknown = Object.keys(args.values).filter((name) => !allowed.includes(name));
-  if (unknown.length)
-    throw new Error(
-      `Unsupported mounts option${unknown.length === 1 ? '' : 's'}: ${unknown.map((name) => `--${name}`).join(', ')}.`,
-    );
-  if ((args.values.drive?.length ?? 0) > 1) throw new Error('Pass only one --drive ID.');
+  validateCommandOptions('mounts', args, allowed, { singleDrive: true });
 }
 
 function validateConnectOptions(args: ReturnType<typeof parse>) {
-  const allowed = new Set([
+  validateCommandOptions('connect', args, [
     'sandbox',
     'root',
     'read-only',
@@ -309,11 +349,6 @@ function validateConnectOptions(args: ReturnType<typeof parse>) {
     'no-wake-on-access',
     'persist',
   ]);
-  const unknown = Object.keys(args.values).filter((name) => !allowed.has(name));
-  if (unknown.length)
-    throw new Error(
-      `Unsupported connect option${unknown.length === 1 ? '' : 's'}: ${unknown.map((name) => `--${name}`).join(', ')}.`,
-    );
 }
 
 type LiveWorkspaceProviderHandle = {
@@ -467,8 +502,14 @@ async function run(command: string, raw: string[]) {
     const wrapped = split < 0 ? [] : raw.slice(split + 1);
     if (flags.values['token-stdin']) throw new Error('--token-stdin is only supported by `login`.');
     if (flags.values.size !== undefined) throw new Error('--size is only supported by `put -`.');
+    validateCommandOptions('capture', flags, ['drive', 'agent', 'api'], {
+      singleDrive: true,
+      helpTopic: 'capture',
+    });
     if (flags.positionals.length || !wrapped.length)
-      throw new Error('Usage: capture [--drive ID] [--agent NAME] -- COMMAND [ARGS...]');
+      throw new Error(
+        'Usage: capture [--drive ID] [--agent NAME] [--api URL] -- COMMAND [ARGS...]',
+      );
     const { runCapture } = await import('./capture.js');
     process.exitCode = await runCapture({
       command: wrapped,
@@ -666,10 +707,21 @@ async function run(command: string, raw: string[]) {
       throw new Error(`sync does not support ${backupOnly.join(' ')}; use backup instead.`);
   }
   if (command === 'login') {
+    validateCommandOptions('login', args, ['api', 'token-stdin', 'name', 'no-browser'], {
+      helpTopic: 'login',
+    });
+    if (args.positionals.length)
+      throw new Error(
+        'Usage: login [--name AGENT] [--api URL] [--no-browser] | login --token-stdin [--api URL]',
+      );
     const apiUrl = await resolveLoginApiUrl(args.values.api);
     const apiKey =
       // An explicit --token-stdin key wins; the environment key must never be sent in its place.
       (args.values['token-stdin'] ? await stdinText() : process.env.AGENT_DRIVE_API_KEY) ?? '';
+    if (args.values['token-stdin'] && !apiKey)
+      throw new Error(
+        'No API key received on stdin. Pipe the key into `agent-drive login --token-stdin`.',
+      );
     if (!apiKey) {
       await deviceLogin({
         apiUrl,
@@ -689,7 +741,15 @@ async function run(command: string, raw: string[]) {
     return;
   }
   if (command === 'backup') {
-    if (!args.positionals[0]) throw new Error('backup requires LOCAL_DIRECTORY.');
+    validateCommandOptions(
+      'backup',
+      args,
+      ['drive', 'api', 'key-file', 'prefix', 'exclude', 'gitignore', 'dry-run', 'yes'],
+      { singleDrive: true, helpTopic: 'backup' },
+    );
+    if (args.positionals.length !== 1 || !args.positionals[0])
+      throw new Error('backup requires LOCAL_DIRECTORY.');
+    if (args.values.prefix !== undefined) validateRemotePath(args.values.prefix, '--prefix must');
     const connection = await resolveConnection(args.values.api);
     await reportEnvBackups(connection.apiUrl, connection.apiKey);
     const driveId = resolveDriveId(args.values.drive?.[0], connection.config, connection.apiUrl);
@@ -735,7 +795,10 @@ async function run(command: string, raw: string[]) {
     if (result.failed) process.exitCode = 1;
     return;
   }
-  if (command === 'skill' && args.positionals[0] === 'install') {
+  if (command === 'skill') {
+    if (args.positionals[0] !== 'install' || args.positionals.length !== 1)
+      throw new Error('Usage: agent-drive skill install [--target claude|codex|DIR]');
+    validateCommandOptions('skill install', args, ['target'], { helpTopic: 'skill install' });
     const replaced: string[] = [];
     const written = await installSkill(args.values.target, undefined, replaced);
     if (!written.length) {
@@ -750,17 +813,44 @@ async function run(command: string, raw: string[]) {
   }
   if (command === 'credentials') {
     const sub = args.positionals[0];
-    if (sub === 'export' && args.values.drive?.length && !args.values['recovery-file'])
+    const hasRecoveryFile = args.values['recovery-file'] !== undefined;
+    if (sub === 'export') {
+      validateCommandOptions(
+        'credentials export',
+        args,
+        ['drive', 'api', 'to', 'recovery-file', 'force', 'vault', 'keep-clipboard', 'stdout'],
+        { singleDrive: true, helpTopic: 'credentials export' },
+      );
+      if (args.positionals.length !== 1)
+        throw new Error(
+          'Usage: credentials export (--to 1password [--vault NAME] | --to clipboard [--keep-clipboard] | --to PATH [--force] | --stdout | --drive ID --recovery-file PATH [--force] [--api URL])',
+        );
+      if (hasRecoveryFile && !args.values['recovery-file']?.trim())
+        throw new Error('--recovery-file must not be empty.');
+      if (args.values.vault !== undefined && args.values.to !== '1password')
+        throw new Error('--vault is only supported with --to 1password.');
+      if (args.values['keep-clipboard'] && args.values.to !== 'clipboard')
+        throw new Error('--keep-clipboard is only supported with --to clipboard.');
+      if (
+        args.values.force &&
+        !hasRecoveryFile &&
+        (!args.values.to || args.values.to === '1password' || args.values.to === 'clipboard')
+      )
+        throw new Error('--force is only supported with --to PATH or --recovery-file PATH.');
+      if (args.values.api !== undefined && !hasRecoveryFile)
+        throw new Error('--api is only supported with --recovery-file.');
+    }
+    if (sub === 'export' && args.values.drive?.length && !hasRecoveryFile)
       throw new Error(
         '--drive only works with --recovery-file. To back up all credentials, run the command without --drive.',
       );
-    if (sub === 'export' && args.values['recovery-file']) {
+    if (sub === 'export' && hasRecoveryFile) {
       const drive = args.values.drive?.[0];
       if (!drive || args.values.to || args.values.stdout)
         throw new Error(
           '--recovery-file needs --drive <id> and cannot be combined with --to or --stdout.',
         );
-      const path = args.values['recovery-file'];
+      const path = args.values['recovery-file']!;
       await exportRecoveryFile({
         drive,
         to: path,
@@ -816,6 +906,27 @@ async function run(command: string, raw: string[]) {
       return;
     }
     if (sub === 'issue') {
+      validateCommandOptions(
+        'credentials issue',
+        args,
+        [
+          'name',
+          'drive',
+          'scope',
+          'write-path',
+          'label',
+          'to',
+          'force',
+          'stdout',
+          'api',
+          'key-file',
+        ],
+        { singleDrive: true, helpTopic: 'credentials issue' },
+      );
+      if (args.positionals.length !== 1)
+        throw new Error(
+          'Usage: credentials issue --name NAME [--drive ID] [--scope S]... [--write-path P]... [--label L] (--to PATH [--force] | --stdout)',
+        );
       if (!args.values.name) throw new Error('--name is required.');
       const { client, connection } = await connect(args);
       const result = await issueCredentials(
@@ -842,6 +953,11 @@ async function run(command: string, raw: string[]) {
       return;
     }
     if (sub === 'confirm') {
+      validateCommandOptions('credentials confirm', args, ['method'], {
+        helpTopic: 'credentials confirm',
+      });
+      if (args.positionals.length !== 1)
+        throw new Error('Usage: credentials confirm [--method stdout|file]');
       const method = args.values.method ?? 'stdout';
       if (method !== 'stdout' && method !== 'file')
         throw new Error('--method must be "stdout" or "file".');
@@ -853,6 +969,11 @@ async function run(command: string, raw: string[]) {
       return;
     }
     if (sub === 'import') {
+      validateCommandOptions('credentials import', args, ['from', 'api'], {
+        helpTopic: 'credentials import',
+      });
+      if (args.positionals.length !== 1)
+        throw new Error('Usage: credentials import [--from PATH] [--api URL]');
       const text = args.values.from ? await readFile(args.values.from, 'utf8') : await stdinText();
       const result = await importCredentials(
         text,
@@ -895,6 +1016,8 @@ async function run(command: string, raw: string[]) {
       return;
     }
     if (sub === 'status') {
+      validateCommandOptions('credentials status', args, [], { helpTopic: 'credentials status' });
+      if (args.positionals.length !== 1) throw new Error('Usage: credentials status');
       const config = await loadConfig();
       return output({
         drives: Object.fromEntries(
@@ -1141,8 +1264,18 @@ async function run(command: string, raw: string[]) {
     return;
   }
   if (command === 'grant') {
+    validateCommandOptions(
+      'grant',
+      args,
+      ['verify', 'drive', 'read-only', 'scope', 'write-path', 'api'],
+      { singleDrive: true, helpTopic: 'grant' },
+    );
     const code = args.positionals[0];
     if (!code) throw new Error('grant requires the CODE shown by `agent-drive login`.');
+    if (args.positionals.length !== 1)
+      throw new Error(
+        'Usage: grant CODE --verify CODE2 [--drive ID] [--read-only | --scope S...] [--write-path P]...',
+      );
     // The recipient's public key comes from the API — a channel whose trust is in question —
     // so sealing needs the verification code the human read on the new agent's terminal.
     if (!args.values.verify)
@@ -1150,6 +1283,8 @@ async function run(command: string, raw: string[]) {
         'grant requires --verify <verification code>: the code the new agent printed under ' +
           '"Verification code:" when it ran `agent-drive login`. Ask the human for it.',
       );
+    if (args.values['read-only'] && args.values.scope?.length)
+      throw new Error('--read-only and --scope are mutually exclusive.');
     const connection = await resolveConnection(args.values.api);
     const drive = args.values.drive?.[0];
     await grantLogin({
@@ -1170,7 +1305,19 @@ async function run(command: string, raw: string[]) {
     sealAfterKeyChange(connection);
     return;
   }
-  if (command === 'account' && args.positionals[0] === 'seal') {
+  if (command === 'account') {
+    if (args.positionals[0] !== 'seal' || args.positionals.length !== 1)
+      throw new Error(
+        'Usage: account seal [--drive ID]... [--fingerprint CODE] [--repin] [--api URL] [--key-file PATH]',
+      );
+    validateCommandOptions(
+      'account seal',
+      args,
+      ['drive', 'fingerprint', 'repin', 'api', 'key-file'],
+      {
+        helpTopic: 'account seal',
+      },
+    );
     const connection = await resolveConnection(args.values.api);
     const client = new AgentDriveClient({
       apiUrl: connection.apiUrl,
@@ -1263,6 +1410,282 @@ async function run(command: string, raw: string[]) {
     )
       process.exitCode = 1;
     return;
+  }
+  // Validate command name, subcommand, options, positionals, paths, and numeric values BEFORE
+  // loading credentials or making any network request.
+  switch (command) {
+    case 'mount':
+      validateCommandOptions('mount', args, ['name', 'drive', 'read-only', 'api', 'key-file'], {
+        singleDrive: true,
+        helpTopic: 'mount',
+      });
+      break;
+    case 'whoami':
+      validateCommandOptions('whoami', args, ['api', 'key-file'], { helpTopic: 'whoami' });
+      if (args.positionals.length) throw new Error('Usage: whoami [--api URL] [--key-file PATH]');
+      break;
+    case 'check':
+      validateCommandOptions('check', args, ['drive', 'api', 'key-file'], {
+        singleDrive: true,
+        helpTopic: 'check',
+      });
+      if (args.positionals.length)
+        throw new Error('Usage: check [--drive ID] [--api URL] [--key-file PATH]');
+      break;
+    case 'agent':
+      if (args.positionals[0] !== 'create')
+        throw new Error('Usage: agent create [--name] NAME [--api URL]');
+      validateCommandOptions('agent create', args, ['name', 'api', 'key-file'], {
+        helpTopic: 'agent create',
+      });
+      if (args.positionals.length > 2)
+        throw new Error('Usage: agent create [--name] NAME [--api URL]');
+      if (!(args.values.name ?? args.positionals[1])?.trim())
+        throw new Error('An agent name is required.');
+      break;
+    case 'drive':
+      if (args.positionals[0] !== 'create')
+        throw new Error(
+          'Usage: drive create [--name] NAME [--quota BYTES] [--agent-only] [--api URL] [--key-file PATH]',
+        );
+      validateCommandOptions(
+        'drive create',
+        args,
+        ['name', 'quota', 'agent-only', 'api', 'key-file'],
+        { helpTopic: 'drive create' },
+      );
+      if (args.positionals.length > 2)
+        throw new Error(
+          'Usage: drive create [--name] NAME [--quota BYTES] [--agent-only] [--api URL] [--key-file PATH]',
+        );
+      if (!(args.values.name ?? args.positionals[1])?.trim())
+        throw new Error('A drive name is required.');
+      parsePositiveInt('--quota', args.values.quota);
+      break;
+    case 'key':
+      if (args.positionals[0] === 'create') {
+        validateCommandOptions(
+          'key create',
+          args,
+          ['agent', 'drive', 'label', 'scope', 'write-path', 'api', 'key-file'],
+          { helpTopic: 'key create' },
+        );
+        if (args.positionals.length !== 1)
+          throw new Error(
+            'Usage: key create --agent ID --drive ID... --label LABEL [--scope S]... [--write-path P]...',
+          );
+        if (!args.values.agent || !(args.values.drive?.length ?? 0) || !args.values.label)
+          throw new Error('--agent, --drive, and --label are required.');
+      } else if (args.positionals[0] === 'revoke') {
+        validateCommandOptions('key revoke', args, ['api', 'key-file'], {
+          helpTopic: 'key revoke',
+        });
+        if (args.positionals.length !== 2 || !args.positionals[1])
+          throw new Error('A key ID is required.');
+      } else {
+        throw new Error(
+          'Usage: key create --agent ID --drive ID... --label LABEL [--scope S]... [--write-path P]... | key revoke KEY_ID',
+        );
+      }
+      break;
+    case 'ls':
+      validateCommandOptions(
+        'ls',
+        args,
+        [
+          'drive',
+          'prefix',
+          'folder',
+          'sort',
+          'tag',
+          'agent',
+          'machine',
+          'user',
+          'limit',
+          'cursor',
+          'api',
+          'key-file',
+        ],
+        { singleDrive: true, singleTag: true, helpTopic: 'ls' },
+      );
+      if (args.positionals.length)
+        throw new Error(
+          `ls does not take positional path arguments; use --prefix ${args.positionals[0]} or --folder ${args.positionals[0]}.`,
+        );
+      if (args.values.sort !== undefined && !['path', 'modified'].includes(args.values.sort))
+        throw new Error('--sort must be path or modified.');
+      if (args.values.folder !== undefined && args.values.prefix !== undefined)
+        throw new Error('Use either --folder or --prefix, not both.');
+      if (args.values.prefix !== undefined) validateRemotePath(args.values.prefix, '--prefix must');
+      if (args.values.folder !== undefined) validateRemotePath(args.values.folder, '--folder must');
+      limit(args.values.limit);
+      break;
+    case 'versions':
+      validateCommandOptions('versions', args, ['drive', 'limit', 'cursor', 'api', 'key-file'], {
+        singleDrive: true,
+        helpTopic: 'versions',
+      });
+      if (args.positionals.length !== 1 || !args.positionals[0])
+        throw new Error('versions requires PATH.');
+      validateRemotePath(args.positionals[0]);
+      limit(args.values.limit);
+      break;
+    case 'recent':
+      validateCommandOptions(
+        'recent',
+        args,
+        ['drive', 'since', 'limit', 'cursor', 'wait', 'api', 'key-file'],
+        { singleDrive: true, helpTopic: 'recent' },
+      );
+      if (args.positionals.length)
+        throw new Error(
+          'Usage: recent [--drive ID] [--since ISO_TIMESTAMP] [--limit N] [--cursor C] [--wait SECONDS]',
+        );
+      limit(args.values.limit);
+      if (args.values.wait !== undefined) {
+        if (!/^[0-9]+$/u.test(args.values.wait))
+          throw new Error('--wait must be a whole number of seconds from 1 to 300.');
+        const seconds = Number(args.values.wait);
+        if (!Number.isInteger(seconds) || seconds < 1 || seconds > 300)
+          throw new Error('--wait must be a whole number of seconds from 1 to 300.');
+      }
+      break;
+    case 'search':
+      validateCommandOptions(
+        'search',
+        args,
+        ['drive', 'query', 'tag', 'agent', 'machine', 'user', 'limit', 'cursor', 'api', 'key-file'],
+        { singleDrive: true, singleTag: true, helpTopic: 'search' },
+      );
+      if (args.positionals.length)
+        throw new Error(
+          `search does not take positional arguments; use --query "${args.positionals.join(' ')}".`,
+        );
+      limit(args.values.limit);
+      break;
+    case 'share':
+      if (args.positionals[0] === 'list') {
+        validateCommandOptions(
+          'share list',
+          args,
+          ['drive', 'limit', 'cursor', 'api', 'key-file'],
+          { singleDrive: true, helpTopic: 'share list' },
+        );
+        if (args.positionals.length !== 1)
+          throw new Error('Usage: share list [--drive ID] [--limit N] [--cursor C]');
+        limit(args.values.limit);
+      } else if (args.positionals[0] === 'revoke') {
+        validateCommandOptions('share revoke', args, ['drive', 'api', 'key-file'], {
+          singleDrive: true,
+          helpTopic: 'share revoke',
+        });
+        if (args.positionals.length !== 2 || !args.positionals[1])
+          throw new Error('share revoke requires SHARE_ID.');
+      } else {
+        validateCommandOptions(
+          'share',
+          args,
+          ['drive', 'version', 'expires-in', 'api', 'key-file'],
+          { singleDrive: true, helpTopic: 'share' },
+        );
+        if (args.positionals.length !== 1 || !args.positionals[0])
+          throw new Error('share requires PATH, or use share list/revoke.');
+        validateRemotePath(args.positionals[0]);
+        validateNonEmptyOption('--version', args.values.version);
+        if (args.values['expires-in'] !== undefined) parseShareExpiry(args.values['expires-in']);
+      }
+      break;
+    case 'put':
+      validateCommandOptions(
+        'put',
+        args,
+        [
+          'drive',
+          'size',
+          'if-version',
+          'overwrite',
+          'tag',
+          'description',
+          'user',
+          'api',
+          'key-file',
+        ],
+        { singleDrive: true, helpTopic: 'put' },
+      );
+      if (
+        !args.positionals[0] ||
+        !args.positionals[1] ||
+        (args.positionals.length > 2 && !raw.includes('--'))
+      )
+        throw new Error('put requires LOCAL and REMOTE.');
+      validateRemotePath(args.positionals[1]);
+      break;
+    case 'get':
+      validateCommandOptions('get', args, ['drive', 'output', 'version', 'api', 'key-file'], {
+        singleDrive: true,
+        helpTopic: 'get',
+      });
+      if (!args.positionals[0]) throw new Error('get requires REMOTE.');
+      validateRemotePath(args.positionals[0]);
+      validateNonEmptyOption('--version', args.values.version);
+      break;
+    case 'mv':
+      validateCommandOptions('mv', args, ['drive', 'user', 'api', 'key-file'], {
+        singleDrive: true,
+        helpTopic: 'mv',
+      });
+      if (
+        !args.positionals[0] ||
+        !args.positionals[1] ||
+        (args.positionals.length > 2 && !raw.includes('--'))
+      )
+        throw new Error('mv requires SOURCE and DESTINATION.');
+      if (!raw.includes('--')) validateRemotePath(args.positionals[0]);
+      validateRemotePath(args.positionals[1]);
+      break;
+    case 'cp':
+      validateCommandOptions('cp', args, ['drive', 'version', 'user', 'api', 'key-file'], {
+        singleDrive: true,
+        helpTopic: 'cp',
+      });
+      if (args.positionals.length !== 2 || !args.positionals[0] || !args.positionals[1])
+        throw new Error('cp requires SOURCE and DESTINATION.');
+      validateRemotePath(args.positionals[0]);
+      validateRemotePath(args.positionals[1]);
+      validateNonEmptyOption('--version', args.values.version);
+      break;
+    case 'rm':
+      validateCommandOptions('rm', args, ['drive', 'user', 'api', 'key-file'], {
+        singleDrive: true,
+        helpTopic: 'rm',
+      });
+      if (args.positionals.length !== 1 || !args.positionals[0])
+        throw new Error('rm requires PATH.');
+      validateRemotePath(args.positionals[0]);
+      break;
+    case 'restore':
+      validateCommandOptions('restore', args, ['drive', 'version', 'user', 'api', 'key-file'], {
+        singleDrive: true,
+        helpTopic: 'restore',
+      });
+      if (args.positionals.length !== 1 || !args.positionals[0])
+        throw new Error('restore requires PATH.');
+      validateRemotePath(args.positionals[0]);
+      validateNonEmptyOption('--version', args.values.version);
+      break;
+    case 'sync':
+      validateCommandOptions(
+        'sync',
+        args,
+        ['drive', 'prefix', 'overwrite-existing', 'api', 'key-file'],
+        { singleDrive: true, helpTopic: 'sync' },
+      );
+      if (args.positionals.length !== 1 || !args.positionals[0])
+        throw new Error('sync requires LOCAL_DIRECTORY.');
+      if (args.values.prefix !== undefined) validateRemotePath(args.values.prefix, '--prefix must');
+      break;
+    default:
+      throw new Error(unknownCommandMessage(command));
   }
   const { client, connection } = await connect(args, {
     requireDriveKey: (command === 'put' && args.positionals[0] === '-') || command === 'mount',
@@ -1455,7 +1878,11 @@ async function run(command: string, raw: string[]) {
     // Record the user's choice BEFORE the remote drive exists: if this state write fails the
     // command stops here, so a state failure can never strand a remote drive with no mark.
     if (agentOnly) await recordAgentOnlyIntent(name, origin);
-    const drive = await client.createDrive(name, limit(args.values.quota), agentOnly || undefined);
+    const drive = await client.createDrive(
+      name,
+      parsePositiveInt('--quota', args.values.quota),
+      agentOnly || undefined,
+    );
     // Seal through the same connection that created the drive — a second resolveConnection
     // could pick up an account or origin another process just changed.
     const saved = await loadConfig();
@@ -1640,7 +2067,7 @@ async function run(command: string, raw: string[]) {
     return output(
       await client.createShare(driveId, path, {
         ...(args.values.version ? { versionId: args.values.version } : {}),
-        ...(args.values['expires-in']
+        ...(args.values['expires-in'] !== undefined
           ? { expiresAt: parseShareExpiry(args.values['expires-in']) }
           : {}),
       }),
@@ -1795,120 +2222,77 @@ async function run(command: string, raw: string[]) {
     }
     return;
   }
-  throw new Error('Unknown command.');
+  throw new Error(unknownCommandMessage(command));
 }
 
 const [name, ...raw] = process.argv.slice(2);
-const help = `Agent Drive CLI
-
-Commands:
-  login [--name AGENT] [--no-browser]   Approve in a browser (device flow); name defaults to "<machine> agent"
-  login --api URL --token-stdin         Save an existing API key
-  whoami                                Also shows localDriveKeys (which drives have a key here)
-  check [--drive ID]                    Write, read back, compare a test file (read-only keys: decrypt an existing file); needs backed-up keys; prints "check ok"
-  agent create --name NAME
-  drive create --name NAME [--agent-only]
-  key create --agent ID --drive ID --label LABEL --scope read --scope write [--write-path P]...
-  key revoke ID
-  put LOCAL|- REMOTE --drive ID [--size N] [--if-version ID | --overwrite]
-                                        --size starts the 10-minute upload intent before stdin; input, upload and commit must fit.
-                                        Without it, stdin is spooled first; upload and commit then have 10 minutes.
-  get REMOTE [LOCAL] --drive ID [--output FILE|-]   LOCAL refuses an existing file; --output can replace it; --output - for raw binary stdout
-  connect NAME MOUNTPOINT --sandbox ID --root PATH [--read-only] [--wake-on-access | --no-wake-on-access] [--persist]
-                                        Save and start a live workspace mount without Agent Drive credentials
-  mounts forget NAME                    Forget an offline live workspace registration
-  mounts wake NAME on|off               Change saved wake-on-first-access policy locally
-  mount MOUNTPOINT --drive ID [--read-only]  Mount a drive; write scope enables edits
-  mount --name NAME                    Mount a saved drive or live workspace
-  mounts list | status [NAME]           List saved mounts or inspect a mountpoint
-  mounts service install|status|remove NAME  Manage login startup for a saved mount
-  mounts add NAME MOUNTPOINT [--drive ID] [--api URL] [--read-only] [--sandbox ID]
-                                        Register a named local mount connection (offline; stored in mounts.json)
-  mounts list                             List registered mounts without starting any
-  mounts status [NAME]                    Show each entry's mountpoint filesystem state
-  jobs init [--drive ID]                    Create the /jobs guide in a drive
-  jobs submit ID [--drive ID]               Explicitly submit one drafted job
-  jobs work [--drive ID] [--once] -- COMMAND [ARGS...]
-                                        Run one configured local worker for submitted jobs
-  ls --drive ID [--prefix PATH | --folder PATH] [--sort path|modified] [--tag TAG] [--agent ID] [--machine NAME] [--user ID]
-  mv SOURCE DESTINATION --drive ID
-  cp SOURCE DESTINATION --drive ID
-  rm PATH --drive ID
-  versions PATH --drive ID
-  restore PATH --drive ID [--version ID]
-  search --drive ID [--query TEXT] [--tag TAG] [--agent ID] [--machine NAME] [--user ID]
-  recent --drive ID [--since ISO_TIMESTAMP] [--cursor C] [--wait SECONDS]
-  share PATH --drive ID [--version ID] [--expires-in 30m|24h|7d]
-  share list --drive ID
-  share revoke SHARE_ID --drive ID
-  sync LOCAL_DIRECTORY --drive ID [--prefix PATH] [--overwrite-existing]
-                                        sync takes no filter or preview flags; the backup-only flags below are rejected, not ignored.
-  backup LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--exclude GLOB]... [--gitignore] [--dry-run] [--yes]
-                                        Scans the folder first, then uploads. --gitignore skips paths the folder's .gitignore excludes
-                                        and .git control metadata (a .git directory or a linked worktree's .git file). Without it or
-                                        --exclude, everything is uploaded, .git included.
-                                        --exclude GLOB matches the root-relative path: 'build/**' skips everything under build/,
-                                        '**/node_modules' skips node_modules at any depth, a bare 'node_modules' only the top-level one.
-                                        Over 5000 files or 1 GiB needs --yes (or preview with --dry-run). One backup per prefix at a time.
-  version                               Print the CLI version
-  grant CODE --verify CODE2 [--drive ID] [--read-only] [--scope S]... [--write-path P]...
-                                        Check the new agent's printed verification code before sealing; the owner then approves on /connect
-  credentials export (--to 1password [--vault NAME] | --to clipboard [--keep-clipboard] | --to PATH [--force] | --stdout)
-                                        Back up the API key and drive keys (bundle "adcred1.…"). Offer 1Password first, then the clipboard (for Apple Passwords or another manager), then a file outside the repo
-  credentials export --drive ID --recovery-file PATH [--force]
-                                        Write one drive's key as a console recovery file (agent-drive-<id>.key.json); load it in the console's Load key dialog. Not an account backup
-  credentials issue --name NAME [--drive ID] [--scope S]... [--write-path P]... [--label L] (--to PATH [--force] | --stdout)
-                                        Mint a new agent's key (needs the delegate scope) and print its AGENT_DRIVE_CREDENTIALS line
-  credentials confirm [--method stdout]   Record a --stdout export as stored (export --stdout | STORE && credentials confirm)
-  credentials import [--from PATH]      Merge a credentials bundle or a console recovery file (agent-drive-<id>.key.json) into the config
-  credentials status                    Which drive keys are backed up, when, and how
-  account seal [--drive ID] [--fingerprint CODE] [--repin]
-                                        Verify the console's account-key fingerprint before sealing or repinning
-  skill install [--target claude|codex|DIR]   Install the agent-drive SKILL.md for your agent
-  capture [--drive ID] [--agent NAME] -- COMMAND [ARGS...]   Run an agent with its LLM calls saved as encrypted traces under /traces
-  mcp
-
-Without installing: npx -y @dennisonbertram/agent-drive@latest <command>
-
-Global configuration: AGENT_DRIVE_CONFIG, AGENT_DRIVE_API_URL,
-AGENT_DRIVE_API_KEY, AGENT_DRIVE_MACHINE, AGENT_DRIVE_CREDENTIALS (a bundle merged in
-memory, never written to disk; its drives count as backed up), and AGENT_DRIVE_KEY or
-AGENT_DRIVE_KEY_<DRIVE_ID> (a drive key supplied by the environment).
-`;
-const skillHelp = `Usage: agent-drive skill install [--target claude|codex|DIR]
-
-Copies the agent-drive SKILL.md into your agent's skills folder.
-  (no --target)  each of ~/.claude and ~/.codex that exists; exits 1 if neither does
-  --target claude  ~/.claude/skills/agent-drive/SKILL.md
-  --target codex   ~/.codex/skills/agent-drive/SKILL.md
-  --target DIR     DIR/SKILL.md (DIR itself is the skill folder; it is created if missing)
-An existing SKILL.md is replaced, and the output says "replaced".
-`;
 // Arguments after the `--` terminator are positionals — for `capture` and `jobs
 // work`, the delegated command — never this CLI's own flags.
 const terminator = raw.indexOf('--');
 const ownArgs = terminator < 0 ? raw : raw.slice(0, terminator);
+const wantsHelp = ownArgs.includes('--help') || ownArgs.includes('-h');
+const firstSubcommand = ownArgs.find((arg) => arg.length > 0 && !arg.startsWith('-'));
 let done: Promise<void>;
-if (name === 'skill' && ownArgs.includes('--help')) {
-  process.stdout.write(skillHelp);
+if (!name || name === '--help' || name === '-h') {
+  process.stdout.write(TOP_LEVEL_HELP);
   done = Promise.resolve();
-} else if (!name || name === 'help' || name === '--help' || ownArgs.includes('--help')) {
-  process.stdout.write(help);
+} else if (name === 'help') {
+  const topics = ownArgs.filter((arg) => arg !== '--help' && arg !== '-h');
+  if (!topics.length) {
+    process.stdout.write(TOP_LEVEL_HELP);
+  } else {
+    const [topic, subtopic, extra] = topics;
+    if (!extra && topic && hasCommandHelp(topic, subtopic)) {
+      process.stdout.write(getCommandHelp(topic, subtopic)!);
+    } else {
+      const safe = topics.join(' ').replace(/[\u0000-\u001f\u007f]/gu, '?');
+      process.stderr.write(
+        `Unknown help topic '${safe}'. Run 'agent-drive --help' for all commands.\n`,
+      );
+      process.exitCode = 1;
+    }
+  }
+  done = Promise.resolve();
+} else if (wantsHelp) {
+  if (!KNOWN_TOP_LEVEL_COMMANDS.has(name)) {
+    process.stderr.write(`${unknownCommandMessage(name)}\n`);
+    process.exitCode = 1;
+  } else {
+    process.stdout.write(getCommandHelp(name, firstSubcommand) ?? TOP_LEVEL_HELP);
+  }
   done = Promise.resolve();
 } else if (name !== 'jobs' && ownArgs.includes('--once')) {
   process.stderr.write('--once is only supported by `jobs work`.\n');
   process.exitCode = 1;
   done = Promise.resolve();
-} else if (name === 'version' || name === '--version') {
-  process.stdout.write(`${cliVersion}\n`);
+} else if (name === 'version' || name === '--version' || name === '-v' || name === '-V') {
+  if (raw.length) {
+    process.stderr.write('Usage: agent-drive version | --version | -v | -V\n');
+    process.exitCode = 1;
+  } else {
+    process.stdout.write(`${cliVersion}\n`);
+  }
+  done = Promise.resolve();
+} else if (!KNOWN_TOP_LEVEL_COMMANDS.has(name)) {
+  process.stderr.write(`${unknownCommandMessage(name)}\n`);
+  process.exitCode = 1;
   done = Promise.resolve();
 } else if (name === 'mcp') {
-  done = import('./mcp.js')
-    .then(({ runMcp }) => runMcp())
-    .catch(() => {
-      process.stderr.write('MCP server failed to start.\n');
-      process.exitCode = 1;
-    });
+  if (raw.length) {
+    process.stderr.write(
+      "agent-drive mcp takes no arguments. Run 'agent-drive mcp --help' for usage.\n",
+    );
+    process.exitCode = 1;
+    done = Promise.resolve();
+  } else {
+    done = import('./mcp.js')
+      .then(({ runMcp }) => runMcp())
+      .catch((error: unknown) => {
+        const detail = error instanceof Error && error.message ? `: ${error.message}` : '.';
+        process.stderr.write(`MCP server failed to start${detail}\n`);
+        process.exitCode = 1;
+      });
+  }
 } else {
   done = run(name, raw)
     .catch((error: unknown) => {

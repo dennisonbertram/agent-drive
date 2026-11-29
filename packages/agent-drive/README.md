@@ -27,7 +27,7 @@ Documentation: https://agentdrive.xyz/docs
 
 ## Mount a drive
 
-Run `agent-drive mount MOUNTPOINT [--drive ID] [--read-only]`. A key with `write` scope enables edits by
+Run `agent-drive mount MOUNTPOINT [--drive ID] [--read-only]` (or `agent-drive mount --name NAME [--read-only]`). A key with `write` scope enables edits by
 default; `--read-only` forces browse-only access. File creation, edits, and file renames require
 `write` and an allowed `writePaths` entry. Deleting files or directories and replacing an existing
 file also requires `delete`. Directory rename is not supported.
@@ -68,7 +68,7 @@ agent-drive mounts service install coordinator
 This mode uses the local Instabox CLI and does not use Agent Drive cloud credentials. New
 connections wake on first filesystem access unless `--no-wake-on-access` is set. The mounted folder
 includes existing dotfiles such as `.env`; registration does not copy or print file contents. See
-the [live workspace mount guide](../../docs/cli.md#live-workspace-mounts).
+the [live workspace mount guide](https://agentdrive.xyz/docs/cli#live-workspace-mounts).
 Live mounts support creating new files and atomically overwriting existing regular files with
 optimistic version checks (preserving permissions and leaving unmodified read/write closes
 untouched). Deleting and renaming paths remain unsupported.
