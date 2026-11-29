@@ -19,37 +19,56 @@ Setup & Auth:
 
 Drives, Agents & Keys:
   agent create [--name] NAME            Create an agent record (JSON)
+  agent list [--limit N] [--cursor C] [--all]
+                                        List agents in your account (JSON; alias: agent ls)
   drive create [--name] NAME [--quota BYTES] [--agent-only]
                                         Create a drive and save its local encryption key (JSON)
+  drive list [--limit N] [--cursor C] [--all]
+                                        List accessible drives with names, quotas, and backup status (JSON; alias: drive ls)
   key create --agent ID --drive ID... --label LABEL [--scope S]... [--write-path P]...
                                         Mint a scoped API key (scopes: read, write, delete, share, delegate, manage; default: read, write)
+  key list [--limit N] [--cursor C] [--all]
+                                        List API keys, scopes, and revocation status (JSON; alias: key ls)
   key revoke KEY_ID                     Revoke an API key (JSON)
+  usage [--drive ID] [--prefix PATH]    Inspect account/drive storage, operations, and folder usage (JSON)
 
 Files:
   put LOCAL|- REMOTE [--drive ID] [--size N] [--if-version ID | --overwrite] [--tag T]... [--description TEXT] [--user ID]
                                         Upload a file or stdin (-). --size starts the 10-minute upload intent before stdin; without it, stdin is spooled first.
   get REMOTE [LOCAL] [--drive ID] [--output FILE|-] [--version ID]
                                         Download a file. Bare LOCAL refuses to overwrite; --output replaces; --output - streams raw binary stdout; omitting both prints UTF-8 text <= 1 MiB.
-  ls [--drive ID] [--prefix PATH | --folder PATH] [--sort path|modified] [--tag TAG] [--agent ID] [--machine NAME] [--user ID] [--limit N] [--cursor C]
+  get -r REMOTE_PREFIX LOCAL_DIR [--drive ID] [--overwrite] [--dry-run]
+                                        Recursively download all files under REMOTE_PREFIX into LOCAL_DIR (alias: pull)
+  pull REMOTE_PREFIX LOCAL_DIR [--drive ID] [--overwrite] [--dry-run]
+                                        Recursively download all files under REMOTE_PREFIX into LOCAL_DIR (JSON)
+  stat PATH [--drive ID] [--version ID] Show file metadata (versionId, size, tags, author) without downloading (JSON)
+  ls [--drive ID] [--prefix PATH | --folder PATH] [--sort path|modified] [--tag TAG] [--agent ID] [--machine NAME] [--user ID] [--limit N] [--cursor C] [--all]
                                         List files or browse a folder (JSON)
-  mv SOURCE DESTINATION [--drive ID] [--user ID]
-                                        Move or rename a remote file (JSON)
+  mkdir PATH [--drive ID]               Create an explicit directory at PATH (JSON)
+  rmdir PATH [--drive ID]               Remove an empty explicit directory at PATH (JSON)
+  mv SOURCE DESTINATION [--drive ID] [--overwrite | --if-dest-version ID] [--if-source-version ID] [--user ID]
+                                        Move/rename a remote file; --overwrite or version flags use atomic CAS rename (JSON)
   cp SOURCE DESTINATION [--drive ID] [--version ID] [--user ID]
                                         Copy a remote file or specific version (JSON)
-  rm PATH [--drive ID] [--user ID]      Soft-delete a remote file (JSON)
-  versions PATH [--drive ID] [--limit N] [--cursor C]
+  rm PATH [--drive ID] [--if-version ID | -r [--dry-run] [--yes]] [--user ID]
+                                        Soft-delete a file (or prefix with -r/--recursive); --if-version guards single-file delete (JSON)
+  trash [--drive ID] [--limit N] [--cursor C] [--all]
+                                        List soft-deleted files in a drive (JSON)
+  versions PATH [--drive ID] [--limit N] [--cursor C] [--all]
                                         List version history for a remote path (JSON)
   restore PATH [--drive ID] [--version ID] [--user ID]
                                         Restore a deleted file or previous version (JSON)
-  search [--drive ID] [--query TEXT] [--tag TAG] [--agent ID] [--machine NAME] [--user ID] [--limit N] [--cursor C]
+  search [--drive ID] [--query TEXT] [--tag TAG] [--agent ID] [--machine NAME] [--user ID] [--limit N] [--cursor C] [--all]
                                         Search file metadata and paths (JSON)
   recent [--drive ID] [--since ISO_TIMESTAMP] [--limit N] [--cursor C] [--wait SECONDS]
                                         List recent changes or long-poll (--wait 1..300) for new activity (JSON)
   share PATH [--drive ID] [--version ID] [--expires-in 30m|24h|7d]
                                         Create an encrypted share link for a file (JSON)
-  share list [--drive ID] [--limit N] [--cursor C]
+  share list [--drive ID] [--path PATH] [--limit N] [--cursor C] [--all]
                                         List active share links in a drive (JSON)
   share revoke SHARE_ID [--drive ID]    Revoke a share link (JSON)
+  share get URL [LOCAL] [--output FILE|-] [--api URL]
+                                        Download and decrypt a public share link (https://.../s/<id>#k=<key>) without API credentials
 
 Sync & Backup:
   sync LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--overwrite-existing]
@@ -79,7 +98,7 @@ Jobs, Traces & Agent Tools:
                                         Run one local worker for submitted jobs
   capture [--drive ID] [--agent NAME] [--api URL] -- COMMAND [ARGS...]
                                         Run a command with its LLM API calls archived as encrypted traces under /traces
-  mcp                                   Start the stdio JSON-RPC MCP server exposing 13 drive tools
+  mcp                                   Start the stdio JSON-RPC MCP server exposing 18 drive tools
   skill install [--target claude|codex|DIR]
                                         Install the agent-drive SKILL.md for your agent
 
@@ -213,14 +232,41 @@ Output: Plain text confirmation on stdout.
   ],
   [
     'agent',
-    `Usage: agent-drive agent create [--name] NAME [--api URL]
+    `Usage:
+  agent-drive agent create [--name] NAME [--api URL]
+  agent-drive agent list [--limit N] [--cursor C] [--all] [--api URL]
 
 Manage agents in your account.
 
 Subcommands:
   create   Create a new agent record
+  list     List agents in your account (alias: ls)
 
-Run \`agent-drive agent create --help\` for options.
+Run \`agent-drive agent <subcommand> --help\` for options.
+`,
+  ],
+  [
+    'agent list',
+    `Usage: agent-drive agent list [--limit N] [--cursor C] [--all] [--api URL]
+
+List agents in your account (requires manage scope). Alias: \`agent ls\`.
+
+Options:
+  --limit N    Maximum agents per page (positive integer)
+  --cursor C   Pagination cursor from nextCursor
+  --all        Fetch all pages automatically (mutually exclusive with --cursor)
+  --api URL    Override the API base URL
+
+Output: One line of JSON ({ items, nextCursor }) on stdout.
+`,
+  ],
+  [
+    'agent ls',
+    `Usage: agent-drive agent ls [--limit N] [--cursor C] [--all] [--api URL]
+
+Alias for \`agent-drive agent list\`. List agents in your account (requires manage scope).
+
+Output: One line of JSON ({ items, nextCursor }) on stdout.
 `,
   ],
   [
@@ -241,14 +287,41 @@ Example:
   ],
   [
     'drive',
-    `Usage: agent-drive drive create [--name] NAME [--quota BYTES] [--agent-only] [--api URL] [--key-file PATH]
+    `Usage:
+  agent-drive drive create [--name] NAME [--quota BYTES] [--agent-only] [--api URL] [--key-file PATH]
+  agent-drive drive list [--limit N] [--cursor C] [--all] [--api URL]
 
 Manage drives in your account.
 
 Subcommands:
   create   Create a new encrypted drive and save its local encryption key
+  list     List accessible drives with names, quotas, and backup status (alias: ls)
 
-Run \`agent-drive drive create --help\` for options.
+Run \`agent-drive drive <subcommand> --help\` for options.
+`,
+  ],
+  [
+    'drive list',
+    `Usage: agent-drive drive list [--limit N] [--cursor C] [--all] [--api URL]
+
+List drives accessible to this API key with IDs, names, quotas, agentOnly, and keyBackupAt. Alias: \`drive ls\`.
+
+Options:
+  --limit N    Maximum drives per page (positive integer)
+  --cursor C   Pagination cursor from nextCursor
+  --all        Fetch all pages automatically (mutually exclusive with --cursor)
+  --api URL    Override the API base URL
+
+Output: One line of JSON ({ items, nextCursor }) on stdout.
+`,
+  ],
+  [
+    'drive ls',
+    `Usage: agent-drive drive ls [--limit N] [--cursor C] [--all] [--api URL]
+
+Alias for \`agent-drive drive list\`. List drives accessible to this API key.
+
+Output: One line of JSON ({ items, nextCursor }) on stdout.
 `,
   ],
   [
@@ -271,13 +344,39 @@ Output: One line of JSON on stdout; backup reminder on stderr when newly created
     'key',
     `Usage:
   agent-drive key create --agent ID --drive ID... --label LABEL [--scope S]... [--write-path P]... [--api URL]
+  agent-drive key list [--limit N] [--cursor C] [--all] [--api URL]
   agent-drive key revoke KEY_ID [--api URL]
 
 Manage API keys.
 
 Subcommands:
   create   Mint a scoped API key for an agent
+  list     List API keys, scopes, write paths, and revocation status (alias: ls)
   revoke   Revoke an existing API key
+`,
+  ],
+  [
+    'key list',
+    `Usage: agent-drive key list [--limit N] [--cursor C] [--all] [--api URL]
+
+List API keys in your account with agentId, label, scopes, driveIds, writePaths, and revokedAt (requires manage scope). Alias: \`key ls\`.
+
+Options:
+  --limit N    Maximum keys per page (positive integer)
+  --cursor C   Pagination cursor from nextCursor
+  --all        Fetch all pages automatically (mutually exclusive with --cursor)
+  --api URL    Override the API base URL
+
+Output: One line of JSON ({ items, nextCursor }) on stdout.
+`,
+  ],
+  [
+    'key ls',
+    `Usage: agent-drive key ls [--limit N] [--cursor C] [--all] [--api URL]
+
+Alias for \`agent-drive key list\`. List API keys in your account (requires manage scope).
+
+Output: One line of JSON ({ items, nextCursor }) on stdout.
 `,
   ],
   [
@@ -336,29 +435,135 @@ Examples:
   ],
   [
     'get',
-    `Usage: agent-drive get REMOTE [LOCAL] [--drive ID] [--output FILE|-] [--version ID] [--api URL] [--key-file PATH]
+    `Usage:
+  agent-drive get REMOTE [LOCAL] [--drive ID] [--output FILE|-] [--version ID] [--api URL] [--key-file PATH]
+  agent-drive get -r REMOTE_PREFIX LOCAL_DIR [--drive ID] [--overwrite] [--dry-run] [--api URL] [--key-file PATH]
 
-Download and decrypt an absolute REMOTE path (starting with /).
+Download and decrypt an absolute REMOTE path (starting with /), or recursively download a directory with -r / --recursive (alias: \`pull\`).
   - Bare LOCAL: writes to LOCAL and refuses to overwrite an existing file.
   - --output FILE: writes to FILE, replacing it if it exists.
   - --output - (or LOCAL "-"): streams raw decrypted bytes to stdout (use for binary or > 1 MiB files).
   - Neither LOCAL nor --output: prints UTF-8 text (<= 1 MiB) to stdout; rejects binary or > 1 MiB files.
 
 Options:
-  --drive ID        Drive ID (optional when one drive key is configured)
-  --output FILE|-   Destination path (overwrites) or "-" for raw binary stdout
-  --version ID      Download a specific historical version ID
-  --api URL         Override the API base URL
-  --key-file PATH   Read the drive key from PATH
+  --drive ID          Drive ID (optional when one drive key is configured)
+  --output FILE|-     Destination path (overwrites) or "-" for raw binary stdout (single-file mode)
+  --version ID        Download a specific historical version ID (single-file mode)
+  -r, --recursive     Recursively download all files under REMOTE_PREFIX into LOCAL_DIR
+  --overwrite         Overwrite existing local files (only with -r/--recursive)
+  --dry-run           Preview files that would be downloaded (only with -r/--recursive)
+  --api URL           Override the API base URL
+  --key-file PATH     Read the drive key from PATH
 
 Output:
-  File destination: one line of JSON metadata on stdout.
+  File destination / recursive mode: one line of JSON summary on stdout.
   Stdout mode: raw bytes (--output -) or UTF-8 text on stdout.
 
 Examples:
   agent-drive get /notes/todo.md
   agent-drive get /artifacts/build.tar.gz --output ./build.tar.gz
-  agent-drive get /artifacts/image.png --output - > image.png
+  agent-drive get -r /reports ./local-reports --dry-run
+`,
+  ],
+  [
+    'pull',
+    `Usage: agent-drive pull REMOTE_PREFIX LOCAL_DIR [--drive ID] [--overwrite] [--dry-run] [--api URL] [--key-file PATH]
+
+Recursively download and decrypt all files under REMOTE_PREFIX into LOCAL_DIR (equivalent to \`get -r\`).
+Existing local files are skipped unless --overwrite is passed. Symlink ancestors/targets are refused.
+
+Options:
+  --drive ID        Drive ID (optional when one drive key is configured)
+  --overwrite       Overwrite existing local files instead of skipping them
+  --dry-run         Preview remote files that would be downloaded without writing
+  --api URL         Override the API base URL
+  --key-file PATH   Read the drive key from PATH
+
+Output: One line of JSON ({ prefix, localDir, downloaded, skipped, failed, ... }) on stdout; exits 1 if failed > 0.
+
+Example:
+  agent-drive pull /reports ./reports --overwrite
+`,
+  ],
+  [
+    'stat',
+    `Usage: agent-drive stat PATH [--drive ID] [--version ID] [--api URL] [--key-file PATH]
+
+Fetch metadata for an absolute remote PATH (versionId, size, tags, description, author, timestamps) without downloading or decrypting its contents.
+
+Options:
+  --drive ID        Drive ID (optional when one drive key is configured)
+  --version ID      Inspect a specific historical version ID
+  --api URL         Override the API base URL
+  --key-file PATH   Read the drive key from PATH
+
+Output: One line of JSON (Version metadata) on stdout.
+`,
+  ],
+  [
+    'mkdir',
+    `Usage: agent-drive mkdir PATH [--drive ID] [--api URL] [--key-file PATH]
+
+Create an explicit directory at an absolute remote PATH (must start with /).
+
+Options:
+  --drive ID        Drive ID (optional when one drive key is configured)
+  --api URL         Override the API base URL
+  --key-file PATH   Read the drive key from PATH
+
+Output: One line of JSON ({ path, directory_id, created_at }) on stdout.
+`,
+  ],
+  [
+    'rmdir',
+    `Usage: agent-drive rmdir PATH [--drive ID] [--api URL] [--key-file PATH]
+
+Remove an empty explicit directory at an absolute remote PATH (must start with /).
+
+Options:
+  --drive ID        Drive ID (optional when one drive key is configured)
+  --api URL         Override the API base URL
+  --key-file PATH   Read the drive key from PATH
+
+Output: One line of JSON ({ path }) on stdout.
+`,
+  ],
+  [
+    'trash',
+    `Usage: agent-drive trash [--drive ID] [--limit N] [--cursor C] [--all] [--api URL] [--key-file PATH]
+
+List soft-deleted files in a drive that can be restored with \`agent-drive restore PATH\`.
+
+Options:
+  --drive ID        Drive ID (optional when one drive key is configured)
+  --limit N         Maximum items per page (positive integer)
+  --cursor C        Pagination cursor from nextCursor
+  --all             Fetch all pages automatically (mutually exclusive with --cursor)
+  --api URL         Override the API base URL
+  --key-file PATH   Read the drive key from PATH
+
+Output: One line of JSON ({ items: [{ id, path, deletedAt }], nextCursor }) on stdout.
+`,
+  ],
+  [
+    'usage',
+    `Usage: agent-drive usage [--drive ID] [--prefix PATH] [--api URL] [--key-file PATH]
+
+Inspect account or drive storage usage, quotas, operations, and per-folder storage breakdown.
+Without --prefix: returns plan limits, per-drive storage/quotas/files/versions, and operation counts.
+With --prefix PATH: returns per-folder byte and file counts under PATH in the selected drive.
+
+Options:
+  --drive ID        Filter to a specific drive (required for --prefix if multiple drives are configured)
+  --prefix PATH     Return folder storage breakdown under absolute PATH (e.g. / or /reports)
+  --api URL         Override the API base URL
+  --key-file PATH   Read the drive key from PATH
+
+Output: One line of JSON on stdout.
+
+Examples:
+  agent-drive usage
+  agent-drive usage --drive DRIVE_ID --prefix /
 `,
   ],
   [
@@ -378,6 +583,7 @@ Options:
   --user ID         Filter by user ID
   --limit N         Maximum items per page (positive integer)
   --cursor C        Pagination cursor from a previous response's nextCursor
+  --all             Fetch all pages automatically (mutually exclusive with --cursor)
   --api URL         Override the API base URL
   --key-file PATH   Read the drive key from PATH
 
@@ -390,15 +596,19 @@ Examples:
   ],
   [
     'mv',
-    `Usage: agent-drive mv SOURCE DESTINATION [--drive ID] [--user ID] [--api URL] [--key-file PATH]
+    `Usage: agent-drive mv SOURCE DESTINATION [--drive ID] [--overwrite | --if-dest-version ID] [--if-source-version ID] [--user ID] [--api URL] [--key-file PATH]
 
 Move or rename a remote file. Both SOURCE and DESTINATION must start with /.
+By default, fails if DESTINATION already exists. Pass --overwrite, --if-source-version, or --if-dest-version to use atomic CAS rename.
 
 Options:
-  --drive ID        Drive ID (optional when one drive key is configured)
-  --user ID         Attribute the move to a user ID
-  --api URL         Override the API base URL
-  --key-file PATH   Read the drive key from PATH
+  --drive ID              Drive ID (optional when one drive key is configured)
+  --overwrite             Atomically replace DESTINATION if it exists (mutually exclusive with --if-dest-version)
+  --if-source-version ID  Require SOURCE to be at version ID before renaming
+  --if-dest-version ID    Require DESTINATION to be at version ID before replacing
+  --user ID               Attribute the move to a user ID (non-atomic move only)
+  --api URL               Override the API base URL
+  --key-file PATH         Read the drive key from PATH
 
 Output: One line of JSON on stdout.
 `,
@@ -421,13 +631,19 @@ Output: One line of JSON on stdout.
   ],
   [
     'rm',
-    `Usage: agent-drive rm PATH [--drive ID] [--user ID] [--api URL] [--key-file PATH]
+    `Usage:
+  agent-drive rm PATH [--drive ID] [--if-version ID] [--user ID] [--api URL] [--key-file PATH]
+  agent-drive rm -r PATH [--drive ID] [--dry-run] [--yes] [--user ID] [--api URL] [--key-file PATH]
 
-Soft-delete a remote file at PATH (must start with /). Deleted files can be recovered with \`restore\`.
+Soft-delete a remote file (or all files under PATH with -r/--recursive). Deleted files can be listed with \`trash\` and recovered with \`restore\`.
 
 Options:
   --drive ID        Drive ID (optional when one drive key is configured)
-  --user ID         Attribute the deletion to a user ID
+  --if-version ID   Optimistic lock: delete PATH only if its current version matches ID (single-file mode)
+  -r, --recursive   Soft-delete all files under prefix PATH (> 100 files requires --yes)
+  --dry-run         Preview files that would be deleted (only with -r/--recursive)
+  --yes             Confirm deleting > 100 files (only with -r/--recursive)
+  --user ID         Attribute the deletion to a user ID (cannot be combined with --if-version)
   --api URL         Override the API base URL
   --key-file PATH   Read the drive key from PATH
 
@@ -444,6 +660,7 @@ Options:
   --drive ID        Drive ID (optional when one drive key is configured)
   --limit N         Maximum versions per page (positive integer)
   --cursor C        Pagination cursor from nextCursor
+  --all             Fetch all pages automatically (mutually exclusive with --cursor)
   --api URL         Override the API base URL
   --key-file PATH   Read the drive key from PATH
 
@@ -481,6 +698,7 @@ Options:
   --user ID         Filter by user ID
   --limit N         Maximum results per page (positive integer)
   --cursor C        Pagination cursor from nextCursor
+  --all             Fetch all pages automatically (mutually exclusive with --cursor)
   --api URL         Override the API base URL
   --key-file PATH   Read the drive key from PATH
 
@@ -509,10 +727,11 @@ Output: One line of JSON ({ items, nextCursor }) on stdout.
     'share',
     `Usage:
   agent-drive share PATH [--drive ID] [--version ID] [--expires-in 30m|24h|7d] [--api URL] [--key-file PATH]
-  agent-drive share list [--drive ID] [--limit N] [--cursor C] [--api URL] [--key-file PATH]
+  agent-drive share list [--drive ID] [--path PATH] [--limit N] [--cursor C] [--all] [--api URL] [--key-file PATH]
   agent-drive share revoke SHARE_ID [--drive ID] [--api URL] [--key-file PATH]
+  agent-drive share get URL [LOCAL] [--output FILE|-] [--api URL]
 
-Create, list, or revoke encrypted share links for files in a drive.
+Create, list, revoke, or download encrypted share links.
 
 Options (share PATH):
   --drive ID         Drive ID (optional when one drive key is configured)
@@ -521,19 +740,21 @@ Options (share PATH):
   --api URL          Override the API base URL
   --key-file PATH    Read the drive key from PATH
 
-Output: One line of JSON on stdout.
+Output: One line of JSON on stdout (or decrypted file/text for \`share get\`).
 `,
   ],
   [
     'share list',
-    `Usage: agent-drive share list [--drive ID] [--limit N] [--cursor C] [--api URL] [--key-file PATH]
+    `Usage: agent-drive share list [--drive ID] [--path PATH] [--limit N] [--cursor C] [--all] [--api URL] [--key-file PATH]
 
-List share links in a drive.
+List share links in a drive, optionally filtered to one remote file path.
 
 Options:
   --drive ID        Drive ID (optional when one drive key is configured)
+  --path PATH       Filter shares to an exact remote file path
   --limit N         Maximum shares per page (positive integer)
   --cursor C        Pagination cursor from nextCursor
+  --all             Fetch all pages automatically (mutually exclusive with --cursor)
   --api URL         Override the API base URL
   --key-file PATH   Read the drive key from PATH
 
@@ -552,6 +773,25 @@ Options:
   --key-file PATH   Read the drive key from PATH
 
 Output: One line of JSON on stdout.
+`,
+  ],
+  [
+    'share get',
+    `Usage: agent-drive share get URL [LOCAL] [--output FILE|-] [--api URL]
+
+Download and decrypt a public Agent Drive share link (https://<host>/s/<shareId>#k=<key>) without requiring API credentials.
+  - Bare LOCAL: writes to LOCAL and refuses to overwrite an existing file.
+  - --output FILE: writes to FILE, replacing it if it exists.
+  - --output - (or LOCAL "-"): streams raw decrypted bytes to stdout.
+  - Neither LOCAL nor --output: prints UTF-8 text (<= 1 MiB) to stdout.
+
+Options:
+  --output FILE|-   Destination path (overwrites) or "-" for raw binary stdout
+  --api URL         Fallback API origin when passing bare "<shareId>#k=<key>"
+
+Output:
+  File destination: one line of JSON ({ name, path, bytes, expiresAt }) on stdout.
+  Stdout mode: raw bytes (--output -) or UTF-8 text on stdout.
 `,
   ],
   [
@@ -920,8 +1160,8 @@ Start the Agent Drive Model Context Protocol (MCP) server over stdio (JSON-RPC 2
 Takes no flags or positional arguments. Uses the same credentials and environment variables as the CLI
 (AGENT_DRIVE_CONFIG, AGENT_DRIVE_CREDENTIALS, AGENT_DRIVE_API_URL, AGENT_DRIVE_API_KEY, AGENT_DRIVE_KEY, AGENT_DRIVE_KEY_<DRIVE_ID>).
 
-Exposed tools (13):
-  whoami, put, get, download, list, move, copy, delete, versions, restore, search, recent, share
+Exposed tools (18):
+  whoami, list_drives, stat, put, get, download, list, move, copy, delete, versions, restore, trash, search, recent, share, share_list, share_revoke
 
 Output: JSON-RPC messages on stdout; startup errors on stderr.
 `,
@@ -955,12 +1195,18 @@ export const KNOWN_TOP_LEVEL_COMMANDS = new Set([
   'agent',
   'drive',
   'key',
+  'usage',
   'put',
   'get',
+  'pull',
+  'stat',
   'ls',
+  'mkdir',
+  'rmdir',
   'mv',
   'cp',
   'rm',
+  'trash',
   'versions',
   'restore',
   'search',
@@ -988,7 +1234,6 @@ const ALIAS_SUGGESTIONS = new Map<string, string>([
   ['push', 'put'],
   ['write', 'put'],
   ['download', 'get'],
-  ['pull', 'get'],
   ['read', 'get'],
   ['cat', 'get'],
   ['delete', 'rm'],

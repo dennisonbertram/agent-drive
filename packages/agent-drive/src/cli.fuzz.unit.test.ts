@@ -107,11 +107,15 @@ describe('CLI self-documentation', () => {
   it('provides dedicated subcommand help for multi-word commands', async () => {
     const subcommands: [string, string][] = [
       ['agent', 'create'],
+      ['agent', 'list'],
       ['drive', 'create'],
+      ['drive', 'list'],
       ['key', 'create'],
+      ['key', 'list'],
       ['key', 'revoke'],
       ['share', 'list'],
       ['share', 'revoke'],
+      ['share', 'get'],
       ['mounts', 'add'],
       ['mounts', 'list'],
       ['mounts', 'status'],
@@ -192,7 +196,14 @@ describe('CLI adversarial edge cases & fuzzer', () => {
     const cases: [string[], RegExp][] = [
       [['rm', '/a', '--dry-run'], /Unsupported rm option: --dry-run/],
       [['put', '/tmp/a', '/b', '--dry-run'], /Unsupported put option: --dry-run/],
-      [['mv', '/a', '/b', '--overwrite'], /Unsupported mv option: --overwrite/],
+      [['get', '/a', '--overwrite'], /Unsupported get option: --overwrite/],
+      [['mv', '/a', '/b', '--overwrite', '--if-dest-version', 'v1'], /mutually exclusive/],
+      [
+        ['rm', '/a', '--if-version', 'v1', '--user', 'u1'],
+        /--user is not supported with --if-version/,
+      ],
+      [['ls', '--all', '--cursor', 'c1'], /--all and --cursor are mutually exclusive/],
+      [['share', 'get', 'not-a-valid-url'], /Invalid share URL/],
       [['rm', '/a', '--version', 'v1'], /Unsupported rm option: --version/],
       [['ls', '/docs'], /use --prefix \/docs or --folder \/docs/],
       [['search', 'hello'], /use --query "hello"/],

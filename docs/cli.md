@@ -76,11 +76,19 @@ Drive commands accept an optional `--drive ID`. If you leave it out, the CLI use
 | `whoami`              | Show the identity, scopes and drives of the current API key. | [Connect an agent](connect-an-agent.md)                      |
 | `check`               | Prove that the drive key works.                              | [Quickstart](quickstart.md)                                  |
 | `agent create`        | Create an agent.                                             | [Connect an agent](connect-an-agent.md)                      |
+| `agent list`          | List agents in your account (alias `agent ls`).              | [Connect an agent](connect-an-agent.md)                      |
 | `drive create`        | Create a drive and its key.                                  | [Quickstart](quickstart.md)                                  |
+| `drive list`          | List accessible drives and quotas (alias `drive ls`).        | [Quickstart](quickstart.md)                                  |
 | `key create`          | Create an API key for an agent.                              | [Connect an agent](connect-an-agent.md)                      |
+| `key list`            | List API keys and scopes (alias `key ls`).                   | [Connect an agent](connect-an-agent.md)                      |
 | `key revoke`          | Revoke an API key.                                           | [Connect an agent](connect-an-agent.md)                      |
+| `usage`               | Show account/drive storage, quotas, and folder breakdown.    | [CLI reference](cli.md)                                      |
 | `put`                 | Upload and encrypt a file.                                   | [Files, versions and sync](files-and-sync.md)                |
-| `get`                 | Download and decrypt a file.                                 | [Files, versions and sync](files-and-sync.md)                |
+| `get`                 | Download and decrypt a file (or directory with `-r`).        | [Files, versions and sync](files-and-sync.md)                |
+| `pull`                | Recursively download a remote prefix to a local directory.   | [Files, versions and sync](files-and-sync.md)                |
+| `stat`                | Fetch file metadata without downloading its contents.        | [Files, versions and sync](files-and-sync.md)                |
+| `mkdir`               | Create an explicit remote directory.                         | [Files, versions and sync](files-and-sync.md)                |
+| `rmdir`               | Remove an empty explicit remote directory.                   | [Files, versions and sync](files-and-sync.md)                |
 | `connect`             | Save and start a live sandbox folder mount.                  | [Live workspace mounts](#live-workspace-mounts)              |
 | `mount`               | Mount a drive or a saved live workspace.                     | [Mounts](#mount-a-drive)                                     |
 | `mounts add`          | Register a named local drive mount offline.                  | [Live workspace mounts](#live-workspace-mounts)              |
@@ -95,14 +103,16 @@ Drive commands accept an optional `--drive ID`. If you leave it out, the CLI use
 | `ls`                  | List files or folders.                                       | [Files, versions and sync](files-and-sync.md)                |
 | `mv`                  | Move a file.                                                 | [Files, versions and sync](files-and-sync.md)                |
 | `cp`                  | Copy a file or version.                                      | [Files, versions and sync](files-and-sync.md)                |
-| `rm`                  | Move a file to the trash.                                    | [Files, versions and sync](files-and-sync.md)                |
+| `rm`                  | Move a file (or prefix with `-r`) to the trash.              | [Files, versions and sync](files-and-sync.md)                |
+| `trash`               | List soft-deleted files in a drive.                          | [Files, versions and sync](files-and-sync.md)                |
 | `versions`            | List a file's versions.                                      | [Files, versions and sync](files-and-sync.md)                |
 | `restore`             | Undelete a file or restore an older version.                 | [Files, versions and sync](files-and-sync.md)                |
 | `search`              | Find files by path text and attribution.                     | [Files, versions and sync](files-and-sync.md)                |
 | `recent`              | List recent file operations.                                 | [Files, versions and sync](files-and-sync.md)                |
 | `share`               | Create a share link.                                         | [Share links](sharing.md)                                    |
-| `share list`          | List share links.                                            | [Share links](sharing.md)                                    |
+| `share list`          | List share links (optionally filtered by `--path`).          | [Share links](sharing.md)                                    |
 | `share revoke`        | Revoke a share link.                                         | [Share links](sharing.md)                                    |
+| `share get`           | Download and decrypt a public share URL without auth.        | [Share links](sharing.md)                                    |
 | `sync`                | Upload a folder (upload-only).                               | [Files, versions and sync](files-and-sync.md)                |
 | `backup`              | Back up a folder.                                            | [Files, versions and sync](files-and-sync.md)                |
 | `grant`               | Offer this machine's drive key to a new agent's login.       | [Connect an agent](connect-an-agent.md)                      |
@@ -535,9 +545,13 @@ A key without the `write` scope decrypts an existing file instead and prints `ch
 
 ```sh
 agent-drive agent create --name NAME
+agent-drive agent list [--limit N] [--cursor C] [--all]
 agent-drive drive create --name NAME [--quota BYTES] [--key-file PATH] [--agent-only]
+agent-drive drive list [--limit N] [--cursor C] [--all]
 agent-drive key create --agent ID --drive ID --label LABEL [--scope read --scope write] [--write-path PATH]...
+agent-drive key list [--limit N] [--cursor C] [--all]
 agent-drive key revoke KEY_ID
+agent-drive usage [--drive ID] [--prefix PATH]
 ```
 
 | Command        | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
@@ -555,11 +569,17 @@ Scopes are `read`, `write`, `delete`, `share`, `manage` and `delegate`.
 agent-drive put LOCAL REMOTE [--drive ID] [--overwrite | --if-version ID] [--tag T]... [--description D] [--user ID]
 agent-drive put - REMOTE [--drive ID] [--size N] [--overwrite | --if-version ID] [--tag T]... [--description D] [--user ID]
 agent-drive get REMOTE [LOCAL] [--drive ID] [--version ID] [--output FILE|-]
-agent-drive ls [--drive ID] [--prefix PATH | --folder PATH] [--sort path|modified] [--tag T] [--agent ID] [--machine NAME] [--user ID] [--limit N] [--cursor C]
-agent-drive mv SOURCE DESTINATION [--drive ID] [--user ID]
+agent-drive get -r REMOTE_PREFIX LOCAL_DIR [--drive ID] [--overwrite] [--dry-run]
+agent-drive pull REMOTE_PREFIX LOCAL_DIR [--drive ID] [--overwrite] [--dry-run]
+agent-drive stat PATH [--drive ID] [--version ID]
+agent-drive ls [--drive ID] [--prefix PATH | --folder PATH] [--sort path|modified] [--tag T] [--agent ID] [--machine NAME] [--user ID] [--limit N] [--cursor C] [--all]
+agent-drive mkdir PATH [--drive ID]
+agent-drive rmdir PATH [--drive ID]
+agent-drive mv SOURCE DESTINATION [--drive ID] [--overwrite | --if-dest-version ID] [--if-source-version ID] [--user ID]
 agent-drive cp SOURCE DESTINATION [--drive ID] [--version ID] [--user ID]
-agent-drive rm PATH [--drive ID] [--user ID]
-agent-drive versions PATH [--drive ID] [--limit N] [--cursor C]
+agent-drive rm PATH [--drive ID] [--if-version ID | -r [--dry-run] [--yes]] [--user ID]
+agent-drive trash [--drive ID] [--limit N] [--cursor C] [--all]
+agent-drive versions PATH [--drive ID] [--limit N] [--cursor C] [--all]
 agent-drive restore PATH [--drive ID] [--version ID] [--user ID]
 ```
 
@@ -601,8 +621,9 @@ agent-drive recent [--drive ID] [--since ISO_TIMESTAMP] [--cursor C] [--limit N]
 
 ```sh
 agent-drive share PATH [--drive ID] [--version ID] [--expires-in 30m|24h|7d]
-agent-drive share list [--drive ID] [--limit N] [--cursor C]
+agent-drive share list [--drive ID] [--path PATH] [--limit N] [--cursor C] [--all]
 agent-drive share revoke SHARE_ID [--drive ID]
+agent-drive share get URL [LOCAL] [--output FILE|-] [--api URL]
 ```
 
 `--expires-in` accepts a number plus `m`, `h` or `d`, between 2 minutes and 30 days. Without it the link lasts 7 days. `share` prints `id`, `path`, `versionId`, `expiresAt` and `url`. The URL contains the file key after `#k=`; treat it as a secret. See [Share links](sharing.md).

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.2 (2026-11-29)
+
+- **Self-documenting CLI & strict validation**: Added dedicated per-command and per-subcommand `--help` / `-h` / `help <command> [subcommand]`, `-v` / `-V` version aliases, unknown-command suggestions (`list` -> `ls`, `upload` -> `put`, etc.), per-command option allowlists, and fail-fast local validation before loading credentials or touching the network. Fixed `login --token-stdin` with empty stdin so it fails cleanly instead of falling back to interactive device flow.
+- **Control plane & metadata commands**: Added `drive list` (`drive ls`), `agent list` (`agent ls`), `key list` (`key ls`), `stat PATH [--version ID]`, `mkdir PATH`, `rmdir PATH`, `trash`, and `usage [--drive ID] [--prefix PATH]`.
+- **Optimistic locking & atomic operations**: Added `rm PATH --if-version ID` (compare-and-delete via `/unlink`) and `mv SOURCE DESTINATION --overwrite | --if-dest-version ID | --if-source-version ID` (atomic CAS rename via `/rename`).
+- **Sharing & client workflows**: Added `share list --path PATH`, `share get URL [LOCAL] [--output FILE|-]` (decrypt public share links without API credentials), `pull REMOTE_PREFIX LOCAL_DIR` / `get -r` (recursive directory download with `--overwrite` and `--dry-run`), `rm -r PATH` (recursive soft-delete with `--dry-run` and >100-file `--yes` guard), and `--all` auto-pagination on list commands.
+- **MCP parity (13 -> 18 tools)**: Added `list_drives`, `stat`, `share_list`, `share_revoke`, and `trash` tools to `agent-drive mcp`.
+
 ## 0.6.1 (2026-11-28)
 
 - Live-workspace mounts (`agent-drive connect`) now support atomic overwrites of existing regular files with optimistic version checks (`ESTALE` + recovery file on concurrent edits) and preserve original file permissions. Closing an unmodified read/write handle leaves the remote file untouched.

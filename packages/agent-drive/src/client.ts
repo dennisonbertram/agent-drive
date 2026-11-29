@@ -186,6 +186,54 @@ export type RecentEvent = {
 
 export type RecentPage = Page<RecentEvent> & { latestCursor: string | null };
 
+export type TrashEntry = {
+  id: string;
+  path: string;
+  deletedAt: string;
+};
+
+export type DriveUsage = {
+  id: string;
+  name: string;
+  quotaBytes: number;
+  deleting: boolean;
+  storageBytes: number;
+  liveFiles: number;
+  versions: number;
+  egressBytes: string | null;
+};
+
+export type AgentUsage = {
+  id: string;
+  name: string;
+  storageBytes: number;
+  versions: number;
+  operations: number;
+  egressBytes: string | null;
+};
+
+export type UsageSummary = {
+  plan: string;
+  limits: { storageBytes: number; operations: number; drives: number };
+  drives: DriveUsage[];
+  agents: AgentUsage[];
+  storageBytes: number;
+  operations: number;
+  egressBytes: string | null;
+  egressMeteringConfigured: boolean;
+  egressNotMetered: boolean;
+  cost: number | null;
+};
+
+export type FolderUsageSummary = {
+  prefix: string;
+  totalBytes: number;
+  folders: Array<{ name: string; path: string; bytes: number; files: number }>;
+  moreFolders: { count: number; bytes: number };
+  directBytes: number;
+  directFiles: number;
+};
+
 export type Share = {
   id: string;
   path: string;
@@ -913,10 +961,27 @@ export class AgentDriveClient {
     };
   }
 
-  async listShares(driveId: string, limit?: number, cursor?: string) {
+  async listShares(driveId: string, limit?: number, cursor?: string, path?: string) {
     return this.request<Page<Share>>(
-      this.pagePath(`drives/${encode(driveId)}/shares`, limit, cursor),
+      this.pagePath(`drives/${encode(driveId)}/shares`, limit, cursor, path ? { path } : undefined),
     );
+  }
+
+  async listTrash(driveId: string, limit?: number, cursor?: string) {
+    return this.request<Page<TrashEntry>>(
+      this.pagePath(`drives/${encode(driveId)}/trash`, limit, cursor),
+    );
+  }
+
+  async usage(driveId?: string) {
+    const query = driveId ? `?drive=${encode(driveId)}` : '';
+    return this.request<UsageSummary>(`usage${query}`);
+  }
+
+  async usageFolders(driveId: string, prefix?: string) {
+    const params = new URLSearchParams({ drive: driveId });
+    if (prefix) params.set('prefix', prefix);
+    return this.request<FolderUsageSummary>(`usage/folders?${params.toString()}`);
   }
 
   async revokeShare(driveId: string, shareId: string) {

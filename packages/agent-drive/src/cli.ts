@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -63,6 +64,12 @@ import { defaultAgentName, deviceLogin, grantLogin, shouldOpenBrowser } from './
 import { getFile, putFile } from './node-transfer.js';
 import { getPipe, parsePipeSize, putPipe } from './cli-pipes.js';
 import { consoleFolderUrl } from './console-link.js';
+import { collectAllPages, pullDirectory, removeRecursive } from './cli-workflows.js';
+import {
+  downloadShareToFile,
+  downloadShareToStream,
+  downloadShareToText,
+} from './share-download.js';
 import {
   getCommandHelp,
   hasCommandHelp,
@@ -134,6 +141,11 @@ function parse(raw: string[]) {
       'wake-on-access': { type: 'boolean' },
       'no-wake-on-access': { type: 'boolean' },
       persist: { type: 'boolean' },
+      all: { type: 'boolean' },
+      recursive: { type: 'boolean', short: 'r' },
+      path: { type: 'string' },
+      'if-source-version': { type: 'string' },
+      'if-dest-version': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
     allowPositionals: true,
@@ -1407,6 +1419,32 @@ async function run(command: string, raw: string[]) {
       process.exitCode = 1;
     return;
   }
+  if (command === 'share' && args.positionals[0] === 'get') {
+    validateCommandOptions('share get', args, ['output', 'api'], { helpTopic: 'share get' });
+    const shareUrl = args.positionals[1];
+    if (!shareUrl || args.positionals.length > 3)
+      throw new Error('Usage: share get URL [LOCAL] [--output FILE|-] [--api URL]');
+    if (args.positionals[2] && args.values.output)
+      throw new Error('Give the local file either as LOCAL or with --output, not both.');
+    const outputPath = args.values.output ?? args.positionals[2];
+    const apiUrl = args.values.api ?? process.env.AGENT_DRIVE_API_URL ?? DEFAULT_API_URL;
+    if (outputPath === '-') {
+      await downloadShareToStream(shareUrl, process.stdout, { apiUrl });
+      return;
+    }
+    if (outputPath) {
+      output(
+        await downloadShareToFile(shareUrl, outputPath, {
+          overwrite: Boolean(args.values.output),
+          apiUrl,
+        }),
+      );
+      return;
+    }
+    const text = await downloadShareToText(shareUrl, { apiUrl });
+    process.stdout.write(`${text}${text.endsWith('\n') ? '' : '\n'}`);
+    return;
+  }
   // Validate command name, subcommand, options, positionals, paths, and numeric values BEFORE
   // loading credentials or making any network request.
   switch (command) {
@@ -1429,37 +1467,68 @@ async function run(command: string, raw: string[]) {
         throw new Error('Usage: check [--drive ID] [--api URL] [--key-file PATH]');
       break;
     case 'agent':
-      if (args.positionals[0] !== 'create')
-        throw new Error('Usage: agent create [--name] NAME [--api URL]');
-      validateCommandOptions('agent create', args, ['name', 'api', 'key-file'], {
-        helpTopic: 'agent create',
-      });
-      if (args.positionals.length > 2)
-        throw new Error('Usage: agent create [--name] NAME [--api URL]');
-      if (!(args.values.name ?? args.positionals[1])?.trim())
-        throw new Error('An agent name is required.');
+      if (args.positionals[0] === 'list' || args.positionals[0] === 'ls') {
+        validateCommandOptions('agent list', args, ['limit', 'cursor', 'all', 'api', 'key-file'], {
+          helpTopic: 'agent list',
+        });
+        if (args.positionals.length !== 1)
+          throw new Error('Usage: agent list [--limit N] [--cursor C] [--all]');
+        if (args.values.all && args.values.cursor)
+          throw new Error('--all and --cursor are mutually exclusive.');
+        limit(args.values.limit);
+      } else if (args.positionals[0] === 'create') {
+        validateCommandOptions('agent create', args, ['name', 'api', 'key-file'], {
+          helpTopic: 'agent create',
+        });
+        if (args.positionals.length > 2)
+          throw new Error('Usage: agent create [--name] NAME [--api URL]');
+        if (!(args.values.name ?? args.positionals[1])?.trim())
+          throw new Error('An agent name is required.');
+      } else {
+        throw new Error('Usage: agent create [--name] NAME | agent list [--limit N] [--all]');
+      }
       break;
     case 'drive':
-      if (args.positionals[0] !== 'create')
-        throw new Error(
-          'Usage: drive create [--name] NAME [--quota BYTES] [--agent-only] [--api URL] [--key-file PATH]',
+      if (args.positionals[0] === 'list' || args.positionals[0] === 'ls') {
+        validateCommandOptions('drive list', args, ['limit', 'cursor', 'all', 'api', 'key-file'], {
+          helpTopic: 'drive list',
+        });
+        if (args.positionals.length !== 1)
+          throw new Error('Usage: drive list [--limit N] [--cursor C] [--all]');
+        if (args.values.all && args.values.cursor)
+          throw new Error('--all and --cursor are mutually exclusive.');
+        limit(args.values.limit);
+      } else if (args.positionals[0] === 'create') {
+        validateCommandOptions(
+          'drive create',
+          args,
+          ['name', 'quota', 'agent-only', 'api', 'key-file'],
+          { helpTopic: 'drive create' },
         );
-      validateCommandOptions(
-        'drive create',
-        args,
-        ['name', 'quota', 'agent-only', 'api', 'key-file'],
-        { helpTopic: 'drive create' },
-      );
-      if (args.positionals.length > 2)
+        if (args.positionals.length > 2)
+          throw new Error(
+            'Usage: drive create [--name] NAME [--quota BYTES] [--agent-only] [--api URL] [--key-file PATH]',
+          );
+        if (!(args.values.name ?? args.positionals[1])?.trim())
+          throw new Error('A drive name is required.');
+        parsePositiveInt('--quota', args.values.quota);
+      } else {
         throw new Error(
-          'Usage: drive create [--name] NAME [--quota BYTES] [--agent-only] [--api URL] [--key-file PATH]',
+          'Usage: drive create [--name] NAME [--quota BYTES] [--agent-only] | drive list [--limit N] [--all]',
         );
-      if (!(args.values.name ?? args.positionals[1])?.trim())
-        throw new Error('A drive name is required.');
-      parsePositiveInt('--quota', args.values.quota);
+      }
       break;
     case 'key':
-      if (args.positionals[0] === 'create') {
+      if (args.positionals[0] === 'list' || args.positionals[0] === 'ls') {
+        validateCommandOptions('key list', args, ['limit', 'cursor', 'all', 'api', 'key-file'], {
+          helpTopic: 'key list',
+        });
+        if (args.positionals.length !== 1)
+          throw new Error('Usage: key list [--limit N] [--cursor C] [--all]');
+        if (args.values.all && args.values.cursor)
+          throw new Error('--all and --cursor are mutually exclusive.');
+        limit(args.values.limit);
+      } else if (args.positionals[0] === 'create') {
         validateCommandOptions(
           'key create',
           args,
@@ -1480,9 +1549,70 @@ async function run(command: string, raw: string[]) {
           throw new Error('A key ID is required.');
       } else {
         throw new Error(
-          'Usage: key create --agent ID --drive ID... --label LABEL [--scope S]... [--write-path P]... | key revoke KEY_ID',
+          'Usage: key create --agent ID --drive ID... --label LABEL [--scope S]... [--write-path P]... | key list [--limit N] [--all] | key revoke KEY_ID',
         );
       }
+      break;
+    case 'stat':
+      validateCommandOptions('stat', args, ['drive', 'version', 'api', 'key-file'], {
+        singleDrive: true,
+        helpTopic: 'stat',
+      });
+      if (args.positionals.length !== 1 || !args.positionals[0])
+        throw new Error('stat requires PATH.');
+      validateRemotePath(args.positionals[0]);
+      validateNonEmptyOption('--version', args.values.version);
+      break;
+    case 'mkdir':
+      validateCommandOptions('mkdir', args, ['drive', 'api', 'key-file'], {
+        singleDrive: true,
+        helpTopic: 'mkdir',
+      });
+      if (args.positionals.length !== 1 || !args.positionals[0])
+        throw new Error('mkdir requires PATH.');
+      validateRemotePath(args.positionals[0]);
+      break;
+    case 'rmdir':
+      validateCommandOptions('rmdir', args, ['drive', 'api', 'key-file'], {
+        singleDrive: true,
+        helpTopic: 'rmdir',
+      });
+      if (args.positionals.length !== 1 || !args.positionals[0])
+        throw new Error('rmdir requires PATH.');
+      validateRemotePath(args.positionals[0]);
+      break;
+    case 'trash':
+      validateCommandOptions(
+        'trash',
+        args,
+        ['drive', 'limit', 'cursor', 'all', 'api', 'key-file'],
+        {
+          singleDrive: true,
+          helpTopic: 'trash',
+        },
+      );
+      if (args.positionals.length)
+        throw new Error('Usage: trash [--drive ID] [--limit N] [--cursor C] [--all]');
+      if (args.values.all && args.values.cursor)
+        throw new Error('--all and --cursor are mutually exclusive.');
+      limit(args.values.limit);
+      break;
+    case 'usage':
+      validateCommandOptions('usage', args, ['drive', 'prefix', 'api', 'key-file'], {
+        singleDrive: true,
+        helpTopic: 'usage',
+      });
+      if (args.positionals.length) throw new Error('Usage: usage [--drive ID] [--prefix PATH]');
+      if (args.values.prefix !== undefined) validateRemotePath(args.values.prefix, '--prefix must');
+      break;
+    case 'pull':
+      validateCommandOptions('pull', args, ['drive', 'overwrite', 'dry-run', 'api', 'key-file'], {
+        singleDrive: true,
+        helpTopic: 'pull',
+      });
+      if (args.positionals.length !== 2 || !args.positionals[0] || !args.positionals[1])
+        throw new Error('pull requires REMOTE_PREFIX and LOCAL_DIRECTORY.');
+      validateRemotePath(args.positionals[0]);
       break;
     case 'ls':
       validateCommandOptions(
@@ -1499,6 +1629,7 @@ async function run(command: string, raw: string[]) {
           'user',
           'limit',
           'cursor',
+          'all',
           'api',
           'key-file',
         ],
@@ -1508,6 +1639,8 @@ async function run(command: string, raw: string[]) {
         throw new Error(
           `ls does not take positional path arguments; use --prefix ${args.positionals[0]} or --folder ${args.positionals[0]}.`,
         );
+      if (args.values.all && args.values.cursor)
+        throw new Error('--all and --cursor are mutually exclusive.');
       if (args.values.sort !== undefined && !['path', 'modified'].includes(args.values.sort))
         throw new Error('--sort must be path or modified.');
       if (args.values.folder !== undefined && args.values.prefix !== undefined)
@@ -1517,12 +1650,19 @@ async function run(command: string, raw: string[]) {
       limit(args.values.limit);
       break;
     case 'versions':
-      validateCommandOptions('versions', args, ['drive', 'limit', 'cursor', 'api', 'key-file'], {
-        singleDrive: true,
-        helpTopic: 'versions',
-      });
+      validateCommandOptions(
+        'versions',
+        args,
+        ['drive', 'limit', 'cursor', 'all', 'api', 'key-file'],
+        {
+          singleDrive: true,
+          helpTopic: 'versions',
+        },
+      );
       if (args.positionals.length !== 1 || !args.positionals[0])
         throw new Error('versions requires PATH.');
+      if (args.values.all && args.values.cursor)
+        throw new Error('--all and --cursor are mutually exclusive.');
       validateRemotePath(args.positionals[0]);
       limit(args.values.limit);
       break;
@@ -1550,13 +1690,27 @@ async function run(command: string, raw: string[]) {
       validateCommandOptions(
         'search',
         args,
-        ['drive', 'query', 'tag', 'agent', 'machine', 'user', 'limit', 'cursor', 'api', 'key-file'],
+        [
+          'drive',
+          'query',
+          'tag',
+          'agent',
+          'machine',
+          'user',
+          'limit',
+          'cursor',
+          'all',
+          'api',
+          'key-file',
+        ],
         { singleDrive: true, singleTag: true, helpTopic: 'search' },
       );
       if (args.positionals.length)
         throw new Error(
           `search does not take positional arguments; use --query "${args.positionals.join(' ')}".`,
         );
+      if (args.values.all && args.values.cursor)
+        throw new Error('--all and --cursor are mutually exclusive.');
       limit(args.values.limit);
       break;
     case 'share':
@@ -1564,11 +1718,16 @@ async function run(command: string, raw: string[]) {
         validateCommandOptions(
           'share list',
           args,
-          ['drive', 'limit', 'cursor', 'api', 'key-file'],
+          ['drive', 'path', 'limit', 'cursor', 'all', 'api', 'key-file'],
           { singleDrive: true, helpTopic: 'share list' },
         );
         if (args.positionals.length !== 1)
-          throw new Error('Usage: share list [--drive ID] [--limit N] [--cursor C]');
+          throw new Error(
+            'Usage: share list [--drive ID] [--path PATH] [--limit N] [--cursor C] [--all]',
+          );
+        if (args.values.all && args.values.cursor)
+          throw new Error('--all and --cursor are mutually exclusive.');
+        if (args.values.path !== undefined) validateRemotePath(args.values.path, '--path must');
         limit(args.values.limit);
       } else if (args.positionals[0] === 'revoke') {
         validateCommandOptions('share revoke', args, ['drive', 'api', 'key-file'], {
@@ -1585,7 +1744,7 @@ async function run(command: string, raw: string[]) {
           { singleDrive: true, helpTopic: 'share' },
         );
         if (args.positionals.length !== 1 || !args.positionals[0])
-          throw new Error('share requires PATH, or use share list/revoke.');
+          throw new Error('share requires PATH, or use share list/revoke/get.');
         validateRemotePath(args.positionals[0]);
         validateNonEmptyOption('--version', args.values.version);
         if (args.values['expires-in'] !== undefined) parseShareExpiry(args.values['expires-in']);
@@ -1617,19 +1776,36 @@ async function run(command: string, raw: string[]) {
       validateRemotePath(args.positionals[1]);
       break;
     case 'get':
-      validateCommandOptions('get', args, ['drive', 'output', 'version', 'api', 'key-file'], {
-        singleDrive: true,
-        helpTopic: 'get',
-      });
-      if (!args.positionals[0]) throw new Error('get requires REMOTE.');
-      validateRemotePath(args.positionals[0]);
-      validateNonEmptyOption('--version', args.values.version);
+      if (args.values.recursive) {
+        validateCommandOptions(
+          'get -r',
+          args,
+          ['drive', 'recursive', 'overwrite', 'dry-run', 'api', 'key-file'],
+          { singleDrive: true, helpTopic: 'get' },
+        );
+        if (args.positionals.length !== 2 || !args.positionals[0] || !args.positionals[1])
+          throw new Error('get -r requires REMOTE_PREFIX and LOCAL_DIRECTORY.');
+        validateRemotePath(args.positionals[0]);
+      } else {
+        validateCommandOptions('get', args, ['drive', 'output', 'version', 'api', 'key-file'], {
+          singleDrive: true,
+          helpTopic: 'get',
+        });
+        if (!args.positionals[0]) throw new Error('get requires REMOTE.');
+        validateRemotePath(args.positionals[0]);
+        validateNonEmptyOption('--version', args.values.version);
+      }
       break;
     case 'mv':
-      validateCommandOptions('mv', args, ['drive', 'user', 'api', 'key-file'], {
-        singleDrive: true,
-        helpTopic: 'mv',
-      });
+      validateCommandOptions(
+        'mv',
+        args,
+        ['drive', 'overwrite', 'if-source-version', 'if-dest-version', 'user', 'api', 'key-file'],
+        {
+          singleDrive: true,
+          helpTopic: 'mv',
+        },
+      );
       if (
         !args.positionals[0] ||
         !args.positionals[1] ||
@@ -1638,6 +1814,19 @@ async function run(command: string, raw: string[]) {
         throw new Error('mv requires SOURCE and DESTINATION.');
       if (!raw.includes('--')) validateRemotePath(args.positionals[0]);
       validateRemotePath(args.positionals[1]);
+      validateNonEmptyOption('--if-source-version', args.values['if-source-version']);
+      validateNonEmptyOption('--if-dest-version', args.values['if-dest-version']);
+      if (args.values.overwrite && args.values['if-dest-version'] !== undefined)
+        throw new Error('--overwrite and --if-dest-version are mutually exclusive.');
+      if (
+        args.values.user !== undefined &&
+        (args.values.overwrite ||
+          args.values['if-source-version'] !== undefined ||
+          args.values['if-dest-version'] !== undefined)
+      )
+        throw new Error(
+          '--user is not supported with atomic rename flags (--overwrite, --if-source-version, --if-dest-version).',
+        );
       break;
     case 'cp':
       validateCommandOptions('cp', args, ['drive', 'version', 'user', 'api', 'key-file'], {
@@ -1651,13 +1840,25 @@ async function run(command: string, raw: string[]) {
       validateNonEmptyOption('--version', args.values.version);
       break;
     case 'rm':
-      validateCommandOptions('rm', args, ['drive', 'user', 'api', 'key-file'], {
-        singleDrive: true,
-        helpTopic: 'rm',
-      });
+      if (args.values.recursive) {
+        validateCommandOptions(
+          'rm -r',
+          args,
+          ['drive', 'recursive', 'dry-run', 'yes', 'user', 'api', 'key-file'],
+          { singleDrive: true, helpTopic: 'rm' },
+        );
+      } else {
+        validateCommandOptions('rm', args, ['drive', 'if-version', 'user', 'api', 'key-file'], {
+          singleDrive: true,
+          helpTopic: 'rm',
+        });
+      }
       if (args.positionals.length !== 1 || !args.positionals[0])
         throw new Error('rm requires PATH.');
       validateRemotePath(args.positionals[0]);
+      validateNonEmptyOption('--if-version', args.values['if-version']);
+      if (args.values['if-version'] !== undefined && args.values.user !== undefined)
+        throw new Error('--user is not supported with --if-version.');
       break;
     case 'restore':
       validateCommandOptions('restore', args, ['drive', 'version', 'user', 'api', 'key-file'], {
@@ -1864,8 +2065,24 @@ async function run(command: string, raw: string[]) {
     );
     return;
   }
+  if (command === 'agent' && (args.positionals[0] === 'list' || args.positionals[0] === 'ls')) {
+    const pageLimit = limit(args.values.limit);
+    return output(
+      args.values.all
+        ? await collectAllPages((cursor) => client.listAgents(pageLimit, cursor))
+        : await client.listAgents(pageLimit, args.values.cursor),
+    );
+  }
   if (command === 'agent' && args.positionals[0] === 'create')
     return output(await client.createAgent(args.values.name ?? args.positionals[1] ?? ''));
+  if (command === 'drive' && (args.positionals[0] === 'list' || args.positionals[0] === 'ls')) {
+    const pageLimit = limit(args.values.limit);
+    return output(
+      args.values.all
+        ? await collectAllPages((cursor) => client.listDrives(pageLimit, cursor))
+        : await client.listDrives(pageLimit, args.values.cursor),
+    );
+  }
   if (command === 'drive' && args.positionals[0] === 'create') {
     const name = args.values.name ?? args.positionals[1];
     if (!name) throw new Error('A drive name is required.');
@@ -1944,6 +2161,14 @@ async function run(command: string, raw: string[]) {
     );
     return;
   }
+  if (command === 'key' && (args.positionals[0] === 'list' || args.positionals[0] === 'ls')) {
+    const pageLimit = limit(args.values.limit);
+    return output(
+      args.values.all
+        ? await collectAllPages((cursor) => client.listKeys(pageLimit, cursor))
+        : await client.listKeys(pageLimit, args.values.cursor),
+    );
+  }
   if (command === 'key' && args.positionals[0] === 'create') {
     const agent = args.values.agent;
     const drives = args.values.drive ?? [];
@@ -1963,6 +2188,46 @@ async function run(command: string, raw: string[]) {
     if (!args.positionals[1]) throw new Error('A key ID is required.');
     return output(await client.revokeKey(args.positionals[1]));
   }
+  if (command === 'stat')
+    return output(
+      await client.getVersionMetadata(requiredDrive(args), args.positionals[0]!, {
+        ...(args.values.version ? { versionId: args.values.version } : {}),
+      }),
+    );
+  if (command === 'mkdir')
+    return output(await client.mkdir(requiredDrive(args), args.positionals[0]!));
+  if (command === 'rmdir')
+    return output(await client.rmdir(requiredDrive(args), args.positionals[0]!));
+  if (command === 'trash') {
+    const driveId = requiredDrive(args);
+    const pageLimit = limit(args.values.limit);
+    return output(
+      args.values.all
+        ? await collectAllPages((cursor) => client.listTrash(driveId, pageLimit, cursor))
+        : await client.listTrash(driveId, pageLimit, args.values.cursor),
+    );
+  }
+  if (command === 'usage') {
+    if (args.values.prefix !== undefined) {
+      return output(await client.usageFolders(requiredDrive(args), args.values.prefix));
+    }
+    return output(await client.usage(args.values.drive?.[0]));
+  }
+  if (command === 'pull') {
+    const result = await pullDirectory(
+      client,
+      requiredDrive(args),
+      args.positionals[0]!,
+      args.positionals[1]!,
+      {
+        overwrite: args.values.overwrite === true,
+        dryRun: args.values['dry-run'] === true,
+      },
+    );
+    output(result);
+    if ('failed' in result && result.failed > 0) process.exitCode = 1;
+    return;
+  }
   if (
     command === 'ls' &&
     args.values.sort !== undefined &&
@@ -1972,46 +2237,54 @@ async function run(command: string, raw: string[]) {
   if (command === 'ls' && (args.values.folder !== undefined || args.values.sort === 'modified')) {
     if (args.values.folder !== undefined && args.values.prefix !== undefined)
       throw new Error('Use either --folder or --prefix, not both.');
-    return output(
-      await client.browse(requiredDrive(args), {
+    const driveId = requiredDrive(args);
+    const pageLimit = limit(args.values.limit);
+    const filters = {
+      ...(args.values.tag?.[0] ? { tag: args.values.tag[0] } : {}),
+      ...(args.values.agent ? { agentId: args.values.agent } : {}),
+      ...(args.values.machine ? { machine: args.values.machine } : {}),
+      ...(args.values.user ? { user: args.values.user } : {}),
+    };
+    const fetchPage = (cursor?: string) =>
+      client.browse(driveId, {
         ...(args.values.folder !== undefined ? { folder: args.values.folder } : {}),
         ...(args.values.prefix !== undefined ? { prefix: args.values.prefix } : {}),
         ...(args.values.sort ? { sort: args.values.sort as 'path' | 'modified' } : {}),
-        ...(args.values.limit !== undefined ? { limit: Number(args.values.limit) } : {}),
-        ...(args.values.cursor ? { cursor: args.values.cursor } : {}),
-        filters: {
-          ...(args.values.tag?.[0] ? { tag: args.values.tag[0] } : {}),
-          ...(args.values.agent ? { agentId: args.values.agent } : {}),
-          ...(args.values.machine ? { machine: args.values.machine } : {}),
-          ...(args.values.user ? { user: args.values.user } : {}),
-        },
-      }),
+        ...(pageLimit !== undefined ? { limit: pageLimit } : {}),
+        ...(cursor ? { cursor } : {}),
+        filters,
+      });
+    return output(
+      args.values.all ? await collectAllPages(fetchPage) : await fetchPage(args.values.cursor),
     );
   }
-  if (command === 'ls')
+  if (command === 'ls') {
+    const driveId = requiredDrive(args);
+    const pageLimit = limit(args.values.limit);
+    const filters = {
+      ...(args.values.tag?.[0] ? { tag: args.values.tag[0] } : {}),
+      ...(args.values.agent ? { agentId: args.values.agent } : {}),
+      ...(args.values.machine ? { machine: args.values.machine } : {}),
+      ...(args.values.user ? { user: args.values.user } : {}),
+    };
     return output(
-      await client.list(
-        requiredDrive(args),
-        args.values.prefix,
-        limit(args.values.limit),
-        args.values.cursor,
-        {
-          ...(args.values.tag?.[0] ? { tag: args.values.tag[0] } : {}),
-          ...(args.values.agent ? { agentId: args.values.agent } : {}),
-          ...(args.values.machine ? { machine: args.values.machine } : {}),
-          ...(args.values.user ? { user: args.values.user } : {}),
-        },
-      ),
+      args.values.all
+        ? await collectAllPages((cursor) =>
+            client.list(driveId, args.values.prefix, pageLimit, cursor, filters),
+          )
+        : await client.list(driveId, args.values.prefix, pageLimit, args.values.cursor, filters),
     );
-  if (command === 'versions')
+  }
+  if (command === 'versions') {
+    const driveId = requiredDrive(args);
+    const pageLimit = limit(args.values.limit);
+    const targetPath = args.positionals[0] ?? '';
     return output(
-      await client.versions(
-        requiredDrive(args),
-        args.positionals[0] ?? '',
-        limit(args.values.limit),
-        args.values.cursor,
-      ),
+      args.values.all
+        ? await collectAllPages((cursor) => client.versions(driveId, targetPath, pageLimit, cursor))
+        : await client.versions(driveId, targetPath, pageLimit, args.values.cursor),
     );
+  }
   if (command === 'recent') {
     const wait = args.values.wait;
     if (wait !== undefined) {
@@ -2038,6 +2311,8 @@ async function run(command: string, raw: string[]) {
     );
   }
   if (command === 'search') {
+    const driveId = requiredDrive(args);
+    const pageLimit = limit(args.values.limit);
     const query = {
       ...(args.values.query ? { q: args.values.query } : {}),
       ...(args.values.tag?.[0] ? { tag: args.values.tag[0] } : {}),
@@ -2046,13 +2321,23 @@ async function run(command: string, raw: string[]) {
       ...(args.values.user ? { user: args.values.user } : {}),
     };
     return output(
-      await client.search(requiredDrive(args), query, limit(args.values.limit), args.values.cursor),
+      args.values.all
+        ? await collectAllPages((cursor) => client.search(driveId, query, pageLimit, cursor))
+        : await client.search(driveId, query, pageLimit, args.values.cursor),
     );
   }
   if (command === 'share') {
     const driveId = requiredDrive(args);
-    if (args.positionals[0] === 'list')
-      return output(await client.listShares(driveId, limit(args.values.limit), args.values.cursor));
+    if (args.positionals[0] === 'list') {
+      const pageLimit = limit(args.values.limit);
+      return output(
+        args.values.all
+          ? await collectAllPages((cursor) =>
+              client.listShares(driveId, pageLimit, cursor, args.values.path),
+            )
+          : await client.listShares(driveId, pageLimit, args.values.cursor, args.values.path),
+      );
+    }
     if (args.positionals[0] === 'revoke') {
       const shareId = args.positionals[1];
       if (!shareId) throw new Error('share revoke requires SHARE_ID.');
@@ -2089,6 +2374,21 @@ async function run(command: string, raw: string[]) {
     return output({ ...version, ...(folderUrl ? { folderUrl } : {}) });
   }
   if (command === 'get') {
+    if (args.values.recursive) {
+      const result = await pullDirectory(
+        client,
+        requiredDrive(args),
+        args.positionals[0]!,
+        args.positionals[1]!,
+        {
+          overwrite: args.values.overwrite === true,
+          dryRun: args.values['dry-run'] === true,
+        },
+      );
+      output(result);
+      if ('failed' in result && result.failed > 0) process.exitCode = 1;
+      return;
+    }
     const remote = args.positionals[0];
     if (!remote) throw new Error('get requires REMOTE.');
     const outputPath = args.values.output ?? args.positionals[1];
@@ -2147,15 +2447,39 @@ async function run(command: string, raw: string[]) {
     process.stdout.write(`${text}${text.endsWith('\n') ? '' : '\n'}`);
     return;
   }
-  if (command === 'mv')
-    return output(
-      await client.move(
-        requiredDrive(args),
-        args.positionals[0] ?? '',
-        args.positionals[1] ?? '',
-        args.values.user,
-      ),
-    );
+  if (command === 'mv') {
+    const driveId = requiredDrive(args);
+    const src = args.positionals[0] ?? '';
+    const dst = args.positionals[1] ?? '';
+    if (
+      args.values.overwrite ||
+      args.values['if-source-version'] !== undefined ||
+      args.values['if-dest-version'] !== undefined
+    ) {
+      const ifSourceVersionId =
+        args.values['if-source-version'] ?? (await client.getVersionMetadata(driveId, src)).id;
+      let ifDestinationVersionId: string | null = args.values['if-dest-version'] ?? null;
+      if (args.values.overwrite) {
+        try {
+          ifDestinationVersionId = (await client.getVersionMetadata(driveId, dst)).id;
+        } catch (error) {
+          if (error instanceof AgentDriveApiError && error.status === 404) {
+            ifDestinationVersionId = null;
+          } else {
+            throw error;
+          }
+        }
+      }
+      return output(
+        await client.rename(driveId, src, dst, {
+          ifSourceVersionId,
+          ifDestinationVersionId,
+          operationId: randomUUID(),
+        }),
+      );
+    }
+    return output(await client.move(driveId, src, dst, args.values.user));
+  }
   if (command === 'cp')
     return output(
       await client.copy(requiredDrive(args), args.positionals[0] ?? '', args.positionals[1] ?? '', {
@@ -2163,10 +2487,24 @@ async function run(command: string, raw: string[]) {
         ...(args.values.user ? { userId: args.values.user } : {}),
       }),
     );
-  if (command === 'rm')
-    return output(
-      await client.delete(requiredDrive(args), args.positionals[0] ?? '', args.values.user),
-    );
+  if (command === 'rm') {
+    const driveId = requiredDrive(args);
+    const targetPath = args.positionals[0] ?? '';
+    if (args.values.recursive) {
+      const result = await removeRecursive(client, driveId, targetPath, {
+        dryRun: args.values['dry-run'] === true,
+        yes: args.values.yes === true,
+        ...(args.values.user ? { userId: args.values.user } : {}),
+      });
+      output(result);
+      if ('failed' in result && result.failed > 0) process.exitCode = 1;
+      return;
+    }
+    if (args.values['if-version'] !== undefined) {
+      return output(await client.unlink(driveId, targetPath, args.values['if-version']));
+    }
+    return output(await client.delete(driveId, targetPath, args.values.user));
+  }
   if (command === 'restore')
     return output(
       await client.restore(
