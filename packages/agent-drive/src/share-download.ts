@@ -199,6 +199,30 @@ export async function downloadShareToText(
 ) {
   const maxBytes = options.maxBytes ?? 1024 * 1024;
   const parsed = parseShareUrl(shareUrl, options.apiUrl);
+  // Check size with metadataOnly=1 first so oversized inline shares fail before authorizing download egress.
+  const metaEndpoint = `${parsed.origin}/api/shares/${encodeURIComponent(parsed.shareId)}?metadataOnly=1`;
+  const precheck = await fetch(metaEndpoint, {
+    method: 'GET',
+    headers: { accept: 'application/json' },
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const precheckBody = (await precheck.json().catch(() => ({}))) as {
+    error?: { code?: string; message?: string };
+    ciphertextSize?: number;
+  };
+  if (!precheck.ok) {
+    throw new AgentDriveApiError(
+      precheckBody.error?.code ?? 'share_error',
+      precheck.status,
+      precheckBody.error?.message ?? `Share download failed (${precheck.status}).`,
+    );
+  }
+  if (
+    typeof precheckBody.ciphertextSize === 'number' &&
+    plaintextSize(precheckBody.ciphertextSize) > maxBytes
+  ) {
+    throw new Error('Binary or large output requires --output.');
+  }
   const { metadata, plaintext } = await fetchPublicShare(parsed, options.signal);
   if (metadata.plaintextBytes > maxBytes) {
     throw new Error('Binary or large output requires --output.');

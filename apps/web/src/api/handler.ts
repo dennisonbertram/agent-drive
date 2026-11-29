@@ -901,7 +901,7 @@ export function appendFileFilters(url: URL, params: unknown[], includeQuery: boo
   return clauses.map((clause) => ` AND ${clause}`).join('');
 }
 
-async function controlPlane(request: Request, auth: Auth, parts: string[]) {
+async function controlPlane(request: Request, auth: Auth, parts: string[], isConsole = false) {
   const method = request.method;
   const url = new URL(request.url);
   if (parts[0] === 'device') return bearerDeviceEndpoint(request, auth, parts);
@@ -1201,15 +1201,24 @@ async function controlPlane(request: Request, auth: Auth, parts: string[]) {
     return response(result.rows[0]);
   }
   if (parts.length === 1 && parts[0] === 'usage' && method === 'GET') {
-    if (!auth.scopes.includes('read') && !auth.scopes.includes('manage'))
+    const isFullAccount = isConsole || auth.scopes.includes('manage');
+    if (!isFullAccount && !auth.scopes.includes('read'))
       throw new ApiError('permission_denied', 'The API key needs read or manage scope.');
     const requestedDrive = url.searchParams.get('drive');
-    const isFullAccount = auth.scopes.includes('manage') || auth.driveIds === null;
     let allowedDriveIds: string[] | null = isFullAccount ? null : auth.driveIds;
     if (requestedDrive !== null) {
       const driveId = uuid(requestedDrive, 'drive');
-      await ensureDrive(auth, driveId);
-      need(auth, 'read', driveId);
+      if (isFullAccount) {
+        const owned = await getPool().query(
+          `SELECT d.id FROM drives d JOIN accounts a ON a.id = d.account_id
+            WHERE d.id = $1 AND d.account_id = $2 AND d.deleting_at IS NULL AND a.deleting_at IS NULL`,
+          [driveId, auth.accountId],
+        );
+        if (!owned.rows[0]) throw new ApiError('not_found', 'Drive not found.');
+      } else {
+        await ensureDrive(auth, driveId);
+        need(auth, 'read', driveId);
+      }
       allowedDriveIds = [driveId];
     }
     const billing = await billingSummary(auth.accountId);
@@ -1246,25 +1255,33 @@ async function controlPlane(request: Request, auth: Auth, parts: string[]) {
       driveParams,
     );
     const agentParams: unknown[] = [auth.accountId, billing.periodStart, billing.periodEnd];
+    const agentDriveParam =
+      allowedDriveIds === null ? null : `$${agentParams.push(allowedDriveIds)}::uuid[]`;
+    const agentVersionDriveFilter = agentDriveParam ? `AND owned.id = ANY(${agentDriveParam})` : '';
+    const agentEgressDriveFilter = agentDriveParam ? `AND drive_id = ANY(${agentDriveParam})` : '';
+    const agentOpKeyFilter =
+      !isFullAccount && auth.keyId
+        ? `AND e.api_key_id = $${agentParams.push(auth.keyId)}::uuid`
+        : '';
     const agentFilter = isFullAccount ? '' : `AND a.id = $${agentParams.push(auth.agentId)}::uuid`;
     const agentUsage = await getPool().query(
       `WITH version_usage AS (
          SELECT v.agent_id, COALESCE(SUM(v.ciphertext_size), 0)::bigint AS storage_bytes,
                 COUNT(*)::int AS versions
            FROM versions v JOIN drives owned ON owned.id = v.drive_id
-          WHERE owned.account_id = $1
+          WHERE owned.account_id = $1 ${agentVersionDriveFilter}
           GROUP BY v.agent_id
        ), operation_usage AS (
          SELECT e.agent_id, COUNT(*)::int AS operations
            FROM audit_events e
           WHERE e.account_id = $1 AND e.agent_id IS NOT NULL
             AND e.created_at >= $2 AND e.created_at < $3 AND e.outcome = 'success'
-            AND e.action <> 'drive.rename.replay'
+            AND e.action <> 'drive.rename.replay' ${agentOpKeyFilter}
           GROUP BY e.agent_id
        ), egress_usage AS (
          SELECT agent_id, COALESCE(sum(bytes_sent),0)::text AS egress_bytes
            FROM billing_egress_events
-          WHERE account_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+          WHERE account_id = $1 AND occurred_at >= $2 AND occurred_at < $3 ${agentEgressDriveFilter}
           GROUP BY agent_id
        )
        SELECT a.id, a.name,
@@ -1298,6 +1315,10 @@ async function controlPlane(request: Request, auth: Auth, parts: string[]) {
       operations: Number(row.operations),
       egressBytes: observedEgressConfigured ? String(row.egress_bytes ?? 0) : null,
     }));
+    const showAccountTotals = isFullAccount && requestedDrive === null;
+    const scopedEgressBytes = observedEgressConfigured
+      ? String(drives.reduce((total, drive) => total + BigInt(drive.egressBytes ?? '0'), 0n))
+      : null;
     return response({
       plan: billing.plan,
       limits: {
@@ -1308,11 +1329,15 @@ async function controlPlane(request: Request, auth: Auth, parts: string[]) {
       drives,
       agents,
       storageBytes: drives.reduce((total, drive) => total + drive.storageBytes, 0),
-      operations: Number(billing.operations),
-      egressBytes: observedEgressConfigured ? billing.egressBytes : null,
+      operations: showAccountTotals ? Number(billing.operations) : null,
+      egressBytes: showAccountTotals
+        ? observedEgressConfigured
+          ? billing.egressBytes
+          : null
+        : scopedEgressBytes,
       egressMeteringConfigured: observedEgressConfigured,
       egressNotMetered: process.env.S3_EGRESS_METERING === 'none',
-      cost: billing.overageConfigured ? billing.totalCents : null,
+      cost: showAccountTotals && billing.overageConfigured ? billing.totalCents : null,
     });
   }
   if (parts.length === 2 && parts[0] === 'usage' && parts[1] === 'folders' && method === 'GET') {
@@ -1321,8 +1346,17 @@ async function controlPlane(request: Request, auth: Auth, parts: string[]) {
     if (rawPrefix === '')
       throw new ApiError('validation_error', 'prefix must be an absolute POSIX path.');
     const base = !rawPrefix || rawPrefix === '/' ? '/' : `${canonicalPath(rawPrefix, 'prefix')}/`;
-    await ensureDrive(auth, driveId);
-    need(auth, 'read', driveId);
+    if (isConsole || auth.scopes.includes('manage')) {
+      const owned = await getPool().query(
+        `SELECT d.id FROM drives d JOIN accounts a ON a.id = d.account_id
+          WHERE d.id = $1 AND d.account_id = $2 AND d.deleting_at IS NULL AND a.deleting_at IS NULL`,
+        [driveId, auth.accountId],
+      );
+      if (!owned.rows[0]) throw new ApiError('not_found', 'Drive not found.');
+    } else {
+      await ensureDrive(auth, driveId);
+      need(auth, 'read', driveId);
+    }
     const rows = await getPool().query(
       `SELECT CASE WHEN folder THEN segment END AS segment, folder,
               COALESCE(SUM(ciphertext_size), 0)::bigint AS bytes,
@@ -3628,7 +3662,8 @@ async function handleRequest(request: Request, mode: RequestMode) {
           (await accountKeyEndpoint(request, auth, relative, url, mode.reverified)) ??
           (await consoleEndpoint(request, auth, relative, url, mode.reverified)))
         : undefined;
-    const control = consoleOutput ?? (await controlPlane(request, auth, relative));
+    const control =
+      consoleOutput ?? (await controlPlane(request, auth, relative, mode.kind === 'console'));
     if (control) output = control;
     else if (relative[0] === 'drives' && relative[2] === 'shares' && relative.length === 3) {
       uuid(relative[1], 'drive id');

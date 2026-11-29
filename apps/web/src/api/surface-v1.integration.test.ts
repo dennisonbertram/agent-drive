@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
@@ -27,7 +27,9 @@ async function bearerRequest(apiKey: string, path: string) {
 }
 
 beforeAll(async () => {
-  await migrate(db, { migrationsFolder: resolve(process.cwd(), 'drizzle') });
+  await migrate(db, {
+    migrationsFolder: fileURLToPath(new URL('../../drizzle', import.meta.url)),
+  });
 });
 
 afterAll(async () => {

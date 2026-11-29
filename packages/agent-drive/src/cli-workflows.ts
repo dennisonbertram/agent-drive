@@ -90,7 +90,7 @@ export async function pullDirectory(
 ) {
   const prefix = normalizeRemotePrefix(remotePrefix);
   const all = await collectAllPages((cursor) =>
-    client.list(driveId, prefix === '/' ? undefined : prefix, 200, cursor),
+    client.list(driveId, prefix === '/' ? undefined : prefix, 100, cursor),
   );
   const matched = all.items.filter((item) => matchesPrefix(item.path, prefix));
   const planned = matched.map((item) => ({
@@ -150,7 +150,7 @@ export async function removeRecursive(
 ) {
   const prefix = normalizeRemotePrefix(remotePrefix);
   const all = await collectAllPages((cursor) =>
-    client.list(driveId, prefix === '/' ? undefined : prefix, 200, cursor),
+    client.list(driveId, prefix === '/' ? undefined : prefix, 100, cursor),
   );
   const matched = all.items.filter((item) => matchesPrefix(item.path, prefix));
   const paths = matched.map((item) => item.path);

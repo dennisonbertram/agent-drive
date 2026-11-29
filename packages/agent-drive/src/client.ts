@@ -214,15 +214,19 @@ export type AgentUsage = {
 
 export type UsageSummary = {
   plan: string;
-  limits: { storageBytes: number; operations: number; drives: number };
+  limits: {
+    storageBytes: string | number;
+    operations: string | number;
+    drives: string | number;
+  };
   drives: DriveUsage[];
   agents: AgentUsage[];
   storageBytes: number;
-  operations: number;
+  operations: number | null;
   egressBytes: string | null;
   egressMeteringConfigured: boolean;
   egressNotMetered: boolean;
-  cost: number | null;
+  cost: string | number | null;
 };
 
 export type FolderUsageSummary = {
