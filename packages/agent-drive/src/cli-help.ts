@@ -329,7 +329,7 @@ Output: One line of JSON (the created Version plus folderUrl when available) on 
 
 Examples:
   agent-drive put ./report.md /reports/q4.md --tag finance --description "Q4 summary"
-  printf 'hello\n' | agent-drive put - /notes/hello.txt --size 6 --overwrite
+  printf 'hello\\n' | agent-drive put - /notes/hello.txt --size 6 --overwrite
 `,
   ],
   [
