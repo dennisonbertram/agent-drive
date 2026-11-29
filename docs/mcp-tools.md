@@ -4,7 +4,7 @@ This page helps you connect an MCP client to Agent Drive and look up every tool 
 
 ## Set up
 
-Log in first (see [Quickstart](quickstart.md)). The MCP server uses the same saved credentials as the CLI, or `AGENT_DRIVE_CREDENTIALS` ([sandboxes](sandboxes.md)).
+Log in first (see [Quickstart](quickstart.md)). The MCP server uses the same saved credentials and environment variables as the CLI (`AGENT_DRIVE_CONFIG`, `AGENT_DRIVE_CREDENTIALS`, `AGENT_DRIVE_API_URL`, `AGENT_DRIVE_API_KEY`, `AGENT_DRIVE_KEY`, `AGENT_DRIVE_KEY_<DRIVE_ID>`, `AGENT_DRIVE_MACHINE`, `AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT` — see [CLI reference](cli.md) and [sandboxes](sandboxes.md)).
 
 Claude Code:
 

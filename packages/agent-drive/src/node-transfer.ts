@@ -126,7 +126,9 @@ export async function getFile(
   if (initialDestinationStat && !initialDestinationStat.isFile())
     throw new Error('Output path must be a regular file.');
   if (initialDestinationStat && !overwrite) {
-    const error = new Error(`Output already exists: ${outputPath}`) as NodeJS.ErrnoException;
+    const error = new Error(
+      `Output already exists: ${outputPath} (use --output ${outputPath} to overwrite)`,
+    ) as NodeJS.ErrnoException;
     error.code = 'EEXIST';
     throw error;
   }

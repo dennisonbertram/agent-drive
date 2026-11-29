@@ -149,25 +149,26 @@ agent add other agents" ticked.
 
 ## CLI commands
 
-All take `--drive ID` unless noted. With one drive key saved for the current API, `--drive` can be left out.
+All take `--drive ID` (and optional `--api URL` / `--key-file PATH`) unless noted. With one drive key saved for the current API, `--drive` can be left out. Run `agent-drive <command> --help` (or `-h`) for command-specific options and examples.
 
-- `put LOCAL REMOTE [--overwrite | --if-version ID] [--tag T] [--description D]`
-- `put - REMOTE [--size N] [--overwrite | --if-version ID]` reads bytes from stdin; `--size` enables direct streaming but starts the 10-minute upload-intent window before stdin, while omitting it uses a private temporary spool before that window
+- `put LOCAL REMOTE [--overwrite | --if-version ID] [--tag T]... [--description D] [--user ID]`
+- `put - REMOTE [--size N] [--overwrite | --if-version ID] [--tag T]... [--description D] [--user ID]` reads bytes from stdin; `--size` enables direct streaming but starts the 10-minute upload-intent window before stdin, while omitting it uses a private temporary spool before that window
 - `get REMOTE [LOCAL]` or `get REMOTE [--version ID] [--output FILE|-]`; positional `LOCAL` refuses to overwrite an existing file, `--output FILE` replaces it atomically after full verification, and `--output -` writes raw bytes to stdout without JSON or a newline (can send partial bytes before a later verification error)
-- `mount MOUNTPOINT [--drive ID] [--read-only]` mounts on Linux or macOS. Use a key with read access to the drive. Omit `--drive` only when one drive key is saved for the API. A `write` scope enables edits unless `--read-only` is passed; `delete` is also needed to delete or replace files. Linux needs FUSE and the matching helper. On macOS, download [Agent Drive Finder 0.3.1](https://github.com/dennisonbertram/agent-drive/releases/download/finder-v0.3.1/Agent-Drive-Finder-0.3.1.zip), open the ZIP, drag `Agent Drive.app` to `/Applications`, and open it once before mounting. Install the CLI separately. Use the mountpoint passed to `agent-drive mount MOUNTPOINT` to identify the requested drive. Finder's Locations row may read `Agent Drive`; when multiple drives are registered, macOS may include the first 8 characters of the drive ID. If mount startup fails and Finder shows an "Agent Drive is not enabled" banner, open the Agent Drive row in the sidebar, click Enable, and rerun the mount.
-- `ls [--prefix P | --folder PATH] [--sort path|modified]`, `search [--query Q] [--tag T]`, `recent [--since ISO] [--cursor C] [--wait S]`
-- `versions PATH`, `restore PATH [--version ID]`, `mv`, `cp`, `rm`
-- `share PATH [--expires-in 24h]`, `share list`, `share revoke SHARE_ID`
+- `mount MOUNTPOINT [--drive ID] [--read-only]` or `mount --name NAME [--read-only]` mounts on Linux or macOS. Use a key with read access to the drive. Omit `--drive` only when one drive key is saved for the API. A `write` scope enables edits unless `--read-only` is passed; `delete` is also needed to delete or replace files. Linux needs FUSE and the matching helper. On macOS, download [Agent Drive Finder 0.3.1](https://github.com/dennisonbertram/agent-drive/releases/download/finder-v0.3.1/Agent-Drive-Finder-0.3.1.zip), open the ZIP, drag `Agent Drive.app` to `/Applications`, and open it once before mounting. Install the CLI separately. Use the mountpoint passed to `agent-drive mount MOUNTPOINT` to identify the requested drive. Finder's Locations row may read `Agent Drive`; when multiple drives are registered, macOS may include the first 8 characters of the drive ID. If mount startup fails and Finder shows an "Agent Drive is not enabled" banner, open the Agent Drive row in the sidebar, click Enable, and rerun the mount.
+- `ls [--prefix P | --folder PATH] [--sort path|modified] [--tag T] [--agent ID] [--machine NAME] [--user ID] [--limit N] [--cursor C]`, `search [--query Q] [--tag T] [--agent ID] [--machine NAME] [--user ID] [--limit N] [--cursor C]`, `recent [--since ISO] [--cursor C] [--limit N] [--wait S]`
+- `versions PATH [--limit N] [--cursor C]`, `restore PATH [--version ID] [--user ID]`, `mv SRC DST [--user ID]`, `cp SRC DST [--version ID] [--user ID]`, `rm PATH [--user ID]`
+- `share PATH [--version ID] [--expires-in 24h]`, `share list [--limit N] [--cursor C]`, `share revoke SHARE_ID`
 - To see what other agents changed, keep the `latestCursor` from `recent` in your own session state (never in the drive) and pass it back; each event names the author agent; use `--wait` only while you are actually waiting for another agent.
 - `sync LOCAL_DIRECTORY [--prefix P] [--overwrite-existing]` — upload-only folder sync (skips symlinks, never deletes remote files, tracks history in `<config>.state`).
-- `backup LOCAL_DIRECTORY [--prefix P] [--exclude GLOB]... [--gitignore] [--dry-run] [--yes]` —
+- `backup LOCAL_DIRECTORY [--prefix P] [--exclude GLOB]... [--gitignore] [--dry-run] [--yes] [--key-file PATH]` —
   scans first; `--gitignore` skips `.gitignore`d paths and `.git` control metadata (off by default, so
   `.git` and ignored files are uploaded unless you ask); `--exclude` matches the root-relative
   path (`**/node_modules`, `build/**`); over 5000 files or 1 GiB it needs `--yes`; one run per prefix
   at a time; progress prints to stderr. These flags are backup-only — `sync` rejects them.
 - `mounts add|list|status|forget|wake|service` manages saved local mount definitions and login services.
-- `capture [--drive ID] [--agent NAME] -- COMMAND ...` runs an agent (for example `claude` or `codex` in API-key mode) and saves its model calls as encrypted traces under `/traces/<agent>/`. Run it yourself only when the user asks; it falls back to running COMMAND unwrapped with one warning.
-- `whoami`, `check`, `credentials ...`, `account seal`, `skill install`
+- `jobs init`, `jobs submit ID`, `jobs work [--once] -- COMMAND [ARGS...]` manage and run drive-backed jobs.
+- `capture [--drive ID] [--agent NAME] [--api URL] -- COMMAND ...` runs an agent (for example `claude` or `codex` in API-key mode) and saves its model calls as encrypted traces under `/traces/<agent>/`. Run it yourself only when the user asks; it falls back to running COMMAND unwrapped with one warning.
+- `whoami`, `check`, `grant`, `credentials export|issue|confirm|import|status`, `account seal [--drive ID]... [--fingerprint CODE] [--repin]`, `mcp`, `skill install`
 - `skill install` writes into your own skills folder (`~/.claude/skills` or `~/.codex/skills`). In a sandbox, CI or on a shared machine, use `skill install --target DIR` or skip it.
 
 ### Live Instabox workspaces
