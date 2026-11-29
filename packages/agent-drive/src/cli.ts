@@ -58,7 +58,7 @@ import {
 } from './account-seal.js';
 import { SyncInterruptedError, syncDirectory } from './sync.js';
 import { backupDirectory } from './backup.js';
-import { CLIPBOARD_CLEAR_SECONDS } from './backup-targets.js';
+import { CLIPBOARD_CLEAR_SECONDS, parseTarget } from './backup-targets.js';
 import { defaultAgentName, deviceLogin, grantLogin, shouldOpenBrowser } from './device.js';
 import { getFile, putFile } from './node-transfer.js';
 import { getPipe, parsePipeSize, putPipe } from './cli-pipes.js';
@@ -302,8 +302,7 @@ function limit(value: string | undefined) {
 function validateRemotePath(path: string, label = 'Remote paths') {
   if (!path || !path.startsWith('/'))
     throw new Error(`${label} start with /, for example /notes.md.`);
-  if (/[\u0000-\u001f\u007f]/u.test(path))
-    throw new Error(`${label} must not contain control characters.`);
+  if (path.includes('\u0000')) throw new Error(`${label} must not contain NUL bytes.`);
 }
 
 function validateNonEmptyOption(flag: string, value: string | undefined) {
@@ -827,15 +826,12 @@ async function run(command: string, raw: string[]) {
         );
       if (hasRecoveryFile && !args.values['recovery-file']?.trim())
         throw new Error('--recovery-file must not be empty.');
-      if (args.values.vault !== undefined && args.values.to !== '1password')
+      const exportTarget = parseTarget(args.values.to);
+      if (args.values.vault !== undefined && exportTarget !== '1password')
         throw new Error('--vault is only supported with --to 1password.');
-      if (args.values['keep-clipboard'] && args.values.to !== 'clipboard')
+      if (args.values['keep-clipboard'] && exportTarget !== 'clipboard')
         throw new Error('--keep-clipboard is only supported with --to clipboard.');
-      if (
-        args.values.force &&
-        !hasRecoveryFile &&
-        (!args.values.to || args.values.to === '1password' || args.values.to === 'clipboard')
-      )
+      if (args.values.force && !hasRecoveryFile && (!args.values.to || exportTarget !== undefined))
         throw new Error('--force is only supported with --to PATH or --recovery-file PATH.');
       if (args.values.api !== undefined && !hasRecoveryFile)
         throw new Error('--api is only supported with --recovery-file.');

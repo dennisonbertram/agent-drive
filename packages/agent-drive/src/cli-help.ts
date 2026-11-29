@@ -6,6 +6,8 @@ Usage:
   agent-drive help <command> [subcommand]    Same as <command> [subcommand] --help
   agent-drive --version | -v | -V | version  Print the CLI version
 
+Commands:
+
 Setup & Auth:
   login [--name AGENT] [--api URL] [--no-browser]
                                         Approve in a browser (device flow); name defaults to "<machine> agent"

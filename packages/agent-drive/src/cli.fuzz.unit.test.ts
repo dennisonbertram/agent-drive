@@ -213,6 +213,11 @@ describe('CLI adversarial edge cases & fuzzer', () => {
         ['credentials', 'export', '--to', '1password', '--keep-clipboard'],
         /--keep-clipboard is only supported/,
       ],
+      [
+        ['credentials', 'export', '--to', 'op', '--keep-clipboard'],
+        /--keep-clipboard is only supported/,
+      ],
+      [['credentials', 'export', '--to', 'op', '--force'], /--force is only supported/],
       [['credentials', 'export', '--stdout', '--force'], /--force is only supported/],
       [
         ['credentials', 'export', '--drive', A, '--recovery-file', ''],
@@ -269,9 +274,9 @@ describe('CLI adversarial edge cases & fuzzer', () => {
       ['share', 'rel.txt'],
       ['ls', '--prefix', 'rel'],
       ['ls', '--folder', 'rel'],
-      ['put', '/tmp/a', '/a\nb'],
-      ['get', '/a\rb'],
-      ['rm', '/a\x1bb'],
+      ['put', '/tmp/a', '/a\u0000b'],
+      ['get', '/a\u0000b'],
+      ['rm', '/a\u0000b'],
       ['rm'],
       ['mv', '/a'],
       ['cp', '/a'],
@@ -286,6 +291,20 @@ describe('CLI adversarial edge cases & fuzzer', () => {
       expect(r.err, argv.join(' ')).not.toBe('');
       expect(r.fetchCalls, argv.join(' ')).toBe(0);
     }
+  });
+
+  it('accepts valid backup paths with tabs and 1Password op alias with --vault', async () => {
+    // Tab characters are allowed by server canonicalPath (e.g. from folder backups);
+    // CLI validation must let the request reach the client/network instead of rejecting locally.
+    const tabGet = await runCli(['get', '/backups/Q4\treport.txt'], { withConfig: true });
+    expect(tabGet.err).toContain('UNEXPECTED_NETWORK_CALL');
+    expect(tabGet.fetchCalls).toBeGreaterThan(0);
+
+    // `--to op` is an alias for `--to 1password` and must not reject `--vault`.
+    const opVault = await runCli(['credentials', 'export', '--to', 'op', '--vault', 'Work'], {
+      withConfig: false,
+    });
+    expect(opVault.err).not.toContain('--vault is only supported');
   });
 
   it('survives 150 seeded adversarial random argv invocations without crashes or unhandled errors', async () => {
