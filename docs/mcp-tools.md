@@ -1,6 +1,6 @@
 # MCP server and tools
 
-This page helps you connect an MCP client to Agent Drive and look up every tool the server offers, with its arguments, results and approval settings. The server is the `agent-drive mcp` command from the CLI, and it exposes 13 tools.
+This page helps you connect an MCP client to Agent Drive and look up every tool the server offers, with its arguments, results and approval settings. The server is the `agent-drive mcp` command from the CLI, and it exposes 18 tools (`whoami`, `list_drives`, `stat`, `put`, `get`, `download`, `list`, `move`, `copy`, `delete`, `versions`, `restore`, `trash`, `search`, `recent`, `share`, `share_list`, `share_revoke`).
 
 ## Set up
 

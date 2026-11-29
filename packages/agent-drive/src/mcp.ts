@@ -208,6 +208,35 @@ export function createMcpServer(client: AgentDriveClient, resolveDrive?: DriveRe
     async () => safely(() => client.whoami(), false),
   );
   server.registerTool(
+    'list_drives',
+    {
+      description:
+        'List drives accessible to this API key with their IDs, names, quotas, and backup status.',
+      inputSchema: { ...page },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async (args) => safely(() => client.listDrives(args.limit, args.cursor), false),
+  );
+  server.registerTool(
+    'stat',
+    {
+      description:
+        'Return metadata for a remote file (versionId, size, tags, description, author) without downloading or decrypting its contents.',
+      inputSchema: {
+        driveId: id.optional(),
+        path,
+        versionId: z.string().optional(),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async (args) =>
+      safely(() =>
+        client.getVersionMetadata(drive(args.driveId), args.path, {
+          ...(args.versionId ? { versionId: args.versionId } : {}),
+        }),
+      ),
+  );
+  server.registerTool(
     'put',
     {
       description:
@@ -478,6 +507,45 @@ export function createMcpServer(client: AgentDriveClient, resolveDrive?: DriveRe
           ...(args.expiresAt ? { expiresAt: args.expiresAt } : {}),
         }),
       ),
+  );
+  server.registerTool(
+    'share_list',
+    {
+      description:
+        'List active encrypted share links in a drive, optionally filtered by file path.',
+      inputSchema: {
+        driveId: id.optional(),
+        path: path.optional(),
+        ...page,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async (args) =>
+      safely(() => client.listShares(drive(args.driveId), args.limit, args.cursor, args.path)),
+  );
+  server.registerTool(
+    'share_revoke',
+    {
+      description: 'Revoke an existing encrypted share link immediately.',
+      inputSchema: {
+        driveId: id.optional(),
+        shareId: z.string().regex(/^[A-Za-z0-9_-]{22}$/u),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    },
+    async (args) => safely(() => client.revokeShare(drive(args.driveId), args.shareId)),
+  );
+  server.registerTool(
+    'trash',
+    {
+      description: 'List soft-deleted files in a drive that can be restored with restore.',
+      inputSchema: {
+        driveId: id.optional(),
+        ...page,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async (args) => safely(() => client.listTrash(drive(args.driveId), args.limit, args.cursor)),
   );
   return server;
 }
