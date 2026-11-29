@@ -19,11 +19,11 @@ Routes under `/api/v1` return:
 
 `code` and `message` are always present. Extra fields appear for some errors:
 
-| Field                       | When                                                                                                    |
-| --------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `state`, `currentVersionId` | 409 `conflict` from a conditional write                                                                 |
-| `upgradeUrl`, `limit`       | 402 `payment_required`. `limit` is `drives`, `storage`, `operations` or `downloads`.                    |
-| `retryAfter`                | 429 `rate_limited` from the per-key limit. The `Retry-After` header carries the same number of seconds. |
+| Field                       | When                                                                                                                           |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `state`, `currentVersionId` | 409 `conflict` from a conditional write                                                                                        |
+| `upgradeUrl`, `limit`       | 402 `payment_required`. `limit` is `drives`, `storage`, `operations` or `downloads`.                                           |
+| `retryAfter`                | 429 `rate_limited` from API-key, console, or public-share limits. The `Retry-After` header carries the same number of seconds. |
 
 The OAuth endpoints under `/api/oauth` use a different shape, `{ "error": "<code>" }`, with an optional `error_description`. See [HTTP API: device login and delegation](api-device-login.md).
 
@@ -39,7 +39,7 @@ The OAuth endpoints under `/api/oauth` use a different shape, `{ "error": "<code
 | `job_approval_changed` | 409  | The worker-approved job request was superseded or withdrawn at claim time.                                                                                                                         | Do not retry the claim: no receipt was created. The next pickup uses the current submission, if any.                                                        |
 | `quota_exceeded`       | 413  | The drive quota would be exceeded.                                                                                                                                                                 | Ask the owner to raise the drive quota. Moving files to the trash does not free space, because all versions count toward the quota. Do not retry unchanged. |
 | `payment_required`     | 402  | The plan allowance for drives, storage, operations or downloads is used up.                                                                                                                        | Stop. Tell the owner. `upgradeUrl` points to the billing page.                                                                                              |
-| `rate_limited`         | 429  | Too many requests for this key, or too many device-code attempts for the account.                                                                                                                  | Wait `retryAfter` seconds (or 10 minutes for device codes), then retry.                                                                                     |
+| `rate_limited`         | 429  | Too many requests for this API key, console session, or public share, or too many device-code attempts for the account.                                                                            | Wait `retryAfter` seconds (or 10 minutes for device codes, which omit `Retry-After`), then retry.                                                           |
 | `share_revoked`        | 410  | The share link was revoked.                                                                                                                                                                        | Ask for a new link.                                                                                                                                         |
 | `share_expired`        | 410  | The share link expired.                                                                                                                                                                            | Ask for a new link.                                                                                                                                         |
 | `share_unavailable`    | 410  | The shared file is in the trash.                                                                                                                                                                   | Restore the file, or ask for a new link.                                                                                                                    |
@@ -60,11 +60,11 @@ Billing and quota limits are enforced in the API. Each plan includes these month
 
 | Plan      | Drives | Stored ciphertext | Downloads | API operations |
 | --------- | ------ | ----------------- | --------- | -------------- |
-| Free      | 3      | 5 GB              | 5 GB      | 1,000,000      |
-| Developer | 25     | 100 GB            | 100 GB    | 10,000,000     |
-| Team      | 250    | 1 TB              | 1 TB      | 100,000,000    |
+| Free      | 3      | 5 GiB             | 5 GiB     | 1,000,000      |
+| Developer | 25     | 100 GiB           | 100 GiB   | 10,000,000     |
+| Team      | 250    | 1 TiB             | 1 TiB     | 100,000,000    |
 
-On the Free plan, a request that would pass an allowance returns 402 `payment_required` with an `upgradeUrl`. A Developer or Team account with an active or trialing subscription can go past an allowance when overage rates are configured; otherwise it gets the same 402.
+On the Free plan, a request that would pass an allowance returns 402 `payment_required` with an `upgradeUrl`. A Developer or Team account with an active or trialing subscription can go past an allowance when overage rates are configured (including `BILLING_EGRESS_GIB_CENTS=0` when `S3_EGRESS_METERING=none`); otherwise it gets the same 402. Accounts may also have an operator-configured `storage_limit_bytes` override, and writes can return 402 (without `limit`) when a spend cap is reached or a subscription is in a bad billing state.
 
 ## Conflict recovery
 
@@ -94,33 +94,38 @@ See [Files, versions and sync](files-and-sync.md) for how versions work.
 
 ## Limits
 
-| Limit                        | Value                                                            | Source                          |
-| ---------------------------- | ---------------------------------------------------------------- | ------------------------------- |
-| List `limit`                 | 1 to 100, default 50                                             | `validation.ts`                 |
-| JSON request body            | 256 KiB                                                          | `validation.ts`                 |
-| Query string                 | 16 KiB                                                           | `validation.ts`                 |
-| File path                    | 1,024 characters                                                 | `validation.ts`                 |
-| One upload (ciphertext)      | 5 GiB                                                            | `validation.ts`                 |
-| Upload intent and upload URL | 10 minutes                                                       | `handler.ts`                    |
-| Download URL                 | 10 minutes                                                       | `storage.ts`                    |
-| Tags per version             | 32, each up to 64 characters                                     | `validation.ts`                 |
-| Description                  | 2,048 characters                                                 | `handler.ts`                    |
-| Write paths per key          | 16                                                               | `validation.ts`                 |
-| Drives per key               | 100                                                              | `handler.ts`                    |
-| Agent name                   | 128 characters (`POST /agents`), 64 (`agentName`, `client_name`) | `handler.ts`, `device.ts`       |
-| Drive name                   | 128 characters                                                   | `handler.ts`                    |
-| `known_drive_ids` at login   | 20                                                               | `device.ts`                     |
-| Share link lifetime          | 60 seconds to 30 days, default 7 days                            | `handler.ts`                    |
-| Public share download URL    | up to 60 seconds                                                 | `handler.ts`                    |
-| Webhook body                 | 4 MiB                                                            | `openrouter/[driveId]/route.ts` |
-| Requests per API key         | 600 per minute by default                                        | `billing/ledger.ts`             |
-| Device authorization starts  | 20 per IP address per hour                                       | `device.ts`                     |
-| Device calls per account     | 30 per 10 minutes, and 10 `not_found` results per 10 minutes     | `device.ts`                     |
-| Device request lifetime      | 600 seconds; poll every 5 seconds                                | `device.ts`                     |
+| Limit                        | Value                                                              | Source                          |
+| ---------------------------- | ------------------------------------------------------------------ | ------------------------------- |
+| List `limit`                 | 1 to 100, default 50                                               | `validation.ts`                 |
+| JSON request body            | 256 KiB                                                            | `validation.ts`                 |
+| Query string                 | 16 KiB                                                             | `validation.ts`                 |
+| File path                    | 1,024 characters                                                   | `validation.ts`                 |
+| One upload (ciphertext)      | 5 GiB                                                              | `validation.ts`                 |
+| Upload intent and upload URL | 10 minutes                                                         | `handler.ts`                    |
+| Download URL                 | 10 minutes                                                         | `storage.ts`                    |
+| Tags per version             | 32, each up to 64 characters                                       | `validation.ts`                 |
+| Description                  | 2,048 characters                                                   | `handler.ts`                    |
+| Write paths per key          | 16                                                                 | `validation.ts`                 |
+| Drives per key               | 100                                                                | `handler.ts`                    |
+| Agent name                   | 128 characters (`POST /agents`), 64 (`agentName`, `client_name`)   | `handler.ts`, `device.ts`       |
+| Drive name                   | 128 characters                                                     | `handler.ts`                    |
+| `known_drive_ids` at login   | 20                                                                 | `device.ts`                     |
+| Share link lifetime          | 60 seconds to 30 days, default 7 days                              | `handler.ts`                    |
+| Public share download URL    | up to 60 seconds                                                   | `handler.ts`                    |
+| Range download size & URL    | 8 MiB + 128 bytes; URL lasts 60 seconds                            | `handler.ts`, `storage.ts`      |
+| Trace-inbox challenge TTL    | 5 minutes                                                          | `handler.ts`                    |
+| Usage folders row cap        | 200 rows                                                           | `handler.ts`                    |
+| Webhook body                 | 4 MiB                                                              | `openrouter/[driveId]/route.ts` |
+| Requests per API key         | 600 per minute by default (`API_KEY_REQUESTS_PER_MINUTE`)          | `billing/ledger.ts`             |
+| Console requests per account | 600 per minute by default (`CONSOLE_REQUESTS_PER_MINUTE`)          | `billing/ledger.ts`             |
+| Public share requests        | 60 per minute per account by default (`SHARE_REQUESTS_PER_MINUTE`) | `billing/ledger.ts`             |
+| Device authorization starts  | 20 per IP address per hour                                         | `device.ts`                     |
+| Device calls per account     | 30 per 10 minutes, and 10 `not_found` results per 10 minutes       | `device.ts`                     |
+| Device request lifetime      | 600 seconds; poll every 5 seconds                                  | `device.ts`                     |
 
 ## CLI exit codes and common messages
 
-The CLI exits 0 on success and 1 on any failure. Messages go to stderr. `agent-drive backup` exits 1 if any file failed. `agent-drive capture -- COMMAND` passes through the exit code of COMMAND. The CLI sets no other exit codes.
+The CLI exits 0 on success and 1 on any failure. Messages go to stderr. `agent-drive backup` exits 1 if any file failed. `agent-drive capture -- COMMAND` passes through the exit code of COMMAND. Long-running commands (`mount`, `connect`, `jobs work`, `sync`) exit 130 on `SIGINT` and 143 on `SIGTERM`.
 
 For an API error, the CLI prints the message, a hint for conflicts, a login hint for missing scopes, `Upgrade: <url>` for 402, and `Retry after: <n> seconds` for 429.
 

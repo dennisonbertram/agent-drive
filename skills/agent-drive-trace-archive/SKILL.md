@@ -52,9 +52,11 @@ tags, and descriptions are visible to the service, so keep secrets out of those.
    `--hold-back-secrets`.
    Files go to `/traces/<week>/<path relative to the trace dir>` with tags `trace` and the week.
 
-5. Read the summary line (`uploaded`, `already_present_verified`, `deleted`, `failed`,
-   `skipped`, `held_back_secrets`, `remote_files_in_week`). Report it, listing any held-back or
-   failed paths. Exit code 0 means every candidate was verified and deleted; 1 means a failure (files kept); 3 means `--hold-back-secrets` kept some files local.
+5. Read the summary line (`week`, `uploaded`, `already_present_verified`, `deleted`, `failed`,
+   `skipped`, `held_back_secrets`, `changed_during_run`, `remote_files_in_week`, `dry_run`). Report
+   it, listing any held-back or failed paths. Exit code `0` means every candidate was verified and
+   deleted; `1` means a failure (files kept); `2` means invalid arguments or missing
+   configuration/authentication; `3` means `--hold-back-secrets` kept some files local.
 
 The script uploads with create-only `put`, downloads with `get --output` to a private temporary
 file, compares SHA-256, and runs `rm` on the local file only when they are equal. It finishes by

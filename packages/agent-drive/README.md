@@ -69,8 +69,9 @@ This mode uses the local Instabox CLI and does not use Agent Drive cloud credent
 connections wake on first filesystem access unless `--no-wake-on-access` is set. The mounted folder
 includes existing dotfiles such as `.env`; registration does not copy or print file contents. See
 the [live workspace mount guide](../../docs/cli.md#live-workspace-mounts).
-Live mounts currently support creating new files; saving changes over an existing file returns a
-read-only error.
+Live mounts support creating new files and atomically overwriting existing regular files with
+optimistic version checks (preserving permissions and leaving unmodified read/write closes
+untouched). Deleting and renaming paths remain unsupported.
 
 ## Local jobs
 

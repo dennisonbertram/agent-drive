@@ -21,7 +21,7 @@ agent-drive skill install
 - With no `--target`, it writes `~/.claude/skills/agent-drive/SKILL.md` if `~/.claude` exists and `~/.codex/skills/agent-drive/SKILL.md` if `~/.codex` exists.
 - `--target claude` or `--target codex` writes only that one.
 - `--target DIR` writes `DIR/SKILL.md`.
-- If neither directory exists and you gave no target, it writes nothing and prints where the packaged file is.
+- If neither directory exists and you gave no target, it writes nothing, prints where the packaged file is, and exits with status `1`.
 
 The CLI installs only `agent-drive`. The `agent-drive-trace-archive` skill comes from skills.sh or from the repository.
 
@@ -71,7 +71,7 @@ In a sandbox, keep the bundle in a password manager or the platform's secret sto
 
 ### Adding other agents
 
-- New agent has a shell and a human is present, and your key has `delegate`: the new agent runs `agent-drive login`, then you run `agent-drive grant <its code> --write-path /inbox/<its name>` (add `--read-only` for read only). The human clicks Approve once.
+- New agent has a shell and a human is present, and your key has `delegate`: the new agent runs `agent-drive login`, then you run `agent-drive grant <its code> --verify "<its verification code>" --write-path /inbox/<its name>` (add `--read-only` for read only). The human clicks Approve once.
 - The human holds the recovery file or a bundle: on the approval page they open Details and choose "Use one of my drives instead".
 - A sandbox with no browser: `agent-drive credentials issue --name <agent> --write-path <its folder> --stdout | <secret store>`.
 
@@ -146,9 +146,9 @@ Files go to `/traces/<week>/<path relative to the trace dir>` with the tags `tra
 
 The script uploads with create-only `put`, downloads with `get --output` to a private temporary file, compares SHA-256, and deletes the local file only when they match. It then lists the week prefix and checks that the remote count covers the files it deleted. Empty subdirectories are left behind.
 
-3. Read the summary line (`uploaded`, `already_present_verified`, `deleted`, `failed`, `skipped`, `held_back_secrets`, `remote_files_in_week`) and report it. List any held-back or failed paths, not their contents.
+3. Read the summary line (`week`, `uploaded`, `already_present_verified`, `deleted`, `failed`, `skipped`, `held_back_secrets`, `changed_during_run`, `remote_files_in_week`, `dry_run`) and report it. List any held-back or failed paths, not their contents.
 
-Exit codes: 0 means every candidate was verified and deleted. 1 means a failure, and the files were kept. 3 means `--hold-back-secrets` kept some files local.
+Exit codes: `0` means every candidate was verified and deleted. `1` means a file-processing or verification failure (files were kept). `2` means invalid arguments or missing configuration/authentication. `3` means `--hold-back-secrets` kept some files local.
 
 ### Retrieve a past week
 

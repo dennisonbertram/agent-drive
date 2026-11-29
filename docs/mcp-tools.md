@@ -64,7 +64,7 @@ Most MCP tools match a CLI command. Four have different names:
 | `put`, `whoami`, `versions`, `restore`, `search`, `recent` | same name                                                          |
 | `share PATH`                                               | `share`                                                            |
 
-These CLI commands have no MCP tool: `login`, `check`, `agent create`, `drive create`, `key create`, `key revoke`, `sync`, `backup`, `grant`, `credentials ...`, `skill install`, `capture`, `share list` and `share revoke`. See the [CLI reference](cli.md).
+These CLI commands have no MCP tool: `login`, `check`, `agent create`, `drive create`, `key create`, `key revoke`, `mount`, `connect`, `mounts ...`, `jobs ...`, `sync`, `backup`, `grant`, `credentials ...`, `account seal`, `skill install`, `capture`, `share list`, `share revoke` and `version`. See the [CLI reference](cli.md).
 
 ## Tool reference
 

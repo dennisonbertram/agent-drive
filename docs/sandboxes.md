@@ -105,7 +105,7 @@ Drive-key precedence is `AGENT_DRIVE_KEY_<DRIVE_ID>`, then `AGENT_DRIVE_KEY`, th
 
 - The sandbox cannot reach `https://agentdrive.xyz` (network blocked). Stop and tell the human. Do not try to work around it.
 - `no usable drive key`: run `agent-drive whoami` and read `localDriveKeys`. A drive key counts only for the API origin it was saved for, so check that `AGENT_DRIVE_API_URL` matches the bundle's origin. If it still fails, run `agent-drive login` again.
-- `AGENT_DRIVE_CREDENTIALS is not a valid credentials bundle.`: the value was truncated or has extra characters. Copy the bundle again. Do not paste the `AGENT_DRIVE_CREDENTIALS=` prefix into the value.
+- `AGENT_DRIVE_CREDENTIALS is not a valid credentials bundle.`: the value was truncated, malformed, or has extra characters. Copy the bundle again (a leading `AGENT_DRIVE_CREDENTIALS=` prefix is stripped automatically, but surrounding quotes or extra text will fail).
 - `drive key not backed up`: run `agent-drive credentials confirm` after the bundle is stored, or set `AGENT_DRIVE_CREDENTIALS` so the bundle counts as the backup.
 - `check ok ... (read-only)` or `check not verified`: a read-only key cannot write the check file, so `check` decrypts an existing file instead. On an empty drive it prints `check not verified` and exits 1. Run it again after another agent writes a file. Do not report setup as complete until it prints `check ok`.
 - MCP tools fail with "MCP tool call requires approval, but approval policy is never" under `codex exec`: see [Codex approval](mcp-tools.md#codex-approval) in the MCP page.

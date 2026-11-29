@@ -87,12 +87,12 @@ The granting key needs the `delegate` scope. An agent cannot grant more than it 
 ### Use a recovery file on the approval page
 
 1. On the new agent's machine, run `agent-drive login --name "<new agent name>"`.
-2. Open the link, click Details, and choose "Use one of my drives instead (needs its recovery file)".
+2. Open the link and choose "Use one of my drives instead (needs its recovery file)" (shown in the warning banner above Approve agent when your account already has a drive).
 3. Pick the drive. Choose the recovery file, or paste the drive key or an `adcred1.` credentials bundle. Your browser seals the key to the new agent. Agent Drive never sees it.
 4. Optional: tick Read only, or enter a folder to allow writes under.
 5. Click Approve agent.
 
-This option appears only on a new request, when your account already has a drive. A recovery file or credentials bundle is checked against the drive. A pasted key cannot be checked in the browser.
+This option appears only on a new request, when your account already has a drive. Recovery files, credentials bundles, and pasted keys are all checked against the drive before sealing (unless the drive has no existing file or trace inbox yet).
 
 ### Issue credentials for a sandbox
 

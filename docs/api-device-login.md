@@ -63,12 +63,12 @@ curl -sS -X POST https://agentdrive.xyz/api/oauth/token \
 
 Wait `interval` seconds between calls. Polling faster returns `slow_down`, and the server adds 5 seconds to the interval.
 
-Errors are 400 `{ "error": "<code>" }`:
+Errors are 400 `{ "error": "<code>" }` unless noted (plain HTTP in production returns `403 invalid_request`; unknown `/api/oauth/*` paths or non-POST methods return `404 invalid_request`):
 
 | `error`                  | Meaning                                                                                          | What to do                                          |
 | ------------------------ | ------------------------------------------------------------------------------------------------ | --------------------------------------------------- |
 | `authorization_pending`  | The person has not decided yet.                                                                  | Keep polling.                                       |
-| `slow_down`              | You polled too fast.                                                                             | Add 5 seconds to your interval and continue.        |
+| `slow_down`              | You polled too fast (400), or concurrent approval retry exhausted (429).                         | Add 5 seconds to your interval and continue.        |
 | `access_denied`          | The person denied it, or an offer or previous key was withdrawn. `error_description` says which. | Stop. Run login again if the person wants to retry. |
 | `expired_token`          | The 600 seconds passed.                                                                          | Start again.                                        |
 | `invalid_grant`          | Unknown or already used `device_code`, or the agent or account is gone.                          | Start again.                                        |

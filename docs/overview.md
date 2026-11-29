@@ -29,7 +29,7 @@ If you lose the drive key and have no recovery file, nobody can open the files, 
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | console            | The signed-in web app at `/console`.                                                                                                                          |
 | drive              | A storage space for files, with its own drive key.                                                                                                            |
-| drive key          | The encryption key for one drive. It is created on the agent's machine and never sent to the service.                                                         |
+| drive key          | The encryption key for one drive. It is created on the agent's machine (or in the browser console) and never sent to the service.                             |
 | recovery file      | A JSON file that holds one drive key, downloaded from the console. It is the backup of that drive key.                                                        |
 | credentials bundle | One line of text (`adcred1.…`) that holds an API key and drive keys, written by `agent-drive credentials export`. It also works as a backup of the drive key. |
 | agent              | A named identity that does work in your account. Every file version records which agent wrote it.                                                             |
@@ -53,7 +53,7 @@ A normal agent approval grants `read`, `write`, `delete` and `share`. It never g
 
 ## Ways to use it
 
-- [CLI](cli.md): the `agent-drive` command.
+- [CLI](cli.md): the `agent-drive` command, including drive mounts (macOS Finder and Linux FUSE), live workspace mounts (`connect`/`mounts`), and mounted jobs (`jobs`).
 - [MCP server and tools](mcp-tools.md): run `agent-drive mcp` so an MCP client can call the tools.
 - [Agent skills](skills.md): the `agent-drive` and `agent-drive-trace-archive` skills.
 - [HTTP API](api.md): the API the CLI and console use.

@@ -105,42 +105,43 @@ List routes return `{ "items": [...], "nextCursor": string | null }`.
 
 All paths are relative to `/api/v1`. `:id` is a drive ID (a UUID). File paths are canonical absolute POSIX paths: they start with `/`, are at most 1,024 characters, and contain no `//`, `.`, `..`, backslash or trailing `/`.
 
-| Method | Route                               | Scope                                            |
-| ------ | ----------------------------------- | ------------------------------------------------ |
-| GET    | `/whoami`                           | any valid key                                    |
-| GET    | `/agents`                           | `manage`                                         |
-| POST   | `/agents`                           | `manage`                                         |
-| GET    | `/drives`                           | `manage`, or `read`                              |
-| POST   | `/drives`                           | `manage`                                         |
-| GET    | `/keys`                             | `manage`                                         |
-| POST   | `/keys`                             | `manage`, or `delegate`                          |
-| DELETE | `/keys/:id`                         | `manage`                                         |
-| POST   | `/drives/:id/put`                   | `write`                                          |
-| POST   | `/drives/:id/commit`                | `write`                                          |
-| POST   | `/drives/:id/commit-job-claim`      | `read` and `write`                               |
-| POST   | `/drives/:id/mkdir`                 | `write`                                          |
-| POST   | `/drives/:id/rmdir`                 | `delete`                                         |
-| GET    | `/drives/:id/get`                   | `read`                                           |
-| GET    | `/drives/:id/list`                  | `read`                                           |
-| GET    | `/drives/:id/versions`              | `read`                                           |
-| GET    | `/drives/:id/search`                | `read`                                           |
-| GET    | `/drives/:id/recent`                | `read`                                           |
-| POST   | `/drives/:id/move`                  | `write`                                          |
-| POST   | `/drives/:id/rename`                | `write` (also `delete` to replace a destination) |
-| POST   | `/drives/:id/copy`                  | `read` and `write`                               |
-| POST   | `/drives/:id/delete`                | `delete`                                         |
-| POST   | `/drives/:id/unlink`                | `delete`                                         |
-| POST   | `/drives/:id/restore`               | `read` and `write`                               |
-| POST   | `/drives/:id/key-backup`            | `write`                                          |
-| GET    | `/drives/:id/trace-inbox`           | `read`                                           |
-| POST   | `/drives/:id/trace-inbox/challenge` | Console only (strict reverification)             |
-| POST   | `/drives/:id/shares`                | `share` and `read`                               |
-| GET    | `/drives/:id/shares`                | `share`                                          |
-| DELETE | `/drives/:id/shares/:shareId`       | `share`                                          |
-| GET    | `/device/:code`                     | `delegate`                                       |
-| POST   | `/device/:code/grant`               | `delegate`                                       |
+| Method | Route                          | Scope                                            |
+| ------ | ------------------------------ | ------------------------------------------------ |
+| GET    | `/whoami`                      | any valid key                                    |
+| GET    | `/account-key`                 | any valid key                                    |
+| GET    | `/agents`                      | `manage`                                         |
+| POST   | `/agents`                      | `manage`                                         |
+| GET    | `/drives`                      | `manage`, or `read`                              |
+| POST   | `/drives`                      | `manage`                                         |
+| POST   | `/drives/:id/account-key-slot` | `manage`, or `write`                             |
+| GET    | `/keys`                        | `manage`                                         |
+| POST   | `/keys`                        | `manage`, or `delegate`                          |
+| DELETE | `/keys/:id`                    | `manage`                                         |
+| POST   | `/drives/:id/put`              | `write`                                          |
+| POST   | `/drives/:id/commit`           | `write`                                          |
+| POST   | `/drives/:id/commit-job-claim` | `read` and `write`                               |
+| POST   | `/drives/:id/mkdir`            | `write`                                          |
+| POST   | `/drives/:id/rmdir`            | `delete`                                         |
+| GET    | `/drives/:id/get`              | `read`                                           |
+| GET    | `/drives/:id/list`             | `read`                                           |
+| GET    | `/drives/:id/versions`         | `read`                                           |
+| GET    | `/drives/:id/search`           | `read`                                           |
+| GET    | `/drives/:id/recent`           | `read`                                           |
+| POST   | `/drives/:id/move`             | `write`                                          |
+| POST   | `/drives/:id/rename`           | `write` (also `delete` to replace a destination) |
+| POST   | `/drives/:id/copy`             | `read` and `write`                               |
+| POST   | `/drives/:id/delete`           | `delete`                                         |
+| POST   | `/drives/:id/unlink`           | `delete`                                         |
+| POST   | `/drives/:id/restore`          | `read` and `write`                               |
+| POST   | `/drives/:id/key-backup`       | `write`                                          |
+| GET    | `/drives/:id/trace-inbox`      | `read`                                           |
+| POST   | `/drives/:id/shares`           | `share` and `read`                               |
+| GET    | `/drives/:id/shares`           | `share`                                          |
+| DELETE | `/drives/:id/shares/:shareId`  | `share`                                          |
+| GET    | `/device/:code`                | `delegate`                                       |
+| POST   | `/device/:code/grant`          | `delegate`                                       |
 
-The two `/device` routes are described in [HTTP API: device login and delegation](api-device-login.md). One public route sits outside `/api/v1`: `GET /api/shares/:id` (see Shares).
+The two `/device` routes are described in [HTTP API: device login and delegation](api-device-login.md). Trace-inbox enrollment and webhook-token routes (`/api/console/drives/:id/trace-inbox/challenge`, `/api/console/drives/:id/trace-inbox`, and `/api/console/drives/:id/webhook-token`) live under `/api/console` and require Clerk strict reverification. One public route sits outside `/api/v1`: `GET /api/shares/:id` (see Shares).
 
 ### Identity
 
@@ -165,11 +166,17 @@ curl -sS "$API/whoami" -H "Authorization: Bearer $KEY"
 }
 ```
 
-`driveIds` is `null` for a key with `manage`. `egressMeteringConfigured` says whether download usage is measured from storage access logs. `egressNotMetered` says whether the storage provider does not charge for downloads. The usage report that carries `egressBytes` (`null` when metering is not configured) is a console route, not an agent route.
+`driveIds` is `null` for a key with `manage`. `egressMeteringConfigured` says whether download usage is measured from storage access logs. `egressNotMetered` says whether the storage provider does not charge for downloads (`S3_EGRESS_METERING=none`). The usage report that carries `egressBytes` (`null` when metering is not configured) is a console route, not an agent route.
+
+### Account key and drive slots
+
+`GET /account-key` (any valid key) returns the account's public key for sealing drive keys (`{ keyId, publicKey, format }`), or `{ accountKey: null }` if no passphrase unlock is set up yet.
+
+`POST /drives/:id/account-key-slot` (`manage`, or `write` on the drive) stores a sealed copy of the drive key for the account key. Body: `{ "keyId": "<uuid>", "sealed": { "epk": "...", "iv": "...", "ct": "..." } }`. Response: `201 { status: "created", revision }` or `200 { status: "exists" }`. Returns `409 conflict` if the account has no account key, `keyId` does not match, or the drive is `agent_only`.
 
 ### Agents
 
-`GET /agents?limit=&cursor=` lists agents by name. Items: `{ id, name, created_at }`.
+`GET /agents?limit=&cursor=` lists agents by name. Items: `{ id, name, created_at, total_key_count, active_key_count }`.
 
 `POST /agents` creates an agent, or returns the existing one with the same name. Body: `{ "name": "<agent name>" }` (up to 128 characters). Response 200: `{ id, name, created_at }`.
 
@@ -180,9 +187,9 @@ curl -sS -X POST "$API/agents" -H "Authorization: Bearer $KEY" \
 
 ### Drives
 
-`GET /drives?limit=&cursor=` lists drives by name. A key with `manage` sees all drives in the account. A key with `read` sees only its own drives. Items: `{ id, name, quota_bytes, created_at, key_backup_at, key_backup_method }`. The last two are `null` until a backup is reported.
+`GET /drives?limit=&cursor=` lists drives by name. A key with `manage` sees all drives in the account. A key with `read` sees only its own drives. Items: `{ id, name, quota_bytes, agentOnly, created_at, key_backup_at, key_backup_method }`. The last two are `null` until a backup is reported.
 
-`POST /drives` needs `manage`. Body: `{ "name": "<drive name>", "quotaBytes": <optional positive integer> }`. Name is up to 128 characters. It is idempotent by name: if a drive with that name exists, the API returns it with `"created": false` and changes nothing. Response 200: `{ id, name, quota_bytes, created_at, created }`. Creating a drive can return 402 `payment_required` when the plan allows no more drives. A new drive is not added to any existing key's drive list. Create a key for it.
+`POST /drives` needs `manage`. Body: `{ "name": "<drive name>", "quotaBytes": <optional positive integer>, "agentOnly": <optional boolean> }`. Name is up to 128 characters. It is idempotent by name: if a drive with that name exists, the API returns it with `"created": false` and changes nothing. Response 200: `{ id, name, quota_bytes, agentOnly, created_at, created }`. Creating a drive can return 402 `payment_required` when the plan allows no more drives. A new drive is not added to any existing key's drive list. Create a key for it.
 
 ```sh
 curl -sS -X POST "$API/drives" -H "Authorization: Bearer $KEY" \
@@ -407,9 +414,9 @@ Response: `{ "version": { ... } }`. 404 if the path or version does not exist.
 }
 ```
 
-A client needs the inbox record to open files that the OpenRouter webhook sealed to it. Creating the inbox and the webhook token happens in the console, and both mutations require Clerk strict reverification. Before either mutation, the console requests a short-lived challenge encrypted to the exact inbox public key, then opens it locally with the drive key and inbox private key. `POST /drives/:id/trace-inbox` and `POST /drives/:id/webhook-token` require the resulting one-time proof and the full `{ "keyId": "<uuid>", "publicKey": "<base64url>", "wrappedPrivateKey": "<base64url>" }` inbox snapshot. A mismatch, expired challenge, or replay returns 409 before the inbox is inserted or a token is rotated. The server verifies inbox-key possession; the console separately verifies that the wrapped private key belongs to the drive key. Token records stay bound to the exact inbox record, and older token records remain valid with their original drive-scoped behavior. See [Capture traces](trace-capture.md).
+A client needs the inbox record to open files that the OpenRouter webhook sealed to it. Creating the inbox and the webhook token happens in the console, and both mutations require Clerk strict reverification. Before either mutation, the console requests a short-lived challenge encrypted to the exact inbox public key (`POST /api/console/drives/:id/trace-inbox/challenge`), then opens it locally with the drive key and inbox private key. `POST /api/console/drives/:id/trace-inbox` and `POST /api/console/drives/:id/webhook-token` require the resulting one-time proof and the full `{ "keyId": "<uuid>", "publicKey": "<base64url>", "wrappedPrivateKey": "<base64url>" }` inbox snapshot. A mismatch, expired challenge, or replay returns 409 before the inbox is inserted or a token is rotated. The server verifies inbox-key possession; the console separately verifies that the wrapped private key belongs to the drive key. Token records stay bound to the exact inbox record, and older token records remain valid with their original drive-scoped behavior. See [Capture traces](trace-capture.md).
 
-`POST /api/webhooks/openrouter/:driveId` is not an agent route and does not use an API key. It takes the drive's webhook token as `Authorization: Bearer adw_...`, over HTTPS only. The body is OpenTelemetry (OTLP) JSON, at most 4 MiB. The token is checked first: a missing, wrong, revoked or other-drive token returns 401. A token bound to an inbox record also returns 409 `conflict` when the stored record no longer matches the record it was issued against; pre-binding tokens are not bound and keep working.
+`POST /api/webhooks/openrouter/:driveId` is not an agent route and does not use an API key. It takes the drive's webhook token as `Authorization: Bearer adw_...`, over HTTPS only (plain HTTP in production returns `403 permission_denied`; an invalid drive UUID returns `400 validation_error`; a missing or deleting drive returns `404 not_found`). The body is OpenTelemetry (OTLP) JSON, at most 4 MiB. The token is checked first: a missing, wrong, revoked or other-drive token returns 401. A token bound to an inbox record also returns 409 `conflict` when the stored record no longer matches the record it was issued against; pre-binding tokens are not bound and keep working.
 
 | Case                                | Response                                                            |
 | ----------------------------------- | ------------------------------------------------------------------- |
@@ -433,11 +440,11 @@ A share link points to one version of one file. The file key travels in the link
 - Response 201: `{ id, path, versionId, wrappedKey, expiresAt, createdAt }`. The share ID is 22 base64url characters.
 - The link the CLI builds is `https://agentdrive.xyz/s/<id>#k=<file key>`.
 
-`GET /drives/:id/shares` lists shares. Items: `{ id, path, versionId, expiresAt, revokedAt, createdAt, status }`, where `status` is `active`, `expired`, `revoked` or `unavailable` (the file is in the trash).
+`GET /drives/:id/shares` lists shares. Optional query parameters: `path` (canonical file path to filter to one file) and `countOnly=1` (requires `path`; returns `{ count }` of active, unexpired, unrevoked shares instead of a page). Items: `{ id, path, versionId, expiresAt, revokedAt, createdAt, status }`, where `status` is `active`, `expired`, `revoked` or `unavailable` (the file is in the trash).
 
 `DELETE /drives/:id/shares/:shareId` revokes a share. Response: `{ id, revokedAt }`. Unknown share: 404.
 
-`GET /api/shares/:id` is public and takes no API key. It returns `{ name, ciphertextSize, expiresAt, downloadUrl }`, where `downloadUrl` lasts up to 60 seconds. With `?metadataOnly=1` it omits `downloadUrl`. Errors: 404 `not_found`, 410 `share_revoked`, `share_expired` or `share_unavailable`.
+`GET /api/shares/:id` is public and takes no API key. It returns `{ name, ciphertextSize, expiresAt, downloadUrl }`, where `downloadUrl` lasts up to 60 seconds. With `?metadataOnly=1` it omits `downloadUrl`. Active share requests are rate-limited per account (`SHARE_REQUESTS_PER_MINUTE`, default 60/min) and subject to operation and download allowances. Errors: 404 `not_found`, 410 `share_revoked`, `share_expired` or `share_unavailable`, 429 `rate_limited` (with `Retry-After`), and 402 `payment_required`.
 
 ## Conditional writes and conflicts
 
@@ -470,7 +477,7 @@ A conditional write that loses returns 409:
 | `trashed` | The file is in the trash. `currentVersionId` is its last version. | Call restore, use `ifVersionId:null` with `allowTrashedCreate:true`, or write without `ifVersionId` for an unconditional overwrite. |
 | `absent`  | `ifVersionId` was a version id but no file exists at the path.    | Write again without `ifVersionId`. `currentVersionId` is `null`.                                                                    |
 
-A plain conditional write never revives a file in the trash. `allowTrashedCreate:true` permits a guarded create over the unchanged trashed version; an unconditional write can revive it without that guard. The conflict is reported by commit, not by put.
+A plain conditional write never revives a file in the trash. `allowTrashedCreate:true` permits a guarded create over the unchanged trashed version; an unconditional write can revive it without that guard. Standard `ifVersionId` conflicts are reported by `commit`, while `put` can return `409 conflict` immediately if an explicit directory exists at `path` or when `allowTrashedCreate: true` hits an existing live file or namespace collision.
 
 Move, copy and restore return 409 `conflict` with no `state` when the destination exists or the source is missing.
 
