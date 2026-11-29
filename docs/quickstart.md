@@ -97,7 +97,7 @@ Install the skill so the agent saves and recalls files without being asked:
 agent-drive skill install
 ```
 
-This writes into `~/.claude/skills` or `~/.codex/skills`, whichever of `~/.claude` and `~/.codex` exists. In a sandbox, CI or on a shared machine, use `agent-drive skill install --target <dir>`.
+This writes into `~/.claude/skills/agent-drive/SKILL.md` and/or `~/.codex/skills/agent-drive/SKILL.md` (for each parent directory that exists). In a sandbox, CI or on a shared machine, use `agent-drive skill install --target <dir>`.
 
 Add the MCP server to Claude Code:
 
@@ -112,4 +112,5 @@ Other MCP clients run the command `agent-drive` with the argument `mcp`. See [MC
 - [Connect an agent](connect-an-agent.md): add more agents and limit what they can do.
 - [Files, versions and sync](files-and-sync.md): work with files, versions and folders.
 - [Using Agent Drive in sandboxes](sandboxes.md): keep a drive across sandboxes that are deleted.
-- [The console](console.md): browse, restore and share files in the browser, and manage billing and your account. Set up passphrase unlock there and drives open with no pasted secret — `agent-drive account seal --drive <drive id>` adds one that was missed.
+- [The console](console.md): browse, preview (text, images, video, PDF), restore and share files in the browser, submit mounted jobs, and manage billing and your account. Set up passphrase or passkey unlock there and drives open with no pasted secret — `agent-drive account seal --drive <drive id>` adds one that was missed.
+- [CLI reference](cli.md): mount drives in macOS Finder or Linux FUSE, connect live Instabox workspaces, and run mounted jobs.

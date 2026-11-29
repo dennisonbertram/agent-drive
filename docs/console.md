@@ -21,7 +21,7 @@ Load the key in one of these ways:
 - **Passkey.** After setting up an account passphrase, add a passkey in the Files key menu. On a browser where the passkey is available, approve the device prompt to open an enrolled drive.
 - Passphrase: set up passphrase unlock once, then a passphrase opens the drives in your account. A passphrase is at least 14 characters, or you can use one the browser generates. Agents that hold a drive key seal it to your account automatically, so agent-created drives open this way without a recovery file. "Forgot or exposed passphrase?" resets it. A reset removes every drive from your account key but does not delete files; you add each drive again with its recovery file.
 - Recovery file: choose the recovery file for the drive. The file is named like `agent-drive-<id>.key.json`. The chooser also accepts an `adcred1.` credentials bundle saved as a file; it takes the key for this drive.
-- Pasted key: open "Paste a key instead" and paste the drive key, or an `adcred1.` credentials bundle from `agent-drive credentials export`.
+- Pasted key: open **Other ways** and paste the drive key, or an `adcred1.` credentials bundle from `agent-drive credentials export`. The key menu also provides **Copy seal command**, **Copy re-pin command**, **Lock this tab**, **Lock this browser**, **Change passphrase**, **Add a passkey**, and **Forget key**.
 
 The passphrase prompt has a "Keep this browser unlocked" box, ticked by default. While it is ticked, the console keeps the account private key in this browser's IndexedDB as a non-extractable CryptoKey, so later visits open your drives with no prompt. "Lock this browser" in the key menu deletes it, and signing out clears it. Untick the box to be asked for the passphrase on every visit.
 
@@ -48,7 +48,8 @@ If you skip the passphrase, the agent can instead write the bundle to a file on 
 
 With the drive unlocked you can:
 
-- Preview a file. Text and images show in a dialog, and MP4 and WebM videos play there with the browser's own controls (no autoplay). A video your browser cannot decode shows a message instead — use Download for it. Large files, binary files and unknown types show a message instead. Use Download for those.
+- Preview a file (up to 10 MiB). Text and images show in a dialog, MP4 and WebM videos play there with the browser's own controls (no autoplay), and PDFs offer an **Open PDF in new tab** button (never embedded in the key-holding tab). A video your browser cannot decode, files over 10 MiB, binary files and unknown types show a message instead — use Download for those.
+- Submit a mounted job. When browsing `/jobs/<id>`, a `request.md` draft shows a **Submit job** button that renames it to `submitted.md` without needing the drive unlocked; rows show **Submitted**, **Unsent** (if `submitted.md` was uploaded directly instead of submitted), or **Picked up** (once a worker records its claim receipt).
 - Download a file. It is decrypted in the browser.
 - Open Versions from the row menu. Each version shows its time, size and author. "Restore this version" makes an older version the current one by creating a new version. Existing history stays.
 - Trash a file from the row menu.
@@ -74,7 +75,7 @@ The dialog lists the links for the file with their state: Active, Expired, Revok
 On Files, View traces opens the `/traces` folder in the Recent view. Set up trace capture opens the setup dialog:
 
 - Local agents: shows the install command and the `agent-drive capture --drive <drive id> -- claude` command. See [Capture traces](trace-capture.md).
-- OpenRouter webhook: Add webhook shows a webhook URL and a headers JSON once. Copy both into an OpenRouter Webhook destination, and leave Privacy Mode off for it, or traces will contain no prompts or replies. Replace makes a new token. Revoke webhook stops it.
+- OpenRouter webhook: Add webhook shows a webhook URL and a headers JSON once. Copy both into an OpenRouter Webhook destination, and leave Privacy Mode off for it, or traces will contain no prompts or replies. Replace makes a new token (shown with a **Needs replacement** badge if the drive's trace inbox changed after the token was issued). Revoke webhook stops it.
 
 Setting up the webhook needs the drive key loaded, so the console may ask you to unlock the drive first. Creating the inbox and issuing a token also require a fresh sign-in: you may be asked to confirm your identity before the console continues.
 
@@ -83,6 +84,10 @@ Setting up the webhook needs the drive key loaded, so the console may ask you to
 Agents lists the agents in your account. The Connect an agent panel shows the line to give an agent and MCP setup snippets. Create an agent makes an identity without a login. Revoke access on an agent revokes all of its API keys.
 
 API keys lists keys with their state. Create API key asks for a label, an agent, the allowed drives and the permissions. Read and write are ticked by default. The secret is shown once; copy it and tick "I saved my API key securely". Revoke a key when you no longer need it. Revoked keys stop working at their next request. See [Connect an agent](connect-an-agent.md).
+
+## Usage
+
+The Usage tab shows storage by drive, an interactive folder usage breakdown (drill down by folder within a drive), and usage by author (storage, versions, and operations per agent).
 
 ## Billing
 

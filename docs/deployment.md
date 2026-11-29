@@ -24,9 +24,10 @@ Leave `S3_ENDPOINT` unset for AWS; never carry a local MinIO endpoint or credent
 
 For Cloudflare R2, set `S3_ENDPOINT=https://<account_id>.r2.cloudflarestorage.com`,
 `S3_REGION=auto`, and `S3_BUCKET`. Map an R2 API token access key ID and secret to
-`S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`, set `S3_EGRESS_METERING=none`, and leave
-`S3_LOGS_*` unset. Configure the bucket CORS policy for the public origin with GET/HEAD/PUT. R2
-does not charge egress or provide server access logs, so deletion uses `ListObjectsV2`.
+`S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`, set `S3_EGRESS_METERING=none`, set
+`BILLING_EGRESS_GIB_CENTS=0` (all four `BILLING_*_CENTS` variables must be set for checkout), and
+leave `S3_LOGS_*` unset. Configure the bucket CORS policy for the public origin with GET/HEAD/PUT.
+R2 does not charge egress or provide server access logs, so deletion uses `ListObjectsV2`.
 
 S3 versioning is intentionally not enabled: application versions already use immutable distinct
 object keys. Enabling bucket versioning silently retains additional physical bytes outside the
@@ -163,8 +164,10 @@ does not run the maintenance jobs.
 
 Deletion first denies new application access, waits at least the presigned-upload grace period,
 then purges objects and metadata. Direct S3 links/in-flight requests cannot be recalled instantly.
-Repeated prefix sweeps and staging lifecycle rules remove late uploads. Minimal deletion IDs
-and hashed revoked identity records remain for cleanup and stale-session protection.
+Post-completion prefix sweeps continue for 24 hours after `completed_at` (alongside staging
+lifecycle rules) to remove late uploads without re-sweeping historical deletions indefinitely.
+Minimal deletion IDs and hashed revoked identity records remain for cleanup and stale-session
+protection.
 
 Account deletion reports known usage, drains pending metering, closes open Checkout Sessions,
 and cancels subscriptions before final metadata removal. Ambiguous Checkout/meter delivery or

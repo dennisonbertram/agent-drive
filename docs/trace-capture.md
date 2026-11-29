@@ -66,7 +66,7 @@ Each trace file holds:
 
 - The method, the path and the status.
 - An allowlist of headers. Request headers: `content-type`, `accept`, `anthropic-version`, `anthropic-beta`, `user-agent`, `x-stainless-lang`, `x-stainless-package-version`, `x-stainless-runtime`. Response headers: `content-type`, `request-id`, `x-request-id`, `x-should-retry`, `retry-after`, the Anthropic and OpenAI rate-limit headers, `openai-processing-ms` and `openai-version`. No `authorization`, `x-api-key`, cookie or other header is saved.
-- The request body and the response body. A streaming response is saved as a list of server-sent events. A body that is not valid UTF-8 text is replaced by its length and SHA-256.
+- The request body and the response body. Compressed bodies with `Content-Encoding` of `gzip` (`x-gzip`), `br` (Brotli), `zstd`, or `deflate` (zlib or raw) are decoded (in reverse order for chained encodings) up to the 4 MiB per-direction limit; decompression failures or bombs are omitted and recorded in `truncated`. A streaming response is saved as a list of server-sent events. A body that is not valid UTF-8 text (or uses an unknown encoding) is replaced by its length and SHA-256.
 
 Limits and redaction:
 
@@ -90,7 +90,7 @@ capture disabled: <reason>; running <command> without capture
 
 The reasons are:
 
-- A provider is already set. For `claude`, `ANTHROPIC_BASE_URL` is set. For `codex`, `OPENAI_BASE_URL` is set, or the arguments include a `-c model_provider` or `-c model_providers.*` setting, `--config`, `--profile` or `-p`. For any other command, either variable is set. The message names the flag or variable, never its value.
+- A provider is already set. For `claude`, `ANTHROPIC_BASE_URL` is set. For `codex`, `OPENAI_BASE_URL` is set, or the arguments include a `-c`/`--config` override for `model_provider` or `model_providers.*`, or `--profile` / `-p`. For any other command, either variable is set. The message names the flag or variable, never its value.
 - Capture could not start: there are no saved API credentials, there is no drive key for the drive, the drive ID is not valid, or the port or the spool directory is not available.
 
 ## Spool and upload

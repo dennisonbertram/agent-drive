@@ -68,7 +68,7 @@ agent-drive credentials export --stdout | <your secret store command> && agent-d
 ### Other failures
 
 - `There is no API key to back up. Run agent-drive login first.` Log in, then export again.
-- `There are no drive keys on this machine to back up.` This machine has no drive key to save.
+- `No drive keys are saved on this machine to export.` This machine has no saved drive key in `config.json` to export (keys supplied only via `AGENT_DRIVE_KEY` or `AGENT_DRIVE_CREDENTIALS` are not included).
 
 After a file, 1Password or `confirm` backup, the CLI also tells the service that a backup happened, with the method (`file` or `stdout`) and never the key. If that report fails, the CLI prints a warning and the local record still counts. The console then shows the drive as backed up.
 

@@ -51,6 +51,9 @@ The CLI keeps the API key and drive keys in `~/.config/agent-drive/config.json`,
 | `AGENT_DRIVE_KEY_<DRIVE_ID>`          | Drive key for one drive. The drive ID is uppercased and every non-alphanumeric character becomes `_`.                                                                                                |
 | `AGENT_DRIVE_KEY`                     | Drive key used for any drive.                                                                                                                                                                        |
 | `AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT` | Account-key fingerprint (`a1b2 c3d4 e5f6 7890`, as the console shows it). Lets first-time `account seal` verify and pin the account key without `--fingerprint`.                                     |
+| `AGENT_DRIVE_INSTABOX_CLI`            | Absolute path to the `instabox` executable used for live workspace mounts. Persisted into managed login services.                                                                                    |
+| `AGENT_DRIVE_MOUNT_HELPER`            | Absolute path to a local Linux `agent-drive-mount` FUSE binary override.                                                                                                                             |
+| `AGENT_DRIVE_FINDER_HELPER`           | Path to a local macOS `AgentDriveFinder` helper binary override.                                                                                                                                     |
 
 ### Drive key precedence
 
@@ -80,6 +83,7 @@ Drive commands accept an optional `--drive ID`. If you leave it out, the CLI use
 | `get`                 | Download and decrypt a file.                                 | [Files, versions and sync](files-and-sync.md)                |
 | `connect`             | Save and start a live sandbox folder mount.                  | [Live workspace mounts](#live-workspace-mounts)              |
 | `mount`               | Mount a drive or a saved live workspace.                     | [Mounts](#mount-a-drive)                                     |
+| `mounts add`          | Register a named local drive mount offline.                  | [Live workspace mounts](#live-workspace-mounts)              |
 | `mounts list`         | List saved local mount definitions.                          | [Live workspace mounts](#live-workspace-mounts)              |
 | `mounts status`       | Inspect a saved mountpoint.                                  | [Live workspace mounts](#live-workspace-mounts)              |
 | `mounts forget`       | Forget an offline live workspace registration.               | [Live workspace mounts](#live-workspace-mounts)              |
@@ -119,7 +123,7 @@ Drive commands accept an optional `--drive ID`. If you leave it out, the CLI use
 
 ```sh
 agent-drive mount MOUNTPOINT [--drive ID] [--read-only]
-agent-drive mount --name NAME
+agent-drive mount --name NAME [--read-only]
 ```
 
 For example:
@@ -195,13 +199,17 @@ Different names may point at the same sandbox folder, but each name needs a dist
 On macOS, Finder supports one registered mount per sandbox folder. Use the existing name and
 mountpoint instead of registering a second Finder alias for the same sandbox folder.
 
-Live mounts currently support creating new files. Saving changes over an existing file is not
-supported yet and fails safely with a read-only error. Existing files are available to read; use a
-separate workflow to edit them until replacement support is available.
+Live mounts support reading existing files, creating new files, and overwriting existing regular
+files atomically with optimistic version checks (`ESTALE` on concurrent edits, keeping your staged
+bytes at the returned recovery path). Original file permissions are preserved on overwrite, and
+closing an unmodified read/write handle leaves the remote file untouched. Deleting files, removing
+directories, and renaming paths remain unsupported.
 
-`mounts list` reads the local registry only and never wakes a sandbox. `mounts status NAME` checks
-the local mountpoint. To start a mount automatically at login, use `connect ... --persist` or
-install and activate its user service later:
+`mounts add NAME MOUNTPOINT [--drive ID] [--api URL] [--read-only] [--sandbox ID]` registers a
+named local drive mount offline without starting it immediately. `mounts list` reads the local
+registry only and never wakes a sandbox. `mounts status NAME` checks the local mountpoint. To start
+a mount automatically at login, use `connect ... --persist` or install and activate its user service
+later:
 
 ```sh
 agent-drive mounts service install coordinator
@@ -468,9 +476,9 @@ receipt to retry; create and submit a new job ID for an intentional rerun.
 
 ## Output and exit codes
 
-Most commands print one line of JSON on stdout. These commands print plain text instead: `login` (device flow), `check`, `get` (without `--output`), `backup`, `grant`, `capture`, `skill install`, `credentials import`, and the credentials bundle commands. `get --output -` writes raw file bytes to stdout. Notes, warnings and errors go to stderr. The CLI never prints the download URL or the wrapped file key.
+Most commands print one line of JSON on stdout (`connect --persist` prints two JSON lines: the saved definition and the running service state). These commands print plain text instead: `login` (device flow), `check`, `get` (without `--output`), `backup`, `grant`, `account seal`, `capture`, `skill install`, `credentials import`, `version`, and the credentials bundle commands. `get --output -` writes raw file bytes to stdout. Notes, warnings and errors go to stderr. The CLI never prints the download URL or the wrapped file key.
 
-Exit code 0 means success. Any error prints a message to stderr and exits with code 1. API errors also print a hint where one applies (for example a conflict or a missing scope). `capture` exits with the wrapped command's exit code. See [Errors and limits](errors.md) for API error codes.
+Exit code 0 means success. Any error prints a message to stderr and exits with code 1. API errors also print a hint where one applies (for example a conflict or a missing scope). `capture` exits with the wrapped command's exit code. Long-running commands (`mount`, `connect`, `jobs work`, and `sync`) exit with `130` on `SIGINT` and `143` on `SIGTERM`. See [Errors and limits](errors.md) for API error codes.
 
 ## Auth and identity
 
@@ -544,7 +552,7 @@ Scopes are `read`, `write`, `delete`, `share`, `manage` and `delegate`.
 
 ```sh
 agent-drive put LOCAL REMOTE [--drive ID] [--overwrite | --if-version ID] [--tag T]... [--description D] [--user ID]
-agent-drive put - REMOTE [--drive ID] [--size N] [--overwrite | --if-version ID]
+agent-drive put - REMOTE [--drive ID] [--size N] [--overwrite | --if-version ID] [--tag T]... [--description D] [--user ID]
 agent-drive get REMOTE [LOCAL] [--drive ID] [--version ID] [--output FILE|-]
 agent-drive ls [--drive ID] [--prefix PATH | --folder PATH] [--sort path|modified] [--tag T] [--agent ID] [--machine NAME] [--user ID] [--limit N] [--cursor C]
 agent-drive mv SOURCE DESTINATION [--drive ID] [--user ID]
@@ -663,7 +671,7 @@ Needs the `delegate` scope. `CODE` is the code a new agent's `agent-drive login`
 ## Account
 
 ```sh
-agent-drive account seal [--drive ID]... [--repin] [--fingerprint PRINT]
+agent-drive account seal [--drive ID]... [--key-file PATH] [--api URL] [--repin] [--fingerprint PRINT]
 ```
 
 Every drive key this machine holds can be sealed to the owner's account public key, so the console's passphrase unlock opens those drives with no recovery file. `account seal` does it on demand and prints one line per drive: `sealed`, `already sealed`, `agent-only`, `no account key`, `unverified`, `unknown type` or `failed` (a failing drive does not stop the rest, but the command exits 1 if any drive fails, is unverified, or its type cannot be proven). A slot is only inserted when the drive has none, so repeat runs are safe. `--drive` limits the run to the named drives and fails if no key for one is saved here. `unknown type` means the key cannot list drives (a write-only key) and no local mark proves the drive's type — the key is not sent; re-run `account seal --drive ID` with a key that can read drives.
@@ -700,5 +708,6 @@ Starts the MCP server on stdio. It takes no flags. Add it to Claude Code with `c
 
 - `0`: success.
 - `1`: any failure, including API errors, conflicts, a failed `backup` file, an unusable login, or a failed `check`.
+- `130` / `143`: clean signal shutdown (`SIGINT` / `SIGTERM`) for `mount`, `connect`, `jobs work`, and `sync`.
 
 Errors print to stderr. See [Errors and limits](errors.md) for error codes, hints and limits.

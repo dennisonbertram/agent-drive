@@ -83,8 +83,9 @@ asleep, or `agent-drive mounts wake coordinator off` to change a saved policy. T
 exposes files already in the sandbox, including hidden files such as `.env`; registration does not
 copy files or print their contents. See the
 [live workspace mount guide](docs/cli.md#live-workspace-mounts).
-Live mounts currently support creating new files. Saving changes over an existing file is not
-supported yet and returns a read-only error.
+Live mounts support reading existing files, creating new files, and atomically overwriting existing
+regular files with optimistic version checks (preserving file permissions and returning `ESTALE`
+with a recovery path on concurrent edits). Deleting and renaming paths remain unsupported.
 
 ## MCP server
 
@@ -228,8 +229,9 @@ pnpm verify
 
 `pnpm verify` is the required local regression gate before merge. It runs lint, typecheck, unit,
 integration, MCP, Playwright, and build checks in that order. Start the Compose services with
-`pnpm services:up` and install the Playwright browser before running it. The GitHub Actions workflow
-is `workflow_dispatch` only; it does not run automatically on pull requests or pushes.
+`pnpm services:up` and install the Playwright browser before running it. GitHub Actions runs
+regression checks and macOS Finder builds automatically on pull requests, pushes to `main`, and
+manual `workflow_dispatch`.
 
 `test:integration` requires the Compose services and verifies a PostgreSQL query plus MinIO
 put/get/delete. `test:mcp` exercises all MCP tools through a spawned stdio server against the local
@@ -255,10 +257,12 @@ pnpm --filter @agent-drive/web dev
 
 Visit `/sign-up`, then `/console`. Create a drive, save its recovery file, create an agent,
 and issue a scoped API key. The API key authorizes server operations; the separate drive key
-decrypts file contents. The browser generates the drive key using Web Crypto and keeps it in
-page memory only. Refreshing the page locks downloads until the key is loaded again. Recovery
-JSON files contain the secret in plaintext: keep them in a password manager or another secure
-location. The service cannot recover lost keys.
+decrypts file contents. The browser generates the drive key using Web Crypto. With passphrase or
+passkey unlock ("Keep this browser unlocked" is on by default), the browser persists the account
+private key in IndexedDB as a non-extractable `CryptoKey` across reloads until you click
+"Lock this browser" or sign out; individual drive keys loaded from a recovery file (including
+agent-only drives) stay in tab memory only. Recovery JSON files contain the secret in plaintext:
+keep them in a password manager or another secure location. The service cannot recover lost keys.
 
 ### Encrypted share links
 
@@ -290,8 +294,9 @@ those loopback development hosts.
 
 The console can browse names and metadata while locked. Downloads fetch ciphertext directly
 from object storage and decrypt locally; no drive key is sent to the API. Allow browser GET
-requests from the console's origin in the production bucket's CORS policy. Files currently
-buffer in memory during download/decryption. Uploads use the CLI or MCP. Restoring a historical
+requests from the console's origin in the production bucket's CORS policy. Downloads up to 32 MiB
+buffer in memory; larger downloads stream through the File System Access picker when available or
+stage to disk in OPFS (removed after 15 minutes). Uploads use the CLI or MCP. Restoring a historical
 or deleted file creates a new immutable version. Agent access can be revoked by disabling all
 of its API keys; to rotate a key, issue a replacement, update the agent, then revoke the old key.
 
@@ -343,8 +348,9 @@ contain a monthly CSV-compatible breakdown; Stripe invoices remain the payment r
 S3, Stripe, or email configuration leaves durable delivery work pending and visible for operator
 reconciliation. For Cloudflare R2, set `S3_ENDPOINT=https://<account_id>.r2.cloudflarestorage.com`,
 `S3_REGION=auto`, and `S3_BUCKET`; map an R2 API token access key ID and secret to
-`S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`. Set `S3_EGRESS_METERING=none` and leave
-`S3_LOGS_*` unset because R2 does not charge egress or provide server access logs. Configure bucket
+`S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`. Set `S3_EGRESS_METERING=none`, set
+`BILLING_EGRESS_GIB_CENTS=0` (all four `BILLING_*_CENTS` variables must be set for checkout), and
+leave `S3_LOGS_*` unset because R2 does not charge egress or provide server access logs. Configure bucket
 CORS for the public origin with GET/HEAD/PUT. Deletion uses `ListObjectsV2` on R2. Synthetic
 fixtures and test-mode signatures verify application wiring only;
 they do not prove production billing, email collection, or egress metering.
@@ -364,5 +370,6 @@ Clerk publishable and secret keys; the API base URL; the per-drive
 `AGENT_DRIVE_KEY_<DRIVE_ID>` convention; and placeholder Stripe, sender, and email API settings.
 Clerk is the human-auth provider; GitHub OAuth can be configured as a Clerk provider.
 Billing checkout, metering, and email require the additional Stripe, S3 log, rate, and
-`API_KEY_REQUESTS_PER_MINUTE` variables listed in `.env.example`. A real drive key should be
+`API_KEY_REQUESTS_PER_MINUTE`, `CONSOLE_REQUESTS_PER_MINUTE`, and `SHARE_REQUESTS_PER_MINUTE`
+variables listed in `.env.example`. A real drive key should be
 stored in a secure secret manager, not committed to `.env.example`.
