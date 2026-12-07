@@ -419,6 +419,38 @@ export async function enforcePartnerRateLimit(partner: string) {
   }
 }
 
+/**
+ * Per-login limit for the /claim API, which runs before the login may have an account, so it cannot
+ * use console_rate_limits (keyed on accounts). It shares the console's per-minute limit and keeps
+ * its window in partner_rate_limits under "claim:<sha256 of the login>"; configured partner names
+ * cannot contain ":", so the keys never collide.
+ */
+export async function enforceClaimRateLimit(userId: string) {
+  const limit = requestLimitPerMinute(
+    process.env.CONSOLE_REQUESTS_PER_MINUTE,
+    'The console rate limit is not configured correctly.',
+  );
+  const key = `claim:${createHash('sha256').update(userId).digest('hex')}`;
+  const result = await getPool().query<{ requests: number; retry_after: number }>(
+    `INSERT INTO partner_rate_limits (partner, window_start, requests)
+       VALUES ($1, date_trunc('minute',now()), 1)
+     ON CONFLICT (partner) DO UPDATE SET
+       window_start = GREATEST(partner_rate_limits.window_start, date_trunc('minute',now())),
+       requests = CASE WHEN partner_rate_limits.window_start >= date_trunc('minute',now())
+         THEN LEAST(partner_rate_limits.requests + 1,10001) ELSE 1 END
+     RETURNING requests, GREATEST(1,CEIL(EXTRACT(EPOCH FROM (window_start + interval '1 minute' - now()))))::int AS retry_after`,
+    [key],
+  );
+  if (result.rows[0]!.requests > limit) {
+    throw new ApiError(
+      'rate_limited',
+      'This console session has reached its request limit. Retry shortly.',
+      429,
+      { retryAfter: result.rows[0]!.retry_after },
+    );
+  }
+}
+
 export async function enforceShareRateLimit(client: PoolClient, accountId: string) {
   const limit = requestLimitPerMinute(
     process.env.SHARE_REQUESTS_PER_MINUTE ?? '60',

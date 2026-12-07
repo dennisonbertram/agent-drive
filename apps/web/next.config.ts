@@ -31,6 +31,15 @@ const nextConfig: NextConfig = {
           { key: 'Strict-Transport-Security', value: 'max-age=31536000' },
         ],
       },
+      // The claim token rides in the fragment; keep the page out of caches and Referer headers anyway.
+      {
+        source: '/claim',
+        headers: [
+          { key: 'Referrer-Policy', value: 'no-referrer' },
+          { key: 'Cache-Control', value: 'no-store' },
+          { key: 'X-Robots-Tag', value: 'noindex' },
+        ],
+      },
       {
         source: '/api/shares/:path*',
         headers: [{ key: 'Strict-Transport-Security', value: 'max-age=31536000' }],

@@ -59,6 +59,8 @@ export const config = {
     '/compare/:slug',
     '/console/:path*',
     '/connect/:path*',
+    '/claim',
+    '/api/claim/:path*',
     '/sign-in/:path*',
     '/sign-up/:path*',
     '/api/console/:path*',

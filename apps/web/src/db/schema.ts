@@ -29,6 +29,9 @@ export const accounts = pgTable(
     // user; they are keyed on the partner's name and its own opaque user id instead.
     externalPartner: text('external_partner'),
     externalPartnerUserId: text('external_partner_user_id'),
+    // The drive the partner provisioned and may use. No foreign key on purpose: drive purges must
+    // not have to lock the account row. A missing or deleting drive means it was deleted.
+    partnerDriveId: uuid('partner_drive_id'),
     deletingAt: timestamp('deleting_at', { withTimezone: true, mode: 'date' }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
@@ -272,6 +275,9 @@ export const apiKeys = pgTable(
       .notNull()
       .references(() => agents.id, { onDelete: 'cascade' }),
     label: text('label').notNull(),
+    // Set on keys a partner minted (POST /api/partner/accounts). Partner revoke and the partner
+    // key cap touch only these, never keys the account owner made in the console.
+    partner: text('partner'),
     issuedByAgentId: uuid('issued_by_agent_id').references(() => agents.id, {
       onDelete: 'set null',
     }),
@@ -669,6 +675,28 @@ export const partnerRateLimits = pgTable(
     requests: integer('requests').notNull(),
   },
   (table) => [check('partner_rate_limits_requests_positive', sql`${table.requests} > 0`)],
+);
+
+// Single-use links a partner hands its user so they can attach the partner-created account to a
+// Clerk login (/claim/<token>). Only the SHA-256 of the token is stored.
+export const partnerClaimLinks = pgTable(
+  'partner_claim_links',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    accountId: uuid('account_id')
+      .notNull()
+      .references(() => accounts.id, { onDelete: 'cascade' }),
+    tokenHash: text('token_hash').notNull(),
+    // Who the partner says this is (FreePi sends the GitHub handle), shown on the confirm screen.
+    displayName: text('display_name'),
+    expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }).notNull(),
+    usedAt: timestamp('used_at', { withTimezone: true, mode: 'date' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('partner_claim_links_token_hash_unique').on(table.tokenHash),
+    index('partner_claim_links_account_idx').on(table.accountId),
+  ],
 );
 
 export const consoleRateLimits = pgTable(

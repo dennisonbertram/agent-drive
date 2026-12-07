@@ -28,6 +28,18 @@ describe('driveKeyFromRecoveryText', () => {
     expect(driveKeyFromRecoveryText(file('d1'), 'd1')).toBe(key);
     expect(driveKeyFromRecoveryText(bundle({ v: 1, driveKeys: { d1: key } }), 'd1')).toBe(key);
   });
+  it('reads the recovery file FreePi writes with /drive backup', () => {
+    // Shape of encodeRecoveryBundle in FreePi's CLI: extra fields and a trailing newline.
+    const driveId = '7d0c2a8e-3f7c-4b8e-9a51-2f4f2b6f0c11';
+    const freepi = `${bundle({
+      v: 1,
+      apiUrl: 'https://agentdrive.xyz/api',
+      apiKey: 'adk_x',
+      driveKeys: { [driveId]: key },
+      driveKeyOrigins: { [driveId]: 'https://agentdrive.xyz' },
+    })}\n`;
+    expect(driveKeyFromRecoveryText(freepi, driveId)).toBe(key);
+  });
   it('uses the exact copy for each failure', () => {
     expect(message(() => driveKeyFromRecoveryText(file('other'), 'd1'))).toBe(
       'That recovery file is not for this drive.',
