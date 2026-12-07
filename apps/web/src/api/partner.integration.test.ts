@@ -6,6 +6,7 @@ import { Pool } from 'pg';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { POST } from '../../app/api/partner/accounts/route';
 import { POST as REVOKE } from '../../app/api/partner/accounts/revoke/route';
+import { GET as USAGE } from '../../app/api/partner/usage/route';
 import { handleApiRequest } from './handler';
 
 const pool = new Pool({
@@ -89,6 +90,11 @@ afterAll(async () => {
   else process.env.AGENT_DRIVE_PARTNERS = savedPartners;
   for (const id of accountIds) {
     await pool.query('DELETE FROM audit_events WHERE account_id = $1', [id]);
+    await pool.query('DELETE FROM billing_egress_events WHERE account_id = $1', [id]);
+    await pool.query(
+      'DELETE FROM versions WHERE drive_id IN (SELECT id FROM drives WHERE account_id = $1)',
+      [id],
+    );
     await pool.query('DELETE FROM accounts WHERE id = $1', [id]);
   }
   await pool.query('DELETE FROM partner_rate_limits WHERE partner = $1', ['freepi']);
@@ -306,5 +312,169 @@ describe('POST /api/partner/accounts', () => {
     const after = await provision(userId);
     expect(after.account_id).toBe(first.account_id);
     expect((await bearer(after.api_key, 'whoami')).status).toBe(200);
+  });
+});
+
+type Usage = {
+  partner: string;
+  generated_at: string;
+  accounts: { total: number; new_by_day: { date: string; count: number }[] };
+  active: { accounts_7d: number; accounts_30d: number };
+  storage: { bytes: string; files: number };
+  this_month: { operations: string; egress_bytes: string };
+  top_accounts: {
+    partner_user_id: string;
+    storage_bytes: string;
+    files: number;
+    last_active_at: string | null;
+  }[];
+};
+
+function usageRequest(authorization = `Bearer ${secret}`) {
+  return USAGE(new Request(`${root}/api/partner/usage`, { headers: { authorization } }));
+}
+
+async function usage() {
+  const response = await usageRequest();
+  expect(response.status).toBe(200);
+  expect(response.headers.get('cache-control')).toBe('no-store');
+  return (await response.json()) as Usage;
+}
+
+async function addFile(
+  target: { drive_id: string; agent_id: string },
+  path: string,
+  sizes: string[],
+  deleted = false,
+) {
+  const file = await pool.query('INSERT INTO files (drive_id, path) VALUES ($1, $2) RETURNING id', [
+    target.drive_id,
+    path,
+  ]);
+  for (const size of sizes)
+    await pool.query(
+      `INSERT INTO versions (file_id, drive_id, object_key, ciphertext_size, wrapped_key, agent_id)
+       VALUES ($1, $2, $3, $4::bigint, 'wrapped', $5)`,
+      [file.rows[0].id, target.drive_id, `objects/${randomUUID()}`, size, target.agent_id],
+    );
+  if (deleted) await pool.query('UPDATE files SET deleted_at = now() WHERE id = $1', [file.rows[0].id]);
+}
+
+const utcDay = (offsetDays: number) =>
+  new Date(Date.now() + offsetDays * 86_400_000).toISOString().slice(0, 10);
+
+describe('GET /api/partner/usage', () => {
+  it("reports only this partner's live accounts, aggregated", async () => {
+    const before = await usage();
+
+    // Big: more than 2^53 bytes, so the totals must stay decimal strings. Active today.
+    const big = await provision(newPartnerUser());
+    const bigUser = partnerUsers.at(-1)!;
+    await addFile(big, '/a', ['9007199254740993']);
+    await addFile(big, '/b', ['10', '20']); // two versions, one live file
+    await addFile(big, '/gone', ['5'], true); // trashed: bytes count, file does not
+    expect((await bearer(big.api_key, `drives/${big.drive_id}/list`)).status).toBe(200);
+    await pool.query(
+      `INSERT INTO billing_egress_events (id, account_id, agent_id, drive_id, object_key, bytes_sent, occurred_at)
+       VALUES ($1, $2, $3, $4, 'objects/x', 7000, now())`,
+      [`test:${randomUUID()}`, big.account_id, big.agent_id, big.drive_id],
+    );
+
+    // Small: created three days ago, last file operation ten days ago.
+    const small = await provision(newPartnerUser());
+    const smallUser = partnerUsers.at(-1)!;
+    await addFile(small, '/s', ['3']);
+    await pool.query(
+      "UPDATE accounts SET created_at = now() - interval '3 days' WHERE id = $1",
+      [small.account_id],
+    );
+    await pool.query(
+      `INSERT INTO audit_events (account_id, agent_id, action, outcome, http_status, created_at)
+       VALUES ($1, $2, 'drive.get', 'success', 200, now() - interval '10 days')`,
+      [small.account_id, small.agent_id],
+    );
+
+    // Excluded: an account being deleted, and an ordinary (non-partner) account.
+    const deleting = await provision(newPartnerUser());
+    await addFile(deleting, '/d', ['100000']);
+    await pool.query('UPDATE accounts SET deleting_at = now() WHERE id = $1', [
+      deleting.account_id,
+    ]);
+    const plain = await pool.query<{ id: string }>(
+      'INSERT INTO accounts (name) VALUES ($1) RETURNING id',
+      [`plain-${randomUUID()}`],
+    );
+    accountIds.add(plain.rows[0]!.id);
+    const plainAgent = await pool.query<{ id: string }>(
+      "INSERT INTO agents (account_id, name) VALUES ($1, 'a') RETURNING id",
+      [plain.rows[0]!.id],
+    );
+    const plainDrive = await pool.query<{ id: string }>(
+      "INSERT INTO drives (account_id, name) VALUES ($1, 'd') RETURNING id",
+      [plain.rows[0]!.id],
+    );
+    await addFile(
+      { drive_id: plainDrive.rows[0]!.id, agent_id: plainAgent.rows[0]!.id },
+      '/p',
+      ['99999999999999999'],
+    );
+
+    const after = await usage();
+    expect(after.partner).toBe('freepi');
+    expect(Number.isNaN(Date.parse(after.generated_at))).toBe(false);
+    expect(after.accounts.total - before.accounts.total).toBe(2);
+
+    const days = after.accounts.new_by_day;
+    expect(days).toHaveLength(30);
+    expect(days.map((day) => day.date)).toEqual(
+      Array.from({ length: 30 }, (_, index) => utcDay(index - 29)),
+    );
+    const countOn = (u: Usage, date: string) =>
+      u.accounts.new_by_day.find((day) => day.date === date)?.count ?? 0;
+    expect(countOn(after, utcDay(0)) - countOn(before, utcDay(0))).toBe(1);
+    expect(countOn(after, utcDay(-3)) - countOn(before, utcDay(-3))).toBe(1);
+
+    expect(after.active.accounts_7d - before.active.accounts_7d).toBe(1);
+    expect(after.active.accounts_30d - before.active.accounts_30d).toBe(2);
+
+    expect(BigInt(after.storage.bytes) - BigInt(before.storage.bytes)).toBe(
+      9007199254740993n + 10n + 20n + 5n + 3n,
+    );
+    expect(after.storage.files - before.storage.files).toBe(3);
+    expect(BigInt(after.this_month.egress_bytes) - BigInt(before.this_month.egress_bytes)).toBe(
+      7000n,
+    );
+    // Two provisioning calls write two audit events each, plus one drive.list, plus the
+    // backdated drive.get when ten days ago falls in this UTC month.
+    const backdatedThisMonth = utcDay(-10).slice(0, 7) === utcDay(0).slice(0, 7);
+    expect(BigInt(after.this_month.operations) - BigInt(before.this_month.operations)).toBe(
+      backdatedThisMonth ? 6n : 5n,
+    );
+
+    expect(after.top_accounts.length).toBeLessThanOrEqual(20);
+    expect(after.top_accounts[0]).toMatchObject({
+      partner_user_id: bigUser,
+      storage_bytes: '9007199254741028',
+      files: 2,
+    });
+    expect(Date.now() - Date.parse(after.top_accounts[0]!.last_active_at!)).toBeLessThan(60_000);
+    const sizes = after.top_accounts.map((row) => BigInt(row.storage_bytes));
+    expect(sizes).toEqual([...sizes].sort((a, b) => (a < b ? 1 : a > b ? -1 : 0)));
+    const smallRow = after.top_accounts.find((row) => row.partner_user_id === smallUser);
+    if (smallRow) {
+      expect(smallRow).toMatchObject({ storage_bytes: '3', files: 1 });
+      expect(Date.now() - Date.parse(smallRow.last_active_at!)).toBeGreaterThan(9 * 86_400_000);
+    }
+    const ids = after.top_accounts.map((row) => row.partner_user_id);
+    expect(ids).not.toContain(partnerUsers.at(-1)); // the deleting account
+  });
+
+  it('rejects a wrong secret with 401 and returns 404 when unconfigured', async () => {
+    const denied = await usageRequest('Bearer wrong-secret');
+    expect(denied.status).toBe(401);
+    expect(((await denied.json()) as { error: { code: string } }).error.code).toBe('unauthorized');
+    delete process.env.AGENT_DRIVE_PARTNERS;
+    const missing = await usageRequest();
+    expect(missing.status).toBe(404);
   });
 });
