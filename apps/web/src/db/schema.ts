@@ -25,6 +25,10 @@ export const accounts = pgTable(
     id: uuid('id').defaultRandom().primaryKey(),
     name: text('name').notNull(),
     externalClerkUserId: text('external_clerk_user_id'),
+    // Accounts provisioned by a trusted partner server (POST /api/partner/accounts) have no Clerk
+    // user; they are keyed on the partner's name and its own opaque user id instead.
+    externalPartner: text('external_partner'),
+    externalPartnerUserId: text('external_partner_user_id'),
     deletingAt: timestamp('deleting_at', { withTimezone: true, mode: 'date' }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
@@ -32,6 +36,13 @@ export const accounts = pgTable(
     uniqueIndex('accounts_external_clerk_user_id_unique')
       .on(table.externalClerkUserId)
       .where(sql`${table.externalClerkUserId} IS NOT NULL`),
+    uniqueIndex('accounts_external_partner_user_unique')
+      .on(table.externalPartner, table.externalPartnerUserId)
+      .where(sql`${table.externalPartner} IS NOT NULL`),
+    check(
+      'accounts_external_partner_pair_check',
+      sql`(${table.externalPartner} IS NULL) = (${table.externalPartnerUserId} IS NULL)`,
+    ),
   ],
 );
 
@@ -647,6 +658,17 @@ export const apiKeyRateLimits = pgTable(
     requests: integer('requests').notNull(),
   },
   (table) => [check('api_key_rate_limits_requests_positive', sql`${table.requests} > 0`)],
+);
+
+// Per-partner request window for POST /api/partner/accounts, keyed on the configured partner name.
+export const partnerRateLimits = pgTable(
+  'partner_rate_limits',
+  {
+    partner: text('partner').primaryKey(),
+    windowStart: timestamp('window_start', { withTimezone: true, mode: 'date' }).notNull(),
+    requests: integer('requests').notNull(),
+  },
+  (table) => [check('partner_rate_limits_requests_positive', sql`${table.requests} > 0`)],
 );
 
 export const consoleRateLimits = pgTable(

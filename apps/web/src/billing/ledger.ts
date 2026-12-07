@@ -394,6 +394,31 @@ export async function enforceConsoleRateLimit(accountId: string) {
   }
 }
 
+export async function enforcePartnerRateLimit(partner: string) {
+  const limit = requestLimitPerMinute(
+    process.env.PARTNER_REQUESTS_PER_MINUTE,
+    'The partner rate limit is not configured correctly.',
+  );
+  const result = await getPool().query<{ requests: number; retry_after: number }>(
+    `INSERT INTO partner_rate_limits (partner, window_start, requests)
+       VALUES ($1, date_trunc('minute',now()), 1)
+     ON CONFLICT (partner) DO UPDATE SET
+       window_start = GREATEST(partner_rate_limits.window_start, date_trunc('minute',now())),
+       requests = CASE WHEN partner_rate_limits.window_start >= date_trunc('minute',now())
+         THEN LEAST(partner_rate_limits.requests + 1,10001) ELSE 1 END
+     RETURNING requests, GREATEST(1,CEIL(EXTRACT(EPOCH FROM (window_start + interval '1 minute' - now()))))::int AS retry_after`,
+    [partner],
+  );
+  if (result.rows[0]!.requests > limit) {
+    throw new ApiError(
+      'rate_limited',
+      'This partner has reached its request limit. Retry shortly.',
+      429,
+      { retryAfter: result.rows[0]!.retry_after },
+    );
+  }
+}
+
 export async function enforceShareRateLimit(client: PoolClient, accountId: string) {
   const limit = requestLimitPerMinute(
     process.env.SHARE_REQUESTS_PER_MINUTE ?? '60',
