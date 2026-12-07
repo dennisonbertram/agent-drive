@@ -119,18 +119,14 @@ test('ux round 05: traces capture guidance preserves its commands and webhook sa
       'Connect to Agent Drive and load this drive’s key on your agent’s machine first. Run Claude Code or Codex through capture to save encrypted traces under /traces. Check terminal output: capture may be disabled, uploads may be queued, or calls may not be captured.',
     );
     await addWebhook(page).click();
-    await page.getByText('Other ways').click();
-    await page
-      .getByLabel(/^Drive key or credentials bundle/)
-      .fill(randomBytes(32).toString('base64url'));
-    await page.getByRole('button', { name: 'Load key', exact: true }).click();
+    await page.getByLabel('Paste the key here').fill(randomBytes(32).toString('base64url'));
+    await page.getByRole('button', { name: 'Unlock', exact: true }).click();
     await expect(dialog(page).getByRole('alert').filter({ hasText: EMPTY_DRIVE })).toBeVisible();
 
     // The bundle names the drive, so it is accepted. URL and headers are shown once.
     await addWebhook(page).click();
-    await page.getByText('Other ways').click();
-    await page.getByLabel(/^Drive key or credentials bundle/).fill(bundle);
-    await page.getByRole('button', { name: 'Load key', exact: true }).click();
+    await page.getByLabel('Paste the key here').fill(bundle);
+    await page.getByRole('button', { name: 'Unlock', exact: true }).click();
     const url = (await page.getByTestId('webhook-url').innerText()).trim();
     expect(url).toBe(`${baseURL}/api/webhooks/openrouter/${driveId}`);
     const headers = (await page.getByTestId('webhook-headers').innerText()).trim();
@@ -244,7 +240,6 @@ test('traces: the dialog cannot be closed while a token is being created, and re
     });
     const driveId = ((await created.json()) as { id: string }).id;
     const driveKey = randomBytes(32).toString('base64url');
-    const bundle = `adcred1.${Buffer.from(JSON.stringify({ v: 1, driveKeys: { [driveId]: driveKey } })).toString('base64url')}`;
     // Hold the token POST so the test can try to close the dialog while it is in flight.
     let release = () => {};
     const gate = new Promise<void>((done) => (release = done));
@@ -255,9 +250,12 @@ test('traces: the dialog cannot be closed while a token is being created, and re
     await page.goto(`/console?drive=${driveId}`);
     await page.getByTestId('capture-link').click();
     await addWebhook(page).click();
-    await page.getByText('Other ways').click();
-    await page.getByLabel(/^Drive key or credentials bundle/).fill(bundle);
-    await page.getByRole('button', { name: 'Load key', exact: true }).click();
+    // What `credentials export --drive ID --to clipboard` copies: recovery-file JSON names its
+    // drive, so even an empty drive accepts it.
+    await page
+      .getByLabel('Paste the key here')
+      .fill(JSON.stringify({ format: 'agent-drive-key-v1', driveId, key: driveKey }));
+    await page.getByRole('button', { name: 'Unlock', exact: true }).click();
     await expect(dialog(page).getByText('Setting up…')).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(dialog(page)).toBeVisible();
@@ -323,9 +321,8 @@ test('traces: a Clerk response marker suspends the native dialog without issuing
     await page.goto(`/console?drive=${driveId}`);
     await page.getByTestId('capture-link').click();
     await addWebhook(page).click();
-    await page.getByText('Other ways').click();
-    await page.getByLabel(/^Drive key or credentials bundle/).fill(bundle);
-    await page.getByRole('button', { name: 'Load key', exact: true }).click();
+    await page.getByLabel('Paste the key here').fill(bundle);
+    await page.getByRole('button', { name: 'Unlock', exact: true }).click();
 
     await expect(dialog(page)).toBeVisible();
     await expect(dialog(page).getByRole('alert')).toContainText('does not open this drive');

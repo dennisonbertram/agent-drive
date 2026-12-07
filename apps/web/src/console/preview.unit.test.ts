@@ -3,8 +3,7 @@ import { looksBinary, previewKind, previewMime, svgDataUrl } from './preview';
 
 describe('preview', () => {
   it('classifies by extension', () => {
-    for (const n of ['report.html', 'README.MD', 'a/b.json'])
-      expect(previewKind(n)).toBe('text');
+    for (const n of ['report.html', 'README.MD', 'a/b.json']) expect(previewKind(n)).toBe('text');
     for (const n of ['a.PNG', 'b.jpeg', 'c.webp', 'd.gif']) expect(previewKind(n)).toBe('image');
     for (const n of ['logo.svg', 'a/LOGO.SVG']) expect(previewKind(n)).toBe('svg');
     expect(previewKind('c.pdf')).toBe('pdf');

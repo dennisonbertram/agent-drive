@@ -12,13 +12,7 @@ import { CopyButton } from '../copy-button';
 import { NewPassphraseForm, PassphraseForm, ResetForm, sealCommand } from './vault-forms';
 
 export type UnlockMode =
-  | 'passphrase'
-  | 'recovery'
-  | 'setup'
-  | 'change'
-  | 'reset'
-  | 'passkey'
-  | 'passkeyAdd';
+  'passphrase' | 'recovery' | 'setup' | 'change' | 'reset' | 'passkey' | 'passkeyAdd';
 export type VaultActions = {
   email: string;
   status: VaultStatus;
@@ -98,10 +92,15 @@ export function UnlockDialog({
 
   function loadPasted(text: string) {
     setError('');
+    // Never keep a pasted secret around, whether or not it worked.
+    setPasted('');
     attempt.current += 1;
     try {
-      onKey(driveKeyFromPastedText(text, driveId), keySource(text));
-      setPasted('');
+      // The CLI copies recovery-file JSON, which names its drive, so even an empty drive can be
+      // confirmed; a raw key or an adcred1. bundle still works.
+      if (text.trim().startsWith('{'))
+        onKey(driveKeyFromRecoveryText(text.trim(), driveId), 'recovery-file');
+      else onKey(driveKeyFromPastedText(text, driveId), keySource(text));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'That key is not valid.');
     }
@@ -267,7 +266,6 @@ export function UnlockDialog({
               const text = event.clipboardData.getData('text');
               if (!text.trim()) return;
               event.preventDefault();
-              setPasted(text);
               loadPasted(text);
             }}
           />
@@ -277,8 +275,10 @@ export function UnlockDialog({
         </p>
         <button className="button primary">Unlock</button>
         <p className="unlock-help">
-          The key stays in this tab only. It is cleared when you reload, or after 30 minutes
-          without use.
+          The key stays in this tab only. It is cleared when you reload, or after 30 minutes without
+          use. If the command says <code>--drive only works with --recovery-file</code>, update the
+          CLI with <code>npm install -g @dennisonbertram/agent-drive</code>. Don&rsquo;t drop{' '}
+          <code>--drive</code>: that copies every key on the computer.
         </p>
       </form>
       <div className="unlock-file">
@@ -306,8 +306,9 @@ export function UnlockDialog({
         <summary>Other ways</summary>
         <p className="unlock-help">
           To make a recovery file, run <code>{recoveryExport(driveId)}</code>.{' '}
-          <CopyButton text={recoveryExport(driveId)} label="Copy credentials export command" />{' '}
-          Delete the file when you are done; anyone with it can read this drive.
+          <CopyButton text={recoveryExport(driveId)} label="Copy credentials export command" /> Keep
+          it somewhere private, such as your password manager: anyone with it can read this drive,
+          and it may be your only backup of the key.
         </p>
         {!agentOnly && (
           <p className="unlock-help">

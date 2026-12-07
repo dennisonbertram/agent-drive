@@ -146,7 +146,9 @@ const dialogPassphrase = (page: Page) => page.getByLabel('Passphrase', { exact: 
 // "Lock this browser" from the key menu. The vault only shows Locked once the IndexedDB
 // delete has committed, so the chip flipping is the wait — no separate IndexedDB poll.
 async function lockBrowser(page: Page) {
-  await (await openMenu(page))
+  await (
+    await openMenu(page)
+  )
     .getByRole('button', { name: 'Lock this browser', exact: true })
     .click();
   await expect(chip(page)).toContainText('Locked');
@@ -532,7 +534,9 @@ test('ux round 08: closing the preview does not cancel recovery-key persistence'
       await page.unroute(verificationRoute);
     }
 
-    await (await openMenu(page))
+    await (
+      await openMenu(page)
+    )
       .getByRole('button', { name: 'Lock this tab', exact: true })
       .click();
     await expect(chip(page)).toContainText('Locked');
@@ -588,7 +592,9 @@ test('ux round 08: failed slot save still opens preview and reports uncertainty 
     );
     await expect(notice).toBeVisible();
 
-    await (await openMenu(page))
+    await (
+      await openMenu(page)
+    )
       .getByRole('button', { name: 'Lock this tab', exact: true })
       .click();
     await nameButton(page, 'other.txt').click();
@@ -696,7 +702,9 @@ test('change passphrase: the old one stops working, the new one works; reset rem
     await page.keyboard.press('Escape');
 
     // Reset needs the typed word, then leads straight to setup.
-    await (await openMenu(page))
+    await (
+      await openMenu(page)
+    )
       .getByRole('button', { name: 'Forgot or exposed passphrase?' })
       .click();
     const reset = page.getByRole('button', { name: 'Reset passphrase' });
@@ -872,9 +880,7 @@ test('setup seals only keys that open a real file, and closing cancels it', asyn
     await page.goto(`/console?drive=${seeded.a.id}`);
     // A recovery key that is wrong for the drive.
     await nameButton(page, 'note.txt').click();
-    await page
-      .getByLabel('Paste the key here')
-      .fill(randomBytes(32).toString('base64url'));
+    await page.getByLabel('Paste the key here').fill(randomBytes(32).toString('base64url'));
     await page.getByRole('button', { name: 'Unlock', exact: true }).click();
     await page.keyboard.press('Escape');
     // Setup, cancelled while the account key is being saved.
@@ -909,9 +915,7 @@ test('setup skips a loaded key that fails its file', async ({ page, context, bas
   await withSeed(context, baseURL!, async (seeded) => {
     await page.goto(`/console?drive=${seeded.a.id}`);
     await nameButton(page, 'note.txt').click();
-    await page
-      .getByLabel('Paste the key here')
-      .fill(randomBytes(32).toString('base64url'));
+    await page.getByLabel('Paste the key here').fill(randomBytes(32).toString('base64url'));
     await page.getByRole('button', { name: 'Unlock', exact: true }).click();
     await page.keyboard.press('Escape');
     await (await openMenu(page)).getByRole('button', { name: 'Set up passphrase unlock' }).click();
@@ -1026,7 +1030,9 @@ test('a fresh recovery file downloads from the key menu — account slot and loc
     // The account slot writes the same key into a fresh recovery file — no file asked for,
     // and no file had to be opened first.
     let recoveryDownload = page.waitForEvent('download');
-    await (await openMenu(page))
+    await (
+      await openMenu(page)
+    )
       .getByRole('button', { name: /^Download recovery file(?: again)?$/ })
       .click();
     let written = JSON.parse(await readFile((await (await recoveryDownload).path())!, 'utf8')) as {
@@ -1045,7 +1051,9 @@ test('a fresh recovery file downloads from the key menu — account slot and loc
 
     // A locked tab: the same menu action asks for the passphrase, then downloads.
     await lockBrowser(page);
-    await (await openMenu(page))
+    await (
+      await openMenu(page)
+    )
       .getByRole('button', { name: /^Download recovery file(?: again)?$/ })
       .click();
     const dialog = page.getByRole('dialog', { name: 'Unlock with your passphrase' });
@@ -1063,7 +1071,9 @@ test('a fresh recovery file downloads from the key menu — account slot and loc
     await page.goto(`/console?drive=${seeded.b.id}`);
     let wrongDownloads = 0;
     page.on('download', () => (wrongDownloads += 1));
-    await (await openMenu(page))
+    await (
+      await openMenu(page)
+    )
       .getByRole('button', { name: /^Download recovery file(?: again)?$/ })
       .click();
     await expect(
@@ -1132,7 +1142,9 @@ test('screenshots of setup, unlock, unlocked chip, change and reset', async ({
       await page.getByLabel('Choose recovery file').setInputFiles(recoveryFile(seeded.a));
       await expect(page.getByRole('dialog', { name: 'note.txt' })).toBeVisible();
       await page.keyboard.press('Escape');
-      await (await openMenu(page))
+      await (
+        await openMenu(page)
+      )
         .getByRole('button', { name: 'Set up passphrase unlock' })
         .click();
       await page.screenshot({ path: join(folder, `${label}-setup-generated.png`) });
@@ -1159,7 +1171,9 @@ test('screenshots of setup, unlock, unlocked chip, change and reset', async ({
       await (await openMenu(page)).getByRole('button', { name: 'Change passphrase' }).click();
       await page.screenshot({ path: join(folder, `${label}-change.png`) });
       await page.getByRole('button', { name: 'Close dialog' }).click();
-      await (await openMenu(page))
+      await (
+        await openMenu(page)
+      )
         .getByRole('button', { name: 'Forgot or exposed passphrase?' })
         .click();
       await page.screenshot({ path: join(folder, `${label}-reset.png`) });
@@ -1211,7 +1225,9 @@ test('device unlock opens a file and downloads a fresh recovery copy from a lock
     );
     await page.reload();
     await expect(chip(page)).toContainText('Locked');
-    await (await openMenu(page))
+    await (
+      await openMenu(page)
+    )
       .getByRole('button', { name: /^Download recovery file(?: again)?$/ })
       .click();
     const downloading = page.waitForEvent('download');

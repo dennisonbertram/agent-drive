@@ -794,7 +794,9 @@ test('console files: recovery download stays on an empty drive, and a failed rel
     await expect(page.getByRole('heading', { name: 'Ready for your first file.' })).toBeVisible();
     await expect(page.getByTestId('key-chip')).toContainText('Not backed up');
     failBackup = false;
-    await (await keyMenu(page))
+    await (
+      await keyMenu(page)
+    )
       .getByRole('button', { name: 'Download recovery file', exact: true })
       .click();
     // The key menu also records the backup only after "I saved it".
