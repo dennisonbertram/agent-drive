@@ -27,7 +27,7 @@ export const realTargetDeps: TargetDeps = {
     new Promise((resolve, reject) => {
       const child = spawn(command, args, {
         stdio: ['pipe', 'pipe', 'ignore'],
-        env: helperEnv(process.env),
+        env: helperEnv(process.env) as NodeJS.ProcessEnv,
       });
       let stdout = '';
       child.stdout.on('data', (chunk) => (stdout += chunk));
