@@ -650,6 +650,7 @@ See [Files, versions and sync](files-and-sync.md) for the rules.
 agent-drive grant CODE --verify "VCODE" [--drive ID] [--read-only | --scope S...] [--write-path P]... [--api URL]
 agent-drive credentials export (--to 1password [--vault NAME] | --to clipboard [--keep-clipboard] | --to PATH [--force] | --stdout)
 agent-drive credentials export --drive ID --recovery-file PATH [--force] [--api URL]
+agent-drive credentials export --drive ID --to clipboard [--keep-clipboard] [--api URL]
 agent-drive credentials issue --name NAME [--drive ID] [--scope S]... [--write-path P]... [--label L] (--to PATH [--force] | --stdout) [--api URL]
 agent-drive credentials confirm [--method stdout|file]
 agent-drive credentials import [--from PATH] [--api URL]
@@ -662,12 +663,12 @@ The drive key exists only in the config file. If you lose the machine, the files
 
 Writes a bundle (`adcred1.` followed by base64url JSON holding the API URL, API key, drive keys and their origins). It is the only secret the CLI prints. Offer the targets in this order.
 
-| Target                        | Behavior                                                                                                                                                                                                                                                                                                     |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--to 1password` (alias `op`) | Checks `op whoami`, then creates an item through `op item create -` with the bundle in a concealed field on stdin. If `op` is missing or signed out, it prints what to run, exits non-zero and records nothing. `--vault NAME` picks the vault. On success it records the backup.                            |
-| `--to clipboard`              | macOS and Windows only. On Linux and WSL it exits non-zero and suggests `--to 1password` or a file. It records nothing: paste the bundle into a password manager, then run `credentials confirm`. After 60 seconds it clears the clipboard if it still holds the bundle. `--keep-clipboard` skips the clear. |
-| `--to PATH`                   | Writes a file with mode `0600` through a temp file and rename. Refuses an existing path without `--force` and refuses a symlink destination. A file named `1password`, `op` or `clipboard` needs a path such as `./clipboard`. Records the backup.                                                           |
-| `--stdout`                    | Prints only when stdout is not a terminal. Pipe it to a secret store. Records nothing until `credentials confirm`.                                                                                                                                                                                           |
+| Target                        | Behavior                                                                                                                                                                                                                                                                                                                                                                                            |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--to 1password` (alias `op`) | Checks `op whoami`, then creates an item through `op item create -` with the bundle in a concealed field on stdin. If `op` is missing or signed out, it prints what to run, exits non-zero and records nothing. `--vault NAME` picks the vault. On success it records the backup.                                                                                                                   |
+| `--to clipboard`              | macOS and Windows only. On Linux and WSL it exits non-zero and suggests `--to 1password` or a file. It records nothing: paste the bundle into a password manager, then run `credentials confirm`. It reports the copy at once, then waits 60 seconds and clears the clipboard if it still holds the bundle; Ctrl-C stops the wait and leaves the bundle copied. `--keep-clipboard` skips the clear. |
+| `--to PATH`                   | Writes a file with mode `0600` through a temp file and rename. Refuses an existing path without `--force` and refuses a symlink destination. A file named `1password`, `op` or `clipboard` needs a path such as `./clipboard`. Records the backup.                                                                                                                                                  |
+| `--stdout`                    | Prints only when stdout is not a terminal. Pipe it to a secret store. Records nothing until `credentials confirm`.                                                                                                                                                                                                                                                                                  |
 
 ```sh
 set -o pipefail
@@ -675,6 +676,8 @@ agent-drive credentials export --stdout | <your secret store command> && agent-d
 ```
 
 `credentials export --drive ID --recovery-file PATH` writes only that drive's key as the console recovery file (`{"format":"agent-drive-key-v1","driveId":"…","key":"…"}`) with mode `0600`. It refuses an existing path without `--force`, needs the parent folder to exist, never prints the key, and fails if this machine has no key for that drive. It prints `Wrote the recovery file for drive <id> to <path>. Give it to the person who needs it; they choose it in the console's Load key dialog.` It does not record an account backup, because the file is a copy for someone else.
+
+`credentials export --drive ID --to clipboard` copies the same key (the recovery file's `key` value) to the clipboard, for pasting into the console's unlock dialog. It never copies the API key or other drives' keys, and records nothing. It prints `Copied the key for drive <id>. Paste it into the unlock dialog in the console.` on stderr, then waits 60 seconds and clears the clipboard if it still holds the key; Ctrl-C stops the wait and leaves the key copied. `--keep-clipboard` skips the clear. Like `--to clipboard`, it works on macOS and Windows only.
 
 ### credentials issue
 

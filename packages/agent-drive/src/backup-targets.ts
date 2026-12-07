@@ -95,8 +95,9 @@ function tool(platform: NodeJS.Platform): Tool | undefined {
 export type ClearResult = 'cleared' | 'unchanged' | 'kept' | 'failed';
 
 /**
- * Copies the bundle and starts the 60-second clear at once. `clearing` never rejects; await it
- * to keep the process alive until the clipboard is handled.
+ * Copies the secret and starts the 60-second clear at once. Returns as soon as the copy is done;
+ * `clearing` never rejects; await it to keep the process alive until the clipboard is handled.
+ * It is wrapped in an object because an async function returning a promise would wait for it.
  */
 export async function copyToClipboard(bundle: string, keep: boolean, deps: TargetDeps) {
   const found = tool(deps.platform);
@@ -126,5 +127,5 @@ export async function copyToClipboard(bundle: string, keep: boolean, deps: Targe
       return 'failed';
     }
   })();
-  return clearing;
+  return { clearing };
 }

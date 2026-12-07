@@ -1815,7 +1815,7 @@ describe('credentials export --recovery-file', () => {
     });
     expect(r.exitCode).toBe(1);
     expect(r.err).toContain(
-      '--drive only works with --recovery-file. To back up all credentials, run the command without --drive.',
+      '--drive only works with --recovery-file or --to clipboard. To back up all credentials, run the command without --drive.',
     );
   });
 });

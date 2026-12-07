@@ -107,6 +107,8 @@ Credentials & Account Sealing:
                                         Back up the API key and drive keys (bundle "adcred1.…"). Offer 1Password first, then clipboard, then a file outside the repo.
   credentials export --drive ID --recovery-file PATH [--force] [--api URL]
                                         Write one drive's key as a console recovery file (agent-drive-<id>.key.json). Not an account backup.
+  credentials export --drive ID --to clipboard [--keep-clipboard] [--api URL]
+                                        Copy one drive's key to paste into the console's unlock dialog. Not an account backup.
   credentials issue --name NAME [--drive ID] [--scope S]... [--write-path P]... [--label L] (--to PATH [--force] | --stdout)
                                         Mint a new agent's key (needs delegate scope) and emit its AGENT_DRIVE_CREDENTIALS line
   credentials confirm [--method stdout|file]
@@ -1017,6 +1019,7 @@ Output: Runs until interrupted (or after one job with --once).
     `Usage:
   agent-drive credentials export (--to 1password [--vault NAME] | --to clipboard [--keep-clipboard] | --to PATH [--force] | --stdout)
   agent-drive credentials export --drive ID --recovery-file PATH [--force] [--api URL]
+  agent-drive credentials export --drive ID --to clipboard [--keep-clipboard] [--api URL]
   agent-drive credentials issue --name NAME [--drive ID] [--scope S]... [--write-path P]... [--label L] (--to PATH [--force] | --stdout) [--api URL]
   agent-drive credentials confirm [--method stdout|file]
   agent-drive credentials import [--from PATH] [--api URL]
@@ -1030,8 +1033,9 @@ Back up, issue, confirm, import, and inspect Agent Drive credentials and drive k
     `Usage:
   agent-drive credentials export (--to 1password [--vault NAME] | --to clipboard [--keep-clipboard] | --to PATH [--force] | --stdout)
   agent-drive credentials export --drive ID --recovery-file PATH [--force] [--api URL]
+  agent-drive credentials export --drive ID --to clipboard [--keep-clipboard] [--api URL]
 
-Back up all credentials as an "adcred1.…" bundle, or export a single drive's console recovery file (agent-drive-<id>.key.json).
+Back up all credentials as an "adcred1.…" bundle, or export a single drive's key as a console recovery file (agent-drive-<id>.key.json) or to the clipboard.
 
 Options:
   --to TARGET            Destination: "1password", "clipboard", or a local file PATH
@@ -1039,14 +1043,15 @@ Options:
   --keep-clipboard       Do not auto-clear the clipboard (only with --to clipboard)
   --stdout               Write the "adcred1.…" bundle to stdout (then run \`credentials confirm\`)
   --force                Overwrite an existing output file (only with --to PATH or --recovery-file PATH)
-  --drive ID             Single drive ID (only with --recovery-file)
+  --drive ID             Single drive ID (only with --recovery-file or --to clipboard)
   --recovery-file PATH   Write a console recovery file (agent-drive-<id>.key.json) for --drive ID
-  --api URL              Override the API base URL (only with --recovery-file)
+  --api URL              Override the API base URL (only with --drive)
 
 Output:
   --stdout: "adcred1.…" bundle on stdout, notes on stderr.
   --recovery-file: plain text confirmation on stdout.
   --to 1password|clipboard|PATH: notes on stderr, nothing on stdout.
+  --to clipboard waits 60 seconds, then clears the clipboard; Ctrl-C stops the wait and leaves it copied.
 `,
   ],
   [
