@@ -1915,7 +1915,7 @@ test('console row menu: arrow keys and spacing', async ({ page, context, baseURL
   }
 });
 
-test('console preview: decrypts in the tab, never renders HTML or SVG, and revokes blob URLs', async ({
+test('console preview: decrypts in the tab, shows HTML as source, renders SVG without scripts, and revokes blob URLs', async ({
   page,
   context,
   baseURL,
@@ -1959,6 +1959,7 @@ test('console preview: decrypts in the tab, never renders HTML or SVG, and revok
         'notes.md',
         'evil.html',
         'evil.svg',
+        'logo.svg',
         'pixel.png',
         'disguised.png',
         'doc.pdf',
@@ -1972,6 +1973,7 @@ test('console preview: decrypts in the tab, never renders HTML or SVG, and revok
       'notes.md': `# Title\n<b>bold</b>\n${sentinels['notes.md']}\n`,
       'evil.html': `<img src=x onerror="window.__pwned=1"><script>window.__pwned=1</script>${sentinels['evil.html']}`,
       'evil.svg': `<svg xmlns="http://www.w3.org/2000/svg" onload="window.__pwned=1"/>${sentinels['evil.svg']}`,
+      'logo.svg': `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" onload="window.__pwned=1"><script>window.__pwned=1</script><rect width="40" height="20" fill="#3B82F6"/><desc>${sentinels['logo.svg']}</desc></svg>`,
       'pixel.png': Buffer.concat([png, Buffer.from(sentinels['pixel.png']!)]),
       'disguised.png': `<html><script>window.__pwned=1</script>${sentinels['disguised.png']}</html>`,
       'swap.txt': sentinels['swap.txt']!,
@@ -2068,19 +2070,35 @@ test('console preview: decrypts in the tab, never renders HTML or SVG, and revok
     await page.unroute(getRoute);
     expect(pageErrors).toEqual([]);
 
-    // 2. HTML and SVG are source text. A PNG whose bytes are HTML is not rendered as HTML.
-    for (const name of ['evil.html', 'evil.svg']) {
-      await nameButton(name).click();
-      const panel = preview(name);
-      await expect(panel.locator('pre.preview-text')).toContainText(
-        name === 'evil.html' ? 'onerror="window.__pwned=1"' : 'onload="window.__pwned=1"',
-      );
-      await expect(panel.locator('iframe, img, svg, script')).toHaveCount(0);
-      expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBe(
-        undefined,
-      );
-      await page.keyboard.press('Escape');
-    }
+    // 2. HTML is source text. SVG renders only as an <img> from a data: URL, so its scripts never
+    // run and it never gets a same-origin blob URL. A PNG whose bytes are HTML is not rendered.
+    await nameButton('evil.html').click();
+    await expect(preview('evil.html').locator('pre.preview-text')).toContainText(
+      'onerror="window.__pwned=1"',
+    );
+    await expect(preview('evil.html').locator('iframe, img, svg, script')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    const blobsBeforeSvg = await page.evaluate(
+      () => (window as unknown as { __made: string[] }).__made.length,
+    );
+    await nameButton('logo.svg').click();
+    const svgImage = preview('logo.svg').locator('img');
+    await expect(svgImage).toHaveAttribute('src', /^data:image\/svg\+xml;base64,/);
+    await expect
+      .poll(() => svgImage.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth))
+      .toBe(40);
+    await expect(preview('logo.svg').locator('iframe, svg, script, pre')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    // Malformed SVG (content after the root) fails to decode and says so.
+    await nameButton('evil.svg').click();
+    await expect(preview('evil.svg').getByText('This image could not be shown.')).toBeVisible();
+    await page.keyboard.press('Escape');
+    expect(
+      await page.evaluate(() => (window as unknown as { __made: string[] }).__made.length),
+    ).toBe(blobsBeforeSvg);
+    expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBe(
+      undefined,
+    );
     await nameButton('disguised.png').click();
     await expect(page.getByRole('dialog', { name: 'disguised.png' })).toBeVisible();
     await expect(page.getByText('This image could not be shown.')).toBeVisible();
