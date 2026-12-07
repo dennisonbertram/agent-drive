@@ -344,6 +344,16 @@ conflict) on the partner account without the user. After a claim the console sho
 the drive key is still only on the user's computer, so they open files by choosing the recovery
 file FreePi's `/drive backup` writes (an `adcred1.` bundle) in the drive's key menu.
 
+`GET /api/partner/usage` takes the same secret and rate limit and reports, for the calling
+partner's accounts that are not being deleted: account total and sign-ups per UTC day for the last
+30 days; accounts with a successful `drive.*` request (rename replays included) in the last 168
+and 720 hours; stored bytes (all versions, as billed) and live files; this UTC month's metered
+operations and egress (the billing meter's sources, so provisioning calls count as operations and
+rename replays do not); and the top 20 accounts by stored bytes with their `partner_user_id` and
+last `drive.*` activity. `this_month.egress_bytes` is `null` when egress metering is not configured
+(for example on R2, which has no access logs), as in the account usage API. `generated_at` is the
+database time used to pick the month. Byte and operation totals are decimal strings.
+
 ## Every production release
 
 The Vercel project is connected to GitHub with `prod` as its production branch.
