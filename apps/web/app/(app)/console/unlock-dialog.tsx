@@ -39,6 +39,9 @@ export type VaultActions = {
   onReset: () => Promise<string>;
 };
 
+// Copies only this drive's key, not the agent's API key or other drives, and clears it after 60 s.
+const clipboardExport = (driveId: string) =>
+  `agent-drive credentials export --drive ${driveId} --to clipboard`;
 // Exports only this drive's key, not the agent's API key or other drives.
 const recoveryExport = (driveId: string) =>
   `agent-drive credentials export --drive ${driveId} --recovery-file agent-drive-${driveId}.key.json`;
@@ -92,6 +95,16 @@ export function UnlockDialog({
       current.current += 1;
     };
   }, [driveId]);
+
+  function loadPasted(text: string) {
+    setError('');
+    attempt.current += 1;
+    try {
+      onKey(driveKeyFromPastedText(text, driveId), keySource(text));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'That key is not valid.');
+    }
+  }
 
   async function choose(file?: File) {
     if (!file) return;
@@ -214,64 +227,87 @@ export function UnlockDialog({
         </>
       )}
       {recoveryNote && <p role="status">{recoveryNote}</p>}
-      <p>
-        {recoveryNote ? '' : 'Choose the recovery file for this drive. '}The key stays in this tab
-        only. It is cleared when you reload, or after 30 minutes without use.
-      </p>
       {pendingMessage && <p>{pendingMessage}</p>}
-      <div className="drop-box">
-        <span className="button primary">Choose recovery file</span>
-        <small>or drop it here</small>
+      <form
+        className="unlock-steps"
+        onSubmit={(event) => {
+          event.preventDefault();
+          loadPasted(pasted);
+        }}
+      >
+        <p className="unlock-step">
+          <span className="unlock-step-number">1</span>
+          {agentOnly
+            ? 'On the computer of the agent that created this drive, run:'
+            : 'On a computer where your agent has this drive, run:'}
+        </p>
+        <div className="trace-command">
+          <code>{clipboardExport(driveId)}</code>
+          <CopyButton text={clipboardExport(driveId)} label="Copy key copy command" />
+        </div>
+        <label className="unlock-step">
+          <span className="unlock-step-number">2</span>
+          Paste the key here
+          <input
+            type="password"
+            autoComplete="off"
+            required
+            data-autofocus
+            placeholder="Paste with ⌘V or Ctrl+V"
+            value={pasted}
+            onChange={(event) => setPasted(event.target.value)}
+            onPaste={(event) => {
+              // Pasting is the whole step: load at once instead of waiting for a click.
+              const text = event.clipboardData.getData('text');
+              if (!text.trim()) return;
+              event.preventDefault();
+              setPasted(text);
+              loadPasted(text);
+            }}
+          />
+        </label>
+        <p className="field-error" role="alert">
+          {error}
+        </p>
+        <button className="button primary">Unlock</button>
+        <p className="unlock-help">
+          The key stays in this tab only. It is cleared when you reload, or after 30 minutes
+          without use.
+        </p>
+      </form>
+      <div className="unlock-file">
+        <span>Have a recovery file (agent-drive-….key.json)?</span>
+        <span className="button secondary">Choose recovery file</span>
         <input
           type="file"
           aria-label="Choose recovery file"
-          data-autofocus
           onChange={(event) => {
             void choose(event.target.files?.[0]);
             event.target.value = '';
           }}
         />
       </div>
-      <p className="field-error" role="alert">
-        {error}
-      </p>
-      <p className="unlock-help">
-        {agentOnly
-          ? 'No recovery file? Ask the agent that created this drive to run '
-          : 'No recovery file? Ask an agent that has this drive to run '}
-        <code>{recoveryExport(driveId)}</code>, then choose that file above.{' '}
-        <CopyButton text={recoveryExport(driveId)} label="Copy credentials export command" />
-      </p>
+      {vault.status === 'none' && !agentOnly && (
+        <p className="unlock-help">
+          Don&rsquo;t want to paste a key every time?{' '}
+          <button type="button" className="unlock-link" onClick={() => onMode('setup')}>
+            Set up a passphrase
+          </button>{' '}
+          and every drive your agents add opens with it.
+        </p>
+      )}
       <details>
         <summary>Other ways</summary>
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            setError('');
-            attempt.current += 1;
-            try {
-              onKey(driveKeyFromPastedText(pasted, driveId), keySource(pasted));
-            } catch (reason) {
-              setError(reason instanceof Error ? reason.message : 'That key is not valid.');
-            }
-          }}
-        >
-          <label>
-            Drive key or credentials bundle (adcred1.…)
-            <input
-              type="password"
-              autoComplete="off"
-              required
-              value={pasted}
-              onChange={(event) => setPasted(event.target.value)}
-            />
-          </label>
-          <button className="button primary">Load key</button>
-        </form>
+        <p className="unlock-help">
+          To make a recovery file, run <code>{recoveryExport(driveId)}</code>.{' '}
+          <CopyButton text={recoveryExport(driveId)} label="Copy credentials export command" />{' '}
+          Delete the file when you are done; anyone with it can read this drive.
+        </p>
         {!agentOnly && (
           <p className="unlock-help">
-            Or have an agent add this drive to your account: run{' '}
-            <code>{sealCommand(vault.fingerprint ?? '', driveId)}</code> on its machine.{' '}
+            Or add this drive to your account so your passphrase opens it: run{' '}
+            <code>{sealCommand(vault.fingerprint ?? '', driveId)}</code> on the agent&rsquo;s
+            computer.{' '}
             <CopyButton
               text={sealCommand(vault.fingerprint ?? '', driveId)}
               label="Copy account seal command"
@@ -280,17 +316,10 @@ export function UnlockDialog({
               ? ''
               : 'Add --fingerprint with the value from the key menu on Files, or it stays unverified. '}
             {vault.status === 'none'
-              ? 'Set up a passphrase first — sealing needs your account key.'
+              ? 'Set up a passphrase first.'
               : vault.status === 'unlocked'
                 ? 'After it runs, close this dialog and try again.'
-                : 'Your passphrase then opens this drive — no file needed.'}
-          </p>
-        )}
-        {vault.status === 'none' && !agentOnly && (
-          <p>
-            <button type="button" className="button secondary" onClick={() => onMode('setup')}>
-              Set up passphrase unlock
-            </button>
+                : 'Your passphrase then opens this drive, with no key to paste.'}
           </p>
         )}
       </details>

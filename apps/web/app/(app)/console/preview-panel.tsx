@@ -1,18 +1,18 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { looksBinary, previewMime } from '@/src/console/preview';
+import { looksBinary, previewMime, svgDataUrl } from '@/src/console/preview';
 
 export type PreviewView =
   | { status: 'loading' }
-  | { status: 'ready'; kind: 'text' | 'image' | 'pdf' | 'video'; bytes: Uint8Array }
+  | { status: 'ready'; kind: 'text' | 'image' | 'svg' | 'pdf' | 'video'; bytes: Uint8Array }
   | { status: 'too-large'; sizeLabel: string }
   | { status: 'unsupported' }
   | { status: 'error'; message: string };
 
 /**
  * Body of the preview dialog. The file is untrusted: text is rendered as a React text child
- * (escaped), HTML and SVG are text, and the only blob URLs are images, PDFs and videos whose
+ * (escaped), HTML is text, SVG is an <img> from a data: URL (scripts never run), and the only blob URLs are images, PDFs and videos whose
  * MIME type comes from the console's fixed allowlist by file name, never from the bytes.
  */
 export function PreviewBody({ name, view }: { name: string; view: PreviewView }) {
@@ -37,6 +37,10 @@ export function PreviewBody({ name, view }: { name: string; view: PreviewView })
     };
   }, [bytes, mime]);
 
+  const svgUrl = useMemo(
+    () => (view.status === 'ready' && view.kind === 'svg' ? svgDataUrl(view.bytes) : ''),
+    [view],
+  );
   const text = useMemo(
     () =>
       view.status === 'ready' && view.kind === 'text' && !looksBinary(view.bytes)
@@ -79,6 +83,18 @@ export function PreviewBody({ name, view }: { name: string; view: PreviewView })
         url && (
           <img className="preview-image" src={url} alt={name} onError={() => setFailedUrl(url)} />
         )
+      );
+  } else if (view.kind === 'svg') {
+    body =
+      failedUrl === svgUrl ? (
+        <p className="preview-note">This image could not be shown.</p>
+      ) : (
+        <img
+          className="preview-image"
+          src={svgUrl}
+          alt={name}
+          onError={() => setFailedUrl(svgUrl)}
+        />
       );
   } else if (view.kind === 'video') {
     // Native controls only: no autoplay, no remote playback, and the footer's Download button

@@ -245,20 +245,22 @@ test('ux round 04: new human workspace → encrypted CLI upload → browser down
     await expect(fileRow.getByRole('button', { name: 'Download', exact: true })).toBeEnabled();
     await expectNoStoredSecrets(page, driveKey, ['agent-drive:last-drive']);
     await fileRow.getByRole('button', { name: 'Download', exact: true }).click();
-    await page.getByText('Other ways').click();
     const wrongDriveKey = randomBytes(32).toString('base64url');
-    await page.getByLabel(/^Drive key or credentials bundle/).fill(wrongDriveKey);
-    await page.getByRole('button', { name: 'Load key', exact: true }).click();
+    await page.getByLabel('Paste the key here').fill(wrongDriveKey);
+    await page.getByRole('button', { name: 'Unlock', exact: true }).click();
     await expect(page.getByRole('alert').filter({ hasText: /decrypt/i })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Try another key', exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Try another key', exact: true }).click();
     await expect(page.getByRole('dialog')).toContainText(
       'After the key loads, artifact.bin downloads.',
     );
-    await page.getByText('Other ways').click();
-    await page.getByLabel(/^Drive key or credentials bundle/).fill(driveKey);
+    // Pasting the key is the whole step: it loads without a click.
     const pendingDownload = page.waitForEvent('download');
-    await page.getByRole('button', { name: 'Load key', exact: true }).click();
+    await page.getByLabel('Paste the key here').evaluate((input, key) => {
+      const data = new DataTransfer();
+      data.setData('text', key);
+      input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true }));
+    }, driveKey);
     await pendingDownload;
     const changed = Buffer.from('A later version, restored through the console.');
     await writeFile(localFile, changed);
@@ -658,8 +660,12 @@ test('console unlock on demand: Download opens the key prompt and continues afte
     await row.getByRole('button', { name: 'Download', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Load the key for Unlock drive' });
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByLabel(/^Drive key or credentials bundle/)).toBeHidden();
-    // The file route leads; other routes and CLI flags stay collapsed until "Other ways" opens.
+    // Copy-and-paste leads: the one command and the paste box are visible at once, the file is
+    // the secondary route, and advanced CLI flags stay collapsed until "Other ways" opens.
+    await expect(
+      dialog.getByText(`agent-drive credentials export --drive ${drive.id} --to clipboard`),
+    ).toBeVisible();
+    await expect(dialog.getByLabel('Paste the key here')).toBeFocused();
     await expect(dialog.getByText('Choose recovery file').first()).toBeVisible();
     await expect(dialog.getByText('--fingerprint')).toBeHidden();
     await expect(dialog.getByText('unverified')).toBeHidden();
