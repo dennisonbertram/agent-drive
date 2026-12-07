@@ -1,4 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import { withTransaction } from '../db/client';
 import { enforcePartnerRateLimit, enforceWriteBudget, lockBillingAccount } from '../billing/ledger';
 import { ApiError, errorFromDatabase, responseForError } from './errors';
@@ -21,7 +22,7 @@ function configuredPartners() {
   if (!raw) return [];
   return raw.split(',').map((entry) => {
     const match = /^([a-z0-9_-]{1,32}):([0-9a-f]{64})$/u.exec(entry.trim());
-    if (!match || !PROFILES[match[1]!])
+    if (!match || !Object.hasOwn(PROFILES, match[1]!))
       throw new ApiError('internal_error', 'Partner provisioning is not configured correctly.');
     return { name: match[1]!, hash: Buffer.from(match[2]!, 'hex') };
   });
@@ -39,15 +40,19 @@ function authenticatePartner(request: Request, partners: ReturnType<typeof confi
   return matched;
 }
 
+function lockPartnerUser(client: PoolClient, partner: string, partnerUserId: string) {
+  return client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+    `partner:${partner}:${partnerUserId}`,
+  ]);
+}
+
 async function provision(partner: string, partnerUserId: string, keyLabel: string) {
   const profile = PROFILES[partner]!;
   const token = `adk_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
   const result = await withTransaction(async (client) => {
     // Serialize calls for one partner user so concurrent first calls create one account and the
     // key cap below counts a stable set. The unique index is the backstop.
-    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
-      `partner:${partner}:${partnerUserId}`,
-    ]);
+    await lockPartnerUser(client, partner, partnerUserId);
     const inserted = await client.query<{ id: string }>(
       `INSERT INTO accounts (name, external_partner, external_partner_user_id) VALUES ($1, $2, $3)
        ON CONFLICT (external_partner, external_partner_user_id) WHERE external_partner IS NOT NULL
@@ -100,8 +105,10 @@ async function provision(partner: string, partnerUserId: string, keyLabel: strin
     );
     const keyId = (
       await client.query<{ id: string }>(
-        `INSERT INTO api_keys (account_id, agent_id, label, token_hash, drive_ids, scopes)
-         VALUES ($1, $2, $3, $4, $5::uuid[], $6::text[]) RETURNING id`,
+        // clock_timestamp(), not now(): taken after the advisory lock, so a key minted later always
+        // sorts newer than one minted by a transaction that started earlier but locked first.
+        `INSERT INTO api_keys (account_id, agent_id, label, token_hash, drive_ids, scopes, created_at)
+         VALUES ($1, $2, $3, $4, $5::uuid[], $6::text[], clock_timestamp()) RETURNING id`,
         [
           accountId,
           agentId,
@@ -137,7 +144,34 @@ async function provision(partner: string, partnerUserId: string, keyLabel: strin
   };
 }
 
-export async function handlePartnerAccountsRequest(request: Request) {
+async function revokeAll(partner: string, partnerUserId: string) {
+  return withTransaction(async (client) => {
+    await lockPartnerUser(client, partner, partnerUserId);
+    const revoked = await client.query<{ id: string; account_id: string; agent_id: string }>(
+      `UPDATE api_keys k SET revoked_at = now()
+         FROM accounts a
+        WHERE a.id = k.account_id AND a.external_partner = $1 AND a.external_partner_user_id = $2
+          AND k.revoked_at IS NULL
+        RETURNING k.id, k.account_id, k.agent_id`,
+      [partner, partnerUserId],
+    );
+    for (const row of revoked.rows) {
+      await client.query(
+        `INSERT INTO audit_events (api_key_id, account_id, agent_id, action, outcome, http_status)
+         VALUES ($1, $2, $3, 'partner.keys.revoke', 'success', 200)`,
+        [row.id, row.account_id, row.agent_id],
+      );
+    }
+    return { revoked: revoked.rowCount ?? 0 };
+  });
+}
+
+/** Shared partner gate: config (404), HTTPS, secret (401), rate limit (429), body (400). */
+async function partnerRequest(
+  request: Request,
+  fields: string[],
+  run: (partner: string, partnerUserId: string, body: Record<string, unknown>) => Promise<unknown>,
+) {
   try {
     const partners = configuredPartners();
     if (partners.length === 0) throw new ApiError('not_found', 'Endpoint not found.');
@@ -146,18 +180,30 @@ export async function handlePartnerAccountsRequest(request: Request) {
     const partner = authenticatePartner(request, partners);
     await enforcePartnerRateLimit(partner);
     const body = await jsonBody(request);
-    onlyFields(body, ['partner_user_id', 'key_label']);
+    onlyFields(body, fields);
     const partnerUserId = body.partner_user_id;
     if (typeof partnerUserId !== 'string' || !PARTNER_USER_ID.test(partnerUserId))
       throw new ApiError(
         'validation_error',
         'partner_user_id must be 1-128 characters of letters, digits, "_" or "-".',
       );
-    const keyLabel =
-      stringField(body, 'key_label', { max: 64 }) ?? `${PROFILES[partner]!.agentName} (partner)`;
-    const output = await provision(partner, partnerUserId, keyLabel);
+    const output = await run(partner, partnerUserId, body);
     return Response.json(output, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     return responseForError(error instanceof ApiError ? error : errorFromDatabase(error));
   }
+}
+
+export function handlePartnerAccountsRequest(request: Request) {
+  return partnerRequest(request, ['partner_user_id', 'key_label'], (partner, userId, body) =>
+    provision(
+      partner,
+      userId,
+      stringField(body, 'key_label', { max: 64 }) ?? `${PROFILES[partner]!.agentName} (partner)`,
+    ),
+  );
+}
+
+export function handlePartnerRevokeRequest(request: Request) {
+  return partnerRequest(request, ['partner_user_id'], revokeAll);
 }

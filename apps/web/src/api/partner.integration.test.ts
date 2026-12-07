@@ -5,6 +5,7 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { POST } from '../../app/api/partner/accounts/route';
+import { POST as REVOKE } from '../../app/api/partner/accounts/revoke/route';
 import { handleApiRequest } from './handler';
 
 const pool = new Pool({
@@ -37,6 +38,16 @@ function provisionRequest(body: unknown, authorization: string | null = `Bearer 
         ...(authorization === null ? {} : { authorization }),
       },
       body: typeof body === 'string' ? body : JSON.stringify(body),
+    }),
+  );
+}
+
+function revokeRequest(body: unknown, authorization = `Bearer ${secret}`) {
+  return REVOKE(
+    new Request(`${root}/api/partner/accounts/revoke`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization },
+      body: JSON.stringify(body),
     }),
   );
 }
@@ -259,5 +270,41 @@ describe('POST /api/partner/accounts', () => {
     expect(revoked).toEqual([sha(keys[0]!)]);
     expect((await bearer(keys[0]!, 'whoami')).status).toBe(401);
     expect((await bearer(keys[10]!, 'whoami')).status).toBe(200);
+  });
+
+  it('revokes every active key of one partner user and leaves others alone', async () => {
+    const userId = newPartnerUser();
+    const first = await provision(userId);
+    const second = await provision(userId);
+    const bystander = await provision(newPartnerUser());
+
+    const denied = await revokeRequest({ partner_user_id: userId }, 'Bearer wrong-secret');
+    expect(denied.status).toBe(401);
+    expect((await bearer(first.api_key, 'whoami')).status).toBe(200);
+
+    const response = await revokeRequest({ partner_user_id: userId });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ revoked: 2 });
+    expect((await bearer(first.api_key, 'whoami')).status).toBe(401);
+    expect((await bearer(second.api_key, 'whoami')).status).toBe(401);
+    expect((await bearer(bystander.api_key, 'whoami')).status).toBe(200);
+    const audit = await pool.query(
+      `SELECT count(*)::int AS n FROM audit_events
+        WHERE account_id = $1 AND action = 'partner.keys.revoke'`,
+      [first.account_id],
+    );
+    expect(audit.rows[0].n).toBe(2);
+
+    const again = await revokeRequest({ partner_user_id: userId });
+    expect(await again.json()).toEqual({ revoked: 0 });
+    const unknown = await revokeRequest({ partner_user_id: newPartnerUser() });
+    expect(unknown.status).toBe(200);
+    expect(await unknown.json()).toEqual({ revoked: 0 });
+    expect((await revokeRequest({ partner_user_id: 'bad id' })).status).toBe(400);
+
+    // Provisioning again after a revoke mints a working key on the same account.
+    const after = await provision(userId);
+    expect(after.account_id).toBe(first.account_id);
+    expect((await bearer(after.api_key, 'whoami')).status).toBe(200);
   });
 });
