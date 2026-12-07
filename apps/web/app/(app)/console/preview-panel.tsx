@@ -90,7 +90,7 @@ export function PreviewBody({ name, view }: { name: string; view: PreviewView })
         <p className="preview-note">This image could not be shown.</p>
       ) : (
         <img
-          className="preview-image"
+          className="preview-image preview-svg"
           src={svgUrl}
           alt={name}
           onError={() => setFailedUrl(svgUrl)}
