@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.3 (2026-12-07)
+
+- `credentials export --to clipboard` now prints its message as soon as the copy is done. It used to stay silent for 60 seconds and clear the clipboard at the moment it printed.
+- New `credentials export --drive ID --to clipboard` copies one drive's recovery key (never the API key or other drives) for pasting into the console's unlock dialog. It records no backup.
+- Clipboard and 1Password helper programs no longer inherit Agent Drive secrets from the environment.
+
 ## 0.6.2 (2026-11-29)
 
 - **Self-documenting CLI & strict validation**: Added dedicated per-command and per-subcommand `--help` / `-h` / `help <command> [subcommand]`, `-v` / `-V` version aliases, unknown-command suggestions (`list` -> `ls`, `upload` -> `put`, etc.), per-command option allowlists, and fail-fast local validation before loading credentials or touching the network. Fixed `login --token-stdin` with empty stdin so it fails cleanly instead of falling back to interactive device flow.
