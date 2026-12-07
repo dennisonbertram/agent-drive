@@ -180,7 +180,12 @@ describe('POST /api/partner/accounts', () => {
 
   it('rejects a missing or wrong secret with 401', async () => {
     const userId = newPartnerUser();
-    for (const authorization of [null, 'Bearer wrong-secret', `Basic ${secret}`, `Bearer ${secret}x`]) {
+    for (const authorization of [
+      null,
+      'Bearer wrong-secret',
+      `Basic ${secret}`,
+      `Bearer ${secret}x`,
+    ]) {
       const response = await provisionRequest({ partner_user_id: userId }, authorization);
       expect(response.status).toBe(401);
       expect(((await response.json()) as { error: { code: string } }).error.code).toBe(
@@ -199,9 +204,7 @@ describe('POST /api/partner/accounts', () => {
       else process.env.AGENT_DRIVE_PARTNERS = value;
       const response = await provisionRequest({ partner_user_id: newPartnerUser() });
       expect(response.status).toBe(404);
-      expect(((await response.json()) as { error: { code: string } }).error.code).toBe(
-        'not_found',
-      );
+      expect(((await response.json()) as { error: { code: string } }).error.code).toBe('not_found');
     }
   });
 
