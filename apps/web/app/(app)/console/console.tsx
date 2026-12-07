@@ -682,6 +682,16 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
   // Set when the workspace load fails; unlike `error` it survives Dismiss, so the card stays.
   const [loadFailed, setLoadFailed] = useState(false);
   const [notice, setNotice] = useState('');
+  // Shown once after /claim connects a FreePi-created account; the URL flag is removed at once.
+  const [claimedNote, setClaimedNote] = useState(false);
+  useEffect(() => {
+    const query = new URLSearchParams(window.location.search);
+    if (query.get('claimed') !== '1') return;
+    setClaimedNote(true);
+    query.delete('claimed');
+    const rest = query.toString();
+    window.history.replaceState(null, '', `${window.location.pathname}${rest ? `?${rest}` : ''}`);
+  }, []);
   const [modal, setModal] = useState<ModalName>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [announcement, setAnnouncement] = useState<Announcement | null>(null);
@@ -2798,6 +2808,25 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
           </span>
         </header>
         <div className="console-content">
+          {claimedNote && (
+            <div role="status" className="banner info claimed-note" data-testid="claimed-note">
+              <p>
+                <strong>Your FreePi Agent Drive is connected to this login.</strong> Its files are
+                encrypted with a key that stays on your computer, so this page can list them but
+                can’t open them yet. To open them here, make a recovery file in FreePi with{' '}
+                <code>/drive backup ~/agent-drive-recovery.txt</code>, then choose{' '}
+                <em>Key needed</em> on the drive and pick that file. Keep the file somewhere safe:
+                anyone who has it can read your drive.
+              </p>
+              <button
+                type="button"
+                className="notice-dismiss"
+                onClick={() => setClaimedNote(false)}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           <div className="page-heading">
             <div className="heading-text">
               <h1>{tab}</h1>

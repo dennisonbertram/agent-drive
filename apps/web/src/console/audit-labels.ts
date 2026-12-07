@@ -67,6 +67,11 @@ const LABELS: Record<string, string> = {
   'billing.settings.update': 'Changed spending controls',
   'billing.checkout': 'Started checkout',
   'billing.portal': 'Opened the billing portal',
+  'partner.account.create': 'FreePi created this account',
+  'partner.keys.create': 'FreePi created an API key',
+  'partner.keys.revoke': 'FreePi revoked an API key',
+  'partner.claim_link.create': 'FreePi made a link to connect this account',
+  'partner.account.claim': 'Connected this account to a login',
 };
 
 export function auditLabel(action: string): string {

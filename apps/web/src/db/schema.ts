@@ -671,6 +671,26 @@ export const partnerRateLimits = pgTable(
   (table) => [check('partner_rate_limits_requests_positive', sql`${table.requests} > 0`)],
 );
 
+// Single-use links a partner hands its user so they can attach the partner-created account to a
+// Clerk login (/claim/<token>). Only the SHA-256 of the token is stored.
+export const partnerClaimLinks = pgTable(
+  'partner_claim_links',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    accountId: uuid('account_id')
+      .notNull()
+      .references(() => accounts.id, { onDelete: 'cascade' }),
+    tokenHash: text('token_hash').notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }).notNull(),
+    usedAt: timestamp('used_at', { withTimezone: true, mode: 'date' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('partner_claim_links_token_hash_unique').on(table.tokenHash),
+    index('partner_claim_links_account_idx').on(table.accountId),
+  ],
+);
+
 export const consoleRateLimits = pgTable(
   'console_rate_limits',
   {

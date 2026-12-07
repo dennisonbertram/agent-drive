@@ -307,8 +307,42 @@ account is being deleted.
 `{ "partner_user_id": "…" }`. It revokes every active key on that partner user's account and returns
 `{ "revoked": <n> }` (`{ "revoked": 0 }` when the user has no account), writing one
 `partner.keys.revoke` audit row per key. The account, agent and drive stay; the next provisioning
-call mints a fresh key. Partner accounts have no console sign-in, so the user cannot open the
-console or request account deletion themselves; an operator does that.
+call mints a fresh key. Until a partner account is claimed (below) it has no console sign-in, so
+the user cannot open the console or request account deletion themselves; an operator does that.
+
+### Partner claim links
+
+`POST /api/partner/accounts/claim-link` takes the same secret and rate limit, with body
+`{ "partner_user_id": "…" }`, and returns `Cache-Control: no-store` and:
+
+```json
+{ "url": "https://agentdrive.xyz/claim/<token>", "expires_at": "<ISO 8601>" }
+```
+
+If the partner user has no account yet, it is created exactly as provisioning creates it (account,
+`free` billing row, agent, drive), but no API key is minted. The token is 32 random bytes in
+base64url; only its SHA-256 is stored, in `partner_claim_links`. A link works once and for 15
+minutes, and minting a new link for the account removes every unused older one. The URL origin is
+`AGENT_DRIVE_PUBLIC_URL`. Each mint writes a `partner.claim_link.create` audit row.
+
+The partner sends its user to the URL. `/claim/<token>` requires an Agent Drive sign-in (it returns
+there after sign-in or sign-up), shows the drive names and storage used, and asks the user to
+confirm. Confirming (`POST /api/claim`, same-origin console session) runs in one transaction with
+row locks and sets `accounts.external_clerk_user_id` on the partner account. The partner columns
+stay, so provisioning and revocation keep working for that account, and the account now has the
+normal console, including billing and account deletion. The page changes nothing and says so when:
+
+- the link is unknown, used, expired or replaced, or the account is being deleted: "This link has
+  expired. Open Agent Drive again from your FreePi dashboard.";
+- the signed-in login already has its own Agent Drive account (accounts are never merged); the
+  link stays usable with a different login;
+- the account is already connected to a different login (no details about which).
+
+If the account already belongs to the signed-in login, the page goes straight to the console.
+Claims write `partner.account.claim` audit rows: success with the user, and failures (expired,
+conflict) on the partner account without the user. After a claim the console shows a one-time note:
+the drive key is still only on the user's computer, so they open files by choosing the recovery
+file FreePi's `/drive backup` writes (an `adcred1.` bundle) in the drive's key menu.
 
 ## Every production release
 

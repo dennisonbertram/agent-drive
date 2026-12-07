@@ -31,6 +31,15 @@ const nextConfig: NextConfig = {
           { key: 'Strict-Transport-Security', value: 'max-age=31536000' },
         ],
       },
+      // The path holds a single-use claim token: keep it out of Referer headers and caches.
+      {
+        source: '/claim/:path*',
+        headers: [
+          { key: 'Referrer-Policy', value: 'no-referrer' },
+          { key: 'Cache-Control', value: 'no-store' },
+          { key: 'X-Robots-Tag', value: 'noindex' },
+        ],
+      },
       {
         source: '/api/shares/:path*',
         headers: [{ key: 'Strict-Transport-Security', value: 'max-age=31536000' }],

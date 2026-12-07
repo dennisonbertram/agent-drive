@@ -18,6 +18,7 @@ export function isClerkConsolePage(pathname: string) {
     pathname === '/console' ||
     pathname.startsWith('/console/') ||
     pathname === '/connect' ||
-    pathname.startsWith('/connect/')
+    pathname.startsWith('/connect/') ||
+    pathname.startsWith('/claim/')
   );
 }

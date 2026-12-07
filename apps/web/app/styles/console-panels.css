@@ -1111,3 +1111,18 @@ dialog.preview > .dialog-heading + * {
     width: auto;
   }
 }
+
+/* One-time note after /claim connects a FreePi-created account */
+.console-content .banner.claimed-note {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 0 0 16px;
+}
+.console-content .banner.claimed-note p {
+  margin: 0;
+}
+.console-content .banner.claimed-note strong {
+  color: var(--ink, #111);
+}

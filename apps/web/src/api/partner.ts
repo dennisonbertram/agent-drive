@@ -2,6 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { withTransaction } from '../db/client';
 import { enforcePartnerRateLimit, enforceWriteBudget, lockBillingAccount } from '../billing/ledger';
+import { mintClaimLink } from './claim';
 import { ApiError, errorFromDatabase, responseForError } from './errors';
 import { jsonBody, onlyFields, secureTransportAllowed, stringField } from './validation';
 
@@ -46,52 +47,71 @@ function lockPartnerUser(client: PoolClient, partner: string, partnerUserId: str
   ]);
 }
 
-async function provision(partner: string, partnerUserId: string, keyLabel: string) {
+/**
+ * Finds or creates the partner user's account, free billing row, agent and drive, exactly as
+ * provisioning does, and mints no key. Takes the per-partner-user lock; call inside a transaction.
+ */
+async function ensurePartnerAccount(client: PoolClient, partner: string, partnerUserId: string) {
   const profile = PROFILES[partner]!;
-  const token = `adk_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
-  const result = await withTransaction(async (client) => {
-    // Serialize calls for one partner user so concurrent first calls create one account and the
-    // key cap below counts a stable set. The unique index is the backstop.
-    await lockPartnerUser(client, partner, partnerUserId);
-    const inserted = await client.query<{ id: string }>(
-      `INSERT INTO accounts (name, external_partner, external_partner_user_id) VALUES ($1, $2, $3)
-       ON CONFLICT (external_partner, external_partner_user_id) WHERE external_partner IS NOT NULL
-       DO NOTHING RETURNING id`,
-      [profile.accountName, partner, partnerUserId],
-    );
-    const created = inserted.rowCount === 1;
-    const accountId =
-      inserted.rows[0]?.id ??
-      (
-        await client.query<{ id: string }>(
-          'SELECT id FROM accounts WHERE external_partner = $1 AND external_partner_user_id = $2',
-          [partner, partnerUserId],
-        )
-      ).rows[0]!.id;
-    // Creates the standard free-plan billing row and refuses an account that is being deleted.
-    const billing = await lockBillingAccount(client, accountId);
-    const agentId = (
+  // Serialize calls for one partner user so concurrent first calls create one account and the
+  // key cap below counts a stable set. The unique index is the backstop.
+  await lockPartnerUser(client, partner, partnerUserId);
+  const inserted = await client.query<{ id: string }>(
+    `INSERT INTO accounts (name, external_partner, external_partner_user_id) VALUES ($1, $2, $3)
+     ON CONFLICT (external_partner, external_partner_user_id) WHERE external_partner IS NOT NULL
+     DO NOTHING RETURNING id`,
+    [profile.accountName, partner, partnerUserId],
+  );
+  const created = inserted.rowCount === 1;
+  const accountId =
+    inserted.rows[0]?.id ??
+    (
       await client.query<{ id: string }>(
-        `INSERT INTO agents (account_id, name) VALUES ($1, $2)
-         ON CONFLICT (account_id, name) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
-        [accountId, profile.agentName],
+        'SELECT id FROM accounts WHERE external_partner = $1 AND external_partner_user_id = $2',
+        [partner, partnerUserId],
       )
     ).rows[0]!.id;
-    let driveId = (
+  // Creates the standard free-plan billing row and refuses an account that is being deleted.
+  const billing = await lockBillingAccount(client, accountId);
+  const agentId = (
+    await client.query<{ id: string }>(
+      `INSERT INTO agents (account_id, name) VALUES ($1, $2)
+       ON CONFLICT (account_id, name) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
+      [accountId, profile.agentName],
+    )
+  ).rows[0]!.id;
+  let driveId = (
+    await client.query<{ id: string }>(
+      'SELECT id FROM drives WHERE account_id = $1 AND name = $2 AND deleting_at IS NULL',
+      [accountId, profile.driveName],
+    )
+  ).rows[0]?.id;
+  if (!driveId) {
+    await enforceWriteBudget(client, accountId, { drives: 1n });
+    driveId = (
       await client.query<{ id: string }>(
-        'SELECT id FROM drives WHERE account_id = $1 AND name = $2 AND deleting_at IS NULL',
+        'INSERT INTO drives (account_id, name) VALUES ($1, $2) RETURNING id',
         [accountId, profile.driveName],
       )
-    ).rows[0]?.id;
-    if (!driveId) {
-      await enforceWriteBudget(client, accountId, { drives: 1n });
-      driveId = (
-        await client.query<{ id: string }>(
-          'INSERT INTO drives (account_id, name) VALUES ($1, $2) RETURNING id',
-          [accountId, profile.driveName],
-        )
-      ).rows[0]!.id;
-    }
+    ).rows[0]!.id;
+  }
+  if (created)
+    await client.query(
+      `INSERT INTO audit_events (account_id, agent_id, action, outcome, http_status)
+       VALUES ($1, $2, 'partner.account.create', 'success', 200)`,
+      [accountId, agentId],
+    );
+  return { accountId, agentId, driveId, created, plan: billing.plan };
+}
+
+async function provision(partner: string, partnerUserId: string, keyLabel: string) {
+  const token = `adk_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+  const result = await withTransaction(async (client) => {
+    const { accountId, agentId, driveId, created, plan } = await ensurePartnerAccount(
+      client,
+      partner,
+      partnerUserId,
+    );
     // Keep at most MAX_ACTIVE_KEYS live keys on the partner agent: revoke all but the newest
     // MAX_ACTIVE_KEYS - 1 before adding this one. Partner keys lack manage and delegate, so every
     // key on this agent was minted here.
@@ -119,8 +139,7 @@ async function provision(partner: string, partnerUserId: string, keyLabel: strin
         ],
       )
     ).rows[0]!.id;
-    const events: [string | null, string][] = [
-      ...(created ? [[null, 'partner.account.create'] as [null, string]] : []),
+    const events: [string, string][] = [
       ...revoked.rows.map((row) => [row.id, 'partner.keys.revoke'] as [string, string]),
       [keyId, 'partner.keys.create'],
     ];
@@ -131,7 +150,7 @@ async function provision(partner: string, partnerUserId: string, keyLabel: strin
         [apiKeyId, accountId, agentId, action],
       );
     }
-    return { accountId, agentId, driveId, created, plan: billing.plan };
+    return { accountId, agentId, driveId, created, plan };
   });
   return {
     account_id: result.accountId,
@@ -206,4 +225,13 @@ export function handlePartnerAccountsRequest(request: Request) {
 
 export function handlePartnerRevokeRequest(request: Request) {
   return partnerRequest(request, ['partner_user_id'], revokeAll);
+}
+
+/** Mints a /claim link for the partner user, creating their account first if needed (no API key). */
+export function handlePartnerClaimLinkRequest(request: Request) {
+  return partnerRequest(request, ['partner_user_id'], (partner, partnerUserId) =>
+    withTransaction(async (client) =>
+      mintClaimLink(client, (await ensurePartnerAccount(client, partner, partnerUserId)).accountId),
+    ),
+  );
 }
