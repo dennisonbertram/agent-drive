@@ -1,6 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { withTransaction } from '../db/client';
+import { getPool, withTransaction } from '../db/client';
 import { enforcePartnerRateLimit, enforceWriteBudget, lockBillingAccount } from '../billing/ledger';
 import { ApiError, errorFromDatabase, responseForError } from './errors';
 import { jsonBody, onlyFields, secureTransportAllowed, stringField } from './validation';
@@ -166,12 +166,68 @@ async function revokeAll(partner: string, partnerUserId: string) {
   });
 }
 
-/** Shared partner gate: config (404), HTTPS, secret (401), rate limit (429), body (400). */
-async function partnerRequest(
-  request: Request,
-  fields: string[],
-  run: (partner: string, partnerUserId: string, body: Record<string, unknown>) => Promise<unknown>,
-) {
+// One statement, so every figure comes from the same snapshot. Storage, files and operations use
+// the billing meter's sources (versions, files, audit_events, billing_egress_events). "Active"
+// means a successful drive.* request (file reads and writes), which excludes partner provisioning.
+const USAGE_SQL = `
+WITH p AS (
+  SELECT id, external_partner_user_id, created_at FROM accounts
+   WHERE external_partner = $1 AND deleting_at IS NULL
+), per AS (
+  SELECT p.external_partner_user_id AS partner_user_id,
+    (SELECT COALESCE(sum(v.ciphertext_size), 0) FROM drives d JOIN versions v ON v.drive_id = d.id
+      WHERE d.account_id = p.id) AS storage_bytes,
+    (SELECT count(*) FROM drives d JOIN files f ON f.drive_id = d.id
+      WHERE d.account_id = p.id AND f.deleted_at IS NULL) AS files,
+    (SELECT max(e.created_at) FROM audit_events e
+      WHERE e.account_id = p.id AND e.outcome = 'success' AND e.action LIKE 'drive.%'
+        AND e.action <> 'drive.rename.replay') AS last_active_at
+  FROM p
+), bounds AS (
+  SELECT date_trunc('day', now() AT TIME ZONE 'UTC') AS today,
+         date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS month_start,
+         (date_trunc('month', now() AT TIME ZONE 'UTC') + interval '1 month') AT TIME ZONE 'UTC' AS month_end
+)
+SELECT
+  (SELECT count(*) FROM p)::int AS total,
+  (SELECT json_agg(json_build_object('date', to_char(day, 'YYYY-MM-DD'), 'count', n) ORDER BY day)
+     FROM (SELECT s.day, count(p.id)::int AS n
+             FROM bounds, generate_series(today - interval '29 days', today, interval '1 day') AS s(day)
+             LEFT JOIN p ON p.created_at AT TIME ZONE 'UTC' >= s.day
+                        AND p.created_at AT TIME ZONE 'UTC' < s.day + interval '1 day'
+            GROUP BY s.day) days) AS new_by_day,
+  (SELECT count(*) FROM per WHERE last_active_at >= now() - interval '7 days')::int AS active_7d,
+  (SELECT count(*) FROM per WHERE last_active_at >= now() - interval '30 days')::int AS active_30d,
+  (SELECT COALESCE(sum(storage_bytes), 0) FROM per)::text AS storage_bytes,
+  (SELECT COALESCE(sum(files), 0) FROM per)::text AS files,
+  (SELECT count(*) FROM bounds, p JOIN audit_events e ON e.account_id = p.id
+    WHERE e.created_at >= month_start AND e.created_at < month_end AND e.outcome = 'success'
+      AND e.action <> 'drive.rename.replay')::text AS operations,
+  (SELECT COALESCE(sum(b.bytes_sent), 0) FROM bounds, p JOIN billing_egress_events b ON b.account_id = p.id
+    WHERE b.occurred_at >= month_start AND b.occurred_at < month_end)::text AS egress_bytes,
+  (SELECT json_agg(json_build_object(
+            'partner_user_id', partner_user_id,
+            'storage_bytes', storage_bytes::text,
+            'files', files,
+            'last_active_at', to_char(last_active_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+          ORDER BY storage_bytes DESC, partner_user_id)
+     FROM (SELECT * FROM per ORDER BY storage_bytes DESC, partner_user_id LIMIT 20) top) AS top_accounts`;
+
+async function partnerUsage(partner: string) {
+  const row = (await getPool().query(USAGE_SQL, [partner])).rows[0];
+  return {
+    partner,
+    generated_at: new Date().toISOString(),
+    accounts: { total: row.total, new_by_day: row.new_by_day },
+    active: { accounts_7d: row.active_7d, accounts_30d: row.active_30d },
+    storage: { bytes: row.storage_bytes, files: Number(row.files) },
+    this_month: { operations: row.operations, egress_bytes: row.egress_bytes },
+    top_accounts: row.top_accounts ?? [],
+  };
+}
+
+/** Shared partner gate: config (404), HTTPS, secret (401), rate limit (429). */
+async function partnerResponse(request: Request, run: (partner: string) => Promise<unknown>) {
   try {
     const partners = configuredPartners();
     if (partners.length === 0) throw new ApiError('not_found', 'Endpoint not found.');
@@ -179,6 +235,19 @@ async function partnerRequest(
       throw new ApiError('permission_denied', 'HTTPS is required for API requests.');
     const partner = authenticatePartner(request, partners);
     await enforcePartnerRateLimit(partner);
+    return Response.json(await run(partner), { headers: { 'Cache-Control': 'no-store' } });
+  } catch (error) {
+    return responseForError(error instanceof ApiError ? error : errorFromDatabase(error));
+  }
+}
+
+/** The partner gate plus a JSON body with a valid partner_user_id (400). */
+function partnerRequest(
+  request: Request,
+  fields: string[],
+  run: (partner: string, partnerUserId: string, body: Record<string, unknown>) => Promise<unknown>,
+) {
+  return partnerResponse(request, async (partner) => {
     const body = await jsonBody(request);
     onlyFields(body, fields);
     const partnerUserId = body.partner_user_id;
@@ -187,11 +256,8 @@ async function partnerRequest(
         'validation_error',
         'partner_user_id must be 1-128 characters of letters, digits, "_" or "-".',
       );
-    const output = await run(partner, partnerUserId, body);
-    return Response.json(output, { headers: { 'Cache-Control': 'no-store' } });
-  } catch (error) {
-    return responseForError(error instanceof ApiError ? error : errorFromDatabase(error));
-  }
+    return run(partner, partnerUserId, body);
+  });
 }
 
 export function handlePartnerAccountsRequest(request: Request) {
@@ -206,4 +272,8 @@ export function handlePartnerAccountsRequest(request: Request) {
 
 export function handlePartnerRevokeRequest(request: Request) {
   return partnerRequest(request, ['partner_user_id'], revokeAll);
+}
+
+export function handlePartnerUsageRequest(request: Request) {
+  return partnerResponse(request, partnerUsage);
 }

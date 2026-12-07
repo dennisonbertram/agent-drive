@@ -357,7 +357,8 @@ async function addFile(
        VALUES ($1, $2, $3, $4::bigint, 'wrapped', $5)`,
       [file.rows[0].id, target.drive_id, `objects/${randomUUID()}`, size, target.agent_id],
     );
-  if (deleted) await pool.query('UPDATE files SET deleted_at = now() WHERE id = $1', [file.rows[0].id]);
+  if (deleted)
+    await pool.query('UPDATE files SET deleted_at = now() WHERE id = $1', [file.rows[0].id]);
 }
 
 const utcDay = (offsetDays: number) =>
@@ -384,10 +385,9 @@ describe('GET /api/partner/usage', () => {
     const small = await provision(newPartnerUser());
     const smallUser = partnerUsers.at(-1)!;
     await addFile(small, '/s', ['3']);
-    await pool.query(
-      "UPDATE accounts SET created_at = now() - interval '3 days' WHERE id = $1",
-      [small.account_id],
-    );
+    await pool.query("UPDATE accounts SET created_at = now() - interval '3 days' WHERE id = $1", [
+      small.account_id,
+    ]);
     await pool.query(
       `INSERT INTO audit_events (account_id, agent_id, action, outcome, http_status, created_at)
        VALUES ($1, $2, 'drive.get', 'success', 200, now() - interval '10 days')`,
@@ -413,11 +413,9 @@ describe('GET /api/partner/usage', () => {
       "INSERT INTO drives (account_id, name) VALUES ($1, 'd') RETURNING id",
       [plain.rows[0]!.id],
     );
-    await addFile(
-      { drive_id: plainDrive.rows[0]!.id, agent_id: plainAgent.rows[0]!.id },
-      '/p',
-      ['99999999999999999'],
-    );
+    await addFile({ drive_id: plainDrive.rows[0]!.id, agent_id: plainAgent.rows[0]!.id }, '/p', [
+      '99999999999999999',
+    ]);
 
     const after = await usage();
     expect(after.partner).toBe('freepi');
