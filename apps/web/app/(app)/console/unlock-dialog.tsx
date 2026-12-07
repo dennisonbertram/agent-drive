@@ -12,7 +12,13 @@ import { CopyButton } from '../copy-button';
 import { NewPassphraseForm, PassphraseForm, ResetForm, sealCommand } from './vault-forms';
 
 export type UnlockMode =
-  'passphrase' | 'recovery' | 'setup' | 'change' | 'reset' | 'passkey' | 'passkeyAdd';
+  | 'passphrase'
+  | 'recovery'
+  | 'setup'
+  | 'change'
+  | 'reset'
+  | 'passkey'
+  | 'passkeyAdd';
 export type VaultActions = {
   email: string;
   status: VaultStatus;
