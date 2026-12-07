@@ -876,7 +876,7 @@ async function run(command: string, raw: string[]) {
         ...(args.values.api ? { apiUrl: args.values.api } : {}),
       });
       process.stderr.write(
-        `Copied the key for drive ${drive}. Paste it into the unlock dialog in the console.${clipboardWait(keep, 'the key')}\n`,
+        `Copied the recovery key for drive ${drive}. Paste it into the unlock dialog in the console.${clipboardWait(keep, 'the key')}\n`,
       );
       if ((await clearing) === 'failed')
         process.stderr.write('Could not clear the clipboard; clear it yourself.\n');

@@ -479,15 +479,21 @@ export async function exportRecoveryFile(options: {
 }
 
 /**
- * Copies one drive's key (the recovery file's `key`) to the clipboard for the console's unlock
- * dialog. Like the recovery file, it is an unlock aid, not a backup, so it records nothing.
+ * Copies one drive's recovery file content to the clipboard for the console's unlock dialog. It
+ * names its drive, so the console can check the key. Like the file, it records nothing.
  */
 export async function copyDriveKey(
   options: { drive: string; apiUrl?: string; keepClipboard?: boolean },
   deps: TargetDeps = realTargetDeps,
 ) {
   const key = await recoveryKey(options);
-  return copyToClipboard(key, Boolean(options.keepClipboard), deps);
+  const file = { format: 'agent-drive-key-v1', driveId: options.drive, key };
+  return copyToClipboard(
+    JSON.stringify(file),
+    Boolean(options.keepClipboard),
+    deps,
+    `\`--drive ${options.drive} --recovery-file <path>\``,
+  );
 }
 
 async function recoveryKey(options: { drive: string; apiUrl?: string }) {

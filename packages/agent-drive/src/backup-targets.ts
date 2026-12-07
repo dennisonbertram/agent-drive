@@ -10,10 +10,25 @@ export type TargetDeps = {
   env: Record<string, string | undefined>;
 };
 
+/** The environment for helper programs, without the Agent Drive secrets. */
+export function helperEnv(env: Record<string, string | undefined>) {
+  return Object.fromEntries(
+    Object.entries(env).filter(
+      ([name]) =>
+        name !== 'AGENT_DRIVE_CREDENTIALS' &&
+        name !== 'AGENT_DRIVE_API_KEY' &&
+        !name.startsWith('AGENT_DRIVE_KEY'),
+    ),
+  );
+}
+
 export const realTargetDeps: TargetDeps = {
   run: (command, args, input) =>
     new Promise((resolve, reject) => {
-      const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'ignore'] });
+      const child = spawn(command, args, {
+        stdio: ['pipe', 'pipe', 'ignore'],
+        env: helperEnv(process.env),
+      });
       let stdout = '';
       child.stdout.on('data', (chunk) => (stdout += chunk));
       child.on('error', reject);
@@ -98,18 +113,27 @@ export type ClearResult = 'cleared' | 'unchanged' | 'kept' | 'failed';
  * Copies the secret and starts the 60-second clear at once. Returns as soon as the copy is done;
  * `clearing` never rejects; await it to keep the process alive until the clipboard is handled.
  * It is wrapped in an object because an async function returning a promise would wait for it.
+ * `instead` replaces the bundle alternatives the errors suggest.
  */
-export async function copyToClipboard(bundle: string, keep: boolean, deps: TargetDeps) {
+export async function copyToClipboard(
+  bundle: string,
+  keep: boolean,
+  deps: TargetDeps,
+  instead?: string,
+) {
   const found = tool(deps.platform);
   if (!found)
     throw new Error(
-      'The clipboard target works on macOS and Windows only. Use `--to 1password`, `--to <a file outside the repo>`, or `--stdout | <your secret store> && agent-drive credentials confirm` instead.',
+      `The clipboard target works on macOS and Windows only. Use ${
+        instead ??
+        '`--to 1password`, `--to <a file outside the repo>`, or `--stdout | <your secret store> && agent-drive credentials confirm`'
+      } instead.`,
     );
   try {
     if ((await deps.run(found.copy[0], found.copy[1], bundle)).code !== 0) throw new Error();
   } catch {
     throw new Error(
-      `Could not copy to the clipboard with ${found.copy[0]}. Nothing was exported. Use \`--to 1password\` or \`--to <a file outside the repo>\` instead.`,
+      `Could not copy to the clipboard with ${found.copy[0]}. Nothing was exported. Use ${instead ?? '`--to 1password` or `--to <a file outside the repo>`'} instead.`,
     );
   }
   // Waiting in-process needs no background process or temp file holding the secret.

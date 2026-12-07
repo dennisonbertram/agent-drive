@@ -108,7 +108,7 @@ Credentials & Account Sealing:
   credentials export --drive ID --recovery-file PATH [--force] [--api URL]
                                         Write one drive's key as a console recovery file (agent-drive-<id>.key.json). Not an account backup.
   credentials export --drive ID --to clipboard [--keep-clipboard] [--api URL]
-                                        Copy one drive's key to paste into the console's unlock dialog. Not an account backup.
+                                        Copy one drive's recovery file content to paste into the console's unlock dialog. Not an account backup.
   credentials issue --name NAME [--drive ID] [--scope S]... [--write-path P]... [--label L] (--to PATH [--force] | --stdout)
                                         Mint a new agent's key (needs delegate scope) and emit its AGENT_DRIVE_CREDENTIALS line
   credentials confirm [--method stdout|file]

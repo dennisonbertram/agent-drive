@@ -12,7 +12,7 @@ import {
   loadConfig,
   unbackedUp,
 } from './credentials.js';
-import { copyToClipboard, type TargetDeps } from './backup-targets.js';
+import { copyToClipboard, helperEnv, type TargetDeps } from './backup-targets.js';
 
 const D1 = '11111111-1111-4111-8111-111111111111';
 const dirs: string[] = [];
@@ -271,7 +271,7 @@ describe('export --to clipboard', () => {
 });
 
 describe('export --drive ID --to clipboard', () => {
-  it("copies only that drive's key and records nothing", async () => {
+  it("copies only that drive's recovery file content and records nothing", async () => {
     await setup();
     const D2 = '22222222-2222-4222-8222-222222222222';
     await writeConfig({
@@ -282,10 +282,47 @@ describe('export --drive ID --to clipboard', () => {
     const { deps, calls } = fake(() => ({ code: 0 }));
     const { clearing } = await copyDriveKey({ drive: D1, keepClipboard: true }, deps);
     expect(await clearing).toBe('kept');
-    expect(calls).toEqual([{ command: 'pbcopy', args: [], input: before.driveKeys![D1] }]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ command: 'pbcopy', args: [] });
+    expect(JSON.parse(calls[0]!.input!)).toEqual({
+      format: 'agent-drive-key-v1',
+      driveId: D1,
+      key: before.driveKeys![D1],
+    });
+    expect(calls[0]!.input).not.toContain(D2);
+    expect(calls[0]!.input).not.toContain(before.driveKeys![D2]);
+    expect(calls[0]!.input).not.toContain('tok');
     expect(await readConfig()).toEqual(before);
     await expect(
       copyDriveKey({ drive: '33333333-3333-4333-8333-333333333333' }, deps),
     ).rejects.toThrow('This machine has no saved key for drive');
+  });
+
+  it('suggests a recovery file, not a full export, when the copy fails', async () => {
+    await setup();
+    const linux = fake(() => ({ code: 0 }), 'linux');
+    await expect(copyDriveKey({ drive: D1 }, linux.deps)).rejects.toThrow(
+      `Use \`--drive ${D1} --recovery-file <path>\` instead.`,
+    );
+    const broken = fake(() => ({ code: 1 }));
+    const error = await copyDriveKey({ drive: D1 }, broken.deps).catch((e: Error) => e);
+    expect(String(error)).toContain('--recovery-file');
+    expect(String(error)).not.toMatch(/1password|--stdout/u);
+  });
+});
+
+describe('helperEnv', () => {
+  it('drops Agent Drive secrets and keeps the rest', () => {
+    expect(
+      helperEnv({
+        PATH: '/bin',
+        HOME: '/h',
+        AGENT_DRIVE_CREDENTIALS: 'c',
+        AGENT_DRIVE_API_KEY: 'k',
+        AGENT_DRIVE_KEY: 'd',
+        AGENT_DRIVE_KEY_1111: 'd1',
+        AGENT_DRIVE_API_URL: 'https://x.test',
+      }),
+    ).toEqual({ PATH: '/bin', HOME: '/h', AGENT_DRIVE_API_URL: 'https://x.test' });
   });
 });
