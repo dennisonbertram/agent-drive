@@ -72,6 +72,7 @@ const LABELS: Record<string, string> = {
   'partner.keys.revoke': 'FreePi revoked an API key',
   'partner.claim_link.create': 'FreePi made a link to connect this account',
   'partner.account.claim': 'Connected this account to a login',
+  'partner.account.claim.replace': 'Moved this login to a FreePi account',
 };
 
 export function auditLabel(action: string): string {

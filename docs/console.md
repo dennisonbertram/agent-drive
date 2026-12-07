@@ -12,7 +12,7 @@ Files has three views: Browse (folders), Recent (newest first) and Shared (share
 
 While the console is locked it shows only metadata: paths, sizes, tags, authors and timestamps. It cannot show file contents until you unlock the drive.
 
-A drive FreePi made for you can be added to your login: open Agent Drive from the FreePi dashboard, sign in, and confirm. To open its files here, choose the recovery file FreePi's `/drive backup` writes in the drive's key menu (Key needed, then Choose recovery file).
+A drive FreePi made for you can be added to your login: open Agent Drive from the FreePi dashboard, sign in, and confirm. If your login has an empty workspace (no files, agents, keys or paid plan), the FreePi drive replaces it; a workspace with anything in it is never merged or changed. To open its files here, choose the recovery file FreePi's `/drive backup` writes in the drive's key menu (Key needed, then Choose recovery file).
 
 ## Unlock
 

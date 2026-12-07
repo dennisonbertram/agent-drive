@@ -61,6 +61,19 @@ async function provision(partnerUserId: string, extra: Record<string, unknown> =
   return body;
 }
 
+/** Inserts an active key as the console would make it (partner NULL); returns its token hash. */
+async function consoleKey(partnerUserId: string) {
+  const hash = sha(`console-${randomUUID()}`);
+  await pool.query(
+    `INSERT INTO api_keys (account_id, agent_id, label, token_hash, scopes)
+     SELECT a.id, g.id, 'made in console', $2, ARRAY['read']
+       FROM accounts a JOIN agents g ON g.account_id = a.id
+      WHERE a.external_partner = 'freepi' AND a.external_partner_user_id = $1 LIMIT 1`,
+    [partnerUserId, hash],
+  );
+  return hash;
+}
+
 function newPartnerUser() {
   const id = `fp_${randomUUID().replaceAll('-', '')}`;
   partnerUsers.push(id);
@@ -264,16 +277,21 @@ describe('POST /api/partner/accounts', () => {
   it('revokes the oldest active key when minting the 11th', async () => {
     const userId = newPartnerUser();
     const keys: string[] = [];
-    for (let i = 0; i < 11; i += 1) keys.push((await provision(userId)).api_key);
+    keys.push((await provision(userId)).api_key);
+    // A key the owner made in the console (no partner) is older than all but one partner key and
+    // must survive the cap.
+    const ownerKey = await consoleKey(userId);
+    for (let i = 1; i < 11; i += 1) keys.push((await provision(userId)).api_key);
     const rows = await pool.query(
       `SELECT k.token_hash, k.revoked_at IS NOT NULL AS revoked
          FROM api_keys k JOIN accounts a ON a.id = k.account_id
         WHERE a.external_partner_user_id = $1`,
       [userId],
     );
-    expect(rows.rows.filter((row) => !row.revoked)).toHaveLength(10);
+    expect(rows.rows.filter((row) => !row.revoked)).toHaveLength(11);
     const revoked = rows.rows.filter((row) => row.revoked).map((row) => row.token_hash);
     expect(revoked).toEqual([sha(keys[0]!)]);
+    expect(rows.rows.find((row) => row.token_hash === ownerKey)?.revoked).toBe(false);
     expect((await bearer(keys[0]!, 'whoami')).status).toBe(401);
     expect((await bearer(keys[10]!, 'whoami')).status).toBe(200);
   });
@@ -288,9 +306,14 @@ describe('POST /api/partner/accounts', () => {
     expect(denied.status).toBe(401);
     expect((await bearer(first.api_key, 'whoami')).status).toBe(200);
 
+    const ownerKey = await consoleKey(userId);
     const response = await revokeRequest({ partner_user_id: userId });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ revoked: 2 });
+    const owner = await pool.query('SELECT revoked_at FROM api_keys WHERE token_hash = $1', [
+      ownerKey,
+    ]);
+    expect(owner.rows[0]?.revoked_at).toBeNull();
     expect((await bearer(first.api_key, 'whoami')).status).toBe(401);
     expect((await bearer(second.api_key, 'whoami')).status).toBe(401);
     expect((await bearer(bystander.api_key, 'whoami')).status).toBe(200);
@@ -412,9 +435,11 @@ describe('GET /api/partner/usage', () => {
       small.account_id,
     ]);
     await pool.query(
-      `INSERT INTO audit_events (account_id, agent_id, action, outcome, http_status, created_at)
-       VALUES ($1, $2, 'drive.rename.replay', 'success', 200, now() - interval '10 days')`,
-      [small.account_id, small.agent_id],
+      `INSERT INTO audit_events (api_key_id, account_id, agent_id, action, outcome, http_status, created_at)
+       SELECT k.id, k.account_id, k.agent_id, 'drive.rename.replay', 'success', 200,
+              now() - interval '10 days'
+         FROM api_keys k WHERE k.account_id = $1 AND k.partner = 'freepi'`,
+      [small.account_id],
     );
 
     // Excluded: an account being deleted, and an ordinary (non-partner) account.
@@ -497,9 +522,9 @@ describe('GET /api/partner/usage', () => {
     expect(BigInt(after.this_month.egress_bytes!) - BigInt(before.this_month.egress_bytes!)).toBe(
       7000n,
     );
-    // Two provisioning calls write two audit events each, plus one drive.list. The rename
-    // replay is not billed.
-    expect(BigInt(after.this_month.operations) - BigInt(before.this_month.operations)).toBe(5n);
+    // Requests made with partner keys only: two partner.keys.create events plus one drive.list.
+    // Account creation has no key, and the rename replay is not billed.
+    expect(BigInt(after.this_month.operations) - BigInt(before.this_month.operations)).toBe(3n);
 
     expect(after.top_accounts.length).toBeLessThanOrEqual(20);
     expect(after.top_accounts[0]).toMatchObject({

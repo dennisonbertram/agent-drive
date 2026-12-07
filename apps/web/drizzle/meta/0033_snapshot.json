@@ -1,5 +1,5 @@
 {
-  "id": "9e0d82c2-fa71-4945-ac5b-ee3d3416994f",
+  "id": "a45fcdc3-165f-490a-baf2-0267b606b9cd",
   "prevId": "0393ed5f-03dc-4be8-ad3f-9dd9a89dd5df",
   "version": "7",
   "dialect": "postgresql",
@@ -294,6 +294,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "partner_drive_id": {
+          "name": "partner_drive_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "deleting_at": {
           "name": "deleting_at",
           "type": "timestamp with time zone",
@@ -534,6 +540,12 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "partner": {
+          "name": "partner",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "issued_by_agent_id": {
           "name": "issued_by_agent_id",
@@ -3981,6 +3993,12 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "display_name": {
+          "name": "display_name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "expires_at": {
           "name": "expires_at",

@@ -31,9 +31,9 @@ const nextConfig: NextConfig = {
           { key: 'Strict-Transport-Security', value: 'max-age=31536000' },
         ],
       },
-      // The path holds a single-use claim token: keep it out of Referer headers and caches.
+      // The claim token rides in the fragment; keep the page out of caches and Referer headers anyway.
       {
-        source: '/claim/:path*',
+        source: '/claim',
         headers: [
           { key: 'Referrer-Policy', value: 'no-referrer' },
           { key: 'Cache-Control', value: 'no-store' },

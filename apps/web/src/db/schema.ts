@@ -29,6 +29,9 @@ export const accounts = pgTable(
     // user; they are keyed on the partner's name and its own opaque user id instead.
     externalPartner: text('external_partner'),
     externalPartnerUserId: text('external_partner_user_id'),
+    // The drive the partner provisioned and may use. No foreign key on purpose: drive purges must
+    // not have to lock the account row. A missing or deleting drive means it was deleted.
+    partnerDriveId: uuid('partner_drive_id'),
     deletingAt: timestamp('deleting_at', { withTimezone: true, mode: 'date' }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
@@ -272,6 +275,9 @@ export const apiKeys = pgTable(
       .notNull()
       .references(() => agents.id, { onDelete: 'cascade' }),
     label: text('label').notNull(),
+    // Set on keys a partner minted (POST /api/partner/accounts). Partner revoke and the partner
+    // key cap touch only these, never keys the account owner made in the console.
+    partner: text('partner'),
     issuedByAgentId: uuid('issued_by_agent_id').references(() => agents.id, {
       onDelete: 'set null',
     }),
@@ -681,6 +687,8 @@ export const partnerClaimLinks = pgTable(
       .notNull()
       .references(() => accounts.id, { onDelete: 'cascade' }),
     tokenHash: text('token_hash').notNull(),
+    // Who the partner says this is (FreePi sends the GitHub handle), shown on the confirm screen.
+    displayName: text('display_name'),
     expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }).notNull(),
     usedAt: timestamp('used_at', { withTimezone: true, mode: 'date' }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
