@@ -321,7 +321,7 @@ type Usage = {
   accounts: { total: number; new_by_day: { date: string; count: number }[] };
   active: { accounts_7d: number; accounts_30d: number };
   storage: { bytes: string; files: number };
-  this_month: { operations: string; egress_bytes: string };
+  this_month: { operations: string; egress_bytes: string | null };
   top_accounts: {
     partner_user_id: string;
     storage_bytes: string;
@@ -361,12 +361,34 @@ async function addFile(
     await pool.query('UPDATE files SET deleted_at = now() WHERE id = $1', [file.rows[0].id]);
 }
 
+const meteringEnv = {
+  BILLING_DRIVE_MONTH_CENTS: '100',
+  BILLING_STORAGE_GIB_MONTH_CENTS: '2',
+  BILLING_EGRESS_GIB_CENTS: '9',
+  BILLING_OPERATIONS_1000_CENTS: '1',
+  S3_LOGS_BUCKET: 'agent-drive-test-logs',
+  S3_LOGS_PREFIX: 'access/',
+};
+
+async function withEgressMetering<T>(run: () => Promise<T>) {
+  const saved = Object.fromEntries(Object.keys(meteringEnv).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, meteringEnv);
+  try {
+    return await run();
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
 const utcDay = (offsetDays: number) =>
   new Date(Date.now() + offsetDays * 86_400_000).toISOString().slice(0, 10);
 
 describe('GET /api/partner/usage', () => {
   it("reports only this partner's live accounts, aggregated", async () => {
-    const before = await usage();
+    const before = await withEgressMetering(usage);
 
     // Big: more than 2^53 bytes, so the totals must stay decimal strings. Active today.
     const big = await provision(newPartnerUser());
@@ -381,7 +403,8 @@ describe('GET /api/partner/usage', () => {
       [`test:${randomUUID()}`, big.account_id, big.agent_id, big.drive_id],
     );
 
-    // Small: created three days ago, last file operation ten days ago.
+    // Small: created three days ago, last file operation ten days ago. That operation is a rename
+    // replay: it counts as activity but is not a billed operation.
     const small = await provision(newPartnerUser());
     const smallUser = partnerUsers.at(-1)!;
     await addFile(small, '/s', ['3']);
@@ -390,7 +413,7 @@ describe('GET /api/partner/usage', () => {
     ]);
     await pool.query(
       `INSERT INTO audit_events (account_id, agent_id, action, outcome, http_status, created_at)
-       VALUES ($1, $2, 'drive.get', 'success', 200, now() - interval '10 days')`,
+       VALUES ($1, $2, 'drive.rename.replay', 'success', 200, now() - interval '10 days')`,
       [small.account_id, small.agent_id],
     );
 
@@ -417,9 +440,41 @@ describe('GET /api/partner/usage', () => {
       '99999999999999999',
     ]);
 
-    const after = await usage();
+    // Another partner's live account, inserted directly (it is not in the PROFILES allowlist).
+    // It is bigger and more active than anything above, so any leak shows in the figures below.
+    const otherUser = `other_${randomUUID()}`;
+    const other = await pool.query<{ id: string }>(
+      `INSERT INTO accounts (name, external_partner, external_partner_user_id)
+       VALUES ('other', 'otherpartner', $1) RETURNING id`,
+      [otherUser],
+    );
+    const otherId = other.rows[0]!.id;
+    accountIds.add(otherId);
+    const otherAgent = await pool.query<{ id: string }>(
+      "INSERT INTO agents (account_id, name) VALUES ($1, 'a') RETURNING id",
+      [otherId],
+    );
+    const otherDrive = await pool.query<{ id: string }>(
+      "INSERT INTO drives (account_id, name) VALUES ($1, 'd') RETURNING id",
+      [otherId],
+    );
+    const otherTarget = { drive_id: otherDrive.rows[0]!.id, agent_id: otherAgent.rows[0]!.id };
+    await addFile(otherTarget, '/o', ['88888888888888888']);
+    await pool.query(
+      `INSERT INTO audit_events (account_id, agent_id, action, outcome, http_status)
+       VALUES ($1, $2, 'drive.get', 'success', 200)`,
+      [otherId, otherTarget.agent_id],
+    );
+    await pool.query(
+      `INSERT INTO billing_egress_events (id, account_id, agent_id, drive_id, object_key, bytes_sent, occurred_at)
+       VALUES ($1, $2, $3, $4, 'objects/o', 123456, now())`,
+      [`test:${randomUUID()}`, otherId, otherTarget.agent_id, otherTarget.drive_id],
+    );
+
+    const after = await withEgressMetering(usage);
     expect(after.partner).toBe('freepi');
-    expect(Number.isNaN(Date.parse(after.generated_at))).toBe(false);
+    const generatedAt = Date.parse(after.generated_at);
+    expect(Math.abs(Date.now() - generatedAt)).toBeLessThan(60_000);
     expect(after.accounts.total - before.accounts.total).toBe(2);
 
     const days = after.accounts.new_by_day;
@@ -439,15 +494,12 @@ describe('GET /api/partner/usage', () => {
       9007199254740993n + 10n + 20n + 5n + 3n,
     );
     expect(after.storage.files - before.storage.files).toBe(3);
-    expect(BigInt(after.this_month.egress_bytes) - BigInt(before.this_month.egress_bytes)).toBe(
+    expect(BigInt(after.this_month.egress_bytes!) - BigInt(before.this_month.egress_bytes!)).toBe(
       7000n,
     );
-    // Two provisioning calls write two audit events each, plus one drive.list, plus the
-    // backdated drive.get when ten days ago falls in this UTC month.
-    const backdatedThisMonth = utcDay(-10).slice(0, 7) === utcDay(0).slice(0, 7);
-    expect(BigInt(after.this_month.operations) - BigInt(before.this_month.operations)).toBe(
-      backdatedThisMonth ? 6n : 5n,
-    );
+    // Two provisioning calls write two audit events each, plus one drive.list. The rename
+    // replay is not billed.
+    expect(BigInt(after.this_month.operations) - BigInt(before.this_month.operations)).toBe(5n);
 
     expect(after.top_accounts.length).toBeLessThanOrEqual(20);
     expect(after.top_accounts[0]).toMatchObject({
@@ -465,6 +517,14 @@ describe('GET /api/partner/usage', () => {
     }
     const ids = after.top_accounts.map((row) => row.partner_user_id);
     expect(ids).not.toContain(partnerUsers.at(-1)); // the deleting account
+    expect(ids).not.toContain(otherUser);
+    expect(JSON.stringify(after)).not.toContain(otherUser);
+  });
+
+  it('reports egress as null when egress metering is not configured', async () => {
+    const body = await usage();
+    expect(body.this_month.egress_bytes).toBeNull();
+    expect(typeof body.this_month.operations).toBe('string');
   });
 
   it('rejects a wrong secret with 401 and returns 404 when unconfigured', async () => {

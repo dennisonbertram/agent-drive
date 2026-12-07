@@ -2,6 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { getPool, withTransaction } from '../db/client';
 import { enforcePartnerRateLimit, enforceWriteBudget, lockBillingAccount } from '../billing/ledger';
+import { egressMeteringConfigured } from '../billing/providers';
 import { ApiError, errorFromDatabase, responseForError } from './errors';
 import { jsonBody, onlyFields, secureTransportAllowed, stringField } from './validation';
 
@@ -168,7 +169,8 @@ async function revokeAll(partner: string, partnerUserId: string) {
 
 // One statement, so every figure comes from the same snapshot. Storage, files and operations use
 // the billing meter's sources (versions, files, audit_events, billing_egress_events). "Active"
-// means a successful drive.* request (file reads and writes), which excludes partner provisioning.
+// means a successful drive.* request (file reads and writes, rename replays included), which
+// excludes partner provisioning.
 const USAGE_SQL = `
 WITH p AS (
   SELECT id, external_partner_user_id, created_at FROM accounts
@@ -180,24 +182,27 @@ WITH p AS (
     (SELECT count(*) FROM drives d JOIN files f ON f.drive_id = d.id
       WHERE d.account_id = p.id AND f.deleted_at IS NULL) AS files,
     (SELECT max(e.created_at) FROM audit_events e
-      WHERE e.account_id = p.id AND e.outcome = 'success' AND e.action LIKE 'drive.%'
-        AND e.action <> 'drive.rename.replay') AS last_active_at
+      WHERE e.account_id = p.id AND e.outcome = 'success' AND e.action LIKE 'drive.%') AS last_active_at
   FROM p
 ), bounds AS (
-  SELECT date_trunc('day', now() AT TIME ZONE 'UTC') AS today,
+  SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS generated_at,
+         date_trunc('day', now() AT TIME ZONE 'UTC') AS today,
          date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS month_start,
          (date_trunc('month', now() AT TIME ZONE 'UTC') + interval '1 month') AT TIME ZONE 'UTC' AS month_end
+), signups AS (
+  SELECT date_trunc('day', p.created_at AT TIME ZONE 'UTC') AS day, count(*)::int AS n
+    FROM p, bounds WHERE p.created_at >= (today - interval '29 days') AT TIME ZONE 'UTC'
+   GROUP BY 1
 )
 SELECT
+  (SELECT generated_at FROM bounds) AS generated_at,
   (SELECT count(*) FROM p)::int AS total,
-  (SELECT json_agg(json_build_object('date', to_char(day, 'YYYY-MM-DD'), 'count', n) ORDER BY day)
-     FROM (SELECT s.day, count(p.id)::int AS n
-             FROM bounds, generate_series(today - interval '29 days', today, interval '1 day') AS s(day)
-             LEFT JOIN p ON p.created_at AT TIME ZONE 'UTC' >= s.day
-                        AND p.created_at AT TIME ZONE 'UTC' < s.day + interval '1 day'
-            GROUP BY s.day) days) AS new_by_day,
-  (SELECT count(*) FROM per WHERE last_active_at >= now() - interval '7 days')::int AS active_7d,
-  (SELECT count(*) FROM per WHERE last_active_at >= now() - interval '30 days')::int AS active_30d,
+  (SELECT json_agg(json_build_object('date', to_char(s.day, 'YYYY-MM-DD'), 'count', COALESCE(signups.n, 0))
+            ORDER BY s.day)
+     FROM bounds, generate_series(today - interval '29 days', today, interval '1 day') AS s(day)
+     LEFT JOIN signups ON signups.day = s.day) AS new_by_day,
+  (SELECT count(*) FROM per WHERE last_active_at >= now() - interval '168 hours')::int AS active_7d,
+  (SELECT count(*) FROM per WHERE last_active_at >= now() - interval '720 hours')::int AS active_30d,
   (SELECT COALESCE(sum(storage_bytes), 0) FROM per)::text AS storage_bytes,
   (SELECT COALESCE(sum(files), 0) FROM per)::text AS files,
   (SELECT count(*) FROM bounds, p JOIN audit_events e ON e.account_id = p.id
@@ -217,11 +222,15 @@ async function partnerUsage(partner: string) {
   const row = (await getPool().query(USAGE_SQL, [partner])).rows[0];
   return {
     partner,
-    generated_at: new Date().toISOString(),
+    generated_at: row.generated_at,
     accounts: { total: row.total, new_by_day: row.new_by_day },
     active: { accounts_7d: row.active_7d, accounts_30d: row.active_30d },
     storage: { bytes: row.storage_bytes, files: Number(row.files) },
-    this_month: { operations: row.operations, egress_bytes: row.egress_bytes },
+    // Same rule as the account usage API: without egress metering the figure is unknown, not zero.
+    this_month: {
+      operations: row.operations,
+      egress_bytes: egressMeteringConfigured() ? row.egress_bytes : null,
+    },
     top_accounts: row.top_accounts ?? [],
   };
 }
