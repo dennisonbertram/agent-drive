@@ -310,6 +310,14 @@ account is being deleted.
 call mints a fresh key. Partner accounts have no console sign-in, so the user cannot open the
 console or request account deletion themselves; an operator does that.
 
+`GET /api/partner/usage` takes the same secret and rate limit and reports, for the calling
+partner's accounts that are not being deleted: account total and sign-ups per UTC day for the last
+30 days; accounts with a successful `drive.*` request in the last 7 and 30 days; stored bytes (all
+versions, as billed) and live files; this UTC month's metered operations and egress (the billing
+meter's sources, so provisioning calls count as operations); and the top 20 accounts by stored
+bytes with their `partner_user_id` and last `drive.*` activity. Byte and operation totals are
+decimal strings.
+
 ## Every production release
 
 The Vercel project is connected to GitHub with `prod` as its production branch.
