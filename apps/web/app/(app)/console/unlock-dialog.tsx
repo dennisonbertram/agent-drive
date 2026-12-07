@@ -101,6 +101,7 @@ export function UnlockDialog({
     attempt.current += 1;
     try {
       onKey(driveKeyFromPastedText(text, driveId), keySource(text));
+      setPasted('');
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'That key is not valid.');
     }
@@ -248,9 +249,14 @@ export function UnlockDialog({
         <label className="unlock-step">
           <span className="unlock-step-number">2</span>
           Paste the key here
+          {/* A drive key is not a password: keep password managers from offering to save it. */}
           <input
             type="password"
-            autoComplete="off"
+            autoComplete="one-time-code"
+            data-1p-ignore
+            data-lpignore="true"
+            data-bwignore
+            spellCheck={false}
             required
             data-autofocus
             placeholder="Paste with ⌘V or Ctrl+V"

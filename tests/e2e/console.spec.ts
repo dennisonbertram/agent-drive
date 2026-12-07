@@ -1973,7 +1973,7 @@ test('console preview: decrypts in the tab, shows HTML as source, renders SVG wi
       'notes.md': `# Title\n<b>bold</b>\n${sentinels['notes.md']}\n`,
       'evil.html': `<img src=x onerror="window.__pwned=1"><script>window.__pwned=1</script>${sentinels['evil.html']}`,
       'evil.svg': `<svg xmlns="http://www.w3.org/2000/svg" onload="window.__pwned=1"/>${sentinels['evil.svg']}`,
-      'logo.svg': `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" onload="window.__pwned=1"><script>window.__pwned=1</script><rect width="40" height="20" fill="#3B82F6"/><desc>${sentinels['logo.svg']}</desc></svg>`,
+      'logo.svg': `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" onload="window.__pwned=1"><script>window.__pwned=1</script><rect width="40" height="20" fill="#3B82F6"/><image href="http://svg-leak.invalid/pixel.png" width="1" height="1"/><desc>${sentinels['logo.svg']}</desc></svg>`,
       'pixel.png': Buffer.concat([png, Buffer.from(sentinels['pixel.png']!)]),
       'disguised.png': `<html><script>window.__pwned=1</script>${sentinels['disguised.png']}</html>`,
       'swap.txt': sentinels['swap.txt']!,
@@ -2088,6 +2088,8 @@ test('console preview: decrypts in the tab, shows HTML as source, renders SVG wi
       .poll(() => svgImage.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth))
       .toBe(40);
     await expect(preview('logo.svg').locator('iframe, svg, script, pre')).toHaveCount(0);
+    // An SVG drawn by <img> fetches nothing, so it cannot leak that it was opened.
+    expect(requests.filter((line) => line.includes('svg-leak.invalid'))).toEqual([]);
     await page.keyboard.press('Escape');
     // Malformed SVG (content after the root) fails to decode and says so.
     await nameButton('evil.svg').click();
