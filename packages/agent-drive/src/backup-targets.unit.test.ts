@@ -6,12 +6,13 @@ import { generateDriveKey } from './crypto.js';
 import { readConfig, writeConfig } from './config.js';
 import {
   confirmCredentials,
+  copyDriveKey,
   decodeBundle,
   exportCredentials,
   loadConfig,
   unbackedUp,
 } from './credentials.js';
-import { type TargetDeps } from './backup-targets.js';
+import { copyToClipboard, type TargetDeps } from './backup-targets.js';
 
 const D1 = '11111111-1111-4111-8111-111111111111';
 const dirs: string[] = [];
@@ -186,6 +187,24 @@ describe('export --to clipboard', () => {
     await chmod(dir, 0o700);
   });
 
+  it('returns as soon as the copy is done, before the 60-second wait ends', async () => {
+    let held = '';
+    const { deps } = fake((c) => {
+      if (c.command === 'pbcopy') held = c.input ?? '';
+      return c.command === 'pbpaste' ? { code: 0, stdout: held } : { code: 0 };
+    });
+    let release = () => {};
+    deps.sleep = () => new Promise<void>((resolve) => (release = resolve));
+    const result = await Promise.race([
+      copyToClipboard('secret', false, deps),
+      new Promise<'blocked'>((resolve) => setTimeout(() => resolve('blocked'), 200)),
+    ]);
+    expect(result).not.toBe('blocked');
+    expect(held).toBe('secret');
+    release();
+    expect(await (result as Exclude<typeof result, 'blocked'>).clearing).toBe('cleared');
+  });
+
   it('clears after 60 seconds only when the clipboard still holds the bundle', async () => {
     await setup();
     let held = '';
@@ -248,5 +267,25 @@ describe('export --to clipboard', () => {
     );
     expect(await result.clearing).toBe('kept');
     expect(sleeps).toEqual([]);
+  });
+});
+
+describe('export --drive ID --to clipboard', () => {
+  it("copies only that drive's key and records nothing", async () => {
+    await setup();
+    const D2 = '22222222-2222-4222-8222-222222222222';
+    await writeConfig({
+      driveKeys: { [D2]: generateDriveKey() },
+      driveKeyOrigins: { [D2]: 'https://x.test' },
+    });
+    const before = await readConfig();
+    const { deps, calls } = fake(() => ({ code: 0 }));
+    const { clearing } = await copyDriveKey({ drive: D1, keepClipboard: true }, deps);
+    expect(await clearing).toBe('kept');
+    expect(calls).toEqual([{ command: 'pbcopy', args: [], input: before.driveKeys![D1] }]);
+    expect(await readConfig()).toEqual(before);
+    await expect(
+      copyDriveKey({ drive: '33333333-3333-4333-8333-333333333333' }, deps),
+    ).rejects.toThrow('This machine has no saved key for drive');
   });
 });
