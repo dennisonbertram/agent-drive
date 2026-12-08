@@ -114,7 +114,7 @@ test('claim: confirm connects the FreePi account and the console explains the ke
   await expect(page.getByTestId('claimed-note')).toHaveCount(0);
 });
 
-test('claim: a login with its own Agent Drive is told nothing changed', async ({
+test('claim: a login with its own Agent Drive gets the FreePi drive added to it', async ({
   page,
   context,
 }) => {
@@ -124,24 +124,26 @@ test('claim: a login with its own Agent Drive is told nothing changed', async ({
     "INSERT INTO accounts (name, external_clerk_user_id) VALUES ('Personal workspace', $1) RETURNING id",
     [userId],
   );
-  accountIds.push(own.rows[0]!.id);
+  const ownId = own.rows[0]!.id;
+  accountIds.push(ownId);
   // Not empty: it has an agent of its own.
-  await database.query("INSERT INTO agents (account_id, name) VALUES ($1, 'laptop')", [
-    own.rows[0]!.id,
-  ]);
+  await database.query("INSERT INTO agents (account_id, name) VALUES ($1, 'laptop')", [ownId]);
   await signIn(context, userId);
 
   await page.goto(`/claim#t=${token}`);
-  await expect(
-    page.getByRole('heading', { name: 'This login already has its own Agent Drive' }),
-  ).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Confirm' })).toHaveCount(0);
-  await shoot(page, 'has-own');
-  const { rows } = await database.query(
-    'SELECT external_clerk_user_id FROM accounts WHERE id = $1',
-    [accountId],
+  await expect(page.getByTestId('merges')).toContainText(
+    'Confirming adds your FreePi drive to it as a separate drive named freepi',
   );
-  expect(rows[0]!.external_clerk_user_id).toBeNull();
+  await shoot(page, 'merge');
+  await page.getByRole('button', { name: 'Confirm' }).click();
+  await page.waitForURL((url) => url.pathname === '/console');
+  await expect(page.getByTestId('drive-menu-button')).toContainText('freepi');
+  // The partner account row is gone; its drive and mapping now belong to the login's account.
+  const { rows } = await database.query<{ id: string; external_partner: string | null }>(
+    'SELECT id, external_partner FROM accounts WHERE id = ANY($1::uuid[])',
+    [[accountId, ownId]],
+  );
+  expect(rows).toEqual([{ id: ownId, external_partner: 'freepi' }]);
 });
 
 test('claim: an unknown or expired link says to open Agent Drive from FreePi again', async ({

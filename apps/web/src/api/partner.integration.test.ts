@@ -274,6 +274,96 @@ describe('POST /api/partner/accounts', () => {
     expect(accounts.rows[0].n).toBe(1);
   });
 
+  describe('key refresh (drive_id)', () => {
+    const accountsOf = async (userId: string) =>
+      (
+        await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM accounts
+            WHERE external_partner = 'freepi' AND external_partner_user_id = $1`,
+          [userId],
+        )
+      ).rows[0]!.n;
+    const errorOf = async (response: Response) =>
+      ((await response.json()) as { error: { code: string; message: string } }).error;
+
+    it('mints a new key for the same drive and account', async () => {
+      const userId = newPartnerUser();
+      const first = await provision(userId);
+      const again = await provision(userId, { drive_id: first.drive_id });
+      expect(again).toMatchObject({
+        account_id: first.account_id,
+        drive_id: first.drive_id,
+        created: false,
+      });
+      expect(again.api_key).not.toBe(first.api_key);
+      // The same UUID in upper case names the same drive.
+      const upper = await provision(userId, { drive_id: first.drive_id.toUpperCase() });
+      expect(upper.drive_id).toBe(first.drive_id);
+      expect((await bearer(again.api_key, `drives/${first.drive_id}/list`)).status).toBe(200);
+    });
+
+    it('answers 410 gone and creates nothing when the account was purged or never existed', async () => {
+      const userId = newPartnerUser();
+      const first = await provision(userId);
+      // What the account purge leaves: no account row at all.
+      await pool.query('DELETE FROM audit_events WHERE account_id = $1', [first.account_id]);
+      await pool.query('DELETE FROM accounts WHERE id = $1', [first.account_id]);
+      const refresh = await provisionRequest({ partner_user_id: userId, drive_id: first.drive_id });
+      expect(refresh.status).toBe(410);
+      expect((await errorOf(refresh)).code).toBe('gone');
+      expect(await accountsOf(userId)).toBe(0);
+
+      const stranger = newPartnerUser();
+      const unknown = await provisionRequest({
+        partner_user_id: stranger,
+        drive_id: randomUUID(),
+      });
+      expect(unknown.status).toBe(410);
+      expect(await accountsOf(stranger)).toBe(0);
+
+      // Without drive_id the call is first setup, as before: a new account.
+      const setup = await provision(userId);
+      expect(setup.created).toBe(true);
+      expect(setup.account_id).not.toBe(first.account_id);
+    });
+
+    it('answers 410 gone when the partner drive was deleted or is not the one named', async () => {
+      const userId = newPartnerUser();
+      const first = await provision(userId);
+      const other = await provisionRequest({ partner_user_id: userId, drive_id: randomUUID() });
+      expect(other.status).toBe(410);
+      await pool.query('UPDATE drives SET deleting_at = now() WHERE id = $1', [first.drive_id]);
+      for (const body of [{ drive_id: first.drive_id }, {}]) {
+        const response = await provisionRequest({ partner_user_id: userId, ...body });
+        expect(response.status, JSON.stringify(body)).toBe(410);
+        expect((await errorOf(response)).code).toBe('gone');
+      }
+      const keys = await pool.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM api_keys WHERE account_id = $1',
+        [first.account_id],
+      );
+      expect(keys.rows[0]!.n).toBe(1);
+    });
+
+    it('answers 409 account_deleting while the account is being deleted', async () => {
+      const userId = newPartnerUser();
+      const first = await provision(userId);
+      await pool.query('UPDATE accounts SET deleting_at = now() WHERE id = $1', [first.account_id]);
+      for (const body of [{ drive_id: first.drive_id }, {}]) {
+        const response = await provisionRequest({ partner_user_id: userId, ...body });
+        expect(response.status, JSON.stringify(body)).toBe(409);
+        expect((await errorOf(response)).code).toBe('account_deleting');
+      }
+    });
+
+    it('rejects a drive_id that is not a UUID with 400', async () => {
+      for (const drive_id of ['x', 7, null]) {
+        const response = await provisionRequest({ partner_user_id: newPartnerUser(), drive_id });
+        expect(response.status, String(drive_id)).toBe(400);
+      }
+    });
+  });
+
   it('revokes the oldest active key when minting the 11th', async () => {
     const userId = newPartnerUser();
     const keys: string[] = [];

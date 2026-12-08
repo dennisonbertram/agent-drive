@@ -4,12 +4,14 @@ import { fileURLToPath } from 'node:url';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { S3Client } from '@aws-sdk/client-s3';
 import { POST as PROVISION } from '../../app/api/partner/accounts/route';
 import { POST as CLAIM_LINK } from '../../app/api/partner/accounts/claim-link/route';
 import { GET as USAGE } from '../../app/api/partner/usage/route';
 import { claimPreview, confirmClaim, handleClaimRequest } from './claim';
-import { handleConsoleApiRequest } from './handler';
+import { runDeletionMaintenance } from './deletion';
+import { handleApiRequest, handleConsoleApiRequest } from './handler';
 
 const pool = new Pool({
   connectionString:
@@ -56,9 +58,14 @@ async function claimLink(partnerUserId: string, displayName?: string) {
   return { ...body, token, accountId };
 }
 
-async function provision(partnerUserId: string) {
-  const response = await partnerPost(PROVISION, '', { partner_user_id: partnerUserId });
-  const body = (await response.json()) as { account_id: string; drive_id: string };
+async function provision(partnerUserId: string, extra: Record<string, unknown> = {}) {
+  const response = await partnerPost(PROVISION, '', { partner_user_id: partnerUserId, ...extra });
+  const body = (await response.json()) as {
+    account_id: string;
+    drive_id: string;
+    api_key: string;
+    created: boolean;
+  };
   if (response.status === 200) accountIds.add(body.account_id);
   return { status: response.status, body };
 }
@@ -101,6 +108,49 @@ async function consoleAccount(userId: string) {
   await pool.query("INSERT INTO agents (account_id, name) VALUES ($1, '__console__')", [id]);
   await pool.query('INSERT INTO billing_accounts (account_id) VALUES ($1)', [id]);
   return id;
+}
+
+async function exists(accountId: string) {
+  return !!(await pool.query('SELECT 1 FROM accounts WHERE id = $1', [accountId])).rowCount;
+}
+
+function bearer(key: string, path: string) {
+  return handleApiRequest(
+    new Request(`${root}/api/v1/${path}`, { headers: { authorization: `Bearer ${key}` } }),
+  );
+}
+
+/** A drive with one live file and version in it; the object key uses the given account prefix. */
+async function addFile(
+  accountId: string,
+  driveId: string,
+  path: string,
+  prefixAccount = accountId,
+) {
+  const agent = await pool.query<{ id: string }>(
+    'SELECT id FROM agents WHERE account_id = $1 ORDER BY created_at LIMIT 1',
+    [accountId],
+  );
+  const file = await pool.query<{ id: string }>(
+    'INSERT INTO files (drive_id, path) VALUES ($1, $2) RETURNING id',
+    [driveId, path],
+  );
+  const versionId = randomUUID();
+  await pool.query(
+    `INSERT INTO versions (id, file_id, drive_id, object_key, ciphertext_size, wrapped_key, agent_id)
+     VALUES ($1, $2, $3, $4, 42, 'wrapped', $5)`,
+    [
+      versionId,
+      file.rows[0]!.id,
+      driveId,
+      `objects/${prefixAccount}/${driveId}/${versionId}`,
+      agent.rows[0]!.id,
+    ],
+  );
+  await pool.query('UPDATE files SET current_version_id = $2 WHERE id = $1', [
+    file.rows[0]!.id,
+    versionId,
+  ]);
 }
 
 async function auditRows(accountId: string, action: string) {
@@ -229,9 +279,9 @@ describe('POST /api/partner/accounts/claim-link', () => {
     ]);
     const link = await claimLink(partnerUserId);
     expect(link.accountId).toBe(provisioned.body.account_id);
-    // Provisioning refuses instead of granting a new drive.
+    // Provisioning refuses (410 gone) instead of granting a new drive.
     const again = await provision(partnerUserId);
-    expect(again.status).toBe(409);
+    expect(again.status).toBe(410);
     const after = await pool.query(
       `SELECT (SELECT count(*)::int FROM drives WHERE account_id = $1) AS drives,
               (SELECT count(*)::int FROM api_keys WHERE account_id = $1) AS keys`,
@@ -282,6 +332,9 @@ describe('claim confirm', () => {
       drives: ['freepi'],
       storage_bytes: '0',
       replaces_empty: false,
+      merges: false,
+      operation: 'attach',
+      target_account_id: null,
     });
 
     expect(await confirmClaim(link.token, userId)).toEqual({ state: 'claimed' });
@@ -392,43 +445,26 @@ describe('claim confirm', () => {
           [accountId, sha(randomUUID())],
         ),
     ],
-    [
-      'a paid plan',
-      (accountId) =>
-        pool.query("UPDATE billing_accounts SET plan = 'developer' WHERE account_id = $1", [
-          accountId,
-        ]),
-    ],
-    [
-      'a Stripe customer',
-      (accountId) =>
-        pool.query('UPDATE billing_accounts SET stripe_customer_id = $2 WHERE account_id = $1', [
-          accountId,
-          `cus_${randomUUID().replaceAll('-', '')}`,
-        ]),
-    ],
   ];
   for (const [what, add] of notEmpty)
-    it(`changes nothing when the login's own account has ${what}`, async () => {
+    it(`merges the partner drive when the login's own account has ${what}`, async () => {
       const link = await claimLink(newPartnerUser());
       const userId = newClerkUser();
       const ownId = await consoleAccount(userId);
       await add(ownId);
 
-      expect((await claimPreview(link.token, userId)).state).toBe('has_own');
-      expect(await confirmClaim(link.token, userId)).toEqual({ state: 'has_own' });
-      expect((await owner(link.accountId)).external_clerk_user_id).toBeNull();
-      expect((await owner(ownId)).external_clerk_user_id).toBe(userId);
-      const used = await pool.query(
-        'SELECT used_at FROM partner_claim_links WHERE account_id = $1',
-        [link.accountId],
-      );
-      expect(used.rows).toEqual([{ used_at: null }]);
-      expect(await auditRows(link.accountId, 'partner.account.claim')).toEqual([
-        { user_id: null, outcome: 'failure', http_status: 409 },
-      ]);
-      // A different login can still use the same link.
-      expect(await confirmClaim(link.token, newClerkUser())).toEqual({ state: 'claimed' });
+      expect(await claimPreview(link.token, userId)).toMatchObject({
+        state: 'ready',
+        merges: true,
+        replaces_empty: false,
+        drives: ['freepi'],
+      });
+      expect(await confirmClaim(link.token, userId)).toEqual({ state: 'claimed' });
+      expect(await exists(link.accountId)).toBe(false);
+      expect(await owner(ownId)).toMatchObject({
+        external_clerk_user_id: userId,
+        external_partner: 'freepi',
+      });
     });
 
   it('refuses used or expired links without locking or auditing', async () => {
@@ -485,6 +521,429 @@ describe('claim confirm', () => {
   });
 });
 
+describe('claim merge into a login with its own files', () => {
+  async function target(userId: string) {
+    const id = await consoleAccount(userId);
+    const drive = await pool.query<{ id: string }>(
+      "INSERT INTO drives (account_id, name) VALUES ($1, 'mine') RETURNING id",
+      [id],
+    );
+    await addFile(id, drive.rows[0]!.id, '/notes.txt');
+    return { id, driveId: drive.rows[0]!.id };
+  }
+
+  it('moves the partner drive, keys and mapping into the login account and removes the shell', async () => {
+    const partnerUserId = newPartnerUser();
+    const first = await provision(partnerUserId);
+    expect(first.status).toBe(200);
+    const sourceId = first.body.account_id;
+    const driveId = first.body.drive_id;
+    await addFile(sourceId, driveId, '/from-freepi.txt');
+    const link = await claimLink(partnerUserId, 'octocat');
+    const userId = newClerkUser();
+    const own = await target(userId);
+    // Downloads FreePi already authorized this month (provisioning created the period row).
+    await pool.query(
+      'UPDATE billing_periods SET authorized_egress_bytes = 1000 WHERE account_id = $1',
+      [sourceId],
+    );
+    await pool.query(
+      `INSERT INTO billing_egress_events (id, account_id, drive_id, object_key, bytes_sent, occurred_at)
+       VALUES ($1, $2, $3, 'objects/x', 7, now())`,
+      [`test:${randomUUID()}`, sourceId, driveId],
+    );
+    const history = await pool.query<{ id: string }>(
+      'SELECT id FROM audit_events WHERE account_id = $1',
+      [sourceId],
+    );
+    // partner.account.create, partner.keys.create and partner.claim_link.create at least.
+    expect(history.rows.length).toBeGreaterThanOrEqual(3);
+
+    expect(await claimPreview(link.token, userId)).toEqual({
+      state: 'ready',
+      user_id: userId,
+      display_name: 'octocat',
+      drives: ['freepi'],
+      storage_bytes: '42',
+      replaces_empty: false,
+      merges: true,
+      operation: 'merge',
+      target_account_id: own.id,
+    });
+    expect(await confirmClaim(link.token, userId)).toEqual({ state: 'claimed' });
+
+    // The shell is gone; the drive, its files and the mapping now belong to the login's account.
+    expect(await exists(sourceId)).toBe(false);
+    const moved = await pool.query(
+      `SELECT d.account_id, d.name, a.external_partner, a.external_partner_user_id,
+              a.partner_drive_id, a.external_clerk_user_id
+         FROM drives d JOIN accounts a ON a.id = d.account_id WHERE d.id = $1`,
+      [driveId],
+    );
+    expect(moved.rows[0]).toEqual({
+      account_id: own.id,
+      name: 'freepi',
+      external_partner: 'freepi',
+      external_partner_user_id: partnerUserId,
+      partner_drive_id: driveId,
+      external_clerk_user_id: userId,
+    });
+    // The login's own drive and file are untouched.
+    const mine = await pool.query(
+      `SELECT d.account_id, d.name, (SELECT count(*)::int FROM files f WHERE f.drive_id = d.id) AS files
+         FROM drives d WHERE d.id = $1`,
+      [own.driveId],
+    );
+    expect(mine.rows[0]).toEqual({ account_id: own.id, name: 'mine', files: 1 });
+
+    // The key FreePi already holds still reads its drive, and only its drive.
+    const listed = await bearer(first.body.api_key, `drives/${driveId}/list`);
+    expect(listed.status).toBe(200);
+    expect(JSON.stringify(await listed.json())).toContain('/from-freepi.txt');
+    expect((await bearer(first.body.api_key, `drives/${own.driveId}/list`)).status).toBe(403);
+
+    // Provisioning and key refresh for that FreePi user find the login's account and the same drive.
+    for (const extra of [{}, { drive_id: driveId }]) {
+      const again = await provision(partnerUserId, extra);
+      expect(again.status).toBe(200);
+      expect(again.body).toMatchObject({ account_id: own.id, drive_id: driveId, created: false });
+      expect((await bearer(again.body.api_key, `drives/${driveId}/list`)).status).toBe(200);
+    }
+
+    const authorized = await pool.query<{ bytes: string }>(
+      'SELECT COALESCE(sum(authorized_egress_bytes), 0)::text AS bytes FROM billing_periods WHERE account_id = $1',
+      [own.id],
+    );
+    expect(authorized.rows[0]!.bytes).toBe('1000');
+    // The FreePi activity log and egress records moved with the drive; none were deleted.
+    const movedHistory = await pool.query<{ account_id: string }>(
+      'SELECT DISTINCT account_id FROM audit_events WHERE id = ANY($1::uuid[])',
+      [history.rows.map((row) => row.id)],
+    );
+    expect(movedHistory.rows).toEqual([{ account_id: own.id }]);
+    expect(
+      (
+        await pool.query(
+          'SELECT account_id, bytes_sent::int AS bytes FROM billing_egress_events WHERE drive_id = $1',
+          [driveId],
+        )
+      ).rows,
+    ).toEqual([{ account_id: own.id, bytes: 7 }]);
+    expect(await auditRows(own.id, 'partner.account.merge')).toEqual([
+      { user_id: userId, outcome: 'success', http_status: 200 },
+    ]);
+    // The spent link reads back as the owner's; anyone else sees it expired.
+    expect((await claimPreview(link.token, userId)).state).toBe('yours');
+    expect(await confirmClaim(link.token, userId)).toEqual({ state: 'yours' });
+    expect(await confirmClaim(link.token, newClerkUser())).toEqual({ state: 'expired' });
+
+    // The console sees both drives.
+    const drives = (await (await consoleRequest(userId, 'drives')).json()) as {
+      items: { name: string }[];
+    };
+    expect(drives.items.map((drive) => drive.name).sort()).toEqual(['freepi', 'mine']);
+
+    // Deleting the moved drive on the website also purges the objects it kept under the old
+    // account id, then the partner gets 410 gone for it.
+    const queued = await consoleRequest(userId, `drives/${driveId}`, 'DELETE', {
+      confirmation: 'freepi',
+    });
+    expect(queued.status).toBe(202);
+    const job = ((await queued.json()) as { deletion: { id: string } }).deletion;
+    await pool.query('UPDATE deletion_jobs SET not_before = now() WHERE id = $1', [job.id]);
+    const prefixes: string[] = [];
+    const store = {
+      send: vi.fn(async (command: { input: { Prefix?: string } }) => {
+        if (command.input.Prefix) prefixes.push(command.input.Prefix);
+        return { Versions: [], DeleteMarkers: [], Contents: [], IsTruncated: false };
+      }),
+    } as unknown as S3Client;
+    await runDeletionMaintenance({ objectStore: store, jobIds: [job.id] });
+    expect(prefixes).toContain(`objects/${sourceId}/${driveId}/`);
+    expect(prefixes).toContain(`objects/${own.id}/${driveId}/`);
+    expect(prefixes).toContain(`staging/${sourceId}/${driveId}/`);
+    expect((await pool.query('SELECT 1 FROM drives WHERE id = $1', [driveId])).rowCount).toBe(0);
+    expect((await provision(partnerUserId, { drive_id: driveId })).status).toBe(410);
+  });
+
+  it('renames the moved drive and agent when the login already uses those names', async () => {
+    const partnerUserId = newPartnerUser();
+    const first = await provision(partnerUserId);
+    const link = await claimLink(partnerUserId);
+    const userId = newClerkUser();
+    const ownId = await consoleAccount(userId);
+    await pool.query("INSERT INTO drives (account_id, name) VALUES ($1, 'freepi')", [ownId]);
+    await pool.query("INSERT INTO agents (account_id, name) VALUES ($1, 'free-pi-cli')", [ownId]);
+
+    expect(await confirmClaim(link.token, userId)).toEqual({ state: 'claimed' });
+    const names = await pool.query(
+      `SELECT (SELECT name FROM drives WHERE id = $1) AS drive,
+              (SELECT name FROM agents WHERE id = $2) AS agent,
+              (SELECT account_id FROM agents WHERE id = $2) AS agent_account`,
+      [first.body.drive_id, (first.body as unknown as { agent_id: string }).agent_id],
+    );
+    expect(names.rows[0]).toEqual({
+      drive: 'freepi-2',
+      agent: 'free-pi-cli-2',
+      agent_account: ownId,
+    });
+    // Refreshed keys keep using the moved agent, not the login's own free-pi-cli.
+    const again = await provision(partnerUserId, { drive_id: first.body.drive_id });
+    expect(again.status).toBe(200);
+    expect(again.body.account_id).toBe(ownId);
+    expect((again.body as unknown as { agent_id: string }).agent_id).toBe(
+      (first.body as unknown as { agent_id: string }).agent_id,
+    );
+  });
+
+  it('merges past the Free drive limit; existing enforcement then refuses new writes', async () => {
+    const partnerUserId = newPartnerUser();
+    const first = await provision(partnerUserId);
+    const link = await claimLink(partnerUserId);
+    const userId = newClerkUser();
+    const own = await target(userId);
+    // The login's Free account already uses all 3 drives.
+    for (const name of ['two', 'three'])
+      await pool.query('INSERT INTO drives (account_id, name) VALUES ($1, $2)', [own.id, name]);
+
+    expect(await confirmClaim(link.token, userId)).toEqual({ state: 'claimed' });
+    const put = await handleApiRequest(
+      new Request(`${root}/api/v1/drives/${first.body.drive_id}/put`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${first.body.api_key}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ path: '/new.txt', ciphertextSize: 10, wrappedKey: 'wrapped' }),
+      }),
+    );
+    expect(put.status).toBe(402);
+    expect(await put.json()).toMatchObject({
+      error: { code: 'payment_required', limit: 'drives' },
+    });
+    // Reads keep working.
+    expect((await bearer(first.body.api_key, `drives/${first.body.drive_id}/list`)).status).toBe(
+      200,
+    );
+  });
+
+  const refused: [string, string, (userId: string) => Promise<string>][] = [
+    [
+      'already has a partner drive',
+      'partner',
+      async (userId) => {
+        // The login already claimed another FreePi account.
+        const earlier = await claimLink(newPartnerUser());
+        expect(await confirmClaim(earlier.token, userId)).toEqual({ state: 'claimed' });
+        return earlier.accountId;
+      },
+    ],
+    ...(['a paid plan', 'a Stripe customer', 'a paid billing period'] as const).map(
+      (what) =>
+        [
+          `has ${what}`,
+          'paid',
+          async (userId: string) => {
+            const { id } = await target(userId);
+            await pool.query(
+              {
+                'a paid plan':
+                  "UPDATE billing_accounts SET plan = 'developer' WHERE account_id = $1",
+                'a Stripe customer':
+                  "UPDATE billing_accounts SET stripe_customer_id = 'cus_' || replace($1::text, '-', '') WHERE account_id = $1",
+                // Reset to Free (sandbox reset script) but still holding a paid month.
+                'a paid billing period':
+                  "INSERT INTO billing_periods (account_id, period_start, plan) VALUES ($1, '2026-01-01T00:00:00Z', 'developer')",
+              }[what],
+              [id],
+            );
+            return id;
+          },
+        ] as [string, string, (userId: string) => Promise<string>],
+    ),
+    [
+      'is being deleted',
+      'deleting',
+      async (userId) => {
+        const { id } = await target(userId);
+        await pool.query('UPDATE accounts SET deleting_at = now() WHERE id = $1', [id]);
+        return id;
+      },
+    ],
+  ];
+  for (const [what, reason, makeOwn] of refused)
+    it(`changes nothing when the login's account ${what}`, async () => {
+      const partnerUserId = newPartnerUser();
+      const link = await claimLink(partnerUserId);
+      const userId = newClerkUser();
+      const ownId = await makeOwn(userId);
+      const before = await owner(ownId);
+
+      expect(await claimPreview(link.token, userId)).toEqual({
+        state: 'has_own',
+        user_id: userId,
+        reason,
+      });
+      expect(await confirmClaim(link.token, userId)).toEqual({ state: 'has_own', reason });
+      expect(await owner(link.accountId)).toEqual({
+        external_clerk_user_id: null,
+        external_partner: 'freepi',
+        external_partner_user_id: partnerUserId,
+      });
+      expect(await owner(ownId)).toEqual(before);
+      const used = await pool.query(
+        'SELECT used_at FROM partner_claim_links WHERE account_id = $1',
+        [link.accountId],
+      );
+      expect(used.rows).toEqual([{ used_at: null }]);
+      expect(await auditRows(link.accountId, 'partner.account.claim')).toEqual([
+        { user_id: null, outcome: 'failure', http_status: 409 },
+      ]);
+    });
+
+  it('refuses while an upload to the partner drive is in progress, then merges', async () => {
+    const partnerUserId = newPartnerUser();
+    const first = await provision(partnerUserId);
+    const link = await claimLink(partnerUserId);
+    const userId = newClerkUser();
+    await target(userId);
+    const keyId = (
+      await pool.query<{ id: string; agent_id: string }>(
+        'SELECT id, agent_id FROM api_keys WHERE account_id = $1',
+        [first.body.account_id],
+      )
+    ).rows[0]!;
+    const intent = await pool.query<{ id: string }>(
+      `INSERT INTO upload_intents
+         (api_key_id, account_id, agent_id, drive_id, path, staging_key, ciphertext_size,
+          wrapped_key, conditional_mode, expires_at)
+       VALUES ($1, $2, $3, $4, '/up.bin', $5, 7, 'wrapped', 'unconditional', now() + interval '1 hour')
+       RETURNING id`,
+      [
+        keyId.id,
+        first.body.account_id,
+        keyId.agent_id,
+        first.body.drive_id,
+        `staging/${first.body.account_id}/${first.body.drive_id}/${randomUUID()}`,
+      ],
+    );
+    expect(await confirmClaim(link.token, userId)).toEqual({ state: 'has_own', reason: 'busy' });
+    expect(await exists(first.body.account_id)).toBe(true);
+    await pool.query(
+      "UPDATE upload_intents SET expires_at = now() - interval '1 second' WHERE id = $1",
+      [intent.rows[0]!.id],
+    );
+    expect(await confirmClaim(link.token, userId)).toEqual({ state: 'claimed' });
+  });
+
+  it('confirm must repeat the previewed operation and target, or nothing happens', async () => {
+    const link = await claimLink(newPartnerUser());
+    const userId = newClerkUser();
+    const own = await target(userId);
+    const preview = (await (
+      await claimRequest('preview', userId, { token: link.token })
+    ).json()) as {
+      operation: string;
+      target_account_id: string | null;
+    };
+    expect(preview).toMatchObject({ operation: 'merge', target_account_id: own.id });
+    // A page that showed "attach" (for example before the login's account existed) is refused.
+    for (const stale of [
+      { operation: 'attach', target_account_id: null },
+      { operation: 'merge', target_account_id: randomUUID() },
+    ]) {
+      const response = await claimRequest('confirm', userId, {
+        token: link.token,
+        user_id: userId,
+        ...stale,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ state: 'changed' });
+    }
+    expect(await exists(link.accountId)).toBe(true);
+    const missing = await claimRequest('confirm', userId, { token: link.token, user_id: userId });
+    expect(missing.status).toBe(400);
+    expect(((await missing.json()) as { error: { message: string } }).error.message).toBe(
+      'This page is out of date. Reload it and confirm again.',
+    );
+    const ok = await claimRequest('confirm', userId, {
+      token: link.token,
+      user_id: userId,
+      operation: preview.operation,
+      target_account_id: preview.target_account_id,
+    });
+    expect(await ok.json()).toEqual({ state: 'claimed' });
+  });
+
+  it('answers yours to an overlapping second confirm of the same merge', async () => {
+    const link = await claimLink(newPartnerUser());
+    const userId = newClerkUser();
+    await target(userId);
+    const results = await Promise.all([
+      confirmClaim(link.token, userId),
+      confirmClaim(link.token, userId),
+    ]);
+    expect(results.map((result) => result.state).sort()).toEqual(['claimed', 'yours']);
+  });
+
+  it('refuses a partner account holding more than its partner drive', async () => {
+    const link = await claimLink(newPartnerUser());
+    await pool.query("INSERT INTO drives (account_id, name) VALUES ($1, 'extra')", [
+      link.accountId,
+    ]);
+    const userId = newClerkUser();
+    await target(userId);
+    expect(await confirmClaim(link.token, userId)).toEqual({
+      state: 'has_own',
+      reason: 'unsupported',
+    });
+    expect(await exists(link.accountId)).toBe(true);
+  });
+
+  it('refuses a spent link after a merge', async () => {
+    const partnerUserId = newPartnerUser();
+    const link = await claimLink(partnerUserId);
+    const userId = newClerkUser();
+    await target(userId);
+    expect(await confirmClaim(link.token, userId)).toEqual({ state: 'claimed' });
+    const otherUser = newClerkUser();
+    await target(otherUser);
+    expect(await confirmClaim(link.token, otherUser)).toEqual({ state: 'expired' });
+  });
+
+  it('serializes with concurrent provisioning: one account, every key on it', async () => {
+    const partnerUserId = newPartnerUser();
+    const first = await provision(partnerUserId);
+    const link = await claimLink(partnerUserId);
+    const userId = newClerkUser();
+    const own = await target(userId);
+
+    const [claimed, ...provisioned] = await Promise.all([
+      confirmClaim(link.token, userId),
+      ...Array.from({ length: 4 }, () => provision(partnerUserId)),
+    ]);
+    expect(claimed).toEqual({ state: 'claimed' });
+    for (const result of provisioned) {
+      expect(result.status).toBe(200);
+      expect(result.body.drive_id).toBe(first.body.drive_id);
+      // Keys minted before the merge moved with it; every key works on the drive now.
+      expect((await bearer(result.body.api_key, `drives/${first.body.drive_id}/list`)).status).toBe(
+        200,
+      );
+    }
+    const accounts = await pool.query(
+      `SELECT id FROM accounts WHERE external_partner = 'freepi' AND external_partner_user_id = $1`,
+      [partnerUserId],
+    );
+    expect(accounts.rows).toEqual([{ id: own.id }]);
+    const keys = await pool.query<{ account_id: string }>(
+      "SELECT DISTINCT account_id FROM api_keys WHERE partner = 'freepi' AND drive_ids = ARRAY[$1::uuid]",
+      [first.body.drive_id],
+    );
+    expect(keys.rows).toEqual([{ account_id: own.id }]);
+  });
+});
+
 describe('POST /api/claim and /api/claim/preview', () => {
   it('needs a session and a same-origin request, and binds confirm to the previewed login', async () => {
     const link = await claimLink(newPartnerUser());
@@ -515,7 +974,12 @@ describe('POST /api/claim and /api/claim/preview', () => {
     );
     expect((await owner(link.accountId)).external_clerk_user_id).toBeNull();
 
-    const ok = await claimRequest('confirm', userId, { token: link.token, user_id: userId });
+    const ok = await claimRequest('confirm', userId, {
+      token: link.token,
+      user_id: userId,
+      operation: 'attach',
+      target_account_id: null,
+    });
     expect(ok.status).toBe(200);
     expect(await ok.json()).toEqual({ state: 'claimed' });
   });

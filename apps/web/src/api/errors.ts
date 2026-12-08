@@ -4,6 +4,8 @@ export type ErrorCode =
   | 'permission_denied'
   | 'not_found'
   | 'conflict'
+  | 'account_deleting'
+  | 'gone'
   | 'quota_exceeded'
   | 'payment_required'
   | 'rate_limited'
@@ -19,6 +21,8 @@ const statuses: Record<ErrorCode, number> = {
   permission_denied: 403,
   not_found: 404,
   conflict: 409,
+  account_deleting: 409,
+  gone: 410,
   quota_exceeded: 413,
   payment_required: 402,
   rate_limited: 429,
