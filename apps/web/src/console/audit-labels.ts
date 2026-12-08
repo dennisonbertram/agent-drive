@@ -73,6 +73,7 @@ const LABELS: Record<string, string> = {
   'partner.claim_link.create': 'FreePi made a link to connect this account',
   'partner.account.claim': 'Connected this account to a login',
   'partner.account.claim.replace': 'Moved this login to a FreePi account',
+  'partner.account.merge': 'Added the FreePi drive to this account',
 };
 
 export function auditLabel(action: string): string {
@@ -85,6 +86,8 @@ const ERROR_LABELS: Record<string, string> = {
   permission_denied: 'not allowed',
   not_found: 'not found',
   conflict: 'conflict',
+  account_deleting: 'account being deleted',
+  gone: 'deleted',
   job_approval_changed: 'job approval changed',
   quota_exceeded: 'over quota',
   payment_required: 'payment required',

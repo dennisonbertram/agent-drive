@@ -13,10 +13,12 @@ const TOKEN_KEY = 'agent-drive:claim-token';
 type Preview = {
   state: 'expired' | 'yours' | 'other_login' | 'has_own' | 'ready';
   user_id: string;
+  reason?: 'partner' | 'deleting' | 'unsupported';
   display_name?: string | null;
   drives?: string[];
   storage_bytes?: string;
   replaces_empty?: boolean;
+  merges?: boolean;
 };
 type View =
   | { kind: 'loading' }
@@ -156,7 +158,10 @@ export default function Claim({
       (data?.state === 'expired' || data?.state === 'other_login' || data?.state === 'has_own')
     ) {
       if (data.state === 'expired') stored('clear');
-      setView({ kind: 'state', preview: { state: data.state, user_id: userId } });
+      setView({
+        kind: 'state',
+        preview: { state: data.state, user_id: userId, ...(data.reason ? { reason: data.reason } : {}) },
+      });
     } else {
       setError(data?.error?.message ?? 'Something went wrong. Nothing was changed. Try again.');
     }
@@ -198,13 +203,27 @@ export default function Claim({
       </Card>
     );
 
-  if (preview.state === 'has_own')
+  if (preview.state === 'has_own') {
+    const [title, why] =
+      preview.reason === 'partner'
+        ? [
+            'This login already has a FreePi drive',
+            `${account} already has a FreePi drive, so another one can’t be added.`,
+          ]
+        : preview.reason === 'deleting'
+          ? [
+              'This Agent Drive account is being deleted',
+              `${account} is being deleted, so the FreePi drive can’t be added to it.`,
+            ]
+          : [
+              'This FreePi drive can’t be added here',
+              `This FreePi drive can’t be added to the Agent Drive account of ${account}.`,
+            ];
     return (
-      <Card tag="Nothing changed" title="This login already has its own Agent Drive">
+      <Card tag="Nothing changed" title={title}>
         <p>
-          {account} already has an Agent Drive account with files, agents, keys or a paid plan in
-          it, and two accounts can’t be combined. Nothing was changed. To open your FreePi drive
-          here, sign in with a different login, or contact {SUPPORT}.
+          {why} Nothing was changed. To open your FreePi drive, sign in with a different login, or
+          contact {SUPPORT}.
         </p>
         {clerkEnabled && (
           <SignOutButton redirectUrl="/claim">
@@ -215,6 +234,7 @@ export default function Claim({
         )}
       </Card>
     );
+  }
 
   const drives = preview.drives ?? [];
   return (
@@ -253,6 +273,12 @@ export default function Claim({
         <div role="note" className="banner warn" data-testid="replaces-empty">
           This login has an empty Agent Drive workspace. Confirming replaces it with your FreePi
           drive. The empty workspace has no files, agents or keys; nothing is deleted.
+        </div>
+      )}
+      {preview.merges && (
+        <div role="note" className="banner warn" data-testid="merges">
+          This login already has an Agent Drive account. Confirming adds your FreePi drive to it as
+          a separate drive named {drives.join(', ')}. Your other drives don’t change.
         </div>
       )}
       {error && (

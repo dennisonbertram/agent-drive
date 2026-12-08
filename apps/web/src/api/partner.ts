@@ -3,9 +3,9 @@ import type { PoolClient } from 'pg';
 import { getPool, withTransaction } from '../db/client';
 import { enforcePartnerRateLimit, enforceWriteBudget, lockBillingAccount } from '../billing/ledger';
 import { egressMeteringConfigured } from '../billing/providers';
-import { mintClaimLink } from './claim';
+import { lockPartnerUser, mintClaimLink } from './claim';
 import { ApiError, errorFromDatabase, responseForError } from './errors';
-import { jsonBody, onlyFields, secureTransportAllowed, stringField } from './validation';
+import { jsonBody, onlyFields, secureTransportAllowed, stringField, uuid } from './validation';
 
 // What a partner's users get. Only partners listed here can be enabled through
 // AGENT_DRIVE_PARTNERS; the env var holds the secret hashes, this holds the names.
@@ -42,39 +42,52 @@ function authenticatePartner(request: Request, partners: ReturnType<typeof confi
   return matched;
 }
 
-function lockPartnerUser(client: PoolClient, partner: string, partnerUserId: string) {
-  return client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
-    `partner:${partner}:${partnerUserId}`,
-  ]);
-}
+const gone = () =>
+  new ApiError(
+    'gone',
+    "This partner user's account or drive was deleted. No account or key was created.",
+  );
 
 /**
  * Finds or creates the partner user's account, free billing row and agent. A new account also gets
  * its partner drive, recorded in accounts.partner_drive_id; an existing account never gets a new
- * one. Returns driveId null when the recorded drive is gone or being deleted. Mints no key. Takes
- * the per-partner-user lock, then the account row lock; call inside a transaction.
+ * one. With create false a missing account is 410 gone instead. Returns driveId null when the
+ * recorded drive is gone or being deleted. Mints no key. Takes the per-partner-user lock, then the
+ * account row lock; call inside a transaction.
  */
-async function ensurePartnerAccount(client: PoolClient, partner: string, partnerUserId: string) {
+async function ensurePartnerAccount(
+  client: PoolClient,
+  partner: string,
+  partnerUserId: string,
+  create = true,
+) {
   const profile = PROFILES[partner]!;
   // Serialize calls for one partner user so concurrent first calls create one account and the
   // key cap below counts a stable set. The unique index is the backstop.
   await lockPartnerUser(client, partner, partnerUserId);
-  const inserted = await client.query<{ id: string }>(
-    `INSERT INTO accounts (name, external_partner, external_partner_user_id) VALUES ($1, $2, $3)
-     ON CONFLICT (external_partner, external_partner_user_id) WHERE external_partner IS NOT NULL
-     DO NOTHING RETURNING id`,
-    [profile.accountName, partner, partnerUserId],
-  );
-  const created = inserted.rowCount === 1;
-  const accountId =
-    inserted.rows[0]?.id ??
-    (
-      await client.query<{ id: string }>(
-        'SELECT id FROM accounts WHERE external_partner = $1 AND external_partner_user_id = $2',
-        [partner, partnerUserId],
+  const inserted = create
+    ? await client.query<{ id: string }>(
+        `INSERT INTO accounts (name, external_partner, external_partner_user_id) VALUES ($1, $2, $3)
+         ON CONFLICT (external_partner, external_partner_user_id) WHERE external_partner IS NOT NULL
+         DO NOTHING RETURNING id`,
+        [profile.accountName, partner, partnerUserId],
       )
-    ).rows[0]!.id;
-  // Creates the standard free-plan billing row and refuses an account that is being deleted.
+    : null;
+  const created = inserted?.rowCount === 1;
+  const existing = created
+    ? undefined
+    : (
+        await client.query<{ id: string; deleting_at: Date | null }>(
+          `SELECT id, deleting_at FROM accounts
+            WHERE external_partner = $1 AND external_partner_user_id = $2 FOR UPDATE`,
+          [partner, partnerUserId],
+        )
+      ).rows[0];
+  if (!created && !existing) throw gone();
+  if (existing?.deleting_at)
+    throw new ApiError('account_deleting', 'The account is being deleted. No key was issued.');
+  const accountId = created ? inserted!.rows[0]!.id : existing!.id;
+  // Creates the standard free-plan billing row.
   const billing = await lockBillingAccount(client, accountId);
   const agentId = (
     await client.query<{ id: string }>(
@@ -115,21 +128,29 @@ async function ensurePartnerAccount(client: PoolClient, partner: string, partner
   return { accountId, agentId, driveId, created, plan: billing.plan };
 }
 
-async function provision(partner: string, partnerUserId: string, keyLabel: string) {
+/**
+ * Mints a partner key. With refreshDriveId (a key refresh for a drive the partner already has) it
+ * never creates an account, and answers 410 gone unless that drive is still the account's live
+ * partner drive.
+ */
+async function provision(
+  partner: string,
+  partnerUserId: string,
+  keyLabel: string,
+  refreshDriveId?: string,
+) {
   const token = `adk_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
   const result = await withTransaction(async (client) => {
     const { accountId, agentId, driveId, created, plan } = await ensurePartnerAccount(
       client,
       partner,
       partnerUserId,
+      !refreshDriveId,
     );
     // The account owner deleted the drive (possible once the account is claimed). Granting a new
     // drive would silently fork the user's files, so the partner has to handle this case.
-    if (!driveId)
-      throw new ApiError(
-        'conflict',
-        "This account's partner drive was deleted. No key was issued.",
-      );
+    if (!driveId || (refreshDriveId && driveId !== refreshDriveId))
+      throw new ApiError('gone', "This account's partner drive was deleted. No key was issued.");
     // Keep at most MAX_ACTIVE_KEYS live partner keys: revoke all but the newest
     // MAX_ACTIVE_KEYS - 1 before adding this one. Keys the owner made in the console are not
     // partner keys and are never touched.
@@ -321,12 +342,18 @@ function partnerRequest(
 }
 
 export function handlePartnerAccountsRequest(request: Request) {
-  return partnerRequest(request, ['partner_user_id', 'key_label'], (partner, userId, body) =>
-    provision(
-      partner,
-      userId,
-      stringField(body, 'key_label', { max: 64 }) ?? `${PROFILES[partner]!.agentName} (partner)`,
-    ),
+  return partnerRequest(
+    request,
+    ['partner_user_id', 'key_label', 'drive_id'],
+    (partner, userId, body) =>
+      provision(
+        partner,
+        userId,
+        stringField(body, 'key_label', { max: 64 }) ?? `${PROFILES[partner]!.agentName} (partner)`,
+        body.drive_id === undefined
+          ? undefined
+          : uuid(typeof body.drive_id === 'string' ? body.drive_id : undefined, 'drive_id'),
+      ),
   );
 }
 

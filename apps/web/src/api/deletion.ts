@@ -146,6 +146,31 @@ function safeError(error: unknown) {
   return 'Deletion cleanup is retryable.';
 }
 
+/**
+ * Object prefixes of the account's drives (or one drive) under another account's id: a drive moved
+ * into this account by a partner claim merge keeps its earlier objects under the old account id.
+ * Read from version rows, so call before the drive rows are deleted.
+ */
+async function foreignPrefixes(accountId: string, driveId: string | null) {
+  const { rows } = await getPool().query<{ owner: string; drive_id: string }>(
+    `SELECT DISTINCT split_part(v.object_key, '/', 2) AS owner, v.drive_id
+       FROM versions v JOIN drives d ON d.id = v.drive_id
+      WHERE d.account_id = $1 AND ($2::uuid IS NULL OR d.id = $2)
+        AND v.object_key LIKE 'objects/%' AND split_part(v.object_key, '/', 2) <> $1::text`,
+    [accountId, driveId],
+  );
+  return rows.map((row) => `objects/${row.owner}/${row.drive_id}/`);
+}
+
+async function purgeForeign(store: S3Client, job: DeletionJob, driveId: string | null) {
+  let empty = true;
+  for (const prefix of await foreignPrefixes(job.account_id, driveId)) {
+    await renewClaim(job);
+    empty = (await purgePrefix(store, prefix)) && empty;
+  }
+  return empty;
+}
+
 async function purgeDrive(store: S3Client, job: DeletionJob) {
   const active = await getPool().query(
     `SELECT 1 FROM drives d JOIN accounts a ON a.id=d.account_id
@@ -165,7 +190,8 @@ async function purgeDrive(store: S3Client, job: DeletionJob) {
   const objectEmpty = await purgePrefix(store, `objects/${job.account_id}/${job.target_id}/`);
   await renewClaim(job);
   const stagingEmpty = await purgePrefix(store, `staging/${job.account_id}/${job.target_id}/`);
-  if (!objectEmpty || !stagingEmpty) return false;
+  const foreignEmpty = await purgeForeign(store, job, job.target_id);
+  if (!objectEmpty || !stagingEmpty || !foreignEmpty) return false;
   if (!target.rowCount) return true;
   await withTransaction(async (client) => {
     const locked = await client.query(
@@ -310,7 +336,8 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
   const objectsEmpty = await purgePrefix(store, `objects/${targetId}/`);
   await renewClaim(job);
   const stagingEmpty = await purgePrefix(store, `staging/${targetId}/`);
-  if (!objectsEmpty || !stagingEmpty) return false;
+  const foreignEmpty = await purgeForeign(store, job, null);
+  if (!objectsEmpty || !stagingEmpty || !foreignEmpty) return false;
   const accountRemoved = await withTransaction(async (client) => {
     if (identity) {
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [identity]);
