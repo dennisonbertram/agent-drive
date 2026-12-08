@@ -85,6 +85,9 @@ export default function Claim({
   clerkEnabled: boolean;
 }) {
   const token = useRef<string | null>(null);
+  // The login this page was rendered for (the `account` shown). A later preview for another login
+  // means the session changed in another tab; the page then stops instead of mixing the two.
+  const renderedUser = useRef<string | null>(null);
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -98,6 +101,14 @@ export default function Claim({
     }
     if (status !== 200 || !data?.state) throw new Error(data?.error?.message ?? 'preview failed');
     const preview = data as Preview;
+    renderedUser.current ??= preview.user_id;
+    if (preview.user_id !== renderedUser.current) {
+      setView({
+        kind: 'failed',
+        message: 'You signed in with a different login. Reload this page to continue.',
+      });
+      return null;
+    }
     if (preview.state === 'yours') {
       stored('clear');
       window.location.assign('/console');
@@ -128,6 +139,18 @@ export default function Claim({
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once on mount
   }, []);
+
+  /** Asks again with the token this page already holds (the busy screen's Try again). */
+  async function retry() {
+    setBusy(true);
+    setError('');
+    try {
+      if ((await load()) === 'has_own') setError('The upload is still in progress.');
+    } catch {
+      setError('Could not reach Agent Drive. Check your connection and try again.');
+    }
+    setBusy(false);
+  }
 
   async function confirm(preview: Preview) {
     const userId = preview.user_id;
@@ -237,8 +260,8 @@ export default function Claim({
         `${account} is being deleted, so the FreePi drive can’t be added to it.`,
       ],
       paid: [
-        'This login has a paid Agent Drive plan',
-        `${account} has a paid plan, so the FreePi drive can’t be added to it.`,
+        'This login has billing set up',
+        `${account} has billing set up, so the FreePi drive can’t be added to it.`,
       ],
       busy: [
         'FreePi is still saving to this drive',
@@ -252,7 +275,20 @@ export default function Claim({
     if (preview.reason === 'busy')
       return (
         <Card tag="Try again soon" title={title}>
-          <p>{why} Nothing was changed. Wait a minute, then reload this page.</p>
+          <p>{why} Nothing was changed. Wait a minute, then try again.</p>
+          {error && (
+            <div role="alert" className="banner error">
+              {error}
+            </div>
+          )}
+          <button
+            type="button"
+            className="button primary connect-approve"
+            disabled={busy}
+            onClick={() => void retry()}
+          >
+            {busy ? 'Checking…' : 'Try again'}
+          </button>
         </Card>
       );
     return (

@@ -738,7 +738,7 @@ describe('claim merge into a login with its own files', () => {
         return earlier.accountId;
       },
     ],
-    ...(['a paid plan', 'a Stripe customer'] as const).map(
+    ...(['a paid plan', 'a Stripe customer', 'a paid billing period'] as const).map(
       (what) =>
         [
           `has ${what}`,
@@ -746,9 +746,15 @@ describe('claim merge into a login with its own files', () => {
           async (userId: string) => {
             const { id } = await target(userId);
             await pool.query(
-              what === 'a paid plan'
-                ? "UPDATE billing_accounts SET plan = 'developer' WHERE account_id = $1"
-                : "UPDATE billing_accounts SET stripe_customer_id = 'cus_' || replace($1::text, '-', '') WHERE account_id = $1",
+              {
+                'a paid plan':
+                  "UPDATE billing_accounts SET plan = 'developer' WHERE account_id = $1",
+                'a Stripe customer':
+                  "UPDATE billing_accounts SET stripe_customer_id = 'cus_' || replace($1::text, '-', '') WHERE account_id = $1",
+                // Reset to Free (sandbox reset script) but still holding a paid month.
+                'a paid billing period':
+                  "INSERT INTO billing_periods (account_id, period_start, plan) VALUES ($1, '2026-01-01T00:00:00Z', 'developer')",
+              }[what],
               [id],
             );
             return id;
@@ -857,6 +863,9 @@ describe('claim merge into a login with its own files', () => {
     expect(await exists(link.accountId)).toBe(true);
     const missing = await claimRequest('confirm', userId, { token: link.token, user_id: userId });
     expect(missing.status).toBe(400);
+    expect(((await missing.json()) as { error: { message: string } }).error.message).toBe(
+      'This page is out of date. Reload it and confirm again.',
+    );
     const ok = await claimRequest('confirm', userId, {
       token: link.token,
       user_id: userId,

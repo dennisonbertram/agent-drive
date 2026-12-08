@@ -122,7 +122,10 @@ SELECT CASE
   WHEN EXISTS (SELECT 1 FROM billing_accounts b WHERE b.account_id = t.id
                 AND (b.plan <> 'free' OR b.stripe_customer_id IS NOT NULL
                      OR b.stripe_subscription_id IS NOT NULL OR b.checkout_session_id IS NOT NULL
-                     OR b.checkout_idempotency_key IS NOT NULL)) THEN 'paid'
+                     OR b.checkout_idempotency_key IS NOT NULL))
+    -- A sandbox reset can return an account to Free while it keeps paid periods.
+    OR EXISTS (SELECT 1 FROM billing_periods p WHERE p.account_id = t.id AND p.plan <> 'free')
+    THEN 'paid'
   WHEN EXISTS (SELECT 1 FROM upload_intents u WHERE u.account_id = s.id
                 AND u.committed_version_id IS NULL AND u.expires_at > now()) THEN 'busy'
   WHEN s.external_partner IS NULL OR s.external_clerk_user_id IS NOT NULL
@@ -492,7 +495,7 @@ export async function handleClaimRequest(
     )
       throw new ApiError(
         'validation_error',
-        'operation and target_account_id from the preview are required.',
+        'This page is out of date. Reload it and confirm again.',
       );
     const result =
       action === 'preview'
