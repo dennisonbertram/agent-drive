@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { enforceClaimRateLimit } from '../billing/ledger';
+import { billingState, enforceClaimRateLimit } from '../billing/ledger';
 import { billingOrigin } from '../billing/policy';
 import { getPool, withTransaction } from '../db/client';
 import { ApiError, errorFromDatabase, responseForError } from './errors';
@@ -59,14 +59,17 @@ export function lockPartnerUser(client: Queryable, partner: string, partnerUserI
  * - yours: the account already belongs to this login; just open the console.
  * - other_login: the account belongs to a different login.
  * - has_own: this login already has an account with something in it that cannot take the partner
- *   drive (reason): it already has a partner drive, it is being deleted, or the partner account
- *   holds something a merge does not move. Nothing changes.
+ *   drive (reason): it already has a partner drive, it is being deleted, it has a paid plan or
+ *   Stripe billing, an upload into the partner drive is in progress (busy, retry later), or the
+ *   partner account holds something a merge does not move. Nothing changes.
  * - ready: confirming attaches the account to this login. replaces_empty: the login's current
  *   account is empty, and confirming detaches the login from it (nothing is deleted). merges: the
  *   login's account has files; confirming moves the partner drive into it as a separate drive.
  */
 export type ClaimState = 'expired' | 'yours' | 'other_login' | 'has_own' | 'ready';
-export type MergeRefusal = 'partner' | 'deleting' | 'unsupported';
+export type MergeRefusal = 'partner' | 'deleting' | 'paid' | 'busy' | 'unsupported';
+/** What confirming does: the preview returns it and confirm must repeat it (with the target). */
+export type ClaimOperation = 'attach' | 'replace' | 'merge';
 
 type LinkRow = {
   id: string;
@@ -105,7 +108,10 @@ SELECT a.deleting_at IS NULL AND a.external_partner IS NULL
                          OR b.checkout_idempotency_key IS NOT NULL)) AS empty
   FROM accounts a WHERE a.id = $1`;
 // Whether a non-empty login account ($1) can take the partner account's ($2) drive. The target must
-// have no partner drive of its own and not be deleting. The partner account must hold only what
+// have no partner drive of its own, not be deleting, and be on the plain Free plan with no Stripe
+// billing: billing then cannot charge it for the partner drive's earlier use, in this month or
+// recomputed past ones, and there is no spend cap to bypass. The partner account must have no
+// upload in progress (its staging objects sit under its own id). The partner account must hold only what
 // the merge moves: its one live partner drive, drive-scoped partner keys, agents and machines, on
 // the plain Free plan, with no account key, key slots, trace inbox or webhook tokens (all
 // console-only; their composite foreign keys would also pin the drive to the old account).
@@ -113,6 +119,12 @@ const MERGE_SQL = `
 SELECT CASE
   WHEN t.external_partner IS NOT NULL THEN 'partner'
   WHEN t.deleting_at IS NOT NULL THEN 'deleting'
+  WHEN EXISTS (SELECT 1 FROM billing_accounts b WHERE b.account_id = t.id
+                AND (b.plan <> 'free' OR b.stripe_customer_id IS NOT NULL
+                     OR b.stripe_subscription_id IS NOT NULL OR b.checkout_session_id IS NOT NULL
+                     OR b.checkout_idempotency_key IS NOT NULL)) THEN 'paid'
+  WHEN EXISTS (SELECT 1 FROM upload_intents u WHERE u.account_id = s.id
+                AND u.committed_version_id IS NULL AND u.expires_at > now()) THEN 'busy'
   WHEN s.external_partner IS NULL OR s.external_clerk_user_id IS NOT NULL
     OR s.deleting_at IS NOT NULL
     OR NOT EXISTS (SELECT 1 FROM drives d WHERE d.id = s.partner_drive_id AND d.account_id = s.id
@@ -135,6 +147,11 @@ SELECT CASE
   FROM accounts t, accounts s WHERE t.id = $1 AND s.id = $2`;
 
 type Decision = { state: ClaimState; reason?: MergeRefusal };
+
+function operationOf(own: Own | null): { operation: ClaimOperation; target: string | null } {
+  if (!own) return { operation: 'attach', target: null };
+  return { operation: own.empty ? 'replace' : 'merge', target: own.id };
+}
 
 function decide(
   link: LinkRow | undefined,
@@ -177,6 +194,8 @@ export type ClaimPreview = {
   storage_bytes?: string;
   replaces_empty?: boolean;
   merges?: boolean;
+  operation?: ClaimOperation;
+  target_account_id?: string | null;
 };
 
 /** Read-only view for the /claim page. Confirm re-checks everything under locks. */
@@ -206,6 +225,8 @@ export async function claimPreview(token: string, userId: string): Promise<Claim
     storage_bytes: rows[0]?.storage_bytes ?? '0',
     replaces_empty: !!own?.empty,
     merges: !!own && !own.empty,
+    operation: operationOf(own).operation,
+    target_account_id: operationOf(own).target,
   };
 }
 
@@ -314,6 +335,15 @@ async function mergeInto(
     sourceId,
     targetId,
   ]);
+  // Downloads already authorized this month stay counted against the allowance they now share.
+  // billingState creates the target's current period row if needed.
+  const { start } = await billingState(client, targetId);
+  await client.query(
+    `UPDATE billing_periods t SET authorized_egress_bytes = t.authorized_egress_bytes + s.authorized_egress_bytes
+       FROM billing_periods s
+      WHERE t.account_id = $1 AND t.period_start = $3 AND s.account_id = $2 AND s.period_start = $3`,
+    [targetId, sourceId, start],
+  );
   await client.query('DELETE FROM accounts WHERE id = $1', [sourceId]);
   await client.query(
     `UPDATE accounts SET external_partner = $2, external_partner_user_id = $3, partner_drive_id = $4
@@ -323,11 +353,19 @@ async function mergeInto(
   await auditClaim(client, targetId, userId, 200, 'partner.account.merge');
 }
 
-/** Attaches the link's account to this login when the state is ready; changes nothing otherwise. */
+/**
+ * Attaches the link's account to this login when the state is ready; changes nothing otherwise.
+ * expected is what the preview showed: if the operation or its target account changed since, the
+ * answer is changed and nothing happens, so the user reviews it again.
+ */
 export async function confirmClaim(
   token: string,
   userId: string,
-): Promise<{ state: Exclude<ClaimState, 'ready'> | 'claimed'; reason?: MergeRefusal }> {
+  expected?: { operation: ClaimOperation; target: string | null },
+): Promise<{
+  state: Exclude<ClaimState, 'ready'> | 'claimed' | 'changed';
+  reason?: MergeRefusal;
+}> {
   if (!CLAIM_TOKEN.test(token)) return { state: 'expired' };
   const tokenHash = sha256(token);
   // Unknown, spent and expired links are answered without locks or audit rows, so replaying them
@@ -363,6 +401,11 @@ export async function confirmClaim(
     const account = (await client.query<AccountRow>(ACCOUNT_SQL, [found.account_id])).rows[0];
     // Re-read under lock: a newer link may have replaced this one, or another confirm used it.
     const link = (await client.query<LinkRow>(`${LINK_SQL} FOR UPDATE`, [tokenHash])).rows[0];
+    // An overlapping confirm merged it meanwhile: the spent link now sits on the merged account.
+    if (link && link.account_id !== found.account_id && link.used_at) {
+      const now = (await client.query<AccountRow>(ACCOUNT_SQL, [link.account_id])).rows[0];
+      return { state: now?.external_clerk_user_id === userId ? 'yours' : 'expired' };
+    }
     const own = ownId ? await ownAccount(client, userId, found.account_id, ownId) : null;
     const { state, reason } = decide(
       link?.account_id === found.account_id ? link : undefined,
@@ -370,6 +413,11 @@ export async function confirmClaim(
       userId,
       own,
     );
+    if (state === 'ready' && expected) {
+      const actual = operationOf(own);
+      if (actual.operation !== expected.operation || actual.target !== expected.target)
+        return { state: 'changed' as const };
+    }
     if (state === 'ready' && own && !own.empty) {
       await mergeInto(client, found.account_id, own.id, userId, link!.id);
       return { state: 'claimed' as const };
@@ -410,8 +458,9 @@ export async function confirmClaim(
 }
 
 /**
- * POST /api/claim/preview {"token"} and POST /api/claim {"token","user_id"}: a same-origin console
- * session, rate-limited per login. user_id is the login the preview showed; a different signed-in
+ * POST /api/claim/preview {"token"} and POST /api/claim {"token","user_id","operation",
+ * "target_account_id"}: a same-origin console session, rate-limited per login. operation and
+ * target_account_id repeat what the preview returned. user_id is the login the preview showed; a different signed-in
  * login is refused, so switching accounts in another tab cannot confirm for the wrong login.
  */
 export async function handleClaimRequest(
@@ -428,15 +477,30 @@ export async function handleClaimRequest(
       throw new ApiError('permission_denied', 'A same-origin request is required.');
     await enforceClaimRateLimit(userId);
     const body = await jsonBody(request);
-    onlyFields(body, action === 'preview' ? ['token'] : ['token', 'user_id']);
+    onlyFields(
+      body,
+      action === 'preview' ? ['token'] : ['token', 'user_id', 'operation', 'target_account_id'],
+    );
     if (typeof body.token !== 'string')
       throw new ApiError('validation_error', 'token is required.');
     if (action === 'confirm' && body.user_id !== userId)
       throw new ApiError('conflict', 'The signed-in login changed. Reload this page.');
+    if (
+      action === 'confirm' &&
+      (!['attach', 'replace', 'merge'].includes(body.operation as string) ||
+        (body.target_account_id !== null && typeof body.target_account_id !== 'string'))
+    )
+      throw new ApiError(
+        'validation_error',
+        'operation and target_account_id from the preview are required.',
+      );
     const result =
       action === 'preview'
         ? await claimPreview(body.token, userId)
-        : await confirmClaim(body.token, userId);
+        : await confirmClaim(body.token, userId, {
+            operation: body.operation as ClaimOperation,
+            target: body.target_account_id as string | null,
+          });
     return Response.json(result, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     return responseForError(error instanceof ApiError ? error : errorFromDatabase(error));

@@ -89,13 +89,27 @@ async function ensurePartnerAccount(
   const accountId = created ? inserted!.rows[0]!.id : existing!.id;
   // Creates the standard free-plan billing row.
   const billing = await lockBillingAccount(client, accountId);
-  const agentId = (
-    await client.query<{ id: string }>(
-      `INSERT INTO agents (account_id, name) VALUES ($1, $2)
-       ON CONFLICT (account_id, name) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
-      [accountId, profile.agentName],
-    )
-  ).rows[0]!.id;
+  // The agent this partner's keys already use. After a claim merge into an account that had its own
+  // agent with the profile's name, the moved agent was renamed, so the name alone would pick the
+  // owner's agent instead.
+  const keyAgentId = created
+    ? undefined
+    : (
+        await client.query<{ agent_id: string }>(
+          `SELECT agent_id FROM api_keys WHERE account_id = $1 AND partner = $2
+            ORDER BY created_at DESC, id DESC LIMIT 1`,
+          [accountId, partner],
+        )
+      ).rows[0]?.agent_id;
+  const agentId =
+    keyAgentId ??
+    (
+      await client.query<{ id: string }>(
+        `INSERT INTO agents (account_id, name) VALUES ($1, $2)
+         ON CONFLICT (account_id, name) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
+        [accountId, profile.agentName],
+      )
+    ).rows[0]!.id;
   let driveId: string | null = null;
   if (created) {
     await enforceWriteBudget(client, accountId, { drives: 1n });
@@ -352,7 +366,10 @@ export function handlePartnerAccountsRequest(request: Request) {
         stringField(body, 'key_label', { max: 64 }) ?? `${PROFILES[partner]!.agentName} (partner)`,
         body.drive_id === undefined
           ? undefined
-          : uuid(typeof body.drive_id === 'string' ? body.drive_id : undefined, 'drive_id'),
+          : uuid(
+              typeof body.drive_id === 'string' ? body.drive_id : undefined,
+              'drive_id',
+            ).toLowerCase(),
       ),
   );
 }

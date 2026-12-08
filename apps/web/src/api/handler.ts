@@ -954,12 +954,18 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
     manage(auth);
     const body = await jsonBody(request);
     const name = stringField(body, 'name', { required: true, max: 128 })!;
-    const result = await getPool().query(
-      `INSERT INTO agents (account_id, name) VALUES ($1, $2)
-       ON CONFLICT (account_id, name) DO UPDATE SET name = EXCLUDED.name
-       RETURNING id, name, created_at`,
-      [auth.accountId, name],
-    );
+    const result = await withTransaction(async (client) => {
+      // Account row first, as provisioning and claim merges take it before agent rows: inserting
+      // the name first and then waiting on the account (the foreign key check) could deadlock
+      // with a merge renaming an agent to the same name.
+      await client.query('SELECT 1 FROM accounts WHERE id = $1 FOR KEY SHARE', [auth.accountId]);
+      return client.query(
+        `INSERT INTO agents (account_id, name) VALUES ($1, $2)
+         ON CONFLICT (account_id, name) DO UPDATE SET name = EXCLUDED.name
+         RETURNING id, name, created_at`,
+        [auth.accountId, name],
+      );
+    });
     return response(result.rows[0], 200);
   }
   if (parts.length === 1 && parts[0] === 'drives' && method === 'GET') {
@@ -1155,6 +1161,8 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
     const row = await withTransaction(async (client) => {
       let keyAgentId = agentId;
       if (agentName) {
+        // Account row before the agent insert (see agent creation above).
+        await client.query('SELECT 1 FROM accounts WHERE id = $1 FOR KEY SHARE', [auth.accountId]);
         try {
           keyAgentId = (
             await client.query(

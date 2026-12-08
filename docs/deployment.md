@@ -303,7 +303,7 @@ returns `created: true`. Later calls reuse them and return `created: false`; an 
 never gets a new drive. If its partner drive was deleted (possible once the user claimed the
 account), provisioning returns 410 `gone` and issues no key.
 
-Send `drive_id` when refreshing the key for a drive the partner already has. Such a call never
+Send `drive_id` (case-insensitive) when refreshing the key for a drive the partner already has. Such a call never
 creates anything: if the partner user has no account (for example the user deleted their whole
 account on the website and the purge removed it), or the account's partner drive is not that drive
 or was deleted, it returns 410 `gone` and creates no account and no key. Treat 410 as final: the
@@ -353,7 +353,10 @@ with `CONSOLE_REQUESTS_PER_MINUTE`). Signed out, the page sends the user to sign
 URL `/claim`, and the saved token is used when they come back. The page shows "FreePi account
 <display_name>", the drive names and storage used, and asks the user to confirm. The preview
 returns the login it was shown for, and confirm is refused ("The signed-in login changed. Reload
-this page.") if the session is now a different login.
+this page.") if the session is now a different login. The preview also returns `operation`
+(`attach`, `replace` or `merge`) and `target_account_id` (the login's account it replaces or merges
+into, or null); confirm must send both back, and answers `{ "state": "changed" }` without changing
+anything if they no longer match, so the page shows the new preview.
 
 Confirming runs in one transaction (the login's advisory lock, then account rows in id order, then
 the link row) and sets `accounts.external_clerk_user_id` on the partner account. The partner
@@ -366,8 +369,9 @@ the empty workspace will be replaced. Confirming detaches the login from it
 (`external_clerk_user_id` set to NULL; nothing is deleted) and attaches the partner account, with a
 `partner.account.claim.replace` audit row on the empty account.
 
-If the login's account is not empty, the confirm screen says the FreePi drive will be added to it
-as a separate drive. Confirming merges, in the same transaction (the login's lock, then the partner
+If the login's account is not empty and is on the plain Free plan (no paid plan, Stripe customer,
+subscription or checkout), the confirm screen says the FreePi drive will be added to it as a
+separate drive. Confirming merges, in the same transaction (the login's lock, then the partner
 user's lock that provisioning takes, then both account rows in id order, then the link and the
 drive): the partner drive, its agents and machines, the partner keys (unchanged scopes and
 `drive_ids`), shares and uploads move to the login's account; the partner mapping
@@ -375,7 +379,8 @@ drive): the partner drive, its agents and machines, the partner keys (unchanged 
 provisioning for that partner user returns the login's account and the same drive; and the emptied
 partner account's audit rows and egress records move too (they count toward the login account's
 usage this month), and its row is deleted with what only it held (billing row and periods,
-rate-limit rows). A drive or agent name the login already uses gets `-2` (then `-3`, ...). The link moves to
+rate-limit rows). Downloads the partner account already authorized this month are added to the
+login account's current period. A drive or agent name the login already uses gets `-2` (then `-3`, ...). The link moves to
 the login's account as used, and a `partner.account.merge` audit row is written there. The merge
 is allowed even when it puts the account over its plan's drive or storage allowance; normal
 enforcement then refuses new writes (402 `payment_required`) until a drive is deleted or the plan
@@ -388,8 +393,10 @@ The page changes nothing and says so when:
 - the link is unknown, used, expired or replaced, or the account is being deleted: "This link has
   expired. Open Agent Drive again from your FreePi dashboard.";
 - the login's account cannot take the drive (`has_own` with a `reason`): it already has a partner
-  drive (`partner`), it is being deleted (`deleting`), or the partner account holds something a
-  merge does not move, such as another drive or a console-only key (`unsupported`); the link stays
+  drive (`partner`), it is being deleted (`deleting`), it has a paid plan or Stripe billing
+  (`paid`; a new login is empty, so signing in with one works), an upload into the partner drive is
+  still in progress (`busy`; reload in a minute), or the partner account holds something a merge
+  does not move, such as another drive or a console-only key (`unsupported`); the link stays
   usable with a different login;
 - the account is already connected to a different login (no details about which).
 

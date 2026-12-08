@@ -159,7 +159,15 @@ async function foreignPrefixes(accountId: string, driveId: string | null) {
         AND v.object_key LIKE 'objects/%' AND split_part(v.object_key, '/', 2) <> $1::text`,
     [accountId, driveId],
   );
-  return rows.map((row) => `objects/${row.owner}/${row.drive_id}/`);
+  // ponytail: former owners are read from version object keys, so an orphan object under
+  // objects/<former>/<drive>/ survives only if a commit's copy succeeded and both its DB insert
+  // and cleanup delete failed, in a drive with no versions under that prefix. The post-deletion
+  // sweep cannot re-derive these (rows are gone). Upgrade path: a drives.former_account_ids
+  // column written by the merge and read here and by the sweep.
+  return rows.flatMap((row) => [
+    `objects/${row.owner}/${row.drive_id}/`,
+    `staging/${row.owner}/${row.drive_id}/`,
+  ]);
 }
 
 async function purgeForeign(store: S3Client, job: DeletionJob, driveId: string | null) {

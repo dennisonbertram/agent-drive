@@ -296,6 +296,9 @@ describe('POST /api/partner/accounts', () => {
         created: false,
       });
       expect(again.api_key).not.toBe(first.api_key);
+      // The same UUID in upper case names the same drive.
+      const upper = await provision(userId, { drive_id: first.drive_id.toUpperCase() });
+      expect(upper.drive_id).toBe(first.drive_id);
       expect((await bearer(again.api_key, `drives/${first.drive_id}/list`)).status).toBe(200);
     });
 

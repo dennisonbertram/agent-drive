@@ -13,12 +13,14 @@ const TOKEN_KEY = 'agent-drive:claim-token';
 type Preview = {
   state: 'expired' | 'yours' | 'other_login' | 'has_own' | 'ready';
   user_id: string;
-  reason?: 'partner' | 'deleting' | 'unsupported';
+  reason?: 'partner' | 'deleting' | 'paid' | 'busy' | 'unsupported';
   display_name?: string | null;
   drives?: string[];
   storage_bytes?: string;
   replaces_empty?: boolean;
   merges?: boolean;
+  operation?: 'attach' | 'replace' | 'merge';
+  target_account_id?: string | null;
 };
 type View =
   | { kind: 'loading' }
@@ -127,12 +129,18 @@ export default function Claim({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once on mount
   }, []);
 
-  async function confirm(userId: string) {
+  async function confirm(preview: Preview) {
+    const userId = preview.user_id;
     setBusy(true);
     setError('');
     let result: Awaited<ReturnType<typeof post>>;
     try {
-      result = await post('/api/claim', { token: token.current, user_id: userId });
+      result = await post('/api/claim', {
+        token: token.current,
+        user_id: userId,
+        operation: preview.operation,
+        target_account_id: preview.target_account_id ?? null,
+      });
     } catch {
       // The claim may have committed before the connection dropped: ask again what is true now.
       // A committed claim reads back as "yours", which opens the console.
@@ -151,6 +159,17 @@ export default function Claim({
     if (status === 200 && (data?.state === 'claimed' || data?.state === 'yours')) {
       stored('clear');
       window.location.assign(data.state === 'claimed' ? '/console?claimed=1' : '/console');
+      return;
+    }
+    if (status === 200 && data?.state === 'changed') {
+      // What confirming would do changed since this page loaded: show the current preview.
+      try {
+        await load();
+        setError('This changed since you opened the page. Review it again, then confirm.');
+      } catch {
+        setError('Could not reach Agent Drive. Nothing was changed. Reload this page.');
+      }
+      setBusy(false);
       return;
     }
     if (
@@ -208,21 +227,34 @@ export default function Claim({
     );
 
   if (preview.state === 'has_own') {
-    const [title, why] =
-      preview.reason === 'partner'
-        ? [
-            'This login already has a FreePi drive',
-            `${account} already has a FreePi drive, so another one can’t be added.`,
-          ]
-        : preview.reason === 'deleting'
-          ? [
-              'This Agent Drive account is being deleted',
-              `${account} is being deleted, so the FreePi drive can’t be added to it.`,
-            ]
-          : [
-              'This FreePi drive can’t be added here',
-              `This FreePi drive can’t be added to the Agent Drive account of ${account}.`,
-            ];
+    const refusals: Record<string, [string, string]> = {
+      partner: [
+        'This login already has a FreePi drive',
+        `${account} already has a FreePi drive, so another one can’t be added.`,
+      ],
+      deleting: [
+        'This Agent Drive account is being deleted',
+        `${account} is being deleted, so the FreePi drive can’t be added to it.`,
+      ],
+      paid: [
+        'This login has a paid Agent Drive plan',
+        `${account} has a paid plan, so the FreePi drive can’t be added to it.`,
+      ],
+      busy: [
+        'FreePi is still saving to this drive',
+        'An upload to your FreePi drive is still in progress.',
+      ],
+    };
+    const [title, why] = refusals[preview.reason ?? ''] ?? [
+      'This FreePi drive can’t be added here',
+      `This FreePi drive can’t be added to the Agent Drive account of ${account}.`,
+    ];
+    if (preview.reason === 'busy')
+      return (
+        <Card tag="Try again soon" title={title}>
+          <p>{why} Nothing was changed. Wait a minute, then reload this page.</p>
+        </Card>
+      );
     return (
       <Card tag="Nothing changed" title={title}>
         <p>
@@ -295,7 +327,7 @@ export default function Claim({
           type="button"
           className="button primary connect-approve"
           disabled={busy}
-          onClick={() => void confirm(preview.user_id)}
+          onClick={() => void confirm(preview)}
         >
           {busy ? 'Connecting…' : 'Confirm'}
         </button>
