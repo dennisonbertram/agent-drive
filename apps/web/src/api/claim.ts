@@ -251,8 +251,8 @@ async function freeName(
 /**
  * Moves the partner account's drive, with its agents, machines, partner keys, shares and uploads,
  * into the login's account, gives that account the partner mapping, and removes the emptied
- * partner account row. Its remaining rows (billing, audit, rate limits, older links) are only the
- * shell's and go with it. Storage objects stay under objects/<source id>/<drive id>/: versions keep
+ * partner account row, after moving its activity log and egress records. Its remaining rows
+ * (billing account and periods, rate limits, older links) are only the shell's and go with it. Storage objects stay under objects/<source id>/<drive id>/: versions keep
  * their object keys, and deletion purges those prefixes too (deletion.ts, foreignPrefixes).
  * Not the deletion path: an account purge removes objects/<source id>/, which now holds the
  * moved drive's files. Call under the login, partner-user and both account row locks.
@@ -304,9 +304,16 @@ async function mergeInto(
     'UPDATE partner_claim_links SET account_id = $2, used_at = now() WHERE id = $1',
     [linkId, targetId],
   );
-  // Same as an account purge: the shell's activity log goes with it. Its keys now act for the
-  // target, and its operations this month are not billed to the target.
-  await client.query('DELETE FROM audit_events WHERE account_id = $1', [sourceId]);
+  // History moves with the drive: the activity log and the drive's egress records. Both count
+  // toward the target's usage this month, as real use of a drive it now holds.
+  await client.query('UPDATE audit_events SET account_id = $2 WHERE account_id = $1', [
+    sourceId,
+    targetId,
+  ]);
+  await client.query('UPDATE billing_egress_events SET account_id = $2 WHERE account_id = $1', [
+    sourceId,
+    targetId,
+  ]);
   await client.query('DELETE FROM accounts WHERE id = $1', [sourceId]);
   await client.query(
     `UPDATE accounts SET external_partner = $2, external_partner_user_id = $3, partner_drive_id = $4

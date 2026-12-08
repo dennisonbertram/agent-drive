@@ -373,8 +373,9 @@ drive): the partner drive, its agents and machines, the partner keys (unchanged 
 `drive_ids`), shares and uploads move to the login's account; the partner mapping
 (`external_partner`, `external_partner_user_id`, `partner_drive_id`) moves with them, so
 provisioning for that partner user returns the login's account and the same drive; and the emptied
-partner account row is deleted with what only it held (billing row, its audit rows, rate-limit
-rows). A drive or agent name the login already uses gets `-2` (then `-3`, ...). The link moves to
+partner account's audit rows and egress records move too (they count toward the login account's
+usage this month), and its row is deleted with what only it held (billing row and periods,
+rate-limit rows). A drive or agent name the login already uses gets `-2` (then `-3`, ...). The link moves to
 the login's account as used, and a `partner.account.merge` audit row is written there. The merge
 is allowed even when it puts the account over its plan's drive or storage allowance; normal
 enforcement then refuses new writes (402 `payment_required`) until a drive is deleted or the plan

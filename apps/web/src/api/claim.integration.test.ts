@@ -555,6 +555,17 @@ describe('claim merge into a login with its own files', () => {
     const link = await claimLink(partnerUserId, 'octocat');
     const userId = newClerkUser();
     const own = await target(userId);
+    await pool.query(
+      `INSERT INTO billing_egress_events (id, account_id, drive_id, object_key, bytes_sent, occurred_at)
+       VALUES ($1, $2, $3, 'objects/x', 7, now())`,
+      [`test:${randomUUID()}`, sourceId, driveId],
+    );
+    const history = await pool.query<{ id: string }>(
+      'SELECT id FROM audit_events WHERE account_id = $1',
+      [sourceId],
+    );
+    // partner.account.create, partner.keys.create and partner.claim_link.create at least.
+    expect(history.rows.length).toBeGreaterThanOrEqual(3);
 
     expect(await claimPreview(link.token, userId)).toEqual({
       state: 'ready',
@@ -605,6 +616,20 @@ describe('claim merge into a login with its own files', () => {
       expect((await bearer(again.body.api_key, `drives/${driveId}/list`)).status).toBe(200);
     }
 
+    // The FreePi activity log and egress records moved with the drive; none were deleted.
+    const movedHistory = await pool.query<{ account_id: string }>(
+      'SELECT DISTINCT account_id FROM audit_events WHERE id = ANY($1::uuid[])',
+      [history.rows.map((row) => row.id)],
+    );
+    expect(movedHistory.rows).toEqual([{ account_id: own.id }]);
+    expect(
+      (
+        await pool.query(
+          'SELECT account_id, bytes_sent::int AS bytes FROM billing_egress_events WHERE drive_id = $1',
+          [driveId],
+        )
+      ).rows,
+    ).toEqual([{ account_id: own.id, bytes: 7 }]);
     expect(await auditRows(own.id, 'partner.account.merge')).toEqual([
       { user_id: userId, outcome: 'success', http_status: 200 },
     ]);
