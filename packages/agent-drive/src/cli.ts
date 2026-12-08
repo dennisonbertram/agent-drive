@@ -20,6 +20,7 @@ import {
   BACKUP_HINT,
   confirmCredentials,
   exportCredentials,
+  copyDriveKey,
   exportRecoveryFile,
   importCredentials,
   issueCredentials,
@@ -159,6 +160,13 @@ function output(value: unknown) {
 
 const STALE_BACKUP_NOTE =
   'Your saved credentials backup has the old API key; run `agent-drive credentials export` again when convenient.\n';
+
+/** Tells the user why the command keeps running after a clipboard copy. */
+function clipboardWait(keep: boolean, what: string) {
+  return keep
+    ? ' The clipboard is not cleared (--keep-clipboard).'
+    : ` The clipboard is cleared in ${CLIPBOARD_CLEAR_SECONDS} seconds; press Ctrl-C to stop waiting (the clipboard then keeps ${what}).`;
+}
 
 /** Resolves once stdout has accepted the text; rejects on EPIPE or any write error. */
 function writeStdout(text: string) {
@@ -834,7 +842,7 @@ async function run(command: string, raw: string[]) {
       );
       if (args.positionals.length !== 1)
         throw new Error(
-          'Usage: credentials export (--to 1password [--vault NAME] | --to clipboard [--keep-clipboard] | --to PATH [--force] | --stdout | --drive ID --recovery-file PATH [--force] [--api URL])',
+          'Usage: credentials export (--to 1password [--vault NAME] | --to clipboard [--keep-clipboard] | --to PATH [--force] | --stdout | --drive ID --recovery-file PATH [--force] [--api URL] | --drive ID --to clipboard [--keep-clipboard] [--api URL])',
         );
       if (hasRecoveryFile && !args.values['recovery-file']?.trim())
         throw new Error('--recovery-file must not be empty.');
@@ -845,13 +853,35 @@ async function run(command: string, raw: string[]) {
         throw new Error('--keep-clipboard is only supported with --to clipboard.');
       if (args.values.force && !hasRecoveryFile && (!args.values.to || exportTarget !== undefined))
         throw new Error('--force is only supported with --to PATH or --recovery-file PATH.');
-      if (args.values.api !== undefined && !hasRecoveryFile)
-        throw new Error('--api is only supported with --recovery-file.');
+      if (args.values.api !== undefined && !hasRecoveryFile && !args.values.drive?.length)
+        throw new Error(
+          '--api is only supported with --drive ID (--recovery-file or --to clipboard).',
+        );
     }
-    if (sub === 'export' && args.values.drive?.length && !hasRecoveryFile)
+    if (
+      sub === 'export' &&
+      args.values.drive?.length &&
+      !hasRecoveryFile &&
+      (parseTarget(args.values.to) !== 'clipboard' || args.values.stdout)
+    )
       throw new Error(
-        '--drive only works with --recovery-file. To back up all credentials, run the command without --drive.',
+        '--drive only works with --recovery-file or --to clipboard. To back up all credentials, run the command without --drive.',
       );
+    if (sub === 'export' && args.values.drive?.length && !hasRecoveryFile) {
+      const drive = args.values.drive[0]!;
+      const keep = Boolean(args.values['keep-clipboard']);
+      const { clearing } = await copyDriveKey({
+        drive,
+        ...(keep ? { keepClipboard: true } : {}),
+        ...(args.values.api ? { apiUrl: args.values.api } : {}),
+      });
+      process.stderr.write(
+        `Copied the recovery key for drive ${drive}. Paste it into the unlock dialog in the console.${clipboardWait(keep, 'the key')}\n`,
+      );
+      if ((await clearing) === 'failed')
+        process.stderr.write('Could not clear the clipboard; clear it yourself.\n');
+      return;
+    }
     if (sub === 'export' && hasRecoveryFile) {
       const drive = args.values.drive?.[0];
       if (!drive || args.values.to || args.values.stdout)
@@ -890,11 +920,10 @@ async function run(command: string, raw: string[]) {
       }
       if (result.target === 'clipboard') {
         process.stderr.write(
-          `Copied the credentials to the clipboard. Paste them into Apple Passwords or your password manager, then run \`agent-drive credentials confirm\`.${
-            args.values['keep-clipboard']
-              ? ' The clipboard is not cleared (--keep-clipboard).'
-              : ` The clipboard is cleared in ${CLIPBOARD_CLEAR_SECONDS} seconds.`
-          }\n`,
+          `Copied the credentials to the clipboard. Paste them into Apple Passwords or your password manager now, then run \`agent-drive credentials confirm\`.${clipboardWait(
+            Boolean(args.values['keep-clipboard']),
+            'the credentials',
+          )}\n`,
         );
         if ((await result.clearing) === 'failed')
           process.stderr.write('Could not clear the clipboard; clear it yourself.\n');
@@ -1044,7 +1073,7 @@ async function run(command: string, raw: string[]) {
       });
     }
     throw new Error(
-      'Usage: credentials export (--to 1password [--vault NAME] | --to clipboard [--keep-clipboard] | --to PATH [--force] | --stdout | --drive ID --recovery-file PATH [--force]) | issue --name NAME (--to PATH [--force] | --stdout) | confirm [--method stdout] | import [--from PATH] | status',
+      'Usage: credentials export (--to 1password [--vault NAME] | --to clipboard [--keep-clipboard] | --to PATH [--force] | --stdout | --drive ID --recovery-file PATH [--force] | --drive ID --to clipboard [--keep-clipboard]) | issue --name NAME (--to PATH [--force] | --stdout) | confirm [--method stdout] | import [--from PATH] | status',
     );
   }
   if (command === 'connect') {

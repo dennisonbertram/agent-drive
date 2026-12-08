@@ -431,7 +431,7 @@ export async function exportCredentials(
   }
   if (target === 'clipboard') {
     // The clear timer starts at once and stays alive if the config write fails.
-    const clearing = await copyToClipboard(bundle, Boolean(options.keepClipboard), deps);
+    const { clearing } = await copyToClipboard(bundle, Boolean(options.keepClipboard), deps);
     try {
       // Not a backup yet: `credentials confirm` records it after the user saved it.
       await writeConfig({ pendingExport: pendingFor(apiKey, ids) });
@@ -473,6 +473,30 @@ export async function exportRecoveryFile(options: {
   )
     throw new Error(`${options.to} already exists; pass --force to overwrite it.`);
   await requireParentFolder(options.to);
+  const key = await recoveryKey(options);
+  const file = { format: 'agent-drive-key-v1', driveId: options.drive, key };
+  await writeBundleFile(options.to, JSON.stringify(file, null, 2), options.force);
+}
+
+/**
+ * Copies one drive's recovery file content to the clipboard for the console's unlock dialog. It
+ * names its drive, so the console can check the key. Like the file, it records nothing.
+ */
+export async function copyDriveKey(
+  options: { drive: string; apiUrl?: string; keepClipboard?: boolean },
+  deps: TargetDeps = realTargetDeps,
+) {
+  const key = await recoveryKey(options);
+  const file = { format: 'agent-drive-key-v1', driveId: options.drive, key };
+  return copyToClipboard(
+    JSON.stringify(file),
+    Boolean(options.keepClipboard),
+    deps,
+    `\`--drive ${options.drive} --recovery-file <path>\``,
+  );
+}
+
+async function recoveryKey(options: { drive: string; apiUrl?: string }) {
   const config = await loadConfig(options.apiUrl);
   const apiUrl =
     options.apiUrl || process.env.AGENT_DRIVE_API_URL || config.apiUrl || DEFAULT_API_URL;
@@ -491,8 +515,7 @@ export async function exportRecoveryFile(options: {
   } catch {
     throw new Error(`The drive key for ${options.drive} on this machine is not a valid drive key.`);
   }
-  const file = { format: 'agent-drive-key-v1', driveId: options.drive, key };
-  await writeBundleFile(options.to, JSON.stringify(file, null, 2), options.force);
+  return key;
 }
 
 /**
