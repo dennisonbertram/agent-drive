@@ -1,7 +1,8 @@
 // Preview rules. Files are agent-written and untrusted, so the console decides what each
-// extension may become. HTML and SVG are text on purpose: they are shown as source, never rendered.
+// extension may become. HTML is text on purpose: it is shown as source, never rendered. SVG is
+// rendered only through <img> from a data: URL (see svgDataUrl), where scripts never run.
 export const PREVIEW_MAX_BYTES = 10 * 1024 * 1024;
-export type PreviewKind = 'text' | 'image' | 'pdf' | 'video' | 'none';
+export type PreviewKind = 'text' | 'image' | 'svg' | 'pdf' | 'video' | 'none';
 type PreviewMime =
   | 'image/png'
   | 'image/jpeg'
@@ -12,7 +13,7 @@ type PreviewMime =
   | 'video/webm';
 
 const TEXT = new Set(
-  'md markdown txt log csv tsv json jsonl ndjson yaml yml toml ini env xml html htm svg css js mjs cjs ts tsx jsx py rb go rs java sh bash zsh sql diff patch'.split(
+  'md markdown txt log csv tsv json jsonl ndjson yaml yml toml ini env xml html htm css js mjs cjs ts tsx jsx py rb go rs java sh bash zsh sql diff patch'.split(
     ' ',
   ),
 );
@@ -42,6 +43,7 @@ export function previewMime(name: string): PreviewMime | null {
 export function previewKind(name: string): PreviewKind {
   const ext = extension(name);
   if (TEXT.has(ext)) return 'text';
+  if (ext === 'svg') return 'svg';
   const mime = previewMime(name);
   if (!mime) return 'none';
   if (mime === 'application/pdf') return 'pdf';
@@ -50,4 +52,16 @@ export function previewKind(name: string): PreviewKind {
 
 export function looksBinary(bytes: Uint8Array): boolean {
   return bytes.subarray(0, 8192).includes(0);
+}
+
+/**
+ * An SVG is never given a blob: URL. A blob URL shares the console's origin, so opening it in its
+ * own tab would run the file's scripts next to the drive keys. A data: URL has an opaque origin,
+ * browsers refuse to open it as a top-level page, and <img> never runs SVG scripts.
+ */
+export function svgDataUrl(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000)
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return `data:image/svg+xml;base64,${btoa(binary)}`;
 }

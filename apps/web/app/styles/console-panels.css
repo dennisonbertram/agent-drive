@@ -718,6 +718,71 @@ dialog .check-label input {
   margin-top: 12px;
   display: grid;
 }
+.unlock-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+.unlock label.unlock-step {
+  flex-wrap: wrap;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: normal;
+  text-transform: none;
+  color: inherit;
+}
+label.unlock-step input {
+  flex: 1 0 100%;
+}
+.unlock-step-number {
+  display: inline-grid;
+  place-content: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--ink, #111);
+  color: var(--paper, #fff);
+  font-size: 12px;
+}
+.unlock-file {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft, rgba(18, 18, 17, 0.09));
+  font-size: 13.5px;
+}
+.unlock-file .button {
+  pointer-events: none;
+}
+.unlock-file input[type='file'] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.unlock-file:focus-within .button {
+  outline: 2px solid var(--ink, #111);
+  outline-offset: 2px;
+}
+.unlock-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.unlock details > * + * {
+  margin-top: 12px;
+}
 .unlock-help code {
   font-size: 12px;
 }
@@ -844,6 +909,13 @@ dialog.preview > .dialog-heading + * {
   margin: auto;
   max-width: 100%;
   max-height: 100%;
+  object-fit: contain;
+}
+/* Vector art has no useful natural size: scale icons and glyphs up to fill the panel. */
+.preview-svg {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
   object-fit: contain;
 }
 .preview-video {

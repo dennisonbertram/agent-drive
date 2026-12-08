@@ -439,7 +439,14 @@ test('a drive without a slot: load its recovery file once, then the passphrase o
         { exact: true },
       ),
     ).toBeVisible();
-    // The fallback asks for this drive's key only, never the agent's API key or other drives.
+    // The fallback asks for this drive's key only, never the agent's API key or other drives:
+    // first the clipboard copy, then, under "Other ways", the recovery file.
+    await expect(
+      page.getByText(`agent-drive credentials export --drive ${seeded.b.id} --to clipboard`, {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await page.getByText('Other ways').click();
     await expect(
       page.getByText(
         `agent-drive credentials export --drive ${seeded.b.id} --recovery-file agent-drive-${seeded.b.id}.key.json`,
@@ -872,11 +879,8 @@ test('setup seals only keys that open a real file, and closing cancels it', asyn
     await page.goto(`/console?drive=${seeded.a.id}`);
     // A recovery key that is wrong for the drive.
     await nameButton(page, 'note.txt').click();
-    await page.getByText('Other ways').click();
-    await page
-      .getByLabel(/^Drive key or credentials bundle/)
-      .fill(randomBytes(32).toString('base64url'));
-    await page.getByRole('button', { name: 'Load key', exact: true }).click();
+    await page.getByLabel('Paste the key here').fill(randomBytes(32).toString('base64url'));
+    await page.getByRole('button', { name: 'Unlock', exact: true }).click();
     await page.keyboard.press('Escape');
     // Setup, cancelled while the account key is being saved.
     await (await openMenu(page)).getByRole('button', { name: 'Set up passphrase unlock' }).click();
@@ -910,11 +914,8 @@ test('setup skips a loaded key that fails its file', async ({ page, context, bas
   await withSeed(context, baseURL!, async (seeded) => {
     await page.goto(`/console?drive=${seeded.a.id}`);
     await nameButton(page, 'note.txt').click();
-    await page.getByText('Other ways').click();
-    await page
-      .getByLabel(/^Drive key or credentials bundle/)
-      .fill(randomBytes(32).toString('base64url'));
-    await page.getByRole('button', { name: 'Load key', exact: true }).click();
+    await page.getByLabel('Paste the key here').fill(randomBytes(32).toString('base64url'));
+    await page.getByRole('button', { name: 'Unlock', exact: true }).click();
     await page.keyboard.press('Escape');
     await (await openMenu(page)).getByRole('button', { name: 'Set up passphrase unlock' }).click();
     await page.getByLabel('I saved it').check();
@@ -1108,7 +1109,7 @@ test('no passphrase yet: the key prompt offers the automatic account handoff', a
     // and passphrase setup is one click inside the same prompt.
     await dialog.getByText('Other ways').click();
     await expect(dialog.getByText('agent-drive account seal')).toBeVisible();
-    await dialog.getByRole('button', { name: 'Set up passphrase unlock' }).click();
+    await dialog.getByRole('button', { name: 'Set up a passphrase' }).click();
     await expect(page.getByTestId('generated-passphrase')).toBeVisible();
   });
 });
