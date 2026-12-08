@@ -121,7 +121,12 @@ function bearer(key: string, path: string) {
 }
 
 /** A drive with one live file and version in it; the object key uses the given account prefix. */
-async function addFile(accountId: string, driveId: string, path: string, prefixAccount = accountId) {
+async function addFile(
+  accountId: string,
+  driveId: string,
+  path: string,
+  prefixAccount = accountId,
+) {
   const agent = await pool.query<{ id: string }>(
     'SELECT id FROM agents WHERE account_id = $1 ORDER BY created_at LIMIT 1',
     [accountId],
@@ -134,7 +139,13 @@ async function addFile(accountId: string, driveId: string, path: string, prefixA
   await pool.query(
     `INSERT INTO versions (id, file_id, drive_id, object_key, ciphertext_size, wrapped_key, agent_id)
      VALUES ($1, $2, $3, $4, 42, 'wrapped', $5)`,
-    [versionId, file.rows[0]!.id, driveId, `objects/${prefixAccount}/${driveId}/${versionId}`, agent.rows[0]!.id],
+    [
+      versionId,
+      file.rows[0]!.id,
+      driveId,
+      `objects/${prefixAccount}/${driveId}/${versionId}`,
+      agent.rows[0]!.id,
+    ],
   );
   await pool.query('UPDATE files SET current_version_id = $2 WHERE id = $1', [
     file.rows[0]!.id,
@@ -321,6 +332,7 @@ describe('claim confirm', () => {
       drives: ['freepi'],
       storage_bytes: '0',
       replaces_empty: false,
+      merges: false,
     });
 
     expect(await confirmClaim(link.token, userId)).toEqual({ state: 'claimed' });
@@ -645,7 +657,11 @@ describe('claim merge into a login with its own files', () => {
               (SELECT account_id FROM agents WHERE id = $2) AS agent_account`,
       [first.body.drive_id, (first.body as unknown as { agent_id: string }).agent_id],
     );
-    expect(names.rows[0]).toEqual({ drive: 'freepi-2', agent: 'free-pi-cli-2', agent_account: ownId });
+    expect(names.rows[0]).toEqual({
+      drive: 'freepi-2',
+      agent: 'free-pi-cli-2',
+      agent_account: ownId,
+    });
     const again = await provision(partnerUserId, { drive_id: first.body.drive_id });
     expect(again.status).toBe(200);
     expect(again.body.account_id).toBe(ownId);
@@ -735,7 +751,9 @@ describe('claim merge into a login with its own files', () => {
 
   it('refuses a partner account holding more than its partner drive', async () => {
     const link = await claimLink(newPartnerUser());
-    await pool.query("INSERT INTO drives (account_id, name) VALUES ($1, 'extra')", [link.accountId]);
+    await pool.query("INSERT INTO drives (account_id, name) VALUES ($1, 'extra')", [
+      link.accountId,
+    ]);
     const userId = newClerkUser();
     await target(userId);
     expect(await confirmClaim(link.token, userId)).toEqual({

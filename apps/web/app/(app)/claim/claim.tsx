@@ -160,7 +160,11 @@ export default function Claim({
       if (data.state === 'expired') stored('clear');
       setView({
         kind: 'state',
-        preview: { state: data.state, user_id: userId, ...(data.reason ? { reason: data.reason } : {}) },
+        preview: {
+          state: data.state,
+          user_id: userId,
+          ...(data.reason ? { reason: data.reason } : {}),
+        },
       });
     } else {
       setError(data?.error?.message ?? 'Something went wrong. Nothing was changed. Try again.');

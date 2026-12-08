@@ -345,9 +345,7 @@ describe('POST /api/partner/accounts', () => {
     it('answers 409 account_deleting while the account is being deleted', async () => {
       const userId = newPartnerUser();
       const first = await provision(userId);
-      await pool.query('UPDATE accounts SET deleting_at = now() WHERE id = $1', [
-        first.account_id,
-      ]);
+      await pool.query('UPDATE accounts SET deleting_at = now() WHERE id = $1', [first.account_id]);
       for (const body of [{ drive_id: first.drive_id }, {}]) {
         const response = await provisionRequest({ partner_user_id: userId, ...body });
         expect(response.status, JSON.stringify(body)).toBe(409);

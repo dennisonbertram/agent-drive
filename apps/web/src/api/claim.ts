@@ -157,15 +157,14 @@ async function ownAccount(
   ownId?: string,
 ): Promise<Own | null> {
   const id =
-    ownId ??
-    (await client.query<{ id: string }>(OWN_SQL, [userId, partnerAccountId])).rows[0]?.id;
+    ownId ?? (await client.query<{ id: string }>(OWN_SQL, [userId, partnerAccountId])).rows[0]?.id;
   if (!id) return null;
   const empty = !!(await client.query<{ empty: boolean }>(EMPTY_SQL, [id])).rows[0]?.empty;
+  // No row means the partner account is gone; decide() then answers expired.
   const refusal = empty
     ? null
-    : ((
-        await client.query<{ refusal: MergeRefusal | null }>(MERGE_SQL, [id, partnerAccountId])
-      ).rows[0]?.refusal ?? 'unsupported');
+    : ((await client.query<{ refusal: MergeRefusal | null }>(MERGE_SQL, [id, partnerAccountId]))
+        .rows[0]?.refusal ?? null);
   return { id, empty, refusal };
 }
 
@@ -232,7 +231,12 @@ async function auditClaim(
 }
 
 /** The first of name, name-2, name-3, ... not used by another row of this account. */
-async function freeName(client: PoolClient, table: 'agents' | 'drives', accountId: string, name: string) {
+async function freeName(
+  client: PoolClient,
+  table: 'agents' | 'drives',
+  accountId: string,
+  name: string,
+) {
   const { rows } = await client.query<{ name: string }>(
     `SELECT c.name FROM generate_series(1, 100) n,
             LATERAL (SELECT CASE WHEN n = 1 THEN $2 ELSE $2 || '-' || n END AS name) c
