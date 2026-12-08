@@ -251,6 +251,12 @@ export function UnlockDialog({
           <code>{clipboardExport(driveId)}</code>
           <CopyButton text={clipboardExport(driveId)} label="Copy key copy command" />
         </div>
+        <p className="unlock-help">
+          That works on macOS and Windows. On Linux, run <code>{recoveryExport(driveId)}</code>{' '}
+          <CopyButton text={recoveryExport(driveId)} label="Copy credentials export command" /> and
+          paste the file&rsquo;s contents here, or choose the file below. Keep that file private:
+          anyone with it can read this drive, and it may be your only backup of the key.
+        </p>
         <label className="unlock-step">
           <span className="unlock-step-number">2</span>
           Paste the key here
@@ -310,12 +316,6 @@ export function UnlockDialog({
       )}
       <details>
         <summary>Other ways</summary>
-        <p className="unlock-help">
-          To make a recovery file, run <code>{recoveryExport(driveId)}</code>.{' '}
-          <CopyButton text={recoveryExport(driveId)} label="Copy credentials export command" /> Keep
-          it somewhere private, such as your password manager: anyone with it can read this drive,
-          and it may be your only backup of the key.
-        </p>
         {!agentOnly && (
           <p className="unlock-help">
             Or add this drive to your account so your passphrase opens it: run{' '}
