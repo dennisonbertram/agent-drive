@@ -282,6 +282,11 @@ export const apiKeys = pgTable(
       onDelete: 'set null',
     }),
     tokenHash: text('token_hash').notNull(),
+    // Set on access tokens issued by the remote MCP OAuth flow (docs/remote-mcp.md). Only these
+    // keys are accepted at /mcp; set null if the client row ever goes, which locks the key out.
+    oauthClientId: uuid('oauth_client_id').references((): AnyPgColumn => oauthClients.id, {
+      onDelete: 'set null',
+    }),
     driveIds: uuid('drive_ids')
       .array()
       .notNull()
@@ -1071,5 +1076,68 @@ export const deviceOffers = pgTable(
       table.deviceAuthorizationId,
       table.accountId,
     ),
+  ],
+);
+
+// Remote MCP (docs/remote-mcp.md). Dynamically registered public OAuth clients (RFC 7591).
+export const oauthClients = pgTable(
+  'oauth_clients',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    clientName: text('client_name').notNull(),
+    redirectUris: text('redirect_uris').array().notNull(),
+    ipHash: text('ip_hash').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (table) => [index('oauth_clients_ip_created_idx').on(table.ipHash, table.createdAt)],
+);
+
+// Single-use authorization codes. Only the SHA-256 of the code is stored.
+export const oauthCodes = pgTable(
+  'oauth_codes',
+  {
+    codeHash: text('code_hash').primaryKey(),
+    clientId: uuid('client_id')
+      .notNull()
+      .references(() => oauthClients.id, { onDelete: 'cascade' }),
+    accountId: uuid('account_id')
+      .notNull()
+      .references(() => accounts.id, { onDelete: 'cascade' }),
+    agentId: uuid('agent_id')
+      .notNull()
+      .references(() => agents.id, { onDelete: 'cascade' }),
+    driveId: uuid('drive_id').notNull(),
+    redirectUri: text('redirect_uri').notNull(),
+    codeChallenge: text('code_challenge').notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }).notNull(),
+    consumedAt: timestamp('consumed_at', { withTimezone: true, mode: 'date' }),
+    apiKeyId: uuid('api_key_id').references(() => apiKeys.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (table) => [
+    foreignKey({
+      name: 'oauth_codes_drive_account_fk',
+      columns: [table.driveId, table.accountId],
+      foreignColumns: [drives.id, drives.accountId],
+    }).onDelete('cascade'),
+  ],
+);
+
+// Server-side escrow of a drive key, only for drives the owner connected to a remote assistant.
+// `wrapped` is AES-256-GCM under a key derived from AGENT_DRIVE_MCP_SECRET (docs/crypto.md).
+export const mcpDriveKeys = pgTable(
+  'mcp_drive_keys',
+  {
+    driveId: uuid('drive_id').primaryKey(),
+    accountId: uuid('account_id').notNull(),
+    wrapped: text('wrapped').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (table) => [
+    foreignKey({
+      name: 'mcp_drive_keys_drive_account_fk',
+      columns: [table.driveId, table.accountId],
+      foreignColumns: [drives.id, drives.accountId],
+    }).onDelete('cascade'),
   ],
 );

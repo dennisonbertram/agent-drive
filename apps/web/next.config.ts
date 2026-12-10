@@ -11,6 +11,8 @@ const TWIN_PAGES = [
   '/compare/:slug',
 ];
 const nextConfig: NextConfig = {
+  // The hosted /mcp route runs the published package's own MCP server; load it with Node, unbundled.
+  serverExternalPackages: ['@dennisonbertram/agent-drive'],
   logging: { incomingRequests: true },
   async rewrites() {
     return {

@@ -61,6 +61,7 @@ import { renameFile } from './mount-rename';
 import { inboxRecordDigest } from './trace-webhook';
 import { sealTraceInboxChallenge } from '../../../../packages/agent-drive/src/trace-inbox.ts';
 import { bearerDeviceEndpoint, consoleDeviceEndpoint } from './device';
+import { consoleOAuthEndpoint } from './oauth';
 import {
   authorizeDownload,
   billingState,
@@ -143,6 +144,7 @@ const MAX_FOLDER_ROWS = 200;
 const MAX_RANGE_DOWNLOAD_BYTES = 8n * 1024n * 1024n + 128n;
 const quotaControlledActions = new Set([
   'drives.create',
+  'console.oauth.approve',
   'drive.put',
   'drive.commit',
   'drive.commit_job_claim',
@@ -417,6 +419,10 @@ export function actionFor(method: string, parts: string[], bearer = false) {
     return 'console.device.approve';
   if (parts[0] === 'device' && parts.length === 3 && method === 'POST' && parts[2] === 'deny')
     return 'console.device.deny';
+  if (!bearer && parts[0] === 'oauth' && parts.length === 2) {
+    if (parts[1] === 'request' && method === 'GET') return 'console.oauth.request';
+    if (parts[1] === 'approve' && method === 'POST') return 'console.oauth.approve';
+  }
   if (parts.length === 1 && parts[0] === 'deletions' && method === 'GET')
     return 'console.deletions.list';
   if (parts.length === 1 && parts[0] === 'audit' && method === 'GET') return 'console.audit.list';
@@ -3531,6 +3537,10 @@ export function consoleRouteAllowed(method: string, parts: string[]) {
       parts.length === 3 && method === 'POST' && (parts[2] === 'approve' || parts[2] === 'deny')
     );
   }
+  if (parts[0] === 'oauth' && parts.length === 2)
+    return (
+      (parts[1] === 'request' && method === 'GET') || (parts[1] === 'approve' && method === 'POST')
+    );
   if (method === 'GET' && parts.length === 1 && ['deletions', 'audit'].includes(parts[0]!))
     return true;
   if (parts[0] === 'account-key') {
@@ -3667,6 +3677,7 @@ async function handleRequest(request: Request, mode: RequestMode) {
     const consoleOutput =
       mode.kind === 'console'
         ? ((await consoleDeviceEndpoint(request, auth.accountId, relative)) ??
+          (await consoleOAuthEndpoint(request, auth.accountId, relative, url)) ??
           (await accountKeyEndpoint(request, auth, relative, url, mode.reverified)) ??
           (await consoleEndpoint(request, auth, relative, url, mode.reverified)))
         : undefined;

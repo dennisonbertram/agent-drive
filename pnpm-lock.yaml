@@ -53,6 +53,9 @@ importers:
       '@clerk/nextjs':
         specifier: 7.9.22
         version: 7.9.22(next@16.4.6(@babel/core@7.29.7)(@playwright/test@1.64.1)(@types/node@24.10.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@dennisonbertram/agent-drive':
+        specifier: workspace:*
+        version: link:../../packages/agent-drive
       drizzle-orm:
         specifier: 0.45.4
         version: 0.45.4(@types/pg@8.15.5)(pg@8.23.1)
@@ -72,6 +75,9 @@ importers:
         specifier: 18.5.0
         version: 18.5.0(@types/node@24.10.1)
     devDependencies:
+      '@modelcontextprotocol/sdk':
+        specifier: 1.32.2
+        version: 1.32.2(zod@4.6.7)
       '@types/pg':
         specifier: 8.15.5
         version: 8.15.5

@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
@@ -126,17 +127,23 @@ async function safely(action: () => Promise<unknown>, untrusted = true) {
   }
 }
 
-function printableText(bytes: Uint8Array) {
-  if (bytes.byteLength > 64 * 1024)
-    throw new McpInputError('Large or binary files require the download tool.');
+const LOCAL_HINT = 'Large or binary files require the download tool.';
+// Remote mode has no download tool: the server has no local disk to write to.
+const REMOTE_HINT =
+  'Only printable UTF-8 text up to 64 KiB can be read here. Use the agent-drive CLI or the console for larger or binary files.';
+
+function printableText(bytes: Uint8Array, hint: string) {
+  if (bytes.byteLength > 64 * 1024) throw new McpInputError(hint);
   let text: string;
   try {
     text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } catch {
-    throw new McpInputError('Binary or non-UTF-8 files require the download tool.');
+    throw new McpInputError(
+      hint === LOCAL_HINT ? 'Binary or non-UTF-8 files require the download tool.' : hint,
+    );
   }
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(text)) {
-    throw new McpInputError('Binary files require the download tool.');
+    throw new McpInputError(hint === LOCAL_HINT ? 'Binary files require the download tool.' : hint);
   }
   return text;
 }
@@ -147,7 +154,8 @@ async function readInline(
   client: AgentDriveClient,
   driveId: string,
   path: string,
-  versionId?: string,
+  versionId: string | undefined,
+  hint: string,
 ) {
   const stream = await client.getStream(driveId, path, {
     ...(versionId ? { versionId } : {}),
@@ -158,9 +166,7 @@ async function readInline(
   try {
     for await (const chunk of stream.plaintext) {
       byteLength += chunk.byteLength;
-      if (byteLength > INLINE_READ_LIMIT) {
-        throw new McpInputError('Large or binary files require the download tool.');
-      }
+      if (byteLength > INLINE_READ_LIMIT) throw new McpInputError(hint);
       chunks.push(chunk);
     }
     if (byteLength !== stream.plaintextBytes) {
@@ -172,7 +178,7 @@ async function readInline(
       bytes.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    return { version: stream.version, text: printableText(bytes) };
+    return { version: stream.version, text: printableText(bytes, hint) };
   } catch (error) {
     await stream.cancel(error).catch(() => {});
     throw error;
@@ -182,7 +188,24 @@ async function readInline(
 /** Maps an optional driveId argument to a drive ID, or throws a message for the agent. */
 type DriveResolver = (driveId: string | undefined) => string;
 
-export function createMcpServer(client: AgentDriveClient, resolveDrive?: DriveResolver) {
+// Remote text writes travel in one HTTP body (the transport caps it at 4 MiB).
+const REMOTE_TEXT_LIMIT = 3 * 1024 * 1024;
+
+export type McpServerOptions = {
+  /**
+   * Hosted mode (/mcp on the Agent Drive server). The server's own disk and environment are off
+   * limits: no localPath on put, no download tool. Everything else is the same API traffic.
+   */
+  remote?: boolean;
+};
+
+export function createMcpServer(
+  client: AgentDriveClient,
+  resolveDrive?: DriveResolver,
+  options: McpServerOptions = {},
+) {
+  const remote = options.remote === true;
+  const hint = remote ? REMOTE_HINT : LOCAL_HINT;
   const drive = (driveId: string | undefined) => {
     try {
       if (resolveDrive) return resolveDrive(driveId);
@@ -236,27 +259,43 @@ export function createMcpServer(client: AgentDriveClient, resolveDrive?: DriveRe
         }),
       ),
   );
+  const putFields = {
+    driveId: id.optional(),
+    path,
+    overwrite: z.boolean().optional(),
+    ifVersionId: z.string().optional(),
+    tags: z.array(z.string()).optional(),
+    description: z.string().optional(),
+    userId: z.string().optional(),
+  };
+  const localPutSchema = {
+    ...putFields,
+    text: z.string().optional(),
+    localPath: z.string().optional(),
+  };
   server.registerTool(
     'put',
     {
-      description:
-        'Encrypt and upload text or stream a local file. Defaults to create-only; provide overwrite or ifVersionId for replacement.',
-      inputSchema: {
-        driveId: id.optional(),
-        path,
-        text: z.string().optional(),
-        localPath: z.string().optional(),
-        overwrite: z.boolean().optional(),
-        ifVersionId: z.string().optional(),
-        tags: z.array(z.string()).optional(),
-        description: z.string().optional(),
-        userId: z.string().optional(),
-      },
+      description: remote
+        ? 'Encrypt and upload text. Defaults to create-only; provide overwrite or ifVersionId for replacement.'
+        : 'Encrypt and upload text or stream a local file. Defaults to create-only; provide overwrite or ifVersionId for replacement.',
+      // Remote: text is required and bounded, and there is no localPath (zod strips unknown keys).
+      // The cast only keeps one handler type; the SDK validates against the schema passed here.
+      inputSchema: remote
+        ? ({
+            ...putFields,
+            text: z.string().max(REMOTE_TEXT_LIMIT),
+          } as unknown as typeof localPutSchema)
+        : localPutSchema,
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     },
     async (args) =>
       safely(async () => {
-        if ((args.text === undefined) === (args.localPath === undefined))
+        // Defense in depth: the remote schema has no localPath, so this is never reached there.
+        if (remote && args.localPath !== undefined)
+          throw new McpInputError('localPath is not available on the hosted server.');
+        const localPath = remote ? undefined : args.localPath;
+        if ((args.text === undefined) === (localPath === undefined))
           throw new McpInputError('Provide exactly one of text or localPath.');
         if (args.overwrite && args.ifVersionId)
           throw new McpInputError('overwrite and ifVersionId are mutually exclusive.');
@@ -273,7 +312,7 @@ export function createMcpServer(client: AgentDriveClient, resolveDrive?: DriveRe
         const version =
           args.text !== undefined
             ? await client.put(driveId, args.path, new TextEncoder().encode(args.text), options)
-            : await putFile(client, driveId, args.localPath!, args.path, options);
+            : await putFile(client, driveId, localPath!, args.path, options);
         const folderUrl = consoleFolderUrl(client.apiOrigin, driveId, version.path);
         return folderUrl ? { ...version, folderUrl } : version;
       }),
@@ -281,44 +320,44 @@ export function createMcpServer(client: AgentDriveClient, resolveDrive?: DriveRe
   server.registerTool(
     'get',
     {
-      description:
-        'Decrypt and return printable UTF-8 text up to 64 KiB inline. Use the download tool for larger or binary files.',
+      description: remote
+        ? 'Decrypt and return printable UTF-8 text up to 64 KiB inline.'
+        : 'Decrypt and return printable UTF-8 text up to 64 KiB inline. Use the download tool for larger or binary files.',
       inputSchema: { driveId: id.optional(), path, versionId: z.string().optional() },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     async (args) =>
       safely(async () => {
         try {
-          return await readInline(client, drive(args.driveId), args.path, args.versionId);
+          return await readInline(client, drive(args.driveId), args.path, args.versionId, hint);
         } catch (error) {
-          if (error instanceof StreamSizeLimitError) {
-            throw new McpInputError('Large or binary files require the download tool.');
-          }
+          if (error instanceof StreamSizeLimitError) throw new McpInputError(hint);
           throw error;
         }
       }),
   );
-  server.registerTool(
-    'download',
-    {
-      description:
-        'Stream and decrypt a file into a new local file at outputPath (any size, binary allowed). Refuses to overwrite an existing file.',
-      inputSchema: {
-        driveId: id.optional(),
-        path,
-        outputPath: z.string().min(1),
-        versionId: z.string().optional(),
+  if (!remote)
+    server.registerTool(
+      'download',
+      {
+        description:
+          'Stream and decrypt a file into a new local file at outputPath (any size, binary allowed). Refuses to overwrite an existing file.',
+        inputSchema: {
+          driveId: id.optional(),
+          path,
+          outputPath: z.string().min(1),
+          versionId: z.string().optional(),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-    },
-    async (args) =>
-      safely(async () => {
-        const version = await getFile(client, drive(args.driveId), args.path, args.outputPath, {
-          ...(args.versionId ? { versionId: args.versionId } : {}),
-        });
-        return { version, outputPath: args.outputPath };
-      }),
-  );
+      async (args) =>
+        safely(async () => {
+          const version = await getFile(client, drive(args.driveId), args.path, args.outputPath, {
+            ...(args.versionId ? { versionId: args.versionId } : {}),
+          });
+          return { version, outputPath: args.outputPath };
+        }),
+    );
   server.registerTool(
     'list',
     {
@@ -548,6 +587,27 @@ export function createMcpServer(client: AgentDriveClient, resolveDrive?: DriveRe
     async (args) => safely(() => client.listTrash(drive(args.driveId), args.limit, args.cursor)),
   );
   return server;
+}
+
+/**
+ * Answers one Streamable HTTP request statelessly (hosted /mcp): a new remote-mode server and
+ * transport per request, JSON responses, no sessions. The caller has authenticated the request
+ * and built `client` for that caller only.
+ */
+export async function serveRemoteMcp(
+  request: Request,
+  client: AgentDriveClient,
+  resolveDrive: DriveResolver,
+) {
+  const server = createMcpServer(client, resolveDrive, { remote: true });
+  // No sessionIdGenerator: stateless mode.
+  const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
+  await server.connect(transport);
+  try {
+    return await transport.handleRequest(request);
+  } finally {
+    await server.close();
+  }
 }
 
 export async function runMcp() {

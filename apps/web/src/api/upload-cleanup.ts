@@ -84,5 +84,9 @@ export async function cleanupDeviceAuthorizations() {
   const removed = await getPool().query(
     "DELETE FROM device_authorizations WHERE created_at < now() - interval '24 hours'",
   );
-  return removed.rowCount ?? 0;
+  // Remote MCP authorization codes live 10 minutes; a day keeps replay detection meaningful.
+  const codes = await getPool().query(
+    "DELETE FROM oauth_codes WHERE created_at < now() - interval '24 hours'",
+  );
+  return (removed.rowCount ?? 0) + (codes.rowCount ?? 0);
 }

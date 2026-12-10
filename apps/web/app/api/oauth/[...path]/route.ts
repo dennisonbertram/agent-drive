@@ -1,4 +1,4 @@
-import { handleOAuthRequest } from '@/src/api/device';
+import { handleOAuthRequest, oauthPreflight } from '@/src/api/device';
 
 export const runtime = 'nodejs';
 
@@ -8,4 +8,8 @@ export function POST(request: Request) {
 
 export function GET(request: Request) {
   return handleOAuthRequest(request);
+}
+
+export function OPTIONS(request: Request) {
+  return oauthPreflight(request);
 }

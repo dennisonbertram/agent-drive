@@ -8,6 +8,7 @@ import { getPool, withTransaction } from '../db/client';
 import { billingOrigin } from '../billing/policy';
 import { enforceWriteBudget, lockBillingAccount } from '../billing/ledger';
 import { ApiError } from './errors';
+import { exchangeAuthorizationCode, mcpSecret, OAuthError, registerClient } from './oauth';
 import {
   assertDelegation,
   jsonBody,
@@ -36,16 +37,13 @@ const MAX_KNOWN_DRIVES = 20;
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 const noStore = { 'Cache-Control': 'no-store' };
 const reply = (data: unknown, status = 200) => Response.json(data, { status, headers: noStore });
-
-class OAuthError extends Error {
-  constructor(
-    readonly oauthCode: string,
-    readonly description?: string,
-    readonly status = 400,
-  ) {
-    super(oauthCode);
-  }
-}
+// Browser-based MCP clients call register and token cross-origin. No cookies are read, so `*` is safe.
+export const OAUTH_CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'content-type',
+  'Access-Control-Max-Age': '600',
+};
 
 // The CLI's current key, if valid and unrevoked (same lookup as handler.ts authenticate). An
 // invalid key is ignored; the token is never logged or stored.
@@ -406,18 +404,30 @@ async function recordAudit(action: string, status: number, errorCode: string | n
   );
 }
 
+// CORS preflight for the remote MCP endpoints (register, token); 404 when remote MCP is off.
+export function oauthPreflight(request: Request) {
+  const endpoint = new URL(request.url).pathname;
+  if (!mcpSecret() || !['/api/oauth/register', '/api/oauth/token'].includes(endpoint))
+    return new Response(null, { status: 404 });
+  return new Response(null, { status: 204, headers: OAUTH_CORS });
+}
+
 // Public endpoints under /api/oauth/. Not subject to API-key auth; every call is audited.
 export async function handleOAuthRequest(request: Request): Promise<Response> {
   const url = new URL(request.url);
   const endpoint = url.pathname.startsWith('/api/oauth/')
     ? url.pathname.slice('/api/oauth/'.length)
     : '';
-  const action =
+  // Remote MCP endpoints exist only when AGENT_DRIVE_MCP_SECRET is set.
+  const remote = mcpSecret() !== null;
+  let action =
     endpoint === 'device_authorization'
       ? 'device.authorize'
       : endpoint === 'token'
         ? 'device.token'
-        : 'unknown';
+        : endpoint === 'register' && remote
+          ? 'oauth.register'
+          : 'unknown';
   let output: Response;
   let errorCode: string | null = null;
   let audited = false;
@@ -444,6 +454,12 @@ export async function handleOAuthRequest(request: Request): Promise<Response> {
           { ip: clientIp(request), origin },
         ),
       );
+    } else if (action === 'oauth.register') {
+      output = reply(await registerClient(body, clientIp(request)), 201);
+    } else if (body.grant_type === 'authorization_code' && remote) {
+      action = 'oauth.token';
+      output = reply(await exchangeAuthorizationCode(body, origin));
+      audited = true;
     } else {
       if (body.grant_type !== DEVICE_GRANT) throw new OAuthError('unsupported_grant_type');
       const deviceCode = field(body, 'device_code', 256, true)!;
@@ -465,8 +481,10 @@ export async function handleOAuthRequest(request: Request): Promise<Response> {
   try {
     if (!audited) await recordAudit(action, output.status, errorCode);
   } catch {
-    return reply({ error: 'server_error' }, 500);
+    output = reply({ error: 'server_error' }, 500);
   }
+  if (remote && (action === 'oauth.register' || endpoint === 'token'))
+    for (const [name, value] of Object.entries(OAUTH_CORS)) output.headers.set(name, value);
   return output;
 }
 
