@@ -214,10 +214,24 @@ export type AgentUsage = {
 
 export type UsageSummary = {
   plan: string;
+  /**
+   * Absent from servers older than the MCP account tool. subscriptionStatus, overageBilled and
+   * allowanceUsage are null for scoped keys that may not see account-wide totals.
+   */
+  subscriptionStatus?: string | null;
+  periodEnd?: string;
+  overageBilled?: boolean | null;
+  allowanceUsage?: {
+    drives: number;
+    storageBytes: string;
+    operations: string;
+    downloadBytes: string;
+  } | null;
   limits: {
     storageBytes: string | number;
     operations: string | number;
     drives: string | number;
+    downloadBytes?: string | number;
   };
   drives: DriveUsage[];
   agents: AgentUsage[];

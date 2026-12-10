@@ -49,7 +49,19 @@ function response(data: unknown, untrusted = false) {
   return { content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
 }
 
-function failure(error: unknown) {
+// Plan changes and payment happen only on the website; MCP never starts a checkout.
+const billingHint = (url: string) =>
+  ` The account owner can upgrade or fix billing at ${url} (this server cannot change the plan or take payment).`;
+
+function errorMessage(error: AgentDriveApiError, origin: string) {
+  if (error.code === 'payment_required')
+    return error.message + billingHint(error.upgradeUrl ?? `${origin}/console/billing`);
+  if (error.code === 'quota_exceeded')
+    return `This write would exceed the drive's own storage quota. It was set when the drive was created, is separate from the plan, and upgrading does not raise it; trashed files and old versions still count toward it. Use another drive, or manage drives at ${origin}/console.`;
+  return apiErrors[error.code] ?? 'Agent Drive request failed.';
+}
+
+function failure(error: unknown, origin: string) {
   if (error instanceof AgentDriveApiError) {
     return {
       content: [
@@ -58,10 +70,7 @@ function failure(error: unknown) {
           text: JSON.stringify({
             error: {
               code: error.code,
-              message:
-                error.code === 'payment_required'
-                  ? error.message
-                  : (apiErrors[error.code] ?? 'Agent Drive request failed.'),
+              message: errorMessage(error, origin),
               ...(error.upgradeUrl ? { upgradeUrl: error.upgradeUrl } : {}),
               ...(error.state ? { state: error.state } : {}),
               ...(error.currentVersionId === undefined
@@ -111,13 +120,27 @@ function failure(error: unknown) {
   };
 }
 
-async function safely(action: () => Promise<unknown>, untrusted = true) {
+async function safelyAt(origin: string, action: () => Promise<unknown>, untrusted = true) {
   try {
     return response(await action(), untrusted);
   } catch (error) {
-    return failure(error);
+    return failure(error, origin);
   }
 }
+
+// Drives created without --quota carry Number.MAX_SAFE_INTEGER, the API's "no drive quota" value.
+const quota = (bytes: unknown) =>
+  bytes == null || Number(bytes) >= Number.MAX_SAFE_INTEGER ? 'unlimited' : Number(bytes);
+
+// null means the server did not report the value (an older server, or a key that may not see
+// account totals), never "no limit".
+const allowance = (used: unknown, limit: unknown) => ({
+  used: used == null ? null : Number(used),
+  limit: limit == null ? null : quota(limit),
+});
+
+const INSTRUCTIONS =
+  'Agent Drive is an encrypted drive. Use the account tool to see the plan, subscription status, storage and other allowances with current usage, and the website links. Upgrading, subscribing, payment and cancellation happen only on the Agent Drive website: when a limit is reached or the person asks about their plan, send them to the billingUrl the account tool or the error returns. This server cannot change the plan or take payment.';
 
 const LOCAL_HINT = 'Large or binary files require the download tool.';
 // Remote mode has no download tool: the server has no local disk to write to.
@@ -212,7 +235,9 @@ export function createMcpServer(
     if (!driveId) throw new McpInputError('A driveId is required.');
     return driveId;
   };
-  const server = new McpServer({ name: 'agent-drive', version });
+  const server = new McpServer({ name: 'agent-drive', version }, { instructions: INSTRUCTIONS });
+  const safely = (action: () => Promise<unknown>, untrusted = true) =>
+    safelyAt(client.apiOrigin, action, untrusted);
   server.registerTool(
     'whoami',
     {
@@ -230,7 +255,57 @@ export function createMcpServer(
       inputSchema: { ...page },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async (args) => safely(() => client.listDrives(args.limit, args.cursor), false),
+    async (args) =>
+      safely(async () => {
+        const drives = await client.listDrives(args.limit, args.cursor);
+        return {
+          ...drives,
+          items: drives.items.map((item) => ({ ...item, quota_bytes: quota(item.quota_bytes) })),
+        };
+      }, false),
+  );
+  server.registerTool(
+    'account',
+    {
+      description:
+        "Return the account's plan, subscription status, allowances with current usage ('unlimited' means no limit), this connection's drives with storage and file counts, and the website links for billing and the console. Read-only. Upgrades and payment happen only on the website: send the person to billingUrl.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async () =>
+      safely(async () => {
+        const usage = await client.usage();
+        const used = usage.allowanceUsage;
+        const origin = client.apiOrigin;
+        return {
+          plan: usage.plan,
+          subscriptionStatus: usage.subscriptionStatus ?? null,
+          // Monthly allowances (operations, downloads) reset at this time.
+          allowancesResetAt: usage.periodEnd ?? null,
+          overAllowance:
+            usage.overageBilled == null
+              ? null
+              : usage.overageBilled
+                ? 'billed as overage'
+                : 'blocked until upgrade or reset',
+          allowances: {
+            drives: allowance(used?.drives, usage.limits.drives),
+            storageBytes: allowance(used?.storageBytes, usage.limits.storageBytes),
+            operationsThisMonth: allowance(used?.operations, usage.limits.operations),
+            downloadBytesThisMonth: allowance(used?.downloadBytes, usage.limits.downloadBytes),
+          },
+          drives: usage.drives.map((drive) => ({
+            id: drive.id,
+            name: drive.name,
+            storageBytes: drive.storageBytes,
+            files: drive.liveFiles,
+            quotaBytes: quota(drive.quotaBytes),
+          })),
+          billingUrl: `${origin}/console/billing`,
+          pricingUrl: `${origin}/pricing`,
+          consoleUrl: `${origin}/console`,
+        };
+      }, false),
   );
   server.registerTool(
     'stat',
