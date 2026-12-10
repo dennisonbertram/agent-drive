@@ -148,15 +148,21 @@ export function recoveryCode(driveKey: string, accountId: string, driveId: strin
 }
 
 /**
- * Deletes legacy v1 rows (openable with the secret alone) once nothing still needs them: no live
- * OAuth key for the drive without its own wrap, and no pending authorization code without one.
- * One statement, so a concurrent token exchange is seen either as its pending code or as its new
- * key, never as neither.
+ * Deletes legacy v1 rows (openable with the secret alone) once the drive's connections have
+ * upgraded: at least one live OAuth key for the drive has its own wrap, no live OAuth key lacks
+ * one, and no pending authorization code lacks one. A drive whose connections are all revoked
+ * keeps its row (owner decision). One statement, so a concurrent token exchange is seen either
+ * as its pending code or as its new key, never as neither.
  */
 export async function deleteSpentLegacyKeys(driveId?: string) {
   const result = await getPool().query(
     `DELETE FROM mcp_drive_keys k
       WHERE ($1::uuid IS NULL OR k.drive_id = $1)
+        AND EXISTS (
+          SELECT 1 FROM api_keys a
+           WHERE a.account_id = k.account_id AND k.drive_id = ANY(a.drive_ids)
+             AND a.oauth_client_id IS NOT NULL AND a.revoked_at IS NULL
+             AND a.mcp_wrapped IS NOT NULL)
         AND NOT EXISTS (
           SELECT 1 FROM api_keys a
            WHERE a.account_id = k.account_id AND k.drive_id = ANY(a.drive_ids)
@@ -512,13 +518,19 @@ export async function consoleOAuthEndpoint(
   const origin = billingOrigin();
   if (parts.length === 2 && parts[1] === 'request' && request.method === 'GET') {
     const authz = await authorizationRequest(queryParams(url), origin);
-    const drives = await getPool().query<{ id: string; name: string; enabled: boolean }>(
-      `SELECT d.id, d.name,
-              (EXISTS (SELECT 1 FROM mcp_drive_keys k WHERE k.drive_id = d.id)
-                OR EXISTS (SELECT 1 FROM mcp_recovery_keys r WHERE r.drive_id = d.id)) AS enabled
-         FROM drives d
-        WHERE d.account_id = $1 AND d.deleting_at IS NULL AND NOT d.agent_only
-        ORDER BY d.name, d.id`,
+    const drives = await getPool().query<{
+      id: string;
+      name: string;
+      enabled: boolean;
+      legacy: boolean;
+    }>(
+      `SELECT id, name, legacy OR recoverable AS enabled, legacy FROM (
+         SELECT d.id, d.name,
+                EXISTS (SELECT 1 FROM mcp_drive_keys k WHERE k.drive_id = d.id) AS legacy,
+                EXISTS (SELECT 1 FROM mcp_recovery_keys r WHERE r.drive_id = d.id) AS recoverable
+           FROM drives d
+          WHERE d.account_id = $1 AND d.deleting_at IS NULL AND NOT d.agent_only) listed
+        ORDER BY name, id`,
       [accountId],
     );
     return reply({
@@ -590,7 +602,7 @@ export async function exchangeAuthorizationCode(body: Record<string, unknown>, o
     }
     await client.query('SELECT 1 FROM agents WHERE id = $1 FOR UPDATE', [owner.rows[0]!.agent_id]);
     const found = await client.query(
-      `SELECT c.*, c.expires_at <= now() AS is_expired, oc.client_name
+      `SELECT c.*, oc.client_name
          FROM oauth_codes c JOIN oauth_clients oc ON oc.id = c.client_id
         WHERE c.code_hash = $1 FOR UPDATE OF c`,
       [codeHash],
@@ -611,25 +623,36 @@ export async function exchangeAuthorizationCode(body: Record<string, unknown>, o
       'UPDATE oauth_codes SET consumed_at = now(), mcp_wrapped = NULL WHERE code_hash = $1',
       [codeHash],
     );
+    // Lock the legacy row first, then judge expiry by the clock after that lock. The legacy
+    // cleanup counts this code as pending only until it expires, so either the cleanup saw it
+    // pending (and the row is still here), or it deleted the row before the code expired by
+    // this clock (and the code is refused below). Never a token that silently lost its key.
+    const legacyRow = await client.query<{ wrapped: string }>(
+      'SELECT wrapped FROM mcp_drive_keys WHERE drive_id = $1 AND account_id = $2 FOR SHARE',
+      [row.drive_id, accountId],
+    );
+    const expired = await client.query<{ expired: boolean }>(
+      'SELECT $1::timestamptz <= clock_timestamp() AS expired',
+      [row.expires_at],
+    );
     const challenge = createHash('sha256').update(verifier).digest('base64url');
     if (
-      row.is_expired ||
+      expired.rows[0]!.expired ||
       row.client_id !== clientId ||
       row.redirect_uri !== redirectUri ||
       row.code_challenge !== challenge
     )
       return new OAuthError('invalid_grant');
-    const live = await client.query<{ legacy: string | null }>(
-      `SELECT k.wrapped AS legacy FROM drives d
+    const live = await client.query(
+      `SELECT 1 FROM drives d
          JOIN agents g ON g.id = $3 AND g.account_id = d.account_id
-         LEFT JOIN mcp_drive_keys k ON k.drive_id = d.id AND k.account_id = d.account_id
         WHERE d.id = $1 AND d.account_id = $2 AND d.deleting_at IS NULL`,
       [row.drive_id, accountId, row.agent_id],
     );
     if (!live.rowCount) return new OAuthError('invalid_grant');
     // Rewrap the code's key under the token. A code approved before key locking has no wrap and
     // uses the legacy row; with neither, the connection starts locked.
-    const legacy = live.rows[0]!.legacy;
+    const legacy = legacyRow.rows[0]?.wrapped;
     const driveKey = row.mcp_wrapped
       ? unwrapDriveKey(row.mcp_wrapped, accountId, row.drive_id, secret, {
           kind: 'code',

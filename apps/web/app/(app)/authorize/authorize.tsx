@@ -8,7 +8,8 @@ import { generateDriveKey } from '../../../../../packages/agent-drive/src/crypto
 import { driveKeyFromPastedText, driveKeyFromRecoveryText } from '@/src/console/recovery-file';
 import { verifyDriveKey } from '@/src/device/verify-key';
 
-type Drive = { id: string; name: string; enabled: boolean };
+// legacy: the drive still has a key copy from before key locking, which the server can open.
+type Drive = { id: string; name: string; enabled: boolean; legacy: boolean };
 type Request = { clientName: string; redirectTarget: string; denyUrl: string; drives: Drive[] };
 type Approved = { redirectUrl: string; driveId: string; driveName: string };
 
@@ -327,7 +328,13 @@ export default function Authorize({ query, email }: { query: string; email: stri
         )}
         <p className="banner">
           <strong>
-            The stored key opens only with <bdi>{request.clientName}</bdi>’s access.
+            {drive?.legacy ? (
+              'Agent Drive can still open this drive’s older stored key.'
+            ) : (
+              <>
+                The stored key opens only with <bdi>{request.clientName}</bdi>’s access.
+              </>
+            )}
           </strong>{' '}
           While <bdi>{request.clientName}</bdi> uses the drive, our server handles its files
           unencrypted.

@@ -802,6 +802,17 @@ describe('key locking', () => {
   });
 
   it('migrates legacy connections to their own wraps, then deletes the legacy row', async () => {
+    const listed = await json(
+      await consoleCall(
+        `/oauth/request?${new URLSearchParams(authParams(clientId, pkce().challenge))}`,
+      ),
+    );
+    expect(listed.drives).toContainEqual({
+      id: driveL,
+      name: 'Legacy',
+      enabled: true,
+      legacy: true,
+    });
     // A different key for a legacy drive is still refused.
     expect(
       (await approve(clientId, pkce().challenge, { driveId: driveL, driveKey: newDriveKey() }))
@@ -849,9 +860,28 @@ describe('key locking', () => {
 
     const third = await json(await token(clientId, oldCode, old.verifier));
     expect(third.access_token).toEqual(expect.any(String));
+    // A drive whose connections are all revoked, or that has none, keeps its legacy row.
+    const dormant: string[] = [];
+    for (const name of ['Dormant', 'Unused']) {
+      const id = (
+        await pool.query('INSERT INTO drives (account_id, name) VALUES ($1, $2) RETURNING id', [
+          accountId,
+          name,
+        ])
+      ).rows[0].id as string;
+      await pool.query(
+        'INSERT INTO mcp_drive_keys (drive_id, account_id, wrapped) VALUES ($1, $2, $3)',
+        [id, accountId, wrapDriveKey(newDriveKey(), accountId, id, SECRET)],
+      );
+      dormant.push(id);
+    }
+    await pool.query('UPDATE api_keys SET revoked_at = now() WHERE token_hash = $1', [
+      hashOf(await legacyToken(dormant[0]!)),
+    ]);
     expect(await wrapOf(third.access_token)).toEqual(expect.any(String));
     await cleanupDeviceAuthorizations();
     expect(await legacyRows(driveL)).toBe(0);
+    for (const id of dormant) expect(await legacyRows(id)).toBe(1);
 
     // Every connection still works, and the first one saves a recovery code.
     for (const value of [first, second, third.access_token]) {
@@ -908,7 +938,12 @@ describe('key locking', () => {
         `/oauth/request?${new URLSearchParams(authParams(clientId, pkce().challenge))}`,
       ),
     );
-    expect(request.drives).toContainEqual({ id: driveL, name: 'Legacy', enabled: true });
+    expect(request.drives).toContainEqual({
+      id: driveL,
+      name: 'Legacy',
+      enabled: true,
+      legacy: false,
+    });
     const locked = await connect({ driveId: driveL });
     expect(await wrapOf(locked)).toBeNull();
     await session(locked, async (call) => {
@@ -918,6 +953,11 @@ describe('key locking', () => {
       expect(got.isError).toBe(true);
       expect(got.body.error.code).toBe('missing_drive_key');
       expect(got.body.error.message).toMatch(/locked.*unlock/u);
+      // put_many fails the whole call the same way.
+      const many = await call('put_many', { files: [{ path: '/locked.txt', text: 'x' }] });
+      expect(many.isError).toBe(true);
+      expect(many.body.error).toMatchObject({ code: 'missing_drive_key' });
+      expect(many.body.error.message).toMatch(/locked.*unlock/u);
       expect((await call('recovery_code')).isError).toBe(true);
       const wrong = await call('unlock', { code: `adr_${randomBytes(32).toString('base64url')}` });
       expect(wrong.isError).toBe(true);

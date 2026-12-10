@@ -1,5 +1,31 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
+exports[`MCP tool contract > keeps the hosted tool list stable, with key locking and no download 1`] = `
+[
+  "account",
+  "copy",
+  "delete",
+  "get",
+  "list",
+  "list_drives",
+  "move",
+  "put",
+  "put_many",
+  "recent",
+  "recovery_code",
+  "restore",
+  "search",
+  "share",
+  "share_list",
+  "share_revoke",
+  "stat",
+  "trash",
+  "unlock",
+  "versions",
+  "whoami",
+]
+`;
+
 exports[`MCP tool contract > keeps the sorted tool names, descriptions, schemas, and annotations stable 1`] = `
 [
   {
@@ -299,6 +325,62 @@ exports[`MCP tool contract > keeps the sorted tool names, descriptions, schemas,
       "type": "object",
     },
     "name": "put",
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false,
+    },
+    "description": "Encrypt and upload up to 100 text files in one call (3 MiB of text in total). Use it instead of repeated put calls when writing more than a few files. Each file is written exactly like put: create-only unless overwrite is true. Returns written, failed (with each file's error) and notAttempted paths. Conflict and validation errors skip that file; any other error (plan, quota, rate limit, permission) stops the batch. To retry, send the failed and notAttempted files again; files already written fail with conflict unless overwrite is set. With a shell, \`agent-drive backup <dir>\` uploads a large folder faster.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "driveId": {
+          "minLength": 1,
+          "type": "string",
+        },
+        "files": {
+          "items": {
+            "properties": {
+              "path": {
+                "minLength": 1,
+                "type": "string",
+              },
+              "text": {
+                "maxLength": 3145728,
+                "type": "string",
+              },
+            },
+            "required": [
+              "path",
+              "text",
+            ],
+            "type": "object",
+          },
+          "maxItems": 100,
+          "minItems": 1,
+          "type": "array",
+        },
+        "overwrite": {
+          "type": "boolean",
+        },
+        "tags": {
+          "items": {
+            "type": "string",
+          },
+          "type": "array",
+        },
+        "userId": {
+          "type": "string",
+        },
+      },
+      "required": [
+        "files",
+      ],
+      "type": "object",
+    },
+    "name": "put_many",
   },
   {
     "annotations": {

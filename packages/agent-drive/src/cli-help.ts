@@ -1165,8 +1165,8 @@ Start the Agent Drive Model Context Protocol (MCP) server over stdio (JSON-RPC 2
 Takes no flags or positional arguments. Uses the same credentials and environment variables as the CLI
 (AGENT_DRIVE_CONFIG, AGENT_DRIVE_CREDENTIALS, AGENT_DRIVE_API_URL, AGENT_DRIVE_API_KEY, AGENT_DRIVE_KEY, AGENT_DRIVE_KEY_<DRIVE_ID>).
 
-Exposed tools (18):
-  whoami, list_drives, stat, put, get, download, list, move, copy, delete, versions, restore, trash, search, recent, share, share_list, share_revoke
+Exposed tools (20):
+  whoami, account, list_drives, stat, put, put_many, get, download, list, move, copy, delete, versions, restore, trash, search, recent, share, share_list, share_revoke
 
 Output: JSON-RPC messages on stdout; startup errors on stderr.
 `,

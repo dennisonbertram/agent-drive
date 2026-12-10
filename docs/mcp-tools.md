@@ -1,6 +1,6 @@
 # MCP server and tools
 
-This page helps you connect an MCP client to Agent Drive and look up every tool the server offers, with its arguments, results and approval settings. The server is the `agent-drive mcp` command from the CLI, and it exposes 19 tools (`whoami`, `account`, `list_drives`, `stat`, `put`, `get`, `download`, `list`, `move`, `copy`, `delete`, `versions`, `restore`, `trash`, `search`, `recent`, `share`, `share_list`, `share_revoke`).
+This page helps you connect an MCP client to Agent Drive and look up every tool the server offers, with its arguments, results and approval settings. The server is the `agent-drive mcp` command from the CLI, and it exposes 20 tools (`whoami`, `account`, `list_drives`, `stat`, `put`, `put_many`, `get`, `download`, `list`, `move`, `copy`, `delete`, `versions`, `restore`, `trash`, `search`, `recent`, `share`, `share_list`, `share_revoke`).
 
 Hosted assistants that cannot run a command (Claude, ChatGPT, OpenAI dots, Grok Bot) connect to `https://agentdrive.xyz/mcp` instead; see [Remote MCP for hosted assistants](remote-mcp.md). That server adds two tools, `recovery_code` and `unlock`.
 
@@ -34,7 +34,7 @@ Every tool except `whoami` takes an optional `driveId`. Leave it out when exactl
 
 ## Codex approval
 
-Codex asks for approval before any MCP tool that is not read-only. Under `codex exec` the approval policy is `never`, so those calls fail with "MCP tool call requires approval, but approval policy is never". The refused tools are `put`, `download`, `move`, `copy`, `delete`, `restore` and `share`. The read-only tools (`whoami`, `get`, `list`, `versions`, `search`, `recent`) need no approval.
+Codex asks for approval before any MCP tool that is not read-only. Under `codex exec` the approval policy is `never`, so those calls fail with "MCP tool call requires approval, but approval policy is never". The refused tools are `put`, `put_many`, `download`, `move`, `copy`, `delete`, `restore` and `share`. The read-only tools (`whoami`, `get`, `list`, `versions`, `search`, `recent`) need no approval.
 
 Approve the tools your agent needs, one by one:
 
@@ -107,6 +107,50 @@ Encrypts and uploads text or a local file. It is create-only by default.
 Rules: provide exactly one of `text` and `localPath`. `overwrite` and `ifVersionId` are mutually exclusive. Result: the new version record, including `folderUrl` — a private link to the saved file's folder in the owner's signed-in console. It is not a share link and grants no access. Annotations: `readOnlyHint: false`, `destructiveHint: true`.
 
 Do not put secrets in `path`, `tags` or `description`. The service can see them.
+
+### put_many
+
+Encrypts and uploads many text files in one call. Use it instead of one `put` per file. Each file is written exactly like `put` with `text`: create-only unless `overwrite` is true, with the same path checks, scopes, quotas and plan limits.
+
+| Argument    | Type                   | Notes                                                          |
+| ----------- | ---------------------- | -------------------------------------------------------------- |
+| `driveId`   | string, optional       |                                                                |
+| `files`     | array of objects       | 1 to 100 `{ "path": "...", "text": "..." }` entries. Required. |
+| `overwrite` | boolean, optional      | Replace existing files. Applies to every file.                 |
+| `tags`      | string array, optional | Applies to every file.                                         |
+| `userId`    | string, optional       |                                                                |
+
+Limits, and why:
+
+- At most 100 files and 3 MiB of text in total per call. The hosted server's requests must fit Vercel's 4.5 MB body limit after JSON escaping, and each file costs two API requests (upload intent and commit) against the key's rate limit (`API_KEY_REQUESTS_PER_MINUTE`, 600 per minute by default), so one call uses at most 200.
+- Files are written one at a time. No new file starts after 40 seconds, so the call answers within the hosted route's 60-second limit; the remaining paths come back in `notAttempted`.
+
+Result: `{"written": [{"path", "versionId"}], "failed": [{"path", "error"}], "notAttempted": ["path", ...]}`. A `conflict` or `validation_error` fails only that file and the batch continues. Any other error (for example `payment_required`, `quota_exceeded`, `rate_limited` or `permission_denied`) stops the batch: that file is listed in `failed` with the same error fields as other tools, including `upgradeUrl` and `retryAfter`, and the rest are in `notAttempted`. To retry, send the `failed` and `notAttempted` files again. Retrying is safe: files that were already written fail with `conflict` unless `overwrite` is set. Annotations: `readOnlyHint: false`, `destructiveHint: true`.
+
+For example, with two files where `/notes/b.md` already exists:
+
+```json
+{
+  "files": [
+    { "path": "/notes/a.md", "text": "A" },
+    { "path": "/notes/b.md", "text": "B" }
+  ]
+}
+```
+
+returns
+
+```json
+{
+  "written": [{ "path": "/notes/a.md", "versionId": "4a0e..." }],
+  "failed": [
+    { "path": "/notes/b.md", "error": { "code": "conflict", "state": "exists", "...": "..." } }
+  ],
+  "notAttempted": []
+}
+```
+
+With a shell, `agent-drive backup <dir>` uploads a large folder faster and has no per-call file limit.
 
 ### get
 

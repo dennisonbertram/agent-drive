@@ -29,6 +29,7 @@ Menu names change often. If you cannot find the setting, look for "connectors", 
 The assistant gets one drive with the `read`, `write`, `delete` and `share` scopes. Its tools are the same as the local MCP server's ([MCP tools](mcp-tools.md)), with these differences:
 
 - There is no `download` tool, and `put` takes `text` only (up to 3 MiB), not `localPath`. The hosted server has no disk of yours to read or write.
+- To upload many text files, the assistant uses `put_many`: up to 100 files and 3 MiB of text per call, each written like `put`, with per-file results. For a large folder on a machine with a shell, `agent-drive backup <dir>` is faster.
 - `get` returns printable UTF-8 text up to 64 KiB. Use the CLI or the console for larger or binary files.
 - `driveId` is optional everywhere and defaults to the connected drive.
 - Two tools exist only here: `recovery_code` and `unlock` (see [Recovery code](#recovery-code)).
@@ -41,7 +42,7 @@ Requests count against your plan's operations, storage and rate limits like any 
 Each connection holds its own lock on the drive key. A connection approved without the key starts locked, and tools that need the key say so.
 
 - **`recovery_code`** returns the assistant's recovery code for the drive, while the drive is unlocked. The server's instructions tell the assistant to save it once, with the drive ID, in its own memory. Calling again, from any connection of the same assistant, returns the same code, so a second connection or a malicious file cannot replace a saved code.
-- **`unlock`** takes that code and unlocks the current connection. A code works only together with a valid sign-in for the same account and drive.
+- **`unlock`** takes that code and unlocks the current connection. Through the service, a code works only together with a valid sign-in for the same account and drive. Keep it secret anyway: with a copy of Agent Drive's database and server secret, the code alone would open the drive.
 - If the assistant has lost its code, reconnect and enter the drive key or recovery file on the approval page. To make a new code, revoke the assistant (console, Agents), reconnect with the key, and let it call `recovery_code` again.
 
 ## What the service can read
@@ -51,7 +52,7 @@ For a drive you connect this way, **the server handles the file contents while t
 - Each stored copy of the drive key is encrypted with a server secret together with a credential only the assistant holds (its access token or its recovery code). The server keeps only hashes of tokens, so its stored data and its secret cannot open the key ([format](crypto.md#remote-mcp-key-escrow)).
 - On each request from the assistant, the server opens the key in memory and encrypts or decrypts files for it. Keys, codes, tokens and file contents are never logged.
 - A malicious or compromised server could still capture the key and files during a request. Anyone with the assistant's access token can use that drive through `/mcp` until you revoke the token.
-- Drives connected before this locking had one copy encrypted with the server secret alone. It is replaced the next time each old connection calls, and deleted once every connection has its own copy.
+- Drives connected before this locking had one copy encrypted with the server secret alone. It is replaced the next time each old connection calls, and deleted once a connection has its own copy and every unrevoked connection does. A drive whose connections are all revoked keeps it until you connect the assistant again or delete the drive. Database backups keep a deleted copy until those backups expire.
 
 Drives you never connect keep the usual guarantee: the service stores only ciphertext and never receives their key. If a drive holds something no hosted service should handle, do not connect it; create a separate drive for the assistant instead. The full analysis is in [Threat model](threat-model.md#drives-connected-through-remote-mcp).
 

@@ -263,6 +263,14 @@ assistants. Never rotate or lose it: there is no rotation format, and a changed 
 stored key unreadable, and `/mcp` and approval fail for every connected drive. Apply migrations
 `0034_remote_mcp_oauth` and `0035_token_locked_keys` first. See [Remote MCP](remote-mcp.md).
 
+The release that adds `0035_token_locked_keys` (drive keys locked to each connection) is
+**fix-forward only**. Run the migration before the deploy; the old app keeps working on the
+migrated schema. After the new app has run, do not roll the app back: it deletes each upgraded
+drive's legacy key row, and the old app needs that row, so those drives' assistants are locked
+under the old app until the owner reconnects each drive with its key or recovery file. Tokens
+issued by the new app stay locked under the old app, and recovery codes do nothing there. Fix
+problems with a new release instead.
+
 Set the secret in this order:
 
 1. Generate it and store it in a password manager or keychain first. That stored copy is the copy

@@ -102,7 +102,7 @@ The webhook is the one place where the service handles plaintext. `POST /api/web
 
 ## Remote MCP key escrow
 
-When the owner connects a drive to a hosted assistant ([Remote MCP](remote-mcp.md)), the server needs that drive's key while the assistant works. Each stored copy of the key is wrapped under the `AGENT_DRIVE_MCP_SECRET` environment variable **and** a credential that only the client holds. The server stores only a SHA-256 hash of an access token or authorization code, and nothing derived from a recovery code. The stored rows and the server secret together therefore cannot open any stored copy. Drives that are never connected have no stored copy.
+When the owner connects a drive to a hosted assistant ([Remote MCP](remote-mcp.md)), the server needs that drive's key while the assistant works. Each stored copy of the key is wrapped under the `AGENT_DRIVE_MCP_SECRET` environment variable **and** a credential that only the client holds. The server never stores an access token, authorization code or recovery code: it keeps SHA-256 hashes of tokens and codes, and for a recovery code only a random salt and the wrap made under it. The stored rows and the server secret together therefore cannot open any v2 copy. Drives that are never connected have no stored copy.
 
 The running server still receives the key and handles plaintext during a request (see [Threat model](threat-model.md#drives-connected-through-remote-mcp)).
 
@@ -111,7 +111,7 @@ The running server still receives the key and handles plaintext during a request
 - **Key-encryption key.** HKDF-SHA-256 with input key material the UTF-8 credential, salt the UTF-8 bytes of `AGENT_DRIVE_MCP_SECRET` (at least 32 characters), info the UTF-8 text `agent-drive:mcp-{kind}-kek:v2`, 32 bytes of output. `kind` is `token` (the access token), `code` (the authorization code) or `recovery` (a recovery code).
 - **Wrap.** AES-256-GCM over the 32 raw drive key bytes with a random 12-byte IV. The AAD is the UTF-8 text `agent-drive:mcp-drive-key:v2:{kind}:{accountId}:{driveId}`.
 - **Stored value.** `base64url(0x02 || iv(12) || ciphertext(32) || tag(16))`, 61 bytes or 82 characters.
-- **Where.** `oauth_codes.mcp_wrapped` (under the code, from approval until the code is used, at most 10 minutes), `api_keys.mcp_wrapped` (under the access token), and `mcp_recovery_keys.wrapped` (under a recovery code, one row per drive and agent).
+- **Where.** `oauth_codes.mcp_wrapped` (under the code, from approval until the code is used; an unused code keeps its wrap until unused codes are deleted, 24 hours after creation), `api_keys.mcp_wrapped` (under the access token), and `mcp_recovery_keys.wrapped` (under a recovery code, one row per drive and agent).
 
 ### Lifecycle
 
@@ -119,14 +119,14 @@ The running server still receives the key and handles plaintext during a request
 2. **Token exchange.** The server unwraps the key with the code, wraps it under the new access token, and clears the code's wrap in the same transaction.
 3. **Request.** `/mcp` unwraps the key with the bearer token for that request only. A connection approved without a key has no wrap and starts **locked**: tools that need the key return `missing_drive_key` with a message telling the assistant to call `unlock`.
 4. **Recovery code.** The `recovery_code` tool, on an unlocked connection, returns `adr_` followed by `base64url(HMAC-SHA-256(drive key, "agent-drive:mcp-recovery-code:v1:{accountId}:{driveId}:{salt}"))`. The first call stores a random 16-byte `salt` and a wrap of the drive key under the code for that drive and agent. Later calls, from any connection of the same agent, return the same code, so a second connection or an injected prompt cannot replace or invalidate a saved code. The stored salt cannot produce the code without the drive key.
-5. **Unlock.** The `unlock` tool tries the code against the recovery wraps of the caller's own account and drive. On success it wraps the key under the caller's access token. A code is useless without a valid access token for the same account and drive.
+5. **Unlock.** The `unlock` tool tries the code against the recovery wraps of the caller's own account and drive. On success it wraps the key under the caller's access token. Through the service, a code does nothing without a valid access token for the same account and drive. Offline, a recovery code together with the database rows and the server secret does open the drive, so the code is a secret.
 6. **Removal.** A database trigger clears `api_keys.mcp_wrapped` whenever a key is revoked or loses its drive, whichever code path does it. Revoking an agent deletes its recovery wraps (a new recovery code is issued on the next `recovery_code` call). Deleting a drive or the account deletes its recovery wraps and clears unused codes' wraps.
 
 ### Legacy wrap v1
 
 Before key locking, the server stored one copy per drive in `mcp_drive_keys.wrapped`, wrapped under the secret alone: HKDF-SHA-256 with input key material the secret, salt `agent-drive-mcp-escrow`, info `agent-drive:mcp-escrow-kek:v1`; AAD `agent-drive:mcp-drive-key:v1:{accountId}:{driveId}`; stored value `base64url(0x01 || iv || ciphertext || tag)`. That copy could be opened with the stored data and the secret.
 
-New code never writes v1. When an access token issued before key locking next calls `/mcp`, the server wraps the v1 key under that token. A v1 row is deleted as soon as no unrevoked remote MCP key for its drive lacks its own wrap and no unexpired, unused authorization code for the drive lacks one. The check runs after each such migration and in the maintenance job (every 5 minutes on the hosted service). A drive whose old connection never calls again keeps its v1 row until that connection is revoked.
+New code never writes v1. When an access token issued before key locking next calls `/mcp`, the server wraps the v1 key under that token. A v1 row is deleted once the drive's connections have upgraded: at least one unrevoked remote MCP key for the drive has its own wrap, no unrevoked one lacks it, and no unexpired, unused authorization code for the drive lacks one. The check runs after each such migration and in the maintenance job (every 5 minutes on the hosted service). A drive whose old connection never calls again keeps its v1 row until that connection is revoked; a drive whose connections are all revoked keeps it until the assistant is connected again or the drive is deleted. Database backups keep a deleted copy until those backups expire.
 
 ### Rotation
 

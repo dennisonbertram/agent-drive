@@ -1,6 +1,9 @@
--- Purely additive: one new table, two nullable columns and a trigger. Old code keeps working: it
--- never reads or writes the new columns, and the trigger only acts on rows that have a wrap. The
--- api_keys changes briefly lock that table; fail fast instead of queueing behind traffic.
+-- Purely additive: one new table, two nullable columns and a trigger. Applying it under the old
+-- app is safe: old code never reads or writes the new columns, and the trigger only acts on rows
+-- that have a wrap. Rolling the app back after the new code has run is not: drives whose legacy
+-- mcp_drive_keys row was deleted are locked under old code until the owner reconnects them with
+-- the drive key (fix-forward only, docs/deployment.md). The api_keys changes briefly lock that
+-- table; fail fast instead of queueing behind traffic.
 SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 CREATE TABLE "mcp_recovery_keys" (
 	"drive_id" uuid NOT NULL,
