@@ -611,11 +611,23 @@ export async function exchangeAuthorizationCode(body: Record<string, unknown>, o
     if (!row) return new OAuthError('invalid_grant');
     if (row.consumed_at) {
       // A replayed code: revoke what it issued (RFC 6749 section 4.1.2), then refuse.
-      if (row.api_key_id)
-        await client.query(
+      // The revocation commits with this transaction; the attributable failure
+      // receipt is written best-effort afterwards so a receipt failure can never
+      // roll the security revocation back. Only the replay that actually revokes
+      // a still-live key earns a receipt, so later replays add nothing.
+      if (row.api_key_id) {
+        const revoked = await client.query(
           'UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL',
           [row.api_key_id],
         );
+        if (revoked.rowCount === 1)
+          return {
+            replayReceipt: {
+              apiKeyId: row.api_key_id as string,
+              agentId: row.agent_id as string,
+            },
+          };
+      }
       return new OAuthError('invalid_grant');
     }
     // One attempt per code: any failure below still burns it, and its key wrap goes with it.
@@ -694,6 +706,26 @@ export async function exchangeAuthorizationCode(body: Record<string, unknown>, o
     return { access_token: token, token_type: 'Bearer', scope: 'drive' };
   });
   if (outcome instanceof OAuthError) throw outcome;
+  if ('replayReceipt' in outcome) {
+    // Best-effort durable receipt for the bounded replay failure; the key
+    // revocation already committed in the transaction above.
+    try {
+      await getPool().query(
+        `INSERT INTO audit_events
+          (api_key_id, account_id, agent_id, action, outcome, error_code, http_status)
+         VALUES ($1, $2, $3, 'oauth.token', 'failure', 'invalid_grant', 400)`,
+        [outcome.replayReceipt.apiKeyId, accountId, outcome.replayReceipt.agentId],
+      );
+    } catch (error) {
+      console.warn(
+        JSON.stringify({
+          event: 'oauth.receipt_failed',
+          error: error instanceof Error ? error.name : 'unknown',
+        }),
+      );
+    }
+    throw new OAuthError('invalid_grant');
+  }
   return outcome;
 }
 

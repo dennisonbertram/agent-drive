@@ -55,6 +55,14 @@ trusted operator environment. Back up and review migrations first; builds do not
 Migration 0015 (`file_events.seq`) takes a brief lock on `file_events` while it numbers existing rows:
 run it in a quiet window. It fails fast after 5 seconds if blocked and is safe to retry.
 
+Migration `0036_deletion_irreversible_checkpoint` adds a nullable `irreversible_started_at`
+column to `deletion_jobs` with no backfill. Workers on the previous release ignore the
+column and skip the irreversible-phase rechecks it enables, so apply it under a rollout
+gate: pause the `job=cleanup` maintenance cron (or otherwise stop deletion workers), wait
+longer than the 10-minute job lease TTL, confirm no `deletion_jobs` row still has a live
+`lease_until`, then apply the migration and deploy the new code together. Do not rewrite
+or backfill existing rows; NULL means the job predates the checkpoint.
+
 Add dedicated Clerk publishable/secret keys, storage configuration, and `AGENT_DRIVE_PUBLIC_URL`
 as a trusted HTTPS origin to the Vercel environment. Configure Clerk redirect/origin/provider
 settings for each domain being tested. Never set `AGENT_DRIVE_TEST_AUTH` in a hosted deployment.
@@ -165,9 +173,12 @@ does not run the maintenance jobs.
 Deletion first denies new application access, waits at least the presigned-upload grace period,
 then purges objects and metadata. Direct S3 links/in-flight requests cannot be recalled instantly.
 Post-completion prefix sweeps continue for 24 hours after `completed_at` (alongside staging
-lifecycle rules) to remove late uploads without re-sweeping historical deletions indefinitely.
-Minimal deletion IDs and hashed revoked identity records remain for cleanup and stale-session
-protection.
+lifecycle rules) to remove late uploads. A completed account job whose sweep still finds objects
+or errors keeps retrying past that window — its account row is gone, so the sweep is the only
+reclamation path — until a clean sweep, which is the durable terminal checkpoint; completed_at
+is never cleared. Drive jobs need no such extension because a non-empty sweep reschedules them
+into the active purge queue. Minimal deletion IDs and hashed revoked identity records remain for
+cleanup and stale-session protection.
 
 Account deletion reports known usage, drains pending metering, closes open Checkout Sessions,
 and cancels subscriptions before final metadata removal. Ambiguous Checkout/meter delivery or
@@ -175,6 +186,13 @@ provider failures require retry/reconciliation, not a false success. External in
 records, backups, and access logs have separate retention. Delayed storage logs mean a final
 invoice cannot be promised to contain every late transfer. Never manually drop a blocked job
 or its billing rows merely to make the console show completion.
+
+The billing drain inside account deletion (`drainOutboxes`) is global — it submits every
+account's pending Stripe meter reports and Resend notifications, not only the deleting account's
+— and it runs outside any database transaction. This PR retains that inherited global drain as
+temporary behavior. PR8 acceptance criterion: scope the deletion drain to the target account
+where the billing primitives permit, and keep every provider network call (Stripe, Resend,
+Clerk, S3) outside database transactions.
 
 ### Reconciling blocked billing before account erasure
 

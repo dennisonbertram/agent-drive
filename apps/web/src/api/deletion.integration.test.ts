@@ -143,6 +143,35 @@ async function putVersionedObject(key: string, body: string) {
   return s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body }));
 }
 
+// Simulates the guarded cancellation contract a future route would perform:
+// under account -> job row locks, atomically remove the job and restore account
+// eligibility only while irreversible_started_at IS NULL. No production route
+// invokes this today; tests use it to exercise both sides of the marker.
+async function attemptGuardedCancel(jobId: string, accountId: string) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT deleting_at FROM accounts WHERE id=$1 FOR UPDATE', [accountId]);
+    const job = await client.query<{ irreversible_started_at: Date | null }>(
+      'SELECT irreversible_started_at FROM deletion_jobs WHERE id=$1 FOR UPDATE',
+      [jobId],
+    );
+    if (!job.rows[0] || job.rows[0].irreversible_started_at !== null) {
+      await client.query('ROLLBACK');
+      return false;
+    }
+    await client.query('DELETE FROM deletion_jobs WHERE id=$1', [jobId]);
+    await client.query('UPDATE accounts SET deleting_at=NULL WHERE id=$1', [accountId]);
+    await client.query('COMMIT');
+    return true;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 beforeAll(async () => {
   previousBucket = process.env.S3_BUCKET;
   process.env.S3_BUCKET = bucket;
@@ -973,5 +1002,878 @@ describe('deletion lifecycle', () => {
       (await pool.query('SELECT 1 FROM drive_webhook_tokens WHERE account_id=$1', [f.accountId]))
         .rowCount,
     ).toBe(0);
+  });
+
+  it('preserves an atomically completed job when the account was already removed mid-purge', async () => {
+    const userId = `clerk_gone_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    const drainBilling = vi.fn(async () => {
+      // Simulate a prior attempt's final transaction committing atomically:
+      // the account row is gone and completed_at is recorded on the surviving
+      // job row with the lease cleared. Step checkpoints or billing receipts
+      // alone would not be completion evidence.
+      await pool.query(`UPDATE deletion_jobs SET completed_at=now(),lease_until=NULL WHERE id=$1`, [
+        jobId,
+      ]);
+      await pool.query('DELETE FROM accounts WHERE id=$1', [fixture.accountId]);
+    });
+
+    await runDeletionMaintenance({
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      deleteIdentity: vi.fn(async () => undefined),
+      drainBilling,
+      jobIds: [jobId],
+    });
+
+    const job = await pool.query<{ completed_at: Date | null; last_error: string | null }>(
+      'SELECT completed_at,last_error FROM deletion_jobs WHERE id=$1',
+      [jobId],
+    );
+    expect(job.rows[0]?.completed_at).not.toBeNull();
+    expect(job.rows[0]?.last_error).toBeNull();
+  });
+
+  it('keeps a live account without deleting_at an error, not a completion', async () => {
+    const userId = `clerk_unmarked_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    const drainBilling = vi.fn(async () => {
+      // The account survives but its deletion mark was cleared mid-purge.
+      await pool.query('UPDATE accounts SET deleting_at=NULL WHERE id=$1', [fixture.accountId]);
+    });
+
+    await runDeletionMaintenance({
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      deleteIdentity: vi.fn(async () => undefined),
+      drainBilling,
+      jobIds: [jobId],
+    });
+
+    const job = await pool.query<{ completed_at: Date | null; last_error: string | null }>(
+      'SELECT completed_at,last_error FROM deletion_jobs WHERE id=$1',
+      [jobId],
+    );
+    expect(job.rows[0]?.completed_at).toBeNull();
+    expect(job.rows[0]?.last_error).not.toBeNull();
+    // The account itself is untouched.
+    expect(
+      (await pool.query('SELECT 1 FROM accounts WHERE id=$1', [fixture.accountId])).rowCount,
+    ).toBe(1);
+  });
+
+  it('does not complete when the worker lost the job lease', async () => {
+    const userId = `clerk_lease_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    const drainBilling = vi.fn(async () => {
+      await pool.query('DELETE FROM accounts WHERE id=$1', [fixture.accountId]);
+      // Another worker took over: this run's lease is stale.
+      await pool.query(
+        `UPDATE deletion_jobs SET lease_until=clock_timestamp()+interval '2 hours' WHERE id=$1`,
+        [jobId],
+      );
+    });
+
+    await runDeletionMaintenance({
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      deleteIdentity: vi.fn(async () => undefined),
+      drainBilling,
+      jobIds: [jobId],
+    });
+
+    const job = await pool.query<{ completed_at: Date | null; lease_until: Date }>(
+      'SELECT completed_at,lease_until FROM deletion_jobs WHERE id=$1',
+      [jobId],
+    );
+    expect(job.rows[0]?.completed_at).toBeNull();
+    // The stolen lease is left alone: no completion, no release.
+    expect(job.rows[0]?.lease_until.getTime()).toBeGreaterThan(Date.now() + 60 * 60 * 1000);
+  });
+
+  it('fails closed when the account is gone without durable completion evidence', async () => {
+    const userId = `clerk_unevidenced_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    const drainBilling = vi.fn(async () => {
+      // The account disappears with no checkpoint or receipt on the job, so
+      // nothing attributes the deletion to this job: completion must fail closed.
+      await pool.query('DELETE FROM accounts WHERE id=$1', [fixture.accountId]);
+    });
+
+    await runDeletionMaintenance({
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      deleteIdentity: vi.fn(async () => undefined),
+      drainBilling,
+      jobIds: [jobId],
+    });
+
+    const job = await pool.query<{ completed_at: Date | null; last_error: string | null }>(
+      'SELECT completed_at,last_error FROM deletion_jobs WHERE id=$1',
+      [jobId],
+    );
+    expect(job.rows[0]?.completed_at).toBeNull();
+    expect(job.rows[0]?.last_error).not.toBeNull();
+  });
+
+  it('rejects cancellation once the irreversible marker commits', async () => {
+    const userId = `clerk_cancel_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const objectKey = `objects/${fixture.accountId}/${fixture.driveId}/${randomUUID()}`;
+    await putVersionedObject(objectKey, 'deleted after checkpoint');
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    let cancelResult: boolean | undefined;
+    const deleteIdentity = vi.fn(async () => {
+      // The marker transaction already committed before this external call,
+      // so the guarded cancel contract must refuse under its account -> job
+      // locks and leave deleting_at untouched.
+      cancelResult = await attemptGuardedCancel(jobId, fixture.accountId);
+    });
+
+    await runDeletionMaintenance({
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      deleteIdentity,
+      drainBilling: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    });
+
+    expect(cancelResult).toBe(false);
+    expect(deleteIdentity).toHaveBeenCalledOnce();
+    const job = await pool.query<{
+      completed_at: Date | null;
+      identity_deleted_at: Date | null;
+      irreversible_started_at: Date | null;
+    }>(
+      'SELECT completed_at,identity_deleted_at,irreversible_started_at FROM deletion_jobs WHERE id=$1',
+      [jobId],
+    );
+    // Cancellation was rejected, so the purge ran to completion: the account
+    // row is gone and the object was deleted.
+    expect(job.rows[0]?.completed_at).not.toBeNull();
+    expect(job.rows[0]?.identity_deleted_at).not.toBeNull();
+    expect(job.rows[0]?.irreversible_started_at).not.toBeNull();
+    expect(
+      (await pool.query('SELECT 1 FROM accounts WHERE id=$1', [fixture.accountId])).rowCount,
+    ).toBe(0);
+    const remaining = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: `objects/${fixture.accountId}/`,
+      }),
+    );
+    expect([...(remaining.Versions ?? []), ...(remaining.DeleteMarkers ?? [])]).toHaveLength(0);
+  });
+
+  it('stops object deletion when deleting_at is invalidly cleared mid-purge', async () => {
+    const userId = `e2e_batch_cancel_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const objectKey = `objects/${fixture.accountId}/${fixture.driveId}/${randomUUID()}`;
+    const stagingKey = `staging/${fixture.accountId}/${fixture.driveId}/${randomUUID()}`;
+    await putVersionedObject(objectKey, 'first batch');
+    await putVersionedObject(stagingKey, 'must survive');
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    // An invalid/manual clear racing the first batch — it bypasses the guarded
+    // cancel contract, which cannot run once the irreversible marker commits.
+    // The purge must still stop: no further irreversible calls, no completion.
+    const store = {
+      send: vi.fn(async (command: unknown) => {
+        const result = await s3.send(command as never);
+        if (command instanceof DeleteObjectsCommand)
+          await pool.query('UPDATE accounts SET deleting_at=NULL WHERE id=$1', [fixture.accountId]);
+        return result;
+      }),
+    } as unknown as S3Client;
+
+    await runDeletionMaintenance({
+      objectStore: store,
+      closeBilling: vi.fn(async () => true),
+      drainBilling: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    });
+
+    const job = await pool.query<{ completed_at: Date | null; last_error: string | null }>(
+      'SELECT completed_at,last_error FROM deletion_jobs WHERE id=$1',
+      [jobId],
+    );
+    expect(job.rows[0]?.completed_at).toBeNull();
+    expect(job.rows[0]?.last_error).not.toBeNull();
+    const objectsPrefix = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: `objects/${fixture.accountId}/`,
+      }),
+    );
+    expect([
+      ...(objectsPrefix.Versions ?? []),
+      ...(objectsPrefix.DeleteMarkers ?? []),
+    ]).toHaveLength(0);
+    expect(
+      (await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: stagingKey }))).ContentLength,
+    ).toBe('must survive'.length);
+
+    // A retry stays conservatively failing: the account is not treated as
+    // cancelled and the job never completes on the invalid state.
+    await pool.query('UPDATE deletion_jobs SET not_before=now(),lease_until=NULL WHERE id=$1', [
+      jobId,
+    ]);
+    await runDeletionMaintenance({
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      drainBilling: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    });
+    const retry = await pool.query<{ completed_at: Date | null }>(
+      'SELECT completed_at FROM deletion_jobs WHERE id=$1',
+      [jobId],
+    );
+    expect(retry.rows[0]?.completed_at).toBeNull();
+    expect(
+      (await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: stagingKey }))).ContentLength,
+    ).toBe('must survive'.length);
+  });
+
+  it('cancels atomically before the irreversible checkpoint and restores eligibility', async () => {
+    const userId = `clerk_pre_cancel_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const objectKey = `objects/${fixture.accountId}/${fixture.driveId}/${randomUUID()}`;
+    await putVersionedObject(objectKey, 'must survive');
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    const deleteIdentity = vi.fn(async () => undefined);
+    // The only remaining cancellable window is before a worker claims the job:
+    // the irreversible marker now commits before drainOutboxes, so a cancel
+    // attempted during the billing drain is already refused (covered by the
+    // drain-ordering regression below).
+    expect(await attemptGuardedCancel(jobId, fixture.accountId)).toBe(true);
+
+    await runDeletionMaintenance({
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      deleteIdentity,
+      drainBilling: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    });
+
+    expect(deleteIdentity).not.toHaveBeenCalled();
+    expect((await pool.query('SELECT 1 FROM deletion_jobs WHERE id=$1', [jobId])).rowCount).toBe(0);
+    expect(
+      (await pool.query('SELECT deleting_at FROM accounts WHERE id=$1', [fixture.accountId]))
+        .rows[0]!.deleting_at,
+    ).toBeNull();
+    expect(
+      (await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: objectKey }))).ContentLength,
+    ).toBe('must survive'.length);
+  });
+
+  it('commits the irreversible marker before the first object batch', async () => {
+    const userId = `clerk_marker_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const objectKey = `objects/${fixture.accountId}/${fixture.driveId}/${randomUUID()}`;
+    await putVersionedObject(objectKey, 'deleted after checkpoint');
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    const store = {
+      send: vi.fn(async (command: unknown) => {
+        if (command instanceof DeleteObjectsCommand) {
+          // No S3 batch may begin before the phase marker commits.
+          const marker = await pool.query<{ irreversible_started_at: Date | null }>(
+            'SELECT irreversible_started_at FROM deletion_jobs WHERE id=$1',
+            [jobId],
+          );
+          expect(marker.rows[0]!.irreversible_started_at).not.toBeNull();
+        }
+        return s3.send(command as never);
+      }),
+    } as unknown as S3Client;
+
+    await runDeletionMaintenance({
+      objectStore: store,
+      closeBilling: vi.fn(async () => true),
+      deleteIdentity: vi.fn(async () => undefined),
+      drainBilling: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    });
+
+    const job = await pool.query<{
+      completed_at: Date | null;
+      irreversible_started_at: Date | null;
+    }>('SELECT completed_at,irreversible_started_at FROM deletion_jobs WHERE id=$1', [jobId]);
+    expect(job.rows[0]?.completed_at).not.toBeNull();
+    expect(job.rows[0]?.irreversible_started_at).not.toBeNull();
+    expect(
+      (await pool.query('SELECT 1 FROM accounts WHERE id=$1', [fixture.accountId])).rowCount,
+    ).toBe(0);
+  });
+
+  it('retains the phase marker and deletion state when identity deletion fails', async () => {
+    const userId = `clerk_retry_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    let fail = true;
+    const deleteIdentity = vi.fn(async () => {
+      if (fail) throw new Error('clerk unavailable');
+    });
+    const adapters = {
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      deleteIdentity,
+      drainBilling: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    };
+
+    await runDeletionMaintenance(adapters);
+
+    // The marker committed before the failed external call and is retained;
+    // deleting_at and the account survive for the retry.
+    const mid = await pool.query<{
+      completed_at: Date | null;
+      last_error: string | null;
+      identity_deleted_at: Date | null;
+      irreversible_started_at: Date | null;
+    }>(
+      'SELECT completed_at,last_error,identity_deleted_at,irreversible_started_at FROM deletion_jobs WHERE id=$1',
+      [jobId],
+    );
+    expect(mid.rows[0]?.irreversible_started_at).not.toBeNull();
+    expect(mid.rows[0]?.identity_deleted_at).toBeNull();
+    expect(mid.rows[0]?.completed_at).toBeNull();
+    expect(mid.rows[0]?.last_error).not.toBeNull();
+    expect(deleteIdentity).toHaveBeenCalledOnce();
+    expect(
+      (await pool.query('SELECT deleting_at FROM accounts WHERE id=$1', [fixture.accountId]))
+        .rows[0]!.deleting_at,
+    ).not.toBeNull();
+
+    fail = false;
+    await pool.query('UPDATE deletion_jobs SET not_before=now(),lease_until=NULL WHERE id=$1', [
+      jobId,
+    ]);
+    await runDeletionMaintenance(adapters);
+
+    const done = await pool.query<{
+      completed_at: Date | null;
+      identity_deleted_at: Date | null;
+    }>('SELECT completed_at,identity_deleted_at FROM deletion_jobs WHERE id=$1', [jobId]);
+    expect(done.rows[0]?.completed_at).not.toBeNull();
+    expect(done.rows[0]?.identity_deleted_at).not.toBeNull();
+    expect(
+      (await pool.query('SELECT 1 FROM accounts WHERE id=$1', [fixture.accountId])).rowCount,
+    ).toBe(0);
+  });
+
+  it('recovers a drive job whose row was cascaded by a completed account purge', async () => {
+    const userId = `e2e_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const driveJob = await pool.query(
+      `INSERT INTO deletion_jobs (kind,target_id,account_id,not_before)
+       VALUES ('drive',$1,$2,now()) RETURNING id`,
+      [fixture.driveId, fixture.accountId],
+    );
+    // The account purge's atomic final state: its job's completed_at commits
+    // with the account removal, which cascades every drive row.
+    await pool.query(
+      `INSERT INTO deletion_jobs (kind,target_id,account_id,not_before,completed_at,lease_until)
+       VALUES ('account',$1,$1,now(),now(),NULL)`,
+      [fixture.accountId],
+    );
+    const leftover = `objects/${fixture.accountId}/${fixture.driveId}/${randomUUID()}`;
+    await putVersionedObject(leftover, 'swept by the recovered drive job');
+    await pool.query('DELETE FROM accounts WHERE id=$1', [fixture.accountId]);
+
+    await runDeletionMaintenance({ objectStore: s3, jobIds: [driveJob.rows[0]!.id] });
+
+    const state = await pool.query<{
+      completed_at: Date | null;
+      irreversible_started_at: Date | null;
+    }>('SELECT completed_at,irreversible_started_at FROM deletion_jobs WHERE id=$1', [
+      driveJob.rows[0]!.id,
+    ]);
+    expect(state.rows[0]?.irreversible_started_at).not.toBeNull();
+    expect(state.rows[0]?.completed_at).not.toBeNull();
+    const remaining = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: `objects/${fixture.accountId}/${fixture.driveId}/`,
+      }),
+    );
+    expect([...(remaining.Versions ?? []), ...(remaining.DeleteMarkers ?? [])]).toHaveLength(0);
+  });
+
+  it('fails closed for a drive job whose row is missing without completion evidence', async () => {
+    const userId = `e2e_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const orphanKey = `objects/${fixture.accountId}/${fixture.driveId}/${randomUUID()}`;
+    await putVersionedObject(orphanKey, 'must survive an orphaned drive job');
+    // The drive row is gone while the account is healthy, no account purge
+    // completed, and the job never committed its irreversible marker: nothing
+    // durable explains the missing row, so the sweep must not start.
+    await pool.query('DELETE FROM drives WHERE id=$1', [fixture.driveId]);
+    const driveJob = await pool.query(
+      `INSERT INTO deletion_jobs (kind,target_id,account_id,not_before)
+       VALUES ('drive',$1,$2,now()) RETURNING id`,
+      [fixture.driveId, fixture.accountId],
+    );
+    const send = vi.fn();
+    const spyStore = { send } as unknown as S3Client;
+
+    await runDeletionMaintenance({ objectStore: spyStore, jobIds: [driveJob.rows[0]!.id] });
+
+    const state = await pool.query<{
+      completed_at: Date | null;
+      irreversible_started_at: Date | null;
+      last_error: string | null;
+    }>('SELECT completed_at,irreversible_started_at,last_error FROM deletion_jobs WHERE id=$1', [
+      driveJob.rows[0]!.id,
+    ]);
+    expect(state.rows[0]?.completed_at).toBeNull();
+    expect(state.rows[0]?.irreversible_started_at).toBeNull();
+    expect(state.rows[0]?.last_error).toBe('Deletion cleanup is retryable.');
+    expect(send).not.toHaveBeenCalled();
+    await expect(
+      s3.send(new HeadObjectCommand({ Bucket: bucket, Key: orphanKey })),
+    ).resolves.toMatchObject({ ContentLength: 'must survive an orphaned drive job'.length });
+  });
+
+  it('keeps a completed account job durable while its sweep retries leftovers and errors', async () => {
+    const userId = `e2e_sweep_account_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    await runDeletionMaintenance({
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      drainBilling: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    });
+    expect(
+      (await pool.query('SELECT 1 FROM accounts WHERE id=$1', [fixture.accountId])).rowCount,
+    ).toBe(0);
+    const completed = await pool.query<{ completed_at: Date | null }>(
+      'SELECT completed_at FROM deletion_jobs WHERE id=$1',
+      [jobId],
+    );
+    expect(completed.rows[0]?.completed_at).not.toBeNull();
+
+    // More leftover objects than one sweep batch: completion must stay durable
+    // and the sweep must retry on its own instead of resurrecting the job into
+    // a purge that can never run for an absent account.
+    for (let index = 0; index < 101; index += 1)
+      await putVersionedObject(`objects/${fixture.accountId}/late-${index}`, 'late upload');
+    await runDeletionMaintenance({ objectStore: s3, jobIds: [jobId] });
+    const afterSweep = await pool.query<{
+      completed_at: Date | null;
+      last_error: string | null;
+    }>('SELECT completed_at,last_error FROM deletion_jobs WHERE id=$1', [jobId]);
+    expect(afterSweep.rows[0]?.completed_at).not.toBeNull();
+    expect(afterSweep.rows[0]?.last_error).toBe('Deletion cleanup is retryable.');
+    const partial = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: `objects/${fixture.accountId}/`,
+      }),
+    );
+    expect(
+      [...(partial.Versions ?? []), ...(partial.DeleteMarkers ?? [])].length,
+    ).toBeLessThan(101);
+
+    // A transient store error retries the same way: the catch path must not
+    // clear completed_at for an account job either.
+    const failing = {
+      send: vi.fn(async (command: unknown) => {
+        if (command instanceof ListObjectVersionsCommand) throw new Error('transient list');
+        return s3.send(command as never);
+      }),
+    } as unknown as S3Client;
+    await pool.query(
+      `UPDATE deletion_jobs SET last_swept_at=now()-interval '2 minutes',lease_until=NULL
+        WHERE id=$1`,
+      [jobId],
+    );
+    await runDeletionMaintenance({ objectStore: failing, jobIds: [jobId] });
+    const afterError = await pool.query<{
+      completed_at: Date | null;
+      last_error: string | null;
+    }>('SELECT completed_at,last_error FROM deletion_jobs WHERE id=$1', [jobId]);
+    expect(afterError.rows[0]?.completed_at).not.toBeNull();
+    expect(afterError.rows[0]?.last_error).toBe('Deletion cleanup is retryable.');
+
+    // Recovery: the next eligible sweep finishes the leftovers and still keeps
+    // the completion record.
+    await pool.query(
+      `UPDATE deletion_jobs SET last_swept_at=now()-interval '2 minutes',lease_until=NULL
+        WHERE id=$1`,
+      [jobId],
+    );
+    await runDeletionMaintenance({ objectStore: s3, jobIds: [jobId] });
+    const recovered = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: `objects/${fixture.accountId}/`,
+      }),
+    );
+    expect([...(recovered.Versions ?? []), ...(recovered.DeleteMarkers ?? [])]).toHaveLength(0);
+    const final = await pool.query<{
+      completed_at: Date | null;
+      last_error: string | null;
+    }>('SELECT completed_at,last_error FROM deletion_jobs WHERE id=$1', [jobId]);
+    expect(final.rows[0]?.completed_at).not.toBeNull();
+    expect(final.rows[0]?.last_error).toBeNull();
+  });
+
+  it('keeps sweeping a completed account job past the 24-hour window until its sweep is clean', async () => {
+    const userId = `e2e_sweep_aged_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    await runDeletionMaintenance({
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      drainBilling: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    });
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).not.toBeNull();
+
+    // Age the completion past the 24-hour confirmation tail with a dirty
+    // sweep marker and a leftover object. The account row is gone and can
+    // never re-enter the active purge, so this sweep is the only path that
+    // reclaims the object — it must still be selected.
+    await putVersionedObject(`objects/${fixture.accountId}/aged-late`, 'aged leftover');
+    await pool.query(
+      `UPDATE deletion_jobs
+          SET completed_at = now() - interval '25 hours',
+              last_error = 'Deletion cleanup is retryable.',
+              last_swept_at = now() - interval '2 minutes'
+        WHERE id = $1`,
+      [jobId],
+    );
+    await runDeletionMaintenance({ objectStore: s3, jobIds: [jobId] });
+    const afterRetry = await pool.query<{
+      last_error: string | null;
+      last_swept_at: Date | null;
+      completed_at: Date | null;
+    }>('SELECT last_error,last_swept_at,completed_at FROM deletion_jobs WHERE id=$1', [jobId]);
+    expect(afterRetry.rows[0]?.last_error).toBeNull();
+    expect(afterRetry.rows[0]?.completed_at).not.toBeNull();
+    const remaining = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: `objects/${fixture.accountId}/`,
+      }),
+    );
+    expect([...(remaining.Versions ?? []), ...(remaining.DeleteMarkers ?? [])]).toHaveLength(0);
+
+    // The clean sweep is the durable terminal checkpoint: even with the
+    // throttle satisfied, an aged job whose last sweep was clean is no
+    // longer selected — last_swept_at must not be re-stamped.
+    await pool.query(
+      `UPDATE deletion_jobs SET last_swept_at = '2001-01-01T00:00:00Z' WHERE id=$1`,
+      [jobId],
+    );
+    await runDeletionMaintenance({ objectStore: s3, jobIds: [jobId] });
+    const afterClean = await pool.query<{ last_swept_at: Date | null }>(
+      'SELECT last_swept_at FROM deletion_jobs WHERE id=$1',
+      [jobId],
+    );
+    expect(afterClean.rows[0]?.last_swept_at?.getTime()).toBe(Date.UTC(2001, 0, 1));
+  });
+
+  it('stops a completed sweep when the worker lease is lost before a batch', async () => {
+    const userId = `e2e_sweep_lease_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const driveName = (
+      await pool.query<{ name: string }>('SELECT name FROM drives WHERE id=$1', [fixture.driveId])
+    ).rows[0]!.name;
+    const queued = await consoleRequest(userId, `drives/${fixture.driveId}`, 'DELETE', {
+      confirmation: driveName,
+    });
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    await runDeletionMaintenance({ objectStore: s3, jobIds: [jobId] });
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).not.toBeNull();
+
+    const leftover = `objects/${fixture.accountId}/${fixture.driveId}/${randomUUID()}`;
+    await putVersionedObject(leftover, 'must survive a stolen lease');
+    await pool.query(
+      `UPDATE deletion_jobs SET last_swept_at=now()-interval '2 minutes',lease_until=NULL
+        WHERE id=$1`,
+      [jobId],
+    );
+    // Another worker takes the lease between the listing and the delete: the
+    // sweep must re-verify its own claim immediately before dispatching.
+    const send = vi.fn(async (command: unknown) => {
+      const result = await s3.send(command as never);
+      if (command instanceof ListObjectVersionsCommand)
+        await pool.query(
+          `UPDATE deletion_jobs SET lease_until=clock_timestamp()+interval '2 hours' WHERE id=$1`,
+          [jobId],
+        );
+      return result;
+    });
+    await runDeletionMaintenance({
+      objectStore: { send } as unknown as S3Client,
+      jobIds: [jobId],
+    });
+
+    expect(
+      send.mock.calls.filter(([command]) => command instanceof DeleteObjectsCommand),
+    ).toHaveLength(0);
+    await expect(
+      s3.send(new HeadObjectCommand({ Bucket: bucket, Key: leftover })),
+    ).resolves.toMatchObject({ ContentLength: 'must survive a stolen lease'.length });
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).not.toBeNull();
+  });
+
+  it('does not dispatch identity deletion after the mark is invalidated', async () => {
+    const userId = `clerk_guard_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const stripeCustomerId = `cus_${randomUUID().replaceAll('-', '')}`;
+    await pool.query(
+      `INSERT INTO billing_accounts (account_id,plan,stripe_customer_id,checkout_session_id)
+       VALUES ($1,'developer',$2,'cs_known')`,
+      [fixture.accountId, stripeCustomerId],
+    );
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    const closeBilling = vi.fn(async () => {
+      // An invalid/manual unmark after the irreversible marker committed: the
+      // pre-dispatch recheck must stop the provider call, not only the
+      // post-call checkpoint.
+      await pool.query('UPDATE accounts SET deleting_at=NULL WHERE id=$1', [fixture.accountId]);
+      return true;
+    });
+    const deleteIdentity = vi.fn(async () => undefined);
+
+    await runDeletionMaintenance({
+      objectStore: s3,
+      closeBilling,
+      deleteIdentity,
+      drainBilling: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    });
+
+    expect(closeBilling).toHaveBeenCalledOnce();
+    expect(deleteIdentity).not.toHaveBeenCalled();
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).toBeNull();
+  });
+
+  it('commits the irreversible marker before draining billing outboxes', async () => {
+    const userId = `clerk_drain_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    let cancelResult: boolean | undefined;
+    const drainBilling = vi.fn(async () => {
+      // Meter reports and notification email are external submissions: once
+      // they are dispatched the deletion must already be uncancellable.
+      cancelResult = await attemptGuardedCancel(jobId, fixture.accountId);
+    });
+
+    await runDeletionMaintenance({
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      drainBilling,
+      deleteIdentity: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    });
+
+    expect(drainBilling).toHaveBeenCalledOnce();
+    expect(cancelResult).toBe(false);
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).not.toBeNull();
+  });
+
+  it('serializes drive purge and agent revoke without deadlock', async () => {
+    const userId = `e2e_lockorder_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const oauthClient = await pool.query<{ id: string }>(
+      `INSERT INTO oauth_clients (client_name,redirect_uris,ip_hash)
+       VALUES ($1,$2,$3) RETURNING id`,
+      [`lockorder-${randomUUID()}`, ['https://claude.ai/callback'], `ip-${randomUUID()}`],
+    );
+    try {
+      const codeHash = createHash('sha256').update(randomUUID()).digest('hex');
+      await pool.query(
+        `INSERT INTO oauth_codes
+           (code_hash,client_id,account_id,agent_id,drive_id,redirect_uri,code_challenge,expires_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,now()+interval '10 minutes')`,
+        [
+          codeHash,
+          oauthClient.rows[0]!.id,
+          fixture.accountId,
+          fixture.agentId,
+          fixture.driveId,
+          'https://claude.ai/callback',
+          'challenge',
+        ],
+      );
+      const driveName = (
+        await pool.query<{ name: string }>('SELECT name FROM drives WHERE id=$1', [fixture.driveId])
+      ).rows[0]!.name;
+      const queued = await consoleRequest(userId, `drives/${fixture.driveId}`, 'DELETE', {
+        confirmation: driveName,
+      });
+      const jobId = ((await json(queued)).deletion as { id: string }).id;
+      // The drive-delete request consumes every code it owns in the same
+      // transaction that marks the drive deleting (handler.ts drive DELETE),
+      // and no new code can be authorized or exchanged for a deleting drive.
+      // Assert the fixture row shows that consumption: it is why the agent
+      // revoke's `consumed_at IS NULL` update below matches nothing and never
+      // holds a code-row lock — the codes/keys inversion this fixture could
+      // never produce is unreachable by construction.
+      expect(
+        (
+          await pool.query<{ consumed_at: Date | null }>(
+            'SELECT consumed_at FROM oauth_codes WHERE code_hash=$1',
+            [codeHash],
+          )
+        ).rows[0]!.consumed_at,
+      ).not.toBeNull();
+      await pool.query(
+        'UPDATE deletion_jobs SET not_before=now(),lease_until=NULL WHERE id=$1',
+        [jobId],
+      );
+
+      // Hold the contested authorization-code row so the purge's codes DELETE
+      // queues on it inside its final transaction. oauth_codes is keyed by
+      // code_hash. The drive-delete request already consumed this drive's
+      // codes, so the agent revoke's `consumed_at IS NULL` update matches
+      // nothing and its transaction completes; what actually serializes is
+      // the revoke's audit INSERT, whose account_id FK takes FOR KEY SHARE on
+      // the account row the purge holds FOR UPDATE until it commits.
+      const locker = await pool.connect();
+      const waitForLockWaiters = async (marker: string, expected: number) => {
+        for (let attempt = 0; attempt < 400; attempt += 1) {
+          const { rows } = await pool.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity
+              WHERE wait_event_type = 'Lock' AND state = 'active' AND query ILIKE $1`,
+            [marker],
+          );
+          if (Number(rows[0]!.n) >= expected) return;
+          await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+        }
+        throw new Error(`timed out waiting for ${expected} lock waiter(s) matching ${marker}`);
+      };
+      const waitForRevokeAuditBlockedByPurge = async () => {
+        for (let attempt = 0; attempt < 400; attempt += 1) {
+          const { rows } = await pool.query<{ waiter: string; blocker: string }>(
+            `SELECT a.query AS waiter, b.query AS blocker
+               FROM pg_stat_activity a
+               JOIN pg_stat_activity b ON b.pid = ANY (pg_blocking_pids(a.pid))
+              WHERE a.wait_event_type = 'Lock' AND a.state = 'active'
+                AND a.query ILIKE '%INSERT INTO audit_events%'
+                AND b.query ILIKE '%DELETE FROM oauth_codes%'`,
+          );
+          if (rows.length) return rows[0]!;
+          await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+        }
+        throw new Error('timed out waiting for the revoke audit to block on the purge');
+      };
+      try {
+        await locker.query('BEGIN');
+        await locker.query('SELECT code_hash FROM oauth_codes WHERE code_hash=$1 FOR UPDATE', [
+          codeHash,
+        ]);
+        const purge = runDeletionMaintenance({ objectStore: s3, jobIds: [jobId] });
+        // The purge's final transaction reaches its codes DELETE only after
+        // the claim, billing, and file_events steps; observing it waiting on
+        // the held code row proves it is inside the final transaction.
+        await waitForLockWaiters('%DELETE FROM oauth_codes%', 1);
+        const revoke = consoleRequest(userId, `agents/${fixture.agentId}/revoke`, 'POST');
+        // Deterministic serialization, observed not assumed: the revoke's
+        // audit insert must be Lock-waiting on the purge backend, whose own
+        // blocked statement is the codes DELETE. Both query texts are
+        // asserted so a different blocker fails loudly.
+        const blocked = await waitForRevokeAuditBlockedByPurge();
+        expect(blocked.waiter).toContain('INSERT INTO audit_events');
+        expect(blocked.blocker).toContain('DELETE FROM oauth_codes');
+        await locker.query('COMMIT');
+        await purge;
+        const revoked = await revoke;
+        expect(revoked.status).toBe(200);
+        expect((await json(revoked)).revokedKeys).toBe(1);
+      } finally {
+        await locker.query('ROLLBACK').catch(() => undefined);
+        locker.release();
+      }
+
+      expect(
+        (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+          .completed_at,
+      ).not.toBeNull();
+      expect(
+        (await pool.query('SELECT 1 FROM drives WHERE id=$1', [fixture.driveId])).rowCount,
+      ).toBe(0);
+      expect(
+        (await pool.query('SELECT 1 FROM oauth_codes WHERE drive_id=$1', [fixture.driveId]))
+          .rowCount,
+      ).toBe(0);
+    } finally {
+      await pool.query('DELETE FROM oauth_clients WHERE id=$1', [oauthClient.rows[0]!.id]);
+    }
   });
 });

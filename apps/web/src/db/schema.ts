@@ -949,6 +949,10 @@ export const deletionJobs = pgTable(
     completedAt: timestamp('completed_at', { withTimezone: true, mode: 'date' }),
     billingClosedAt: timestamp('billing_closed_at', { withTimezone: true, mode: 'date' }),
     identityDeletedAt: timestamp('identity_deleted_at', { withTimezone: true, mode: 'date' }),
+    irreversibleStartedAt: timestamp('irreversible_started_at', {
+      withTimezone: true,
+      mode: 'date',
+    }),
     lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true, mode: 'date' }),
     lastSweptAt: timestamp('last_swept_at', { withTimezone: true, mode: 'date' }),
     lastError: text('last_error'),

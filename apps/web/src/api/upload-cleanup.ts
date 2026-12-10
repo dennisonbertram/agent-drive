@@ -93,3 +93,46 @@ export async function cleanupDeviceAuthorizations() {
   const legacy = await deleteSpentLegacyKeys();
   return (removed.rowCount ?? 0) + (codes.rowCount ?? 0) + legacy;
 }
+
+// partner_rate_limits hygiene for the per-IP token limiter and the per-token
+// webhook burst limiter. It lives here — bounded maintenance off the request
+// path — rather than inside those request handlers: an expired-bucket scan on
+// every public call is table-size work on a hot path, and partner_rate_limits
+// is written on every limited request so a blocking index is not an option.
+// Each batch locks its candidates FOR UPDATE SKIP LOCKED and rechecks expiry
+// in the DELETE, so a concurrent window renewal can never be erased: a row
+// mid-renewal is skipped, and a row whose window was already refreshed fails
+// the recheck.
+export async function cleanupPartnerRateLimits(limit = 100) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+    throw new RangeError('Cleanup limit must be an integer between 1 and 1000.');
+  }
+  const result = await getPool().query<{ removed: number }>(
+    `WITH candidates AS (
+       SELECT partner FROM partner_rate_limits
+        WHERE (partner LIKE 'oauth-token:%' OR partner LIKE 'webhook:%')
+          AND window_start < now() - interval '1 hour'
+        ORDER BY window_start
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED
+     ), swept AS (
+       DELETE FROM partner_rate_limits prl
+        USING candidates c
+        WHERE prl.partner = c.partner
+          AND prl.window_start < now() - interval '1 hour'
+        RETURNING prl.partner
+     )
+     SELECT count(*)::int AS removed FROM swept`,
+    [limit],
+  );
+  return result.rows[0]!.removed;
+}
+
+export async function cleanupAllPartnerRateLimits(batchSize = 100) {
+  let total = 0;
+  while (true) {
+    const cleaned = await cleanupPartnerRateLimits(batchSize);
+    total += cleaned;
+    if (cleaned < batchSize) return total;
+  }
+}
