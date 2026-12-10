@@ -2,6 +2,19 @@
 
 Operational guide for coding agents working in `agent-drive`. Keep this file short and current when architecture, commands, or invariants change.
 
+## Ownership & autonomy
+
+- **You own this codebase.** Move forward, make sound engineering and product decisions, fix bugs or rough edges you encounter, add tests, and ship end-to-end once CI and canary checks are green.
+- Do not stall waiting for permission on routine features, UI polish, CLI ergonomics, refactors, docs, or additive schema changes.
+- Escalate for human review **only** on high-blast-radius changes protected by `.github/CODEOWNERS` (crypto/key-wrapping, auth/OAuth/IAM, live Stripe/billing configuration, and destructive DB migrations).
+
+## Product & marketing voice
+
+- Always work toward making Agent Drive **attractive, clear, and compelling to adopt and buy**.
+- Be **truthful without hedging or self-undermining**. Never lead marketing, landing, pricing, comparison, or onboarding copy with disclaimers, caveats, "not yet" apologies, or lists of reasons why a buyer should use a competitor instead.
+- State capabilities and value directly and confidently. Do not append defensive `"unless..."` or `"except..."` wet blankets to headline features.
+- Keep technical threat-model boundaries, legal disclosures, and operational limits where they belong (`docs/threat-model.md`, `docs/errors.md`, `docs/deployment.md`, and legal pages) — not as friction on sales and marketing surfaces.
+
 ## Repo map
 
 This is a pnpm monorepo (Node 24 via `.nvmrc`, `pnpm@11.24.0`) with four runtimes:
@@ -21,8 +34,10 @@ This is a pnpm monorepo (Node 24 via `.nvmrc`, `pnpm@11.24.0`) with four runtime
 Never invoke a global `prettier`, `eslint`, `tsc`, or `vitest` — always go through `pnpm` / `pnpm exec` so versions match CI.
 
 - `pnpm format` — format the repo with the pinned Prettier version.
+- `pnpm check:migrations` — verifies new Drizzle SQL migrations (`0034+`) are lock-safe and free of unacknowledged destructive DDL (also run inside `pnpm lint`).
 - `pnpm check:fast` — `pnpm lint && pnpm typecheck && pnpm test:unit` (fast local gate, no Docker).
 - `pnpm preflight` — runs `pnpm format`, checks for stray untracked screenshots/UX dumps, and runs `pnpm check:fast`. Run this before opening or updating any PR.
+- `pnpm smoke:canary --url https://agentdrive.xyz` — headless production/candidate canary (public routes, embedded docs, OAuth/MCP discovery, 401 auth boundaries, plus encrypted CLI round-trip when `AGENT_DRIVE_CANARY_CREDENTIALS` is set).
 - `pnpm hooks:install` — configures `core.hooksPath = .githooks` (checks Prettier on staged files before commit).
 - `pnpm services:up` — starts local Postgres + MinIO via Docker Compose (required for `test:integration`, `test:mcp`, `test:e2e`).
 - `pnpm test:integration` / `pnpm test:mcp` / `pnpm test:e2e` — integration, MCP, and Playwright suites. Prefer running a single targeted test file during iteration (`pnpm exec vitest run --config vitest.unit.config.ts <path>`).
@@ -47,9 +62,10 @@ Check these before pushing — they represent the most common review findings in
 
 ## Releases & deployment
 
-- **Web production**: Vercel deploys **only** the `prod` branch (`apps/web/vercel.json` has `deploymentEnabled: { "**": false, "prod": true }`). Ship by merging a green PR to `main`, then fast-forwarding and pushing `prod` to `origin/prod` (or running `pnpm release --production-url https://agentdrive.xyz` for gated promote + smoke).
+- **Web production**: Vercel deploys the `prod` branch (`apps/web/vercel.json` has `deploymentEnabled: { "**": false, "prod": true }`). Ship by merging a green PR to `main`, then either running the gated `.github/workflows/release-web.yml` workflow (candidate deploy → `smoke:canary` → promote → post-promote canary with auto-rollback) or fast-forwarding `origin/prod` + running `pnpm smoke:canary --url https://agentdrive.xyz`.
+- **Production watchdog**: `.github/workflows/watchdog.yml` runs `smoke:canary` against `https://agentdrive.xyz` every 30 minutes, opens/updates a `[prod-incident]` GitHub issue on failure, and auto-closes it on recovery.
 - **CLI npm release**: Bump `packages/agent-drive/package.json` + `CHANGELOG.md`, merge to `main`, and push a `cli-vX.Y.Z` tag. `.github/workflows/release-cli.yml` builds both Linux `musl` FUSE binaries and publishes with npm OIDC provenance.
-- **Database migrations**: Run `pnpm --filter @agent-drive/web db:migrate` manually against production from a trusted operator environment before or alongside rollout (see `docs/deployment.md`).
+- **Database migrations**: New migrations (`0034+`) are linted by `pnpm check:migrations` for `lock_timeout` and destructive DDL. Apply against production via `release-web.yml` (`run_migrations=true`) or `pnpm --filter @agent-drive/web db:migrate` from a trusted operator environment (see `docs/deployment.md`).
 
 ## Worktree & artifact hygiene
 

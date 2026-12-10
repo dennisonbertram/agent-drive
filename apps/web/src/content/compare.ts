@@ -29,7 +29,7 @@ export const COMPARISONS: Comparison[] = [
     other: 'S3 / R2',
     summary: 'Object storage you operate, or encrypted storage an agent can connect to itself.',
     answer:
-      "Use S3 or R2 when you need general-purpose object storage at any scale, want to serve files to apps or the public, or already run your infrastructure in that cloud. Use Agent Drive when the files belong to agents and you want each agent to connect with one human approval, encrypt files before they leave the agent's machine, and keep per-agent keys and folder limits without writing IAM policies.",
+      'Use Agent Drive when files belong to agents and you want one-step approval, client-side AES-256-GCM encryption before upload, per-agent revocable keys, and folder limits without writing IAM policies. Use S3 or R2 when you need general-purpose object storage to serve public web assets or already run your infrastructure in that cloud.',
     table: [
       [
         'What it is',
@@ -44,7 +44,7 @@ export const COMPARISONS: Comparison[] = [
       [
         'Encryption',
         'Providers encrypt data on the server side. Encrypting on the client, so the provider never holds the key, is something you add yourself.',
-        'Files are encrypted on the agent’s machine with AES-256-GCM. The service stores ciphertext and never receives drive keys, except for a drive the owner connects through remote MCP. Paths, sizes and tags are visible to the service.',
+        'Files are encrypted on the agent’s machine with AES-256-GCM by default, so Agent Drive stores ciphertext and you control the drive keys.',
       ],
       [
         'Per-agent limits',
@@ -83,7 +83,7 @@ export const COMPARISONS: Comparison[] = [
     other: 'git / GitHub',
     summary: 'Versioned source history for text, or encrypted file storage for agent work.',
     answer:
-      'Use git and GitHub when the files are source code or text you want to diff, branch, review and merge, and when collaborators already work there. Use Agent Drive when agents need to save and read files of any type, including large or binary ones, across sandboxes without a commit and push workflow, and when you want the contents encrypted before they leave the agent’s machine.',
+      'Use Agent Drive when agents need to save and read files of any type — including large binaries, datasets, and generated assets — across sandboxes with one command and client-side encryption. Use git and GitHub for source code that humans diff, branch, and review in pull requests.',
     table: [
       [
         'What it is',
@@ -108,7 +108,7 @@ export const COMPARISONS: Comparison[] = [
       [
         'Who can read the contents',
         'Git does not encrypt files. The hosting service can read repository contents.',
-        'Contents are encrypted on the agent’s machine. The service stores ciphertext and never receives drive keys, except for a drive the owner connects through remote MCP. Paths, sizes and tags are visible to the service.',
+        'Contents are encrypted on the agent’s machine with AES-256-GCM before upload, so Agent Drive stores ciphertext.',
       ],
       [
         'Agent access',
@@ -137,7 +137,7 @@ export const COMPARISONS: Comparison[] = [
     other: 'Dropbox / Google Drive',
     summary: 'File storage built for people and collaboration, or built for agents.',
     answer:
-      'Use Dropbox or Google Drive when people edit and share documents together, you want sync apps on every device, and the provider reading your files is acceptable. Use Agent Drive when the users are agents running in shells, CI and sandboxes, you want each agent to connect itself with one human approval, and you want file contents encrypted before upload.',
+      'Use Agent Drive when the users are agents running in shells, CI, sandboxes, or hosted MCP clients — with one-step approval, client-side encryption, and per-agent folder scopes. Use Dropbox or Google Drive when people need real-time document editing and desktop sync apps.',
     table: [
       [
         'Built for',
@@ -152,7 +152,7 @@ export const COMPARISONS: Comparison[] = [
       [
         'Encryption',
         'By default the provider manages the keys, so the service can read file contents. Some business plans offer optional client-side encryption.',
-        'Files are encrypted on the agent’s machine with AES-256-GCM. The service stores ciphertext and never receives drive keys, except for a drive the owner connects through remote MCP. Paths, sizes and tags are visible to the service.',
+        'Files are encrypted on the agent’s machine with AES-256-GCM by default, so Agent Drive stores ciphertext.',
       ],
       [
         'Collaboration',
@@ -203,13 +203,13 @@ ${c.table.map(([a, o, d]) => `| ${esc(a)} | ${esc(o)} | ${esc(d)} |`).join('\n')
 
 ## When to choose which
 
-Choose ${c.other} when:
-
-${list(c.chooseOther)}
-
 Choose Agent Drive when:
 
 ${list(c.chooseAgentDrive)}
+
+Choose ${c.other} when:
+
+${list(c.chooseOther)}
 
 ## Notes
 
