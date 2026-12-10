@@ -9,7 +9,7 @@ import {
   sealFileKeyToInbox,
   type TraceInboxRecord,
 } from '../../../../packages/agent-drive/src/trace-inbox.ts';
-import { loadInbox, openVersion, type InboxCache } from './open-version';
+import { loadInbox, openVersion, openVersionStream, type InboxCache } from './open-version';
 
 const DRIVE = '33333333-3333-4333-8333-333333333333';
 const OTHER = '44444444-4444-4444-8444-444444444444';
@@ -175,5 +175,145 @@ describe('openVersion', () => {
     await expect(
       openVersion(api, DRIVE, meta(sealedToOther), driveKey, new Map(), 1024),
     ).rejects.toMatchObject({ code: 'decryption_failed' });
+  });
+});
+
+describe('inbox cache settlement', () => {
+  it('a resolved "no inbox" is not remembered: a later inbox becomes observable', async () => {
+    vi.stubGlobal('fetch', async () => new Response(ciphertext as BodyInit));
+    let inbox: TraceInboxRecord | null = null;
+    const api = (async () => ({ inbox })) as never;
+    const cache: InboxCache = new Map();
+    await expect(openVersion(api, DRIVE, meta(v2), driveKey, cache, 1024)).rejects.toThrow(
+      'This trace was sealed to a trace inbox this drive no longer has.',
+    );
+    // The drive gained an inbox after the first lookup settled (another tab created it).
+    inbox = record;
+    const out = await openVersion(api, DRIVE, meta(v2), driveKey, cache, 1024);
+    expect(new TextDecoder().decode(out)).toBe('trace body');
+  });
+
+  it('still deduplicates in-flight lookups that resolve to null, then refetches', async () => {
+    let resolveInbox!: (value: { inbox: null }) => void;
+    const api = vi.fn(
+      () =>
+        new Promise<{ inbox: null }>((resolve) => {
+          resolveInbox = resolve;
+        }),
+    ) as never;
+    const cache: InboxCache = new Map();
+    const first = loadInbox(api, cache, DRIVE);
+    const second = loadInbox(api, cache, DRIVE);
+    expect(first).toBe(second);
+    expect(api).toHaveBeenCalledTimes(1);
+    resolveInbox({ inbox: null });
+    expect(await first).toBeNull();
+    expect(await second).toBeNull();
+    // The settled null was evicted, so the next lookup asks again.
+    const third = loadInbox(api, cache, DRIVE);
+    expect(api).toHaveBeenCalledTimes(2);
+    resolveInbox({ inbox: null });
+    await third;
+  });
+});
+
+describe('openVersionStream body ownership', () => {
+  function trackedBody(chunks: Uint8Array[] = []) {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(chunk);
+        if (chunks.length) controller.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return { stream, wasCancelled: () => cancelled };
+  }
+
+  it('cancels the body of a failed ciphertext response', async () => {
+    const { stream, wasCancelled } = trackedBody();
+    vi.stubGlobal('fetch', async () => new Response(stream, { status: 500 }));
+    const api = (async () => ({ inbox: null })) as never;
+    await expect(
+      (async () => {
+        for await (const _ of openVersionStream(api, DRIVE, meta(v1), driveKey, new Map())) {
+          // drain
+        }
+      })(),
+    ).rejects.toThrow('The encrypted file could not be downloaded.');
+    expect(wasCancelled()).toBe(true);
+  });
+
+  it('cancels the body when the inbox lookup resolves empty', async () => {
+    const { stream, wasCancelled } = trackedBody();
+    vi.stubGlobal('fetch', async () => new Response(stream));
+    const api = (async () => ({ inbox: null })) as never;
+    await expect(openVersion(api, DRIVE, meta(v2), driveKey, new Map(), 1024)).rejects.toThrow(
+      'This trace was sealed to a trace inbox this drive no longer has.',
+    );
+    expect(wasCancelled()).toBe(true);
+  });
+
+  it('cancels the body when the inbox lookup rejects', async () => {
+    const { stream, wasCancelled } = trackedBody();
+    vi.stubGlobal('fetch', async () => new Response(stream));
+    const api = (async () => {
+      throw new Error('lookup down');
+    }) as never;
+    await expect(openVersion(api, DRIVE, meta(v2), driveKey, new Map(), 1024)).rejects.toThrow(
+      'lookup down',
+    );
+    expect(wasCancelled()).toBe(true);
+  });
+
+  it('aborts while awaiting the inbox and cancels the fetched body', async () => {
+    const { stream, wasCancelled } = trackedBody();
+    const fetching = vi.fn(async () => new Response(stream));
+    vi.stubGlobal('fetch', fetching);
+    const api = (() => new Promise(() => {})) as never;
+    const controller = new AbortController();
+    const pending = (async () => {
+      for await (const _ of openVersionStream(
+        api,
+        DRIVE,
+        meta(v2),
+        driveKey,
+        new Map(),
+        controller.signal,
+      )) {
+        // drain
+      }
+    })();
+    await vi.waitFor(() => expect(fetching).toHaveBeenCalled());
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(wasCancelled()).toBe(true);
+  });
+
+  it('passes the caller signal to the ciphertext fetch', async () => {
+    const { stream } = trackedBody([ciphertext]);
+    const fetching = vi.fn(async () => new Response(stream));
+    vi.stubGlobal('fetch', fetching);
+    const api = (async () => ({ inbox: null })) as never;
+    const controller = new AbortController();
+    const chunks: Uint8Array[] = [];
+    for await (const bytes of openVersionStream(
+      api,
+      DRIVE,
+      meta(v1),
+      driveKey,
+      new Map(),
+      controller.signal,
+    )) {
+      chunks.push(bytes);
+    }
+    expect(new TextDecoder().decode(Buffer.concat(chunks.map((c) => Buffer.from(c))))).toBe(
+      'trace body',
+    );
+    expect((fetching.mock.calls[0] as unknown[])[1]).toMatchObject({
+      signal: controller.signal,
+    });
   });
 });

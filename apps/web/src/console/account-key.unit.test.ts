@@ -121,6 +121,18 @@ describe('account key record', () => {
     );
   });
 
+  it('pays for PBKDF2 once when creating a record', async () => {
+    const derive = vi.spyOn(subtle, 'deriveKey');
+    const made = await createAccountKey(ACCOUNT, 'kek reuse passphrase', FAST);
+    // The returned key is unwrapped with the KEK already derived for the wrap, not a second
+    // PBKDF2 run.
+    expect(derive).toHaveBeenCalledTimes(1);
+    const again = await unlockAccountKey(made.record, ACCOUNT, 'kek reuse passphrase');
+    expect(await derivedRaw(again, made.record.publicKey)).toBe(
+      await derivedRaw(made.privateKey, made.record.publicKey),
+    );
+  });
+
   it('rewrap keeps the old wrapper working and binds the new one to generation + 1', async () => {
     const r = RECORD_VECTOR.record;
     const next = await rewrapAccountKey(

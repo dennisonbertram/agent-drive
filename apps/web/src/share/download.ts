@@ -49,8 +49,19 @@ export class DownloadSaveError extends Error {
 
 export interface DownloadSink {
   write(chunk: Uint8Array): Promise<void>;
-  finish(): Promise<void>;
-  abort(reason?: unknown): Promise<void>;
+  /**
+   * Publishes the saved file. `signal` is the owning operation's AbortSignal: an abort
+   * before or during finalization prevents the download click and removes staged plaintext
+   * where the sink can, surfacing cancellation (or a cleanup failure) instead of success.
+   */
+  finish(signal?: AbortSignal): Promise<void>;
+  /**
+   * Aborts the download and removes any staged plaintext. Resolves `true` only when the
+   * required removal succeeded; `false` means plaintext may remain and the caller must
+   * surface that. The first outcome is remembered — a second abort reports it again rather
+   * than claiming success after an earlier removal failed.
+   */
+  abort(reason?: unknown): Promise<boolean>;
 }
 
 function clickDownload(url: string, name: string, revokeAfterMs = 60_000) {
@@ -93,6 +104,12 @@ function isDownloadDirectory(value: unknown): value is DownloadDirectory {
     typeof directory.removeEntry === 'function' &&
     typeof directory.entries === 'function'
   );
+}
+
+function canceled(signal: AbortSignal) {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException('The download was canceled.', 'AbortError');
 }
 
 function scratchDirectory() {
@@ -259,20 +276,29 @@ export async function createDownloadSink(
 
     let written = 0;
     let settled = false;
-    const cleanup = async (abortWriter: boolean, reason?: unknown) => {
-      if (settled) return;
-      settled = true;
-      try {
-        if (abortWriter) await writable?.abort(reason).catch(() => undefined);
-        await removeScratch(directory, fileName);
-      } finally {
-        release();
-        await lockRequest.catch(() => undefined);
-      }
+    // One cleanup, remembered: settled marks only a completed removal, while `cleaning`
+    // caches the first attempt's outcome so a repeat abort can never mask its failure.
+    let cleaning: Promise<boolean> | null = null;
+    const cleanup = (abortWriter: boolean, reason?: unknown): Promise<boolean> => {
+      if (settled) return Promise.resolve(true);
+      cleaning ??= (async () => {
+        try {
+          if (abortWriter) await writable?.abort(reason).catch(() => undefined);
+          await removeScratch(directory, fileName);
+          settled = true;
+          return true;
+        } catch {
+          return false;
+        } finally {
+          release();
+          await lockRequest.catch(() => undefined);
+        }
+      })();
+      return cleaning;
     };
     return {
       async write(chunk) {
-        if (settled) throw new Error('The download is no longer active.');
+        if (settled || cleaning) throw new Error('The download is no longer active.');
         if (written + chunk.byteLength > expectedBytes) {
           chunk.fill(0);
           throw new Error('The downloaded file was larger than its version metadata.');
@@ -284,11 +310,19 @@ export async function createDownloadSink(
           chunk.fill(0);
         }
       },
-      async finish() {
+      async finish(signal) {
+        if (signal?.aborted) {
+          // Cancellation owns the outcome: drop the staged plaintext, then report the abort.
+          // The remembered cleanup result still reaches the caller through abort().
+          await cleanup(true, canceled(signal));
+          throw canceled(signal);
+        }
         if (written !== expectedBytes) throw new Error('The downloaded file was incomplete.');
         try {
           await writable!.close();
+          if (signal?.aborted) throw canceled(signal);
           const snapshot = await handle!.getFile();
+          if (signal?.aborted) throw canceled(signal);
           const url = URL.createObjectURL(snapshot);
           settled = true;
           clickDownload(url, name, OPFS_DOWNLOAD_RETENTION_MS);
@@ -326,7 +360,14 @@ export async function createDownloadSink(
       written += chunk.byteLength;
       chunk.fill(0);
     },
-    async finish() {
+    async finish(signal) {
+      if (signal?.aborted) {
+        // Nothing may be published after cancel; the held chunks are the plaintext, so wipe.
+        settled = true;
+        for (const chunk of chunks) chunk.fill(0);
+        chunks.length = 0;
+        throw canceled(signal);
+      }
       if (written !== expectedBytes) throw new Error('The downloaded file was incomplete.');
       const blob = new Blob(chunks as BlobPart[], { type: 'application/octet-stream' });
       for (const chunk of chunks) chunk.fill(0);
@@ -338,6 +379,7 @@ export async function createDownloadSink(
       settled = true;
       for (const chunk of chunks) chunk.fill(0);
       chunks.length = 0;
+      return true;
     },
   };
 }
@@ -345,9 +387,10 @@ export async function createDownloadSink(
 function fileSink(writable: SaveWritable, expectedBytes: number): DownloadSink {
   let written = 0;
   let settled = false;
+  let cleaning: Promise<boolean> | null = null;
   return {
     async write(chunk) {
-      if (settled) throw new Error('The download is no longer active.');
+      if (settled || cleaning) throw new Error('The download is no longer active.');
       if (written + chunk.byteLength > expectedBytes)
         throw new Error('The downloaded file was too large.');
       try {
@@ -357,15 +400,31 @@ function fileSink(writable: SaveWritable, expectedBytes: number): DownloadSink {
         chunk.fill(0);
       }
     },
-    async finish() {
+    async finish(signal) {
+      // An abort before or during close must not report a save: the caller's abort() then
+      // owns discarding whatever close() left behind and reports if it cannot.
+      if (signal?.aborted) throw canceled(signal);
       if (written !== expectedBytes) throw new Error('The downloaded file was incomplete.');
       await writable.close();
+      if (signal?.aborted) throw canceled(signal);
       settled = true;
     },
-    async abort(reason) {
-      if (settled) return;
-      settled = true;
-      await writable.abort(reason).catch(() => undefined);
+    abort(reason) {
+      if (settled) return Promise.resolve(true);
+      // abort() discards the partial file; a rejection — including a synchronous throw —
+      // means plaintext may remain, so the failure is reported rather than swallowed — and
+      // remembered for repeat aborts. The deferred call assigns `cleaning` before this
+      // method returns, so a retry can never invoke abort() on the writable again.
+      cleaning ??= Promise.resolve()
+        .then(() => writable.abort(reason))
+        .then(
+          () => {
+            settled = true;
+            return true;
+          },
+          () => false,
+        );
+      return cleaning;
     },
   };
 }

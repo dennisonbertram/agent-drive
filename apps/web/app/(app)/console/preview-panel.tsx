@@ -20,22 +20,25 @@ export function PreviewBody({ name, view }: { name: string; view: PreviewView })
   // files, and when the panel unmounts (drive change, idle lock).
   const bytes = view.status === 'ready' && view.kind !== 'text' ? view.bytes : null;
   const mime = previewMime(name);
-  const [url, setUrl] = useState('');
+  // The URL is remembered together with the exact bytes and MIME it was minted for, so a
+  // committed render can never show a URL the cleanup has revoked or is about to revoke.
+  const [made, setMade] = useState<{ bytes: Uint8Array; mime: string; url: string } | null>(null);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   // When the PDF was opened in its own tab; that tab needs the URL for about a minute.
   const openedAt = useRef(0);
   useEffect(() => {
     if (!bytes || !mime) return;
-    const made = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }));
+    const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }));
     openedAt.current = 0;
     // eslint-disable-next-line react-hooks/set-state-in-effect -- the URL must be created and revoked by this effect
-    setUrl(made);
+    setMade({ bytes, mime, url });
     return () => {
       const wait = openedAt.current ? openedAt.current + 60_000 - Date.now() : 0;
-      if (wait > 0) setTimeout(() => URL.revokeObjectURL(made), wait);
-      else URL.revokeObjectURL(made);
+      if (wait > 0) setTimeout(() => URL.revokeObjectURL(url), wait);
+      else URL.revokeObjectURL(url);
     };
   }, [bytes, mime]);
+  const url = made && made.bytes === bytes && made.mime === mime ? made.url : '';
 
   const svgUrl = useMemo(
     () => (view.status === 'ready' && view.kind === 'svg' ? svgDataUrl(view.bytes) : ''),
