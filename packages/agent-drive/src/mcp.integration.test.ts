@@ -309,6 +309,7 @@ describe('MCP product tools over stdio', () => {
     try {
       const tools = await mcp.client.listTools();
       expect(tools.tools.map((tool) => tool.name).sort()).toEqual([
+        'account',
         'copy',
         'delete',
         'download',

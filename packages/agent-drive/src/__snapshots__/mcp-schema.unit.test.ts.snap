@@ -4,6 +4,19 @@ exports[`MCP tool contract > keeps the sorted tool names, descriptions, schemas,
 [
   {
     "annotations": {
+      "openWorldHint": true,
+      "readOnlyHint": true,
+    },
+    "description": "Return the account's plan, subscription status, allowances with current usage ('unlimited' means no limit), this connection's drives with storage and file counts, and the website links for billing and the console. Read-only. Upgrades and payment happen only on the website: send the person to billingUrl.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {},
+      "type": "object",
+    },
+    "name": "account",
+  },
+  {
+    "annotations": {
       "destructiveHint": false,
       "openWorldHint": true,
       "readOnlyHint": false,
