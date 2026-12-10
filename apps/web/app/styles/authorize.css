@@ -1,4 +1,14 @@
-/* Recovery kit on /authorize. Printing shows only the kit. */
+/* /authorize: one column. connect.css lays .connect-existing out as a grid for /connect. */
+.connect-shell .authorize-form {
+  display: block;
+  margin-top: 16px;
+}
+.connect-shell .authorize-form .connect-note {
+  margin: 4px 0 16px;
+  text-align: left;
+}
+
+/* Recovery kit. Printing shows only the kit. */
 .recovery-kit code {
   overflow-wrap: anywhere;
 }
@@ -17,4 +27,8 @@
   .connect-shell .connect-approve {
     display: none;
   }
+}
+.connect-shell .recovery-actions {
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  margin-top: 16px;
 }

@@ -218,7 +218,7 @@ export default function Authorize({ query, email }: { query: string; email: stri
         <code>{request.redirectTarget}</code>; approve only if you started this.
       </p>
       <form
-        className="connect-existing"
+        className="connect-existing authorize-form"
         onSubmit={(event) => {
           event.preventDefault();
           void approve();
