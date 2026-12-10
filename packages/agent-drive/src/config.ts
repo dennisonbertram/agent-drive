@@ -148,12 +148,26 @@ export function originOf(url: string) {
   }
 }
 
-export function writeConfig(config: AgentDriveConfig) {
+export type WriteConfigOptions = {
+  /**
+   * Runs on the freshly-read config while the write lock is held, before merging.
+   * Throw to abort the write without changing the file.
+   */
+  guard?: (current: AgentDriveConfig) => void;
+};
+
+export function writeConfig(config: AgentDriveConfig, options?: WriteConfigOptions) {
   const path = resolve(configPath());
-  return withConfigWriteLock(`${path}.lock.sqlite`, () => writeConfigUnlocked(config, path));
+  return withConfigWriteLock(`${path}.lock.sqlite`, () =>
+    writeConfigUnlocked(config, path, options),
+  );
 }
 
-async function writeConfigUnlocked(config: AgentDriveConfig, path: string) {
+async function writeConfigUnlocked(
+  config: AgentDriveConfig,
+  path: string,
+  options?: WriteConfigOptions,
+) {
   const directory = dirname(path);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const lockDbPath = `${path}.lock.sqlite`;
@@ -181,6 +195,7 @@ async function writeConfigUnlocked(config: AgentDriveConfig, path: string) {
     lockOwned = true;
 
     const current = await readConfig();
+    options?.guard?.(current);
     // A new API key makes an exported bundle's API key stale, but a drive key that did not
     // change is still backed up there. Only records of drive keys that changed are dropped;
     // backupsCleared tells the caller to mention the stale API key in that bundle.

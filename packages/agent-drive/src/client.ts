@@ -22,6 +22,49 @@ import type { SealedDriveKey } from './seal.js';
 
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
+export class ResponseTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`Response body exceeds the ${maxBytes}-byte limit.`);
+    this.name = 'ResponseTooLargeError';
+  }
+}
+
+// Reads a JSON response body under a hard byte cap, cancelling the stream as soon as the cap is
+// exceeded so an oversized or hostile response cannot exhaust memory. Parse failures yield {}
+// so callers apply their own shape validation, matching response.json().catch(() => ({})).
+export async function readJsonCapped(response: Response, maxBytes: number): Promise<unknown> {
+  const body = response.body;
+  if (!body) return {};
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      total += next.value?.byteLength ?? 0;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new ResponseTooLargeError(maxBytes);
+      }
+      if (next.value) chunks.push(next.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+  } catch {
+    return {};
+  }
+}
+
 export type Page<T> = {
   items: T[];
   nextCursor: string | null;

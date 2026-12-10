@@ -70,7 +70,7 @@ function abortError(signal: AbortSignal) {
   return signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
 }
 
-type DestinationSnapshot = { dev: number; ino: number; mode: number };
+export type DestinationSnapshot = { dev: number; ino: number; mode: number };
 
 function destinationChangedError(message = 'Output path changed during download.') {
   const error = new Error(message) as NodeJS.ErrnoException;
@@ -78,7 +78,7 @@ function destinationChangedError(message = 'Output path changed during download.
   return error;
 }
 
-async function destinationStat(outputPath: string) {
+export async function destinationStat(outputPath: string) {
   try {
     return await lstat(outputPath);
   } catch (error) {
@@ -87,7 +87,7 @@ async function destinationStat(outputPath: string) {
   }
 }
 
-async function assertDestinationUnchanged(
+export async function assertDestinationUnchanged(
   outputPath: string,
   expected: DestinationSnapshot | undefined,
 ) {

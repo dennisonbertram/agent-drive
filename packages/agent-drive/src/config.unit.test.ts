@@ -177,6 +177,36 @@ describe('private CLI configuration', () => {
     }
   }, 20_000);
 
+  it('evaluates a write guard against the freshly-read config while holding the lock', async () => {
+    await isolatedConfig();
+    await writeConfig({ driveKeys: { driveA: 'key-a' } });
+    const seen: unknown[] = [];
+    await expect(
+      writeConfig(
+        { driveKeys: { driveA: 'key-a2' } },
+        {
+          guard: (current) => {
+            seen.push(current.driveKeys?.driveA, current.apiKey);
+            throw new Error('guard abort');
+          },
+        },
+      ),
+    ).rejects.toThrow('guard abort');
+    // The guard saw the freshly-read values and a rejected guard writes nothing.
+    expect(seen).toEqual(['key-a', undefined]);
+    await expect(readConfig()).resolves.toMatchObject({ driveKeys: { driveA: 'key-a' } });
+    await writeConfig(
+      { apiKey: 'token' },
+      {
+        guard: (current) => {
+          seen.push(current.driveKeys?.driveA, current.apiKey);
+        },
+      },
+    );
+    expect(seen).toEqual(['key-a', undefined, 'key-a', undefined]);
+    await expect(readConfig()).resolves.toMatchObject({ apiKey: 'token' });
+  });
+
   it('accepts the Windows owner-writable mode while preserving the existing lock file mode', async () => {
     await isolatedConfig();
     await writeConfig({ apiKey: 'before-windows-mode-check' });
