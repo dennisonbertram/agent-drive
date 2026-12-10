@@ -620,6 +620,55 @@ describe('account limits over /mcp', () => {
     expect(usage.cost).toBeNull();
     expect(JSON.stringify(usage)).not.toMatch(/stripe|email|Cents/i);
   });
+
+  it('shows account-wide totals to the OAuth key but not to other scoped keys', async () => {
+    const { client, accessToken } = await connected();
+    await client.close();
+    const agent = await pool.query(
+      "INSERT INTO agents (account_id, name) VALUES ($1, 'oauth-test-delegated') RETURNING id",
+      [accountId],
+    );
+    const scoped = `adk_${randomUUID().replaceAll('-', '')}`;
+    await pool.query(
+      `INSERT INTO api_keys (account_id, agent_id, label, token_hash, drive_ids, scopes, issued_by_agent_id)
+       VALUES ($1, $2, 'delegated', $3, ARRAY[$4]::uuid[], ARRAY['read','write'], $2)`,
+      [accountId, agent.rows[0].id, createHash('sha256').update(scoped).digest('hex'), driveA],
+    );
+    const usageFor = async (bearer: string) =>
+      json(
+        await handleApiRequest(
+          new Request(`${origin}/api/v1/usage`, { headers: { authorization: `Bearer ${bearer}` } }),
+        ),
+      );
+    const oauthUsage = await usageFor(accessToken);
+    expect(oauthUsage.subscriptionStatus).toBeNull(); // free plan: no subscription
+    expect(typeof oauthUsage.overageBilled).toBe('boolean');
+    expect(oauthUsage.allowanceUsage).toMatchObject({ drives: 1 });
+    expect(Number(oauthUsage.allowanceUsage.storageBytes)).toBeGreaterThan(0);
+    expect(Number(oauthUsage.allowanceUsage.operations)).toBeGreaterThan(0);
+
+    await pool.query(
+      "UPDATE billing_accounts SET plan = 'developer', subscription_status = 'active' WHERE account_id = $1",
+      [accountId],
+    );
+    try {
+      expect((await usageFor(accessToken)).subscriptionStatus).toBe('active');
+      const scopedUsage = await usageFor(scoped);
+      expect(scopedUsage).toMatchObject({
+        plan: 'developer',
+        subscriptionStatus: null,
+        overageBilled: null,
+        allowanceUsage: null,
+        operations: null,
+      });
+      expect(scopedUsage.periodEnd).toEqual(expect.any(String));
+    } finally {
+      await pool.query(
+        "UPDATE billing_accounts SET plan = 'free', subscription_status = NULL WHERE account_id = $1",
+        [accountId],
+      );
+    }
+  });
 });
 
 // Last: these delete the drive and the account the tests above use.

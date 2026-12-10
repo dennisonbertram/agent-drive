@@ -83,7 +83,7 @@ Returns the authenticated account, agent, scopes and authorized drive IDs.
 
 ### account
 
-Returns the account's plan, subscription status, each enforced allowance (drives, storage, API operations this month, downloads this month) with current usage, the drives this key can see with their storage, file count and drive quota, and links to the billing page, pricing and the console. A limit of `"unlimited"` means there is no limit. `overAllowance` says whether going past an allowance is billed as overage (paid plans with a live subscription) or blocked. Plan changes and payment happen only on the website: send the person to `billingUrl`. The tool never shows payment details.
+Returns the account's plan, subscription status, each enforced allowance (drives, storage, API operations this month, downloads this month) with current usage, the drives this key can see with their storage, file count and drive quota, and links to the billing page, pricing and the console. A limit of `"unlimited"` means there is no limit. Account-wide usage and subscription status are shown to the hosted (OAuth) connection and to manage-scoped keys; other scoped keys see `null` there. `overAllowance` says whether going past an allowance is billed as overage (paid plans with a live subscription) or blocked. Plan changes and payment happen only on the website: send the person to `billingUrl`. The tool never shows payment details.
 
 - Arguments: none.
 - Annotations: `readOnlyHint: true`.

@@ -132,7 +132,8 @@ async function safelyAt(origin: string, action: () => Promise<unknown>, untruste
 const quota = (bytes: unknown) =>
   bytes == null || Number(bytes) >= Number.MAX_SAFE_INTEGER ? 'unlimited' : Number(bytes);
 
-// null means the server did not report the value (an older server), never "no limit".
+// null means the server did not report the value (an older server, or a key that may not see
+// account totals), never "no limit".
 const allowance = (used: unknown, limit: unknown) => ({
   used: used == null ? null : Number(used),
   limit: limit == null ? null : quota(limit),
@@ -282,7 +283,7 @@ export function createMcpServer(
           // Monthly allowances (operations, downloads) reset at this time.
           allowancesResetAt: usage.periodEnd ?? null,
           overAllowance:
-            usage.overageBilled === undefined
+            usage.overageBilled == null
               ? null
               : usage.overageBilled
                 ? 'billed as overage'

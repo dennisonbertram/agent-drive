@@ -170,6 +170,26 @@ describe('remote MCP server', () => {
       }
     });
 
+    it('reports unknown usage as null when the key may not see account totals', async () => {
+      const { client, close } = await connect(
+        true,
+        answering({
+          '/api/v1/usage': () =>
+            Response.json(
+              usage({ subscriptionStatus: null, overageBilled: null, allowanceUsage: null }),
+            ),
+        }),
+      );
+      try {
+        const account = JSON.parse(text(await client.callTool({ name: 'account', arguments: {} })));
+        expect(account.overAllowance).toBeNull();
+        expect(account.allowances.drives).toEqual({ used: null, limit: 3 });
+        expect(account.allowances.storageBytes).toEqual({ used: null, limit: 5368709120 });
+      } finally {
+        await close();
+      }
+    });
+
     it('reports a paid plan whose overage is billed', async () => {
       const { client, close } = await connect(
         true,

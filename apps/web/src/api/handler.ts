@@ -1352,28 +1352,48 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
     const scopedEgressBytes = observedEgressConfigured
       ? String(drives.reduce((total, drive) => total + BigInt(drive.egressBytes ?? '0'), 0n))
       : null;
-    // Account-wide counts against the plan's allowances, as enforced in billing/ledger.ts, so any
-    // read-scoped key can see how close the account is to a limit. Counts only: no names, no
-    // money, no Stripe or email fields (the 402 messages already state the same totals).
-    const activeDrives = await getPool().query<{ n: number }>(
-      'SELECT count(*)::int AS n FROM drives WHERE account_id = $1 AND deleting_at IS NULL',
-      [auth.accountId],
-    );
+    // Account-wide allowance usage and subscription state go only to full-account callers and to
+    // keys from the remote MCP OAuth flow (the account owner connected that assistant). Other
+    // scoped keys, such as delegated one-drive keys, get null, as they do for `operations`.
+    // Counts only: no names, money, Stripe or email fields.
+    const accountView =
+      isFullAccount ||
+      (auth.keyId !== null &&
+        Boolean(
+          (
+            await getPool().query(
+              'SELECT 1 FROM api_keys WHERE id = $1 AND account_id = $2 AND oauth_client_id IS NOT NULL',
+              [auth.keyId, auth.accountId],
+            )
+          ).rowCount,
+        ));
+    const activeDrives = accountView
+      ? (
+          await getPool().query<{ n: number }>(
+            'SELECT count(*)::int AS n FROM drives WHERE account_id = $1 AND deleting_at IS NULL',
+            [auth.accountId],
+          )
+        ).rows[0]!.n
+      : 0;
     return response({
       plan: billing.plan,
-      subscriptionStatus: billing.subscriptionStatus,
+      subscriptionStatus: accountView ? billing.subscriptionStatus : null,
+      // Calendar month end, when monthly allowances reset; the same for every account.
       periodEnd: billing.periodEnd,
       // Paid plans with configured rates and a live subscription bill overage instead of blocking.
-      overageBilled:
-        billing.plan !== 'free' &&
-        billing.overageConfigured &&
-        ['active', 'trialing'].includes(billing.subscriptionStatus ?? ''),
-      allowanceUsage: {
-        drives: activeDrives.rows[0]!.n,
-        storageBytes: billing.storageBytes,
-        operations: billing.operations,
-        downloadBytes: billing.authorizedEgressBytes,
-      },
+      overageBilled: accountView
+        ? billing.plan !== 'free' &&
+          billing.overageConfigured &&
+          ['active', 'trialing'].includes(billing.subscriptionStatus ?? '')
+        : null,
+      allowanceUsage: accountView
+        ? {
+            drives: activeDrives,
+            storageBytes: billing.storageBytes,
+            operations: billing.operations,
+            downloadBytes: billing.authorizedEgressBytes,
+          }
+        : null,
       limits: {
         storageBytes: billing.limits.storageBytes,
         operations: billing.limits.operations,
