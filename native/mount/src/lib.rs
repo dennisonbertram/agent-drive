@@ -1158,6 +1158,33 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 })
                 .collect();
             let mut state = self.state.write().unwrap();
+            // Advance the shared scan cache only when this fetch is the scan's
+            // next page: the same request cursor on a fresh, unfinished scan.
+            // Compatible readdir pages then extend one coherent scan — cursor,
+            // visited cursors, start time, and exhaustion always belong to a
+            // single sequence — while restarted or diverged handles leave it
+            // untouched. intern_entries already interned this page, so its
+            // names resolve from the node cache whether or not the scan moves.
+            let next_cursor = page.next_cursor.clone();
+            if let Some(cache) = state.dirs.get_mut(&current.path) {
+                let compatible = !cache.exhausted
+                    && cache.fetched_at.elapsed() < TTL
+                    && cache.cursor == cursor;
+                if compatible {
+                    if let Some(next) = next_cursor.as_ref() {
+                        if cursor.as_ref() == Some(next) || cache.seen_cursors.contains(next) {
+                            drop(state);
+                            return Err(libc::EIO);
+                        }
+                    }
+                    cache.cursor = next_cursor.clone();
+                    if let Some(next) = next_cursor.as_ref() {
+                        cache.seen_cursors.insert(next.clone());
+                    }
+                    cache.exhausted = next_cursor.is_none();
+                    cache.fetched_at = Instant::now();
+                }
+            }
             let handle = state.directory_handles.get_mut(&fh.0).ok_or(libc::EBADF)?;
             let evicted: Vec<u64> = handle.page.iter().map(|item| item.ino).collect();
             if let Some(cursor) = cursor.as_ref() {
@@ -3443,6 +3470,317 @@ mod tests {
                 .count(),
             1
         );
+    }
+    #[test]
+    fn lookup_after_partial_paged_readdir_continues_the_same_scan() {
+        use serde_json::json;
+        // Page 1 lists only a.txt and advertises a cursor; page 2 lists b.txt.
+        // A readdir that stops after page 1 must leave the shared scan cache
+        // positioned so a lookup for b.txt continues at "c2" rather than
+        // restarting the listing.
+        let responses = [
+            json!({
+                "id": 1,
+                "ok": true,
+                "entries": [
+                    {"name": "a.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-a"}
+                ],
+                "nextCursor": "c2"
+            })
+            .to_string(),
+            json!({
+                "id": 2,
+                "ok": true,
+                "entries": [
+                    {"name": "b.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-b"}
+                ],
+                "nextCursor": null
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(responses.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        fs.state.write().unwrap().directory_handles.insert(
+            7,
+            DirectoryHandleState {
+                ino: ROOT_INO,
+                path: "/".into(),
+                page_start: 0,
+                page: Vec::new(),
+                next_cursor: None,
+                seen_cursors: HashSet::new(),
+                used_cursors: HashSet::new(),
+                exhausted: false,
+                started: false,
+            },
+        );
+        let listing = fs.load_directory_page(FileHandle(7), 0).unwrap();
+        assert_eq!(listing.page.len(), 1);
+        let file = fs.ensure_child("/", "b.txt").unwrap().unwrap();
+        assert_eq!(file.version_id.as_deref(), Some("v-b"));
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["op"], "list");
+        assert!(requests[0].get("cursor").is_none());
+        assert_eq!(requests[1]["op"], "list");
+        assert_eq!(requests[1]["cursor"], "c2");
+        assert!(fs.state.read().unwrap().dirs["/"].exhausted);
+    }
+    #[test]
+    fn restarted_readdir_does_not_corrupt_an_active_lookup_scan() {
+        use serde_json::json;
+        // The lookup for target-dir returns as soon as the directory entry is
+        // interned on page 2, leaving the shared scan positioned at cursor c3
+        // with c2 and c3 recorded as seen. A restarted readdir then refetches
+        // page 1: it must not regress the scan cursor to c2 or poison the
+        // seen set, or the follow-up lookup would request c2 and reject the
+        // legitimate next cursor c3 as a repeat.
+        let responses = [
+            json!({
+                "id": 1, "ok": true,
+                "entries": [
+                    {"name": "f1.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v1"}
+                ],
+                "nextCursor": "c2"
+            })
+            .to_string(),
+            json!({
+                "id": 2, "ok": true,
+                "entries": [
+                    {"name": "target-dir", "kind": "directory", "size": 0, "mtimeMs": 1}
+                ],
+                "nextCursor": "c3"
+            })
+            .to_string(),
+            json!({
+                "id": 3, "ok": true,
+                "entries": [
+                    {"name": "f1.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v1"}
+                ],
+                "nextCursor": "c2"
+            })
+            .to_string(),
+            json!({
+                "id": 4, "ok": true,
+                "entries": [
+                    {"name": "late.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-late"}
+                ],
+                "nextCursor": null
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(responses.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        fs.ensure_child("/", "target-dir")
+            .unwrap()
+            .expect("directory entry on page 2");
+        fs.state.write().unwrap().directory_handles.insert(
+            8,
+            DirectoryHandleState {
+                ino: ROOT_INO,
+                path: "/".into(),
+                page_start: 0,
+                page: Vec::new(),
+                next_cursor: None,
+                seen_cursors: HashSet::new(),
+                used_cursors: HashSet::new(),
+                exhausted: false,
+                started: false,
+            },
+        );
+        // The restarted handle refetches page 1 only; its pagination is
+        // independent and must leave the lookup scan at cursor c3.
+        fs.load_directory_page(FileHandle(8), 0).unwrap();
+        let file = fs.ensure_child("/", "late.txt").unwrap().unwrap();
+        assert_eq!(file.version_id.as_deref(), Some("v-late"));
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].get("cursor").is_none());
+        assert_eq!(requests[1]["cursor"], "c2");
+        assert!(requests[2].get("cursor").is_none());
+        // The lookup continues the scan at c3 — not the regressed c2 a
+        // field-wise mirror would have left behind.
+        assert_eq!(requests[3]["cursor"], "c3");
+        assert!(fs.state.read().unwrap().dirs["/"].exhausted);
+    }
+    #[test]
+    fn independent_readdir_handles_keep_the_shared_scan_coherent() {
+        use serde_json::json;
+        // Two directory handles paginate the same listing at their own pace.
+        // Only fetches that continue the shared scan's next page may advance
+        // it; divergent handle fetches still intern their entries but leave
+        // the scan cursor, seen set, and exhaustion coherent.
+        let page1 = json!({
+            "ok": true,
+            "entries": [
+                {"name": "f1.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v1"}
+            ],
+            "nextCursor": "c2"
+        });
+        let page2 = json!({
+            "ok": true,
+            "entries": [
+                {"name": "target-dir", "kind": "directory", "size": 0, "mtimeMs": 1}
+            ],
+            "nextCursor": "c3"
+        });
+        let page3 = json!({
+            "ok": true,
+            "entries": [
+                {"name": "late.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-late"}
+            ],
+            "nextCursor": null
+        });
+        // Request order: A p1, B p1, A p2, B p2, A p3, B p3.
+        let responses = [
+            page1.clone(),
+            page1,
+            page2.clone(),
+            page2,
+            page3.clone(),
+            page3,
+        ]
+        .iter()
+            .enumerate()
+            .map(|(index, page)| {
+                let mut value = page.clone();
+                value["id"] = json!(index + 1);
+                value.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(responses.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        for fh in [8u64, 9] {
+            fs.state.write().unwrap().directory_handles.insert(
+                fh,
+                DirectoryHandleState {
+                    ino: ROOT_INO,
+                    path: "/".into(),
+                    page_start: 0,
+                    page: Vec::new(),
+                    next_cursor: None,
+                    seen_cursors: HashSet::new(),
+                    used_cursors: HashSet::new(),
+                    exhausted: false,
+                    started: false,
+                },
+            );
+        }
+        fs.load_directory_page(FileHandle(8), 0).unwrap();
+        fs.load_directory_page(FileHandle(9), 0).unwrap();
+        fs.load_directory_page(FileHandle(8), 1).unwrap();
+        fs.load_directory_page(FileHandle(9), 1).unwrap();
+        fs.load_directory_page(FileHandle(8), 2).unwrap();
+        fs.load_directory_page(FileHandle(9), 2).unwrap();
+        let cursors: Vec<Option<String>> = sent_requests(&fs)
+            .iter()
+            .map(|request| {
+                request
+                    .get("cursor")
+                    .and_then(|cursor| cursor.as_str())
+                    .map(|cursor| cursor.to_owned())
+            })
+            .collect();
+        assert_eq!(
+            cursors,
+            [
+                None,              // A fetches page 1
+                None,              // B fetches page 1
+                Some("c2".into()), // A fetches page 2
+                Some("c2".into()), // B fetches page 2
+                Some("c3".into()), // A fetches page 3
+                Some("c3".into()), // B fetches page 3
+            ]
+        );
+        assert!(fs.state.read().unwrap().dirs["/"].exhausted);
+        // Every page was interned, so the lookup resolves without another
+        // bridge request.
+        let file = fs.ensure_child("/", "late.txt").unwrap().unwrap();
+        assert_eq!(file.version_id.as_deref(), Some("v-late"));
+        assert_eq!(sent_requests(&fs).len(), 6);
+    }
+    #[test]
+    fn stale_lookup_does_not_return_a_node_omitted_by_a_refresh() {
+        use serde_json::json;
+        // A node interned by an older scan must not be returned once the
+        // cache is stale and a refresh listing omits it: readdir pagination
+        // cannot refresh fetched_at on an incompatible scan, so the lookup
+        // performs its own fresh scan and finds nothing.
+        // intern_entries is a pure state operation, so the bridge can carry
+        // both responses up front: id1 answers the readdir, id2 the lookup's
+        // fresh verification scan.
+        let responses = [
+            json!({"id": 1, "ok": true, "entries": [], "nextCursor": null}).to_string(),
+            json!({"id": 2, "ok": true, "entries": [], "nextCursor": null}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(responses.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        fs.intern_entries(
+            "/",
+            vec![
+                serde_json::from_value(json!({
+                    "name": "ghost.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-ghost"
+                }))
+                .unwrap(),
+            ],
+        );
+        {
+            let mut state = fs.state.write().unwrap();
+            let cache = state.dirs.get_mut("/").unwrap();
+            cache.fetched_at = Instant::now()
+                .checked_sub(TTL + Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+        }
+        fs.state.write().unwrap().directory_handles.insert(
+            8,
+            DirectoryHandleState {
+                ino: ROOT_INO,
+                path: "/".into(),
+                page_start: 0,
+                page: Vec::new(),
+                next_cursor: None,
+                seen_cursors: HashSet::new(),
+                used_cursors: HashSet::new(),
+                exhausted: false,
+                started: false,
+            },
+        );
+        fs.load_directory_page(FileHandle(8), 0).unwrap();
+        assert!(
+            fs.ensure_child("/", "ghost.txt").unwrap().is_none(),
+            "a stale node omitted by the refresh must not be returned"
+        );
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].get("cursor").is_none());
     }
     #[test]
     fn bridge_lists_pages_and_reads_version_pinned_bounded_bytes() {
