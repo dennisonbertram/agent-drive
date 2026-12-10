@@ -1,6 +1,6 @@
 # MCP server and tools
 
-This page helps you connect an MCP client to Agent Drive and look up every tool the server offers, with its arguments, results and approval settings. The server is the `agent-drive mcp` command from the CLI, and it exposes 18 tools (`whoami`, `list_drives`, `stat`, `put`, `get`, `download`, `list`, `move`, `copy`, `delete`, `versions`, `restore`, `trash`, `search`, `recent`, `share`, `share_list`, `share_revoke`).
+This page helps you connect an MCP client to Agent Drive and look up every tool the server offers, with its arguments, results and approval settings. The server is the `agent-drive mcp` command from the CLI, and it exposes 19 tools (`whoami`, `account`, `list_drives`, `stat`, `put`, `get`, `download`, `list`, `move`, `copy`, `delete`, `versions`, `restore`, `trash`, `search`, `recent`, `share`, `share_list`, `share_revoke`).
 
 Hosted assistants that cannot run a command (Claude, ChatGPT, OpenAI dots, Grok Bot) connect to `https://agentdrive.xyz/mcp` instead; see [Remote MCP for hosted assistants](remote-mcp.md).
 
@@ -77,6 +77,13 @@ Annotation hints: every tool sets `openWorldHint: true`. `readOnlyHint` and `des
 ### whoami
 
 Returns the authenticated account, agent, scopes and authorized drive IDs.
+
+- Arguments: none.
+- Annotations: `readOnlyHint: true`.
+
+### account
+
+Returns the account's plan, subscription status, each enforced allowance (drives, storage, API operations this month, downloads this month) with current usage, the drives this key can see with their storage, file count and drive quota, and links to the billing page, pricing and the console. A limit of `"unlimited"` means there is no limit. `overAllowance` says whether going past an allowance is billed as overage (paid plans with a live subscription) or blocked. Plan changes and payment happen only on the website: send the person to `billingUrl`. The tool never shows payment details.
 
 - Arguments: none.
 - Annotations: `readOnlyHint: true`.
@@ -263,6 +270,6 @@ That is the argument object of a `download` call. Choose an `outputPath` that do
 
 ## Errors
 
-On an API error the tool returns `isError: true` with `error.code` and a short message. Known codes: `validation_error`, `unauthorized`, `permission_denied`, `not_found`, `conflict`, `quota_exceeded`, `payment_required`, `rate_limited`, `internal_error`, `storage_error`. Some errors add `upgradeUrl`, `retryAfter`, or for a `conflict` the `state`, `currentVersionId` and a `hint`. Input problems return `invalid_input`. Other failures return `operation_failed`. A drive-key problem returns a crypto error code and message. See [Errors and limits](errors.md).
+On an API error the tool returns `isError: true` with `error.code` and a short message. Known codes: `validation_error`, `unauthorized`, `permission_denied`, `not_found`, `conflict`, `quota_exceeded`, `payment_required`, `rate_limited`, `internal_error`, `storage_error`. A `payment_required` message names the limit that was reached and ends with the billing page URL; a `quota_exceeded` message explains the drive's own quota. Some errors add `upgradeUrl`, `retryAfter`, or for a `conflict` the `state`, `currentVersionId` and a `hint`. Input problems return `invalid_input`. Other failures return `operation_failed`. A drive-key problem returns a crypto error code and message. See [Errors and limits](errors.md).
 
 On a conflict, read the current version, merge your change, and retry with `ifVersionId` set to the `currentVersionId`. Do not use `overwrite` to win a race.

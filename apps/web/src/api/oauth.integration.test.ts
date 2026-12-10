@@ -472,6 +472,129 @@ describe('/mcp', () => {
   });
 });
 
+describe('account limits over /mcp', () => {
+  const text = (result: unknown) => (result as { content: { text: string }[] }).content[0]!.text;
+  async function connected() {
+    const { verifier, challenge } = pkce();
+    const code = codeOf(
+      (await json(await approve(clientId, challenge, { driveId: driveA }))).redirectUrl,
+    );
+    const accessToken = (await json(await token(clientId, code, verifier))).access_token as string;
+    const client = new Client({ name: 'oauth-account', version: '1.0.0' });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
+        requestInit: { headers: { authorization: `Bearer ${accessToken}` } },
+        fetch: (input, init) => handleMcpRequest(new Request(input, init)),
+      }),
+    );
+    return { client, accessToken };
+  }
+  const setBilling = (sql: string, params: unknown[] = []) =>
+    pool.query(`UPDATE billing_accounts SET ${sql} WHERE account_id = $1`, [accountId, ...params]);
+
+  afterAll(() =>
+    setBilling(
+      "plan = 'free', subscription_status = NULL, stripe_customer_id = NULL, stripe_subscription_id = NULL, storage_limit_bytes = NULL",
+    ),
+  );
+
+  it('reports the free plan, real limits and an unlimited drive quota', async () => {
+    const { client } = await connected();
+    try {
+      expect(client.getInstructions()).toMatch(/account tool/);
+      const raw = text(await client.callTool({ name: 'account', arguments: {} }));
+      expect(raw).not.toContain(String(Number.MAX_SAFE_INTEGER));
+      const account = JSON.parse(raw);
+      expect(account).toMatchObject({
+        plan: 'free',
+        subscriptionStatus: null,
+        overAllowance: 'blocked until upgrade or reset',
+        allowances: {
+          drives: { limit: 3 },
+          storageBytes: { limit: 5 * 1024 ** 3 },
+          operationsThisMonth: { limit: 1_000_000 },
+          downloadBytesThisMonth: { limit: 5 * 1024 ** 3 },
+        },
+        billingUrl: `${origin}/console/billing`,
+        consoleUrl: `${origin}/console`,
+      });
+      expect(account.allowances.storageBytes.used).toBeGreaterThan(0);
+      expect(account.allowances.operationsThisMonth.used).toBeGreaterThan(0);
+      expect(account.drives).toEqual([
+        expect.objectContaining({ id: driveA, quotaBytes: 'unlimited', files: 1 }),
+      ]);
+      const drives = text(await client.callTool({ name: 'list_drives', arguments: {} }));
+      expect(drives).not.toContain(String(Number.MAX_SAFE_INTEGER));
+      expect(JSON.parse(drives).items[0].quota_bytes).toBe('unlimited');
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('reports a paid plan without exposing Stripe ids', async () => {
+    await setBilling(
+      "plan = 'developer', subscription_status = 'active', stripe_customer_id = 'cus_hidden', stripe_subscription_id = 'sub_hidden'",
+    );
+    const { client } = await connected();
+    try {
+      const raw = text(await client.callTool({ name: 'account', arguments: {} }));
+      expect(raw).not.toMatch(/cus_hidden|sub_hidden|Cents/);
+      expect(JSON.parse(raw)).toMatchObject({
+        plan: 'developer',
+        subscriptionStatus: 'active',
+        allowances: { drives: { limit: 25 }, storageBytes: { limit: 100 * 1024 ** 3 } },
+      });
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('names the limit and the billing page when the plan refuses a write', async () => {
+    await setBilling(
+      "plan = 'free', subscription_status = NULL, stripe_customer_id = NULL, stripe_subscription_id = NULL, storage_limit_bytes = 1",
+    );
+    const { client } = await connected();
+    try {
+      const result = await client.callTool({
+        name: 'put',
+        arguments: { path: '/notes/too-much.txt', text: 'over the limit' },
+      });
+      expect(result.isError).toBe(true);
+      const { error } = JSON.parse(text(result));
+      expect(error.code).toBe('payment_required');
+      expect(error.message).toMatch(/storage/);
+      expect(error.message).toContain(`${origin}/console/billing`);
+    } finally {
+      await client.close();
+      await setBilling('storage_limit_bytes = NULL');
+    }
+  });
+
+  it('still refuses manage endpoints to the OAuth key', async () => {
+    const { client, accessToken } = await connected();
+    await client.close();
+    const call = (path: string, method = 'GET', body?: unknown) =>
+      handleApiRequest(
+        new Request(`${origin}/api/v1/${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${accessToken}`,
+            ...(body ? { 'content-type': 'application/json' } : {}),
+          },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        }),
+      );
+    expect((await call('agents')).status).toBe(403);
+    expect((await call('keys')).status).toBe(403);
+    expect((await call('drives', 'POST', { name: 'Not allowed' })).status).toBe(403);
+    const usage = await json(await call('usage'));
+    // Only this connection's drive is listed, and no money or Stripe fields.
+    expect(usage.drives.map((drive: { id: string }) => drive.id)).toEqual([driveA]);
+    expect(usage.cost).toBeNull();
+    expect(JSON.stringify(usage)).not.toMatch(/stripe|email|Cents/i);
+  });
+});
+
 // Last: these delete the drive and the account the tests above use.
 describe('deletion', () => {
   const escrowed = async () =>
