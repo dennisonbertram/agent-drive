@@ -344,9 +344,11 @@ test('settings audit ignores an obsolete first page after a newer reload', async
   });
   expect(session.status()).toBe(200);
 
-  // Each reload installs a distinguishable first page. The second reload's audit response
-  // is held so a third reload can supersede it before it lands — the held request is the
-  // only audit call without consoleReads, which also identifies its response.
+  // Each reload installs a distinguishable first page. "Show my page views" sends the audit
+  // request without consoleReads while the default filter sends consoleReads=0, so the mock
+  // selects requests by filter semantics — React Strict Mode can repeat the initial load in
+  // dev, so absolute audit call counts are meaningless. The page-views reload's response is
+  // held so the toggle-off reload supersedes it before it lands.
   const auditItem = (id: string, action: string) => ({
     id,
     action,
@@ -358,31 +360,35 @@ test('settings audit ignores an obsolete first page after a newer reload', async
     keyLabel: null,
     userId: 'e2e_pagination_volume_test',
   });
-  const markers = [
-    { id: 'audit-first', action: 'drive.get' },
-    { id: 'audit-stale', action: 'drive.search' },
-    { id: 'audit-fresh', action: 'drive.list' },
-  ];
-  let auditCalls = 0;
-  let releaseSecondAudit!: () => void;
-  const secondAuditGate = new Promise<void>((resolve) => {
-    releaseSecondAudit = resolve;
+  const initialMarker = { id: 'audit-first', action: 'drive.get' };
+  const staleMarker = { id: 'audit-stale', action: 'drive.search' };
+  const freshMarker = { id: 'audit-fresh', action: 'drive.list' };
+  let showViewsAuditSeen = false;
+  let showViewsAuditHeld = false;
+  let releaseShowViewsAudit!: () => void;
+  const showViewsAuditGate = new Promise<void>((resolve) => {
+    releaseShowViewsAudit = resolve;
   });
-  let secondAuditArrived!: () => void;
+  let showViewsAuditArrived!: () => void;
   const arrived = new Promise<void>((resolve) => {
-    secondAuditArrived = resolve;
+    showViewsAuditArrived = resolve;
   });
   await browser.route('**/api/console/**', async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname.replace('/api/console/', '');
     if (path === 'audit') {
-      auditCalls += 1;
-      const call = auditCalls;
-      if (call === 2) {
-        secondAuditArrived();
-        await secondAuditGate;
+      const showsViews = !url.searchParams.has('consoleReads');
+      if (showsViews) {
+        showViewsAuditSeen = true;
+        if (!showViewsAuditHeld) {
+          showViewsAuditHeld = true;
+          showViewsAuditArrived();
+          await showViewsAuditGate;
+        }
       }
-      const marker = markers[Math.min(call, markers.length) - 1]!;
+      let marker = initialMarker;
+      if (showsViews) marker = staleMarker;
+      else if (showViewsAuditSeen) marker = freshMarker;
       await route.fulfill({
         json: { items: [auditItem(marker.id, marker.action)], nextCursor: null },
       });
@@ -405,10 +411,10 @@ test('settings audit ignores an obsolete first page after a newer reload', async
 
   await browser.goto('/console/settings');
   await expect(browser.getByText('Downloaded a file', { exact: true })).toBeVisible();
-  // "Show my page views" starts reload two; its audit response stays in flight.
+  // "Show my page views" starts the page-views reload; its audit response stays in flight.
   await browser.getByLabel('Show my page views').click();
   await arrived;
-  // Toggling back starts reload three while reload two is still waiting on its audit page.
+  // Toggling back starts a newer default-filter reload while the page-views one still waits.
   await browser.getByLabel('Show my page views').click();
   await expect(browser.getByText('Listed files', { exact: true })).toBeVisible();
   // The obsolete response lands last and must not overwrite the newer first page.
@@ -416,10 +422,10 @@ test('settings audit ignores an obsolete first page after a newer reload', async
     (response) =>
       response.url().includes('/api/console/audit') && !response.url().includes('consoleReads'),
   );
-  releaseSecondAudit();
+  releaseShowViewsAudit();
   const staleResponse = await staleResponsePromise;
   await staleResponse.finished();
-  // Let the page run the guarded continuation before asserting the table kept reload three.
+  // Let the page run the guarded continuation before asserting the table kept the newer page.
   await browser.evaluate(() => Promise.resolve());
   await expect(browser.getByText('Listed files', { exact: true })).toBeVisible();
   await expect(browser.getByText('Searched files', { exact: true })).toHaveCount(0);
