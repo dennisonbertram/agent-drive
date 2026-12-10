@@ -38,7 +38,13 @@ describe('reconcilePersistedKey', () => {
     const mine = store({
       read: async () => ({ keyId: 'k', owner: 'user_a', key: fakeKey }),
     });
-    expect(await reconcilePersistedKey('user_a', { clerkEnabled: true, store: mine })).toBe('kept');
+    expect(
+      await reconcilePersistedKey('user_a', {
+        clerkEnabled: true,
+        store: mine,
+        notify: () => {},
+      }),
+    ).toBe('kept');
     let cleared = 0;
     const foreign = store({
       read: async () => ({ keyId: 'k', owner: 'user_b', key: fakeKey }),
@@ -46,9 +52,13 @@ describe('reconcilePersistedKey', () => {
         cleared += 1;
       },
     });
-    expect(await reconcilePersistedKey('user_a', { clerkEnabled: true, store: foreign })).toBe(
-      'cleared',
-    );
+    expect(
+      await reconcilePersistedKey('user_a', {
+        clerkEnabled: true,
+        store: foreign,
+        notify: () => {},
+      }),
+    ).toBe('cleared');
     expect(cleared).toBe(1);
   });
 
@@ -62,9 +72,13 @@ describe('reconcilePersistedKey', () => {
           cleared += 1;
         },
       });
-      expect(await reconcilePersistedKey(userId, { clerkEnabled: true, store: legacy })).toBe(
-        'cleared',
-      );
+      expect(
+        await reconcilePersistedKey(userId, {
+          clerkEnabled: true,
+          store: legacy,
+          notify: () => {},
+        }),
+      ).toBe('cleared');
       expect(cleared).toBe(1);
     }
   });
@@ -74,7 +88,13 @@ describe('reconcilePersistedKey', () => {
     const legacy = store({
       read: async () => ({ keyId: 'k', owner: null, key: fakeKey }),
     });
-    expect(await reconcilePersistedKey(null, { clerkEnabled: false, store: legacy })).toBe('kept');
+    expect(
+      await reconcilePersistedKey(null, {
+        clerkEnabled: false,
+        store: legacy,
+        notify: () => {},
+      }),
+    ).toBe('kept');
   });
 
   it('flags a failed delete, reports it once per episode, and retries next load', async () => {
@@ -97,6 +117,7 @@ describe('reconcilePersistedKey', () => {
       clerkEnabled: true,
       store: flaky,
       report: (line: string) => reports.push(line),
+      notify: () => {},
     };
     // First failure: flagged for retry and reported once.
     expect(await reconcilePersistedKey('user_a', opts)).toBe('retry');
@@ -124,9 +145,13 @@ describe('reconcilePersistedKey', () => {
       },
     });
     // A failed read must not look like "nothing stored": the delete still runs.
-    expect(await reconcilePersistedKey('user_a', { clerkEnabled: true, store: broken })).toBe(
-      'cleared',
-    );
+    expect(
+      await reconcilePersistedKey('user_a', {
+        clerkEnabled: true,
+        store: broken,
+        notify: () => {},
+      }),
+    ).toBe('cleared');
     expect(clears).toBe(1);
   });
 
@@ -147,6 +172,7 @@ describe('reconcilePersistedKey', () => {
         clerkEnabled: true,
         store: broken,
         report: (line) => reports.push(line),
+        notify: () => {},
       }),
     ).toBe('retry');
     expect(storage.getItem('agent-drive:key-delete-failed')).toBe('1');
@@ -164,9 +190,134 @@ describe('reconcilePersistedKey', () => {
         cleared += 1;
       },
     });
-    expect(await reconcilePersistedKey('user_a', { clerkEnabled: true, store: empty })).toBe(
-      'cleared',
-    );
+    expect(
+      await reconcilePersistedKey('user_a', {
+        clerkEnabled: true,
+        store: empty,
+        notify: () => {},
+      }),
+    ).toBe('cleared');
     expect(cleared).toBe(1);
+  });
+
+  it('broadcasts the lock to peer tabs when the persisted key is cleared — even with no local key', async () => {
+    vi.stubGlobal('localStorage', memoryStorage());
+    const notices: string[] = [];
+    // This tab read no key at all; a peer may still hold one in memory.
+    const foreign = store({
+      read: async () => ({ keyId: 'k', owner: 'user_b', key: fakeKey }),
+    });
+    expect(
+      await reconcilePersistedKey('user_a', {
+        clerkEnabled: true,
+        store: foreign,
+        notify: () => notices.push('lock'),
+      }),
+    ).toBe('cleared');
+    expect(notices).toEqual(['lock']);
+  });
+
+  it('still broadcasts when the persisted delete fails, while preserving the retry and report', async () => {
+    vi.stubGlobal('localStorage', memoryStorage());
+    const notices: string[] = [];
+    const reports: string[] = [];
+    const foreign = store({
+      read: async () => ({ keyId: 'k', owner: 'user_b', key: fakeKey }),
+      clear: async () => {
+        throw new Error('idb unavailable');
+      },
+    });
+    // The invalid identity must not keep running in peer tabs even though this tab could not
+    // delete its copy: the retry flag and the report are preserved alongside the broadcast.
+    expect(
+      await reconcilePersistedKey('user_a', {
+        clerkEnabled: true,
+        store: foreign,
+        report: (line) => reports.push(line),
+        notify: () => notices.push('lock'),
+      }),
+    ).toBe('retry');
+    expect(notices).toEqual(['lock']);
+    expect(reports).toHaveLength(1);
+    expect(localStorage.getItem('agent-drive:key-delete-failed')).toBe('1');
+  });
+
+  it('does not broadcast when the record is kept', async () => {
+    vi.stubGlobal('localStorage', memoryStorage());
+    const notices: string[] = [];
+    const mine = store({
+      read: async () => ({ keyId: 'k', owner: 'user_a', key: fakeKey }),
+    });
+    expect(
+      await reconcilePersistedKey('user_a', {
+        clerkEnabled: true,
+        store: mine,
+        notify: () => notices.push('lock'),
+      }),
+    ).toBe('kept');
+    expect(notices).toEqual([]);
+  });
+
+  it('a throwing broadcast never masks the local outcome', async () => {
+    vi.stubGlobal('localStorage', memoryStorage());
+    const foreign = store({
+      read: async () => ({ keyId: 'k', owner: 'user_b', key: fakeKey }),
+    });
+    expect(
+      await reconcilePersistedKey('user_a', {
+        clerkEnabled: true,
+        store: foreign,
+        notify: () => {
+          throw new Error('channel gone');
+        },
+      }),
+    ).toBe('cleared');
+  });
+
+  it('notifies peers on an identity transition even when the store reads empty', async () => {
+    vi.stubGlobal('localStorage', memoryStorage());
+    const notices: string[] = [];
+    // Sign-out or a user switch with nothing persisted: a peer may still hold the old
+    // user's key in memory, so the kept outcome still locks the other tabs — once.
+    expect(
+      await reconcilePersistedKey(null, {
+        clerkEnabled: true,
+        store: store(),
+        notify: () => notices.push('lock'),
+        identityChanged: true,
+      }),
+    ).toBe('kept');
+    expect(notices).toEqual(['lock']);
+  });
+
+  it('does not notify on a kept read without an identity transition', async () => {
+    vi.stubGlobal('localStorage', memoryStorage());
+    const notices: string[] = [];
+    expect(
+      await reconcilePersistedKey('user_a', {
+        clerkEnabled: true,
+        store: store(),
+        notify: () => notices.push('lock'),
+        identityChanged: false,
+      }),
+    ).toBe('kept');
+    expect(notices).toEqual([]);
+  });
+
+  it('broadcasts exactly once when a transition also clears a foreign record', async () => {
+    vi.stubGlobal('localStorage', memoryStorage());
+    const notices: string[] = [];
+    const foreign = store({
+      read: async () => ({ keyId: 'k', owner: 'user_b', key: fakeKey }),
+    });
+    expect(
+      await reconcilePersistedKey('user_a', {
+        clerkEnabled: true,
+        store: foreign,
+        notify: () => notices.push('lock'),
+        identityChanged: true,
+      }),
+    ).toBe('cleared');
+    expect(notices).toEqual(['lock']);
   });
 });

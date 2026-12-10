@@ -65,3 +65,23 @@ export function svgDataUrl(bytes: Uint8Array): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return `data:image/svg+xml;base64,${btoa(binary)}`;
 }
+
+/**
+ * Owns the plaintext bytes of the one displayed preview so they are erased the moment the
+ * preview is replaced or dismissed — React state dropping the reference is not erasure.
+ * Displayed blobs and decoded text are already copies, so zeroing the held buffer never
+ * corrupts what is on screen.
+ */
+export class PreviewPlaintext {
+  private held: Uint8Array | null = null;
+  /** Erases the previously held bytes, then holds `next` (or nothing). */
+  hold(next: Uint8Array | null) {
+    this.held?.fill(0);
+    this.held = next;
+  }
+  /** Erases and releases the held bytes; safe to call repeatedly. */
+  release() {
+    this.held?.fill(0);
+    this.held = null;
+  }
+}

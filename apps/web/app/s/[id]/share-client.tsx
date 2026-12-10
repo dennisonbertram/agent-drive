@@ -76,13 +76,18 @@ class ShareError extends Error {
   }
 }
 
-async function fetchShare(id: string, download = false): Promise<ShareMetadata> {
+async function fetchShare(
+  id: string,
+  download = false,
+  signal?: AbortSignal,
+): Promise<ShareMetadata> {
   const response = await fetch(
     `/api/shares/${encodeURIComponent(id)}${download ? '' : '?metadataOnly=1'}`,
     {
       cache: 'no-store',
       credentials: 'omit',
       redirect: 'error',
+      ...(signal ? { signal } : {}),
     },
   );
   if (!response.ok) {
@@ -208,6 +213,7 @@ export default function ShareClient({ id }: { id: string }) {
     const controller = new AbortController();
     activeDownload.current = controller;
     let sink: Awaited<ReturnType<typeof createDownloadSink>> | undefined;
+    let ciphertext: Response | undefined;
     setPhase('downloading');
     setPercent(null);
     setSaved('');
@@ -217,17 +223,22 @@ export default function ShareClient({ id }: { id: string }) {
       sink = await createDownloadSink(share.name, plaintextSize(share.ciphertextSize), {
         allowLargeBlob: allowMemory,
       });
-      const metadata = await fetchShare(id, true);
+      const metadata = await fetchShare(id, true, controller.signal);
       if (!metadata.downloadUrl) throw new Error('The download could not be authorized.');
       if (metadata.ciphertextSize !== share.ciphertextSize)
         throw new Error('This shared file changed. Reload the page and try again.');
-      const response = await fetch(validateDownloadUrl(metadata.downloadUrl), {
+      ciphertext = await fetch(validateDownloadUrl(metadata.downloadUrl), {
         credentials: 'omit',
         redirect: 'error',
         cache: 'no-store',
         signal: controller.signal,
       });
-      if (!response.ok) throw new Error('The encrypted file could not be downloaded.');
+      const response = ciphertext;
+      if (!response.ok) {
+        // Nothing downstream will read this body: release the connection before failing.
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error('The encrypted file could not be downloaded.');
+      }
       let bytesWritten = 0;
       for await (const bytes of decryptWithFileKeyStream(
         responseChunks(response, metadata.ciphertextSize, setPercent, controller.signal),
@@ -240,20 +251,32 @@ export default function ShareClient({ id }: { id: string }) {
         }
         bytesWritten += bytes.byteLength;
         setPhase('decrypting');
-        await sink.write(bytes);
+        try {
+          await sink.write(bytes);
+        } catch (error) {
+          // A rejected write still owns plaintext: wipe the chunk before it propagates.
+          bytes.fill(0);
+          throw error;
+        }
       }
       if (bytesWritten !== plaintextSize(metadata.ciphertextSize))
         throw new Error('The decrypted file did not match its expected size.');
-      await sink.finish();
+      await sink.finish(controller.signal);
       sink = undefined;
       setSaved(metadata.name);
     } catch (reason) {
-      await sink?.abort(reason).catch(() => {
-        reason = new Error(
-          'The download failed, and the temporary plaintext file could not be removed.',
-        );
-      });
-      if (
+      // If the decryptor failed before responseChunks took the body, this function still owns
+      // it; once the reader exists its own finally already cancelled — a second cancel is a
+      // no-op on a locked or settled body.
+      await ciphertext?.body?.cancel(controller.signal.reason).catch(() => undefined);
+      // The sink reports whether its staged plaintext is actually gone; a failed removal is
+      // surfaced — and on cancel it outranks the ordinary "Download canceled" message. Its
+      // own message must reach the user, so it gets a code the fixed bodies do not cover.
+      const cleaned = sink ? await sink.abort(reason).catch(() => false) : true;
+      if (!cleaned) {
+        setErrorCode('cleanup-failed');
+        setError('The download failed, and the temporary plaintext file could not be removed.');
+      } else if (
         cancelRequested.current ||
         controller.signal.aborted ||
         (reason instanceof DOMException && reason.name === 'AbortError') ||
@@ -349,7 +372,9 @@ export default function ShareClient({ id }: { id: string }) {
                   {errorHeadings[displayErrorCode] ?? errorHeadings.unavailable}
                 </h1>
                 <p className="share-msg" data-testid="share-error">
-                  {errorBodies[displayErrorCode] ?? defaultErrorBody}
+                  {displayErrorCode === 'cleanup-failed'
+                    ? displayError
+                    : (errorBodies[displayErrorCode] ?? defaultErrorBody)}
                 </p>
                 {keyFixCodes.includes(displayErrorCode) ? (
                   <form className="share-paste" onSubmit={usePastedLink}>
@@ -380,7 +405,9 @@ export default function ShareClient({ id }: { id: string }) {
                     ) : null}
                   </form>
                 ) : null}
-                {displayErrorCode === 'unavailable' || displayErrorCode === 'download-canceled' ? (
+                {displayErrorCode === 'unavailable' ||
+                displayErrorCode === 'download-canceled' ||
+                displayErrorCode === 'cleanup-failed' ? (
                   <button className="button share-retry" disabled={busy} onClick={retry}>
                     {displayErrorCode === 'download-canceled' ? 'Download again' : 'Try again'}
                   </button>
