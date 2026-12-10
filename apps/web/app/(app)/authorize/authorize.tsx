@@ -135,7 +135,9 @@ export default function Authorize({ query, email }: { query: string; email: stri
           <span className="connect-led on" aria-hidden="true" />
           Approval saved
         </span>
-        <h1>Access approved for {request.clientName}</h1>
+        <h1>
+          Access approved for <bdi>{request.clientName}</bdi>
+        </h1>
         <p>
           Your browser is going back to <code className="connect-cmd">{target}</code> to finish. If
           nothing happens, <a href={done}>open that link again</a>.
@@ -169,7 +171,8 @@ export default function Authorize({ query, email }: { query: string; email: stri
         <h1>Save your recovery kit</h1>
         <p>
           This is the key to your new drive. Save it now: Agent Drive cannot show it again after
-          this page. {request.clientName} does not need it. You need it to open the drive yourself.
+          this page. <bdi>{request.clientName}</bdi> does not need it. You need it to open the drive
+          yourself.
         </p>
         <dl className="connect-facts recovery-kit">
           <div className="connect-fact">
@@ -228,7 +231,7 @@ export default function Authorize({ query, email }: { query: string; email: stri
               .then(() => finish(kit.redirectUrl));
           }}
         >
-          Continue to {request.clientName}
+          Continue to <bdi>{request.clientName}</bdi>
         </button>
       </section>
     );
@@ -240,7 +243,9 @@ export default function Authorize({ query, email }: { query: string; email: stri
         <span className="connect-led on" aria-hidden="true" />
         Connection request
       </span>
-      <h1>Connect {request.clientName}?</h1>
+      <h1>
+        Connect <bdi>{request.clientName}</bdi>?
+      </h1>
       {email && <p className="connect-account">Signed in as {email}</p>}
       <p className="connect-summary">
         It will be able to read, write, delete and share files in one drive.
@@ -252,8 +257,8 @@ export default function Authorize({ query, email }: { query: string; email: stri
         </div>
       </dl>
       <p className="connect-explain">
-        {targetKind}Agent Drive does not verify the name “{request.clientName}”; any app can use it.
-        Approve only if you started this and you expect to go to this address.
+        {targetKind}Agent Drive does not verify the name “<bdi>{request.clientName}</bdi>”; any app
+        can use it. Approve only if you started this and you expect to go to this address.
       </p>
       <form
         className="connect-existing authorize-form"
@@ -314,9 +319,9 @@ export default function Authorize({ query, email }: { query: string; email: stri
           </>
         )}
         <p className="banner">
-          <strong>Agent Drive can read the files in this drive.</strong> To let {request.clientName}{' '}
-          open it, Agent Drive keeps the drive’s key on its servers, encrypted. Drives you do not
-          connect stay unreadable to Agent Drive.
+          <strong>Agent Drive can read the files in this drive.</strong> To let{' '}
+          <bdi>{request.clientName}</bdi> open it, Agent Drive keeps the drive’s key on its servers,
+          encrypted. Drives you do not connect stay unreadable to Agent Drive.
         </p>
         {alert}
         <div className="connect-actions">
