@@ -1,5 +1,9 @@
-import { AgentDriveClient, type FetchLike } from '@dennisonbertram/agent-drive';
-import { serveRemoteMcp } from '@dennisonbertram/agent-drive/mcp';
+// The server-only entry: no config, credential or sealing code, so nothing reads local disk or env.
+import {
+  AgentDriveClient,
+  serveRemoteMcp,
+  type FetchLike,
+} from '@dennisonbertram/agent-drive/mcp-server';
 import { billingOrigin } from '../billing/policy';
 import { handleApiRequest } from './handler';
 import {

@@ -31,9 +31,9 @@
       "types": "./dist/crypto.d.ts",
       "import": "./dist/crypto.js"
     },
-    "./mcp": {
-      "types": "./dist/mcp.d.ts",
-      "import": "./dist/mcp.js"
+    "./mcp-server": {
+      "types": "./dist/mcp-server.d.ts",
+      "import": "./dist/mcp-server.js"
     }
   },
   "bin": {
