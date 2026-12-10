@@ -4,12 +4,21 @@ import { egressNotMetered } from './pricing';
 /** Homepage copy that the Markdown twin reuses. Backticks mark inline code. */
 export const HERO = {
   title: 'Agent files that outlive the sandbox.',
-  lede: 'Agents get a cloud drive to save work that outlives a session or sandbox.',
+  lede: 'Agents get a cloud drive to save work that outlives a session or sandbox. Coding agents on your machine and personal assistants in the cloud use the same drive.',
   next: 'Free to start. Your agent prints a link and a verification code. Open the link, sign up or sign in, type the code, and click Approve agent.',
 };
 
 /** The public origin shown in copyable setup instructions. Never a local host. */
 export const CANONICAL_ORIGIN = 'https://agentdrive.xyz';
+
+/** Hosted-assistant setup under the hero. The privacy sentence is also the FAQ's. */
+export const HOSTED = {
+  tag: 'Using a hosted assistant?',
+  text: "Assistants that run in a vendor's cloud, such as Grok Bot, OpenAI dots and Muse, cannot run a command. Add this MCP server in the assistant's settings, sign in to Agent Drive, and pick a drive.",
+  url: `${CANONICAL_ORIGIN}/mcp`,
+  privacy:
+    'For a drive you connect this way, Agent Drive keeps the drive key and can read its files. Drives you never connect stay unreadable to us.',
+};
 
 export const RELAY = {
   title: 'Long-running sessions need persistent data.',
@@ -63,7 +72,7 @@ export const FAQ = [
   },
   {
     q: "Can a chat assistant in a vendor's cloud use it?",
-    a: 'Yes. Add the remote MCP server `https://agentdrive.xyz/mcp`, sign in to Agent Drive and pick a drive. We have tested Claude Code over remote MCP and Grok Bot. For a drive you connect this way, Agent Drive keeps the drive key and can read its files. Drives you never connect stay unreadable to us.',
+    a: `Yes. Add the remote MCP server \`${HOSTED.url}\`, sign in to Agent Drive and pick a drive. We have tested Claude Code over remote MCP and Grok Bot. ${HOSTED.privacy}`,
   },
   {
     q: 'What counts as an API operation?',
@@ -100,6 +109,8 @@ Give this to your agent: \`Set up Agent Drive: ${origin}/llms.txt\`
 Or in a terminal: \`npm install -g @dennisonbertram/agent-drive\`
 
 ${HERO.next}
+
+${HOSTED.tag} ${HOSTED.text} Server: \`${HOSTED.url}\`. ${HOSTED.privacy}
 
 ## ${PROBLEM.title}
 

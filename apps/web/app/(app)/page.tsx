@@ -13,6 +13,7 @@ import {
   FEATURES,
   GAMES,
   HERO,
+  HOSTED,
   PROBLEM,
   PROTEIN,
   RELAY,
@@ -167,7 +168,7 @@ export default function Home() {
 
       <section className="l-hero">
         <div className="l-wrap l-g">
-          <div>
+          <div className="l-main">
             <div className="l-tag">Portable storage for agents</div>
             <h1>{HERO.title}</h1>
             <p className="l-lede">{HERO.lede}</p>
@@ -182,6 +183,25 @@ export default function Home() {
             </p>
           </div>
           <HeroFigure />
+          <div className="l-asst">
+            <div className="l-tag">{HOSTED.tag}</div>
+            <p>{HOSTED.text}</p>
+            <p className="l-url">
+              <b>{HOSTED.url}</b>{' '}
+              <CopyButton
+                text={HOSTED.url}
+                label="Copy MCP server URL"
+                caption="Copy URL"
+                className="l-copy"
+              />
+            </p>
+            <p>
+              {HOSTED.privacy}{' '}
+              <Link href="/docs/remote-mcp#what-the-service-can-read">
+                What the service can read
+              </Link>
+            </p>
+          </div>
         </div>
       </section>
 

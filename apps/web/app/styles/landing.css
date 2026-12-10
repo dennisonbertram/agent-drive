@@ -127,6 +127,53 @@
 .l-hero h1 {
   margin-top: 20px;
 }
+/* desktop: setup on the left, figure beside both blocks; phones: setup, figure, hosted block */
+.l-hero .l-g {
+  grid-template-areas: 'main fig' 'asst fig';
+  row-gap: 32px;
+}
+.l-hero .l-main {
+  grid-area: main;
+  align-self: end;
+}
+.l-hero .te-hero {
+  grid-area: fig;
+}
+.l-asst {
+  grid-area: asst;
+  align-self: start;
+  max-width: 560px;
+  border-top: 1px solid var(--rule);
+  padding-top: 14px;
+  font-size: var(--t-b);
+  color: var(--i2);
+}
+.l-asst p {
+  margin-top: 8px;
+}
+.l-asst a {
+  white-space: nowrap;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+.l-url {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font: 400 var(--t-s) var(--mono2);
+}
+.landing .l-url {
+  margin-top: 12px;
+}
+.l-url b {
+  font-weight: 400;
+  color: var(--i);
+  background: var(--p2);
+  border-radius: 6px;
+  padding: 11px 14px;
+  overflow-wrap: anywhere;
+}
 .l-panel {
   margin-top: 36px;
   background: var(--code-bg, #111);
@@ -566,6 +613,10 @@
   .l-g {
     grid-template-columns: 1fr;
     gap: 48px;
+  }
+  .l-hero .l-g {
+    grid-template-areas: 'main' 'fig' 'asst';
+    row-gap: 48px;
   }
   .l-spec {
     grid-template-columns: 1fr 1fr;

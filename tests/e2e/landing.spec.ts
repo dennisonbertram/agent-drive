@@ -46,13 +46,36 @@ test.describe('landing page', () => {
     await page.goto('/');
     const label =
       (await page.locator('.te-hero svg[role="img"]').first().getAttribute('aria-label')) ?? '';
-    for (const tool of ['Claude Code', 'Codex', 'pi', 'opencode', 'shell or MCP'])
+    for (const tool of [
+      'Claude Code',
+      'Codex',
+      'pi',
+      'opencode',
+      'shell or MCP',
+      'Grok Bot',
+      'OpenAI dots',
+      'Muse',
+      'agentdrive.xyz/mcp',
+    ])
       expect(label).toContain(tool);
-    for (const gone of ['Gemini', 'Cursor', 'Amp', 'Muse', 'Dots', 'trace-bot'])
-      expect(label).not.toContain(gone);
+    for (const gone of ['Gemini', 'Cursor', 'Amp', 'trace-bot']) expect(label).not.toContain(gone);
     // the games and protein sections show their files in the figure, not in a table
     await expect(page.locator('#games .l-log, #protein .l-log')).toHaveCount(0);
     await expect(page.locator('#games svg[role="img"], #protein svg[role="img"]')).toHaveCount(2);
+  });
+
+  test('hero offers the hosted-assistant MCP address with its privacy note', async ({ page }) => {
+    await page.goto('/');
+    const block = page.locator('.l-hero .l-asst');
+    await expect(block.locator('.l-url b')).toHaveText('https://agentdrive.xyz/mcp');
+    await expect(block.getByRole('button', { name: 'Copy MCP server URL' })).toHaveText('Copy URL');
+    await expect(block).toContainText(
+      'For a drive you connect this way, Agent Drive keeps the drive key and can read its files.',
+    );
+    await expect(block.getByRole('link', { name: 'What the service can read' })).toHaveAttribute(
+      'href',
+      '/docs/remote-mcp#what-the-service-can-read',
+    );
   });
 
   test('shows no localhost and no paid-checkout notice', async ({ page }) => {

@@ -172,12 +172,12 @@ export function typed(sched: [number, string][], t: number, dur = 0.3) {
 }
 
 /** Panel chrome: background, corner marks, title, rule and a blinking dot. */
-export function chrome(title: string, t: number, T: number) {
+export function chrome(title: string, t: number, T: number, h = 420) {
   const lt = t % T;
   const mk = (x: number, y: number) =>
     `<path d="M${x - 4} ${y}h8M${x} ${y - 4}v8" stroke="${C.g2}"/>`;
   return (
-    `<rect width="520" height="420" rx="16" fill="${C.g0}"/>${mk(12, 12)}${mk(508, 12)}${mk(12, 408)}${mk(508, 408)}` +
+    `<rect width="520" height="${h}" rx="16" fill="${C.g0}"/>${mk(12, 12)}${mk(508, 12)}${mk(12, h - 12)}${mk(508, h - 12)}` +
     tx(24, 30, title, C.g3) +
     `<circle cx="493" cy="26.5" r="3" fill="${C.or}" opacity="${lt % 1 < 0.5 ? 1 : 0.25}"/>` +
     `<path d="M24 42.5H496" stroke="${C.ink}"/>`
@@ -187,7 +187,8 @@ export function chrome(title: string, t: number, T: number) {
 export type Frame = (t: number, env: Env) => Record<string, string>;
 
 /**
- * One figure. `still` is the representative frame (server render and reduced motion).
+ * One figure. `still` is the representative frame (server render and reduced motion);
+ * `h` is the viewBox height (the width is always 520).
  * The loop starts when the figure first scrolls into view and pauses while it is
  * offscreen or the tab is hidden.
  */
@@ -196,11 +197,13 @@ export function TeFigure({
   still,
   label,
   name,
+  h = 420,
 }: {
   frame: Frame;
   still: number;
   label: string;
   name: string;
+  h?: number;
 }) {
   const svg = useRef<SVGSVGElement>(null);
   const first = frame(still, ENV0);
@@ -275,7 +278,7 @@ export function TeFigure({
   }, []);
   return (
     <figure className={`te-fig te-${name}`}>
-      <svg ref={svg} viewBox="0 0 520 420" role="img" aria-label={label}>
+      <svg ref={svg} viewBox={`0 0 520 ${h}`} role="img" aria-label={label}>
         <g aria-hidden="true">
           {Object.entries(first).map(([k, html]) => (
             <g key={k} data-g={k} dangerouslySetInnerHTML={{ __html: html }} />
