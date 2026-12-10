@@ -591,11 +591,22 @@ async function applyPendingMutation(session: ActiveSession): Promise<void> {
     session.record.size = mutation.size;
   }
   await session.data.sync();
-  session.record.generation += 1;
-  session.record.state = 'dirty';
+  // Persist the post-mutation record before clearing the recovery marker
+  // in memory: if the durable write fails, the session must stay
+  // quarantined so no later flush, release, or recovery can publish or
+  // discard bytes whose journal commit never succeeded.
+  const committed: JournalRecord = {
+    ...session.record,
+    generation: session.record.generation + 1,
+    state: 'dirty',
+  };
+  delete committed.pendingMutation;
+  delete committed.errorCode;
+  await persistRecord(dirname(session.journalPath), committed);
+  session.record.generation = committed.generation;
+  session.record.state = committed.state;
   delete session.record.pendingMutation;
   delete session.record.errorCode;
-  await persistRecord(dirname(session.journalPath), session.record);
 }
 
 async function mutate(session: ActiveSession, mutation: PendingMutation): Promise<void> {
@@ -667,6 +678,17 @@ function toVersion(record: JournalRecord): WritebackVersion {
   if (!record.versionId)
     throw new MountWritebackError('EIO', 'The staged file has no committed version.');
   return { id: record.versionId, path: record.path };
+}
+
+// Local edits that no commit has durably published yet: an in-flight
+// mutation or a generation ahead of the committed one. Uploaded and
+// conflicted records already carry their own recovery semantics.
+function hasUncommittedEdits(record: JournalRecord): boolean {
+  return (
+    (record.pendingMutation !== undefined || record.generation !== record.committedGeneration) &&
+    record.state !== 'uploaded' &&
+    record.state !== 'conflict'
+  );
 }
 
 async function removeJournalFiles(session: ActiveSession): Promise<void> {
@@ -1185,12 +1207,7 @@ export async function createMountWriteback(
       const session = requireSession(handleId);
       return await serialized(session, async () => {
         try {
-          if (
-            (session.record.pendingMutation !== undefined ||
-              session.record.generation !== session.record.committedGeneration) &&
-            session.record.state !== 'uploaded' &&
-            session.record.state !== 'conflict'
-          ) {
+          if (hasUncommittedEdits(session.record)) {
             session.record.producerComplete = false;
             session.record.errorCode = 'MANUAL_RECOVERY';
             await persistRecord(scopePath, session.record);
@@ -1420,9 +1437,21 @@ export async function createMountWriteback(
       const failures: string[] = [];
       for (const session of [...sessions.values()]) {
         // Teardown must never publish residual staged data; close each session
-        // without flushing so uncommitted local bytes stay recoverable.
+        // without flushing so uncommitted local bytes stay recoverable. A
+        // session still holding uncommitted edits may carry bytes the mount
+        // caller never saw acknowledged — a lost bridge response looks
+        // identical to a completed write here — so it is quarantined as
+        // manual recovery before release instead of letting recover()
+        // auto-commit it later.
         try {
-          const result = await serialized(session, async () => releaseSession(session, false));
+          const result = await serialized(session, async () => {
+            if (hasUncommittedEdits(session.record)) {
+              session.record.producerComplete = false;
+              session.record.errorCode = 'MANUAL_RECOVERY';
+              await persistRecord(scopePath, session.record);
+            }
+            return await releaseSession(session, false);
+          });
           if (result.recoveryPath) failures.push(result.recoveryPath);
         } catch {
           failures.push(session.dataPath);

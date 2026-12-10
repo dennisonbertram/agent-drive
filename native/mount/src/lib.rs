@@ -313,6 +313,10 @@ impl<R: BufRead, W: Write> Bridge<R, W> {
         }
         let response: Response = serde_json::from_slice(&line)?;
         if response.id != id {
+            // A complete response for a different request means the
+            // request/response pairing is permanently misaligned; every
+            // later reply would be matched against the wrong request.
+            self.poisoned = true;
             return Err(MountError::InvalidResponse);
         }
         if !response.ok {
@@ -958,6 +962,11 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         // (fetched_at) says nothing about whether an earlier page's entry
         // still exists.
         let mut file_fallback: Option<Node> = None;
+        // Whether every listing page before the next fetch has been scanned
+        // for this name. A resumed shared scan may have skipped pages
+        // another lookup fetched without interning this name, so only a
+        // contiguous scan from the first page may stop on the sort bound.
+        let mut prefix_covered = false;
         loop {
             let (cached, cursor, cursors, pages, exhausted) = {
                 let state = self.state.read().unwrap();
@@ -1011,6 +1020,11 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             if pages >= MAX_LIST_PAGES {
                 return Err(libc::EIO);
             }
+            if cursor.is_none() {
+                // This fetch starts at the first page, so every page before
+                // the next one is covered by this scan.
+                prefix_covered = true;
+            }
             let page = self
                 .bridge
                 .lock()
@@ -1025,6 +1039,19 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     return Err(libc::EIO);
                 }
             }
+            // The path-sorted listing keys files as "{path}/{name}" and
+            // directories as "{path}/{name}/". An entry whose key sorts
+            // past "{path}/{name}/" proves the same-named directory slot
+            // has already passed, so no later page can still hold it; the
+            // shared "{path}/" prefix cancels out of the comparison.
+            let directory_bound = format!("{name}/");
+            let past_target = page.entries.iter().any(|entry| {
+                let mut tail = entry.name.clone();
+                if entry.kind == "directory" {
+                    tail.push('/');
+                }
+                tail > directory_bound
+            });
             // Intern only entries that can satisfy this lookup; retaining every
             // entry from every scanned page would grow state without bound.
             let matching: Vec<Entry> = page
@@ -1051,6 +1078,12 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 Some(node) if node.kind == FileType::Directory => return Ok(Some(node)),
                 Some(node) => file_fallback = Some(node),
                 None => {}
+            }
+            // Once the scan has covered every earlier page and this page
+            // reaches past the directory slot, the file match is proven:
+            // no later page can still hold a same-named directory.
+            if prefix_covered && past_target {
+                return Ok(file_fallback);
             }
         }
     }
@@ -1184,6 +1217,21 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             });
         let compatible = authoritative
             || Self::scan_compatible(state.dirs.get(path), request_cursor);
+        // A cursorless compatible fetch begins a new listing scan, so the
+        // scan start moves to now: nodes interned by earlier scans are
+        // stale observations for same-name kind conflicts, while entries
+        // interned below belong to this scan. Divergent fetches never
+        // reach this branch and leave the shared epoch untouched.
+        if compatible && request_cursor.is_none() {
+            if let Some(cache) = state.dirs.get_mut(path) {
+                cache.started_at = Instant::now();
+            }
+        }
+        let scan_started_at = state
+            .dirs
+            .get(path)
+            .map(|cache| cache.started_at)
+            .unwrap_or_else(Instant::now);
         let mut children = Vec::new();
         let mut child_ids = HashSet::new();
         let mut last_name: Option<String> = None;
@@ -1215,7 +1263,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             last_name = Some(entry.name.clone());
             let now = Instant::now();
             let ino = if let Some(existing_ino) = state.paths.get(&child_path).copied() {
-                let existing_kind = state.nodes.get(&existing_ino).map(|node| node.kind);
+                let existing_node = state.nodes.get(&existing_ino);
+                let existing_kind = existing_node.map(|node| node.kind);
+                let existing_observed_at = existing_node.map(|node| node.observed_at);
                 match existing_kind {
                     None => continue,
                     Some(old_kind) if old_kind == kind => {
@@ -1267,6 +1317,20 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         // authoritative kind mapping; give the handle a
                         // detached shadow inode that never claims the path.
                         self.shadow_node(&mut state, &child_path, &entry, kind, now)
+                    }
+                    // A directory interned earlier in this same listing
+                    // scan keeps precedence over a same-named file
+                    // arriving on a later page, matching the within-page
+                    // directory-first ordering; the file row is dropped
+                    // just as the within-page duplicate is. A directory
+                    // observed by an earlier scan is stale, so a new scan
+                    // may still replace it through the kind-replacement
+                    // arm below.
+                    Some(FileType::Directory)
+                        if existing_observed_at
+                            .is_some_and(|observed| observed >= scan_started_at) =>
+                    {
+                        continue;
                     }
                     Some(_) => {
                         // A file/directory kind replacement must not mutate the
@@ -1939,9 +2003,35 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let result = self.bridge.lock().unwrap().truncate(&stage.handle_id, size);
         let new_size = match result {
             Ok(new_size) if new_size == size => new_size,
-            Ok(_) => return Err(libc::EIO),
+            Ok(_) => {
+                // The bridge answered but not with the requested size: it
+                // applied something inconsistent, so the staged bytes are
+                // ambiguous and the handle is retired like any failed
+                // staged mutation.
+                self.close_handle_without_flush(fh);
+                return Err(libc::EIO);
+            }
             Err(error) => {
-                self.update_recovery_path(fh, &error);
+                // Definitive rejections prove the truncate was never
+                // applied: remote validation failures (EINVAL) and unknown
+                // or closed handles (EBADF) leave the staged file
+                // untouched, and a poisoned bridge refuses the request
+                // before anything is sent. Every other failure — a lost
+                // or malformed response, an I/O error, or a remote failure
+                // that may follow an applied truncate — is ambiguous, so
+                // the handle is quarantined and can never publish the
+                // uncertain truncate through a later flush or release.
+                let definitive = match &error {
+                    MountError::Poisoned => true,
+                    MountError::Remote { errno, .. } => {
+                        errno == "EINVAL" || errno == "EBADF"
+                    }
+                    _ => false,
+                };
+                if !definitive {
+                    self.update_recovery_path(fh, &error);
+                    self.close_handle_without_flush(fh);
+                }
                 return Err(Self::errno(error));
             }
         };
@@ -4335,7 +4425,7 @@ mod tests {
             json!({
                 "id": 1, "ok": true,
                 "entries": [
-                    {"name": "real.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-real"}
+                    {"name": "a.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-real"}
                 ],
                 "nextCursor": "cA"
             })
@@ -4383,7 +4473,9 @@ mod tests {
             libc::getegid()
         });
         // Two-page lookup scan: page 1 offers cA, page 2 offers cB and
-        // contains the directory d, so the scan stops mid-listing.
+        // contains the directory d, so the scan stops mid-listing. The
+        // entries stay in key order — "/a.txt" sorts before the "/d/"
+        // directory slot a real path-sorted listing would place it at.
         let directory = fs.ensure_child("/", "d").unwrap().unwrap();
         assert_eq!(directory.kind, FileType::Directory);
         {
@@ -5216,6 +5308,32 @@ mod tests {
     }
 
     #[test]
+    fn bridge_poisons_the_stream_when_a_response_id_mismatches() {
+        // A complete response whose id does not match the outstanding
+        // request means the request/response pairing can never be trusted
+        // again: the bridge must be poisoned so the next request is refused
+        // locally instead of reading another misaligned frame.
+        let input = concat!(
+            "{\"id\":99,\"ok\":true,\"entries\":[],\"nextCursor\":null}\n",
+            "{\"id\":1,\"ok\":true,\"entries\":[],\"nextCursor\":null}\n"
+        );
+        let mut bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        assert!(matches!(
+            bridge.list("/", None),
+            Err(MountError::InvalidResponse)
+        ));
+        assert!(matches!(bridge.list("/", None), Err(MountError::Poisoned)));
+        assert_eq!(
+            String::from_utf8(bridge.writer.clone())
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "the poisoned bridge must not transmit another request"
+        );
+    }
+
+    #[test]
     fn bridge_drains_a_complete_oversized_response_before_the_next_request() {
         let pad = "x".repeat(MAX_CONTROL_LINE_BYTES);
         let oversized = format!("{{\"id\":1,\"ok\":true,\"pad\":\"{pad}\"}}\n");
@@ -5701,7 +5819,10 @@ mod tests {
         let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
             libc::getegid()
         });
-        assert!(fs.ensure_child("/", "absent").unwrap().is_none());
+        // The lookup name sorts after every listed entry, so the scan
+        // cannot stop early on the listing's sort bound and must fetch all
+        // three pages.
+        assert!(fs.ensure_child("/", "g-absent").unwrap().is_none());
         let state = fs.state.read().unwrap();
         assert_eq!(
             state.nodes.len(),
@@ -5995,6 +6116,113 @@ mod tests {
     }
 
     #[test]
+    fn truncate_stage_retires_a_dirty_handle_when_the_truncate_outcome_is_ambiguous() {
+        // A dirty staged handle whose truncate request fails after
+        // transmission: the bridge may have applied the truncate, so the
+        // handle must close without flushing and the stage stay recoverable
+        // — no later flush, write, or release can publish the uncertain
+        // truncate.
+        let input = concat!(
+            "{\"id\":1,\"ok\":false,\"errno\":\"EIO\",\"recoveryPath\":\"/tmp/stage-9\"}\n",
+            "{\"id\":2,\"ok\":true,\"recoveryPath\":\"/tmp/stage-9\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(4, &["truncate", "write", "flush", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        assert!(fs.state.read().unwrap().handles[&5].staged.as_ref().unwrap().dirty);
+
+        assert_eq!(fs.truncate_stage(5, 3).map(|_| ()), Err(libc::EIO));
+        let requests = sent_requests(&fs);
+        let ops: Vec<_> = requests
+            .iter()
+            .map(|request| request["op"].as_str().unwrap())
+            .collect();
+        assert_eq!(ops, ["truncate", "closeWrite"]);
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert_eq!(fs.flush_stage(5).map(|_| ()), Err(libc::EBADF));
+        assert_eq!(fs.write_data(5, 0, &[7u8; 4]).map(|_| ()), Err(libc::EBADF));
+    }
+
+    #[test]
+    fn truncate_stage_retires_the_handle_when_the_bridge_reports_a_mismatched_size() {
+        // An ok response carrying a size other than the requested one means
+        // the bridge applied something inconsistent: the staged bytes are
+        // ambiguous and the handle must be quarantined like any failed
+        // staged mutation.
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"size\":7}\n",
+            "{\"id\":2,\"ok\":true,\"recoveryPath\":\"/tmp/stage-9\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(4, &["truncate", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+
+        assert_eq!(fs.truncate_stage(5, 3).map(|_| ()), Err(libc::EIO));
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["truncate", "closeWrite"]);
+        assert!(fs.state.read().unwrap().handles.is_empty());
+    }
+
+    #[test]
+    fn truncate_stage_keeps_the_handle_when_the_bridge_definitively_rejects() {
+        // EINVAL is a pre-apply validation rejection: the staged file was
+        // never truncated, so the handle must stay publishable and a later
+        // write plus flush still succeeds.
+        let input = concat!(
+            "{\"id\":1,\"ok\":false,\"errno\":\"EINVAL\"}\n",
+            "{\"id\":2,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":3,\"ok\":true,\"version\":{\"id\":\"v2\",\"path\":\"/staged-target\"}}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(4, &["truncate", "write", "flush", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+
+        assert_eq!(fs.truncate_stage(5, 3).map(|_| ()), Err(libc::EINVAL));
+        assert!(fs.state.read().unwrap().handles.contains_key(&5));
+        assert_eq!(fs.write_data(5, 0, &[7u8; 4]).unwrap(), 4);
+        fs.flush_stage(5).unwrap();
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["truncate", "write", "flush"]);
+        assert_eq!(
+            fs.state.read().unwrap().handles[&5].node.version_id.as_deref(),
+            Some("v2")
+        );
+    }
+
+    #[test]
+    fn truncate_stage_keeps_the_handle_when_the_bridge_is_already_poisoned() {
+        // A poisoned bridge refuses the request before anything is sent, so
+        // the truncate cannot have been applied and the handle survives.
+        let input = "{\"id\":1,\"ok\":true,\"entries\":[]";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(4, &["truncate", "list", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        assert!(matches!(
+            fs.bridge.lock().unwrap().list("/", None),
+            Err(MountError::InvalidResponse)
+        ));
+        assert!(fs.bridge.lock().unwrap().poisoned);
+
+        assert_eq!(fs.truncate_stage(5, 3).map(|_| ()), Err(libc::EIO));
+        assert!(fs.state.read().unwrap().handles.contains_key(&5));
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["list"], "a poisoned bridge transmits nothing");
+    }
+
+    #[test]
     fn read_data_chunks_at_the_negotiated_limit() {
         let input = concat!(
             "{\"id\":1,\"ok\":true,\"data\":\"AQIDBA==\"}\n",
@@ -6159,6 +6387,169 @@ mod tests {
         });
         let node = fs.ensure_child("/", "dup").unwrap().unwrap();
         assert_eq!(node.kind, FileType::Directory);
+    }
+
+    #[test]
+    fn lookup_stops_scanning_pages_once_the_listing_passes_the_target() {
+        // The listing is key-ordered — "{path}/{name}" for files and
+        // "{path}/{name}/" for directories — so once a scanned page contains
+        // an entry sorting past "/dup/", no later page can still hold a
+        // same-named directory and the file match is final.
+        let wire = concat!(
+            "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"a.txt\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"},{\"name\":\"dup\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n",
+            "{\"id\":2,\"ok\":true,\"entries\":[{\"name\":\"dup0\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"},{\"name\":\"dup1\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c2\"}\n",
+            "{\"id\":3,\"ok\":true,\"entries\":[{\"name\":\"dup2\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":null}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        let node = fs.ensure_child("/", "dup").unwrap().unwrap();
+        assert_eq!(node.kind, FileType::RegularFile);
+        assert_eq!(node.name, "dup");
+        assert_eq!(
+            sent_requests(&fs).len(),
+            2,
+            "the scan must stop once the listing passes the directory slot"
+        );
+    }
+
+    #[test]
+    fn lookup_does_not_stop_before_a_same_named_directory_on_a_later_page() {
+        // "dup.txt" sorts before the directory slot "/dup/" ('.' < '/'), so
+        // its presence must not end the scan: the directory arriving on
+        // page 3 still wins over the file match from page 1.
+        let wire = concat!(
+            "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"dup\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n",
+            "{\"id\":2,\"ok\":true,\"entries\":[{\"name\":\"dup.txt\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c2\"}\n",
+            "{\"id\":3,\"ok\":true,\"entries\":[{\"name\":\"dup\",\"kind\":\"directory\",\"size\":0,\"mtimeMs\":1}],\"nextCursor\":null}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        let node = fs.ensure_child("/", "dup").unwrap().unwrap();
+        assert_eq!(node.kind, FileType::Directory);
+        assert_eq!(sent_requests(&fs).len(), 3);
+    }
+
+    #[test]
+    fn lookup_rescans_from_the_start_after_a_partial_shared_scan() {
+        // "aaa" finds its directory on page 1 and returns, leaving the
+        // shared scan mid-listing. "dup's" file sits on that same first
+        // page but was never interned for this name, so the resumed scan
+        // must not stop at the sort bound until it has covered the earlier
+        // pages: it only resolves after the full rescan.
+        // Request order: "aaa" fetches page 1; "dup" resumes at c1 for
+        // pages 2-3, exhausts, then rescans pages 1-3 from the start.
+        let wire = concat!(
+            "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"aaa\",\"kind\":\"directory\",\"size\":0,\"mtimeMs\":1},{\"name\":\"dup\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n",
+            "{\"id\":2,\"ok\":true,\"entries\":[{\"name\":\"dup.txt\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c2\"}\n",
+            "{\"id\":3,\"ok\":true,\"entries\":[{\"name\":\"dup0\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":null}\n",
+            "{\"id\":4,\"ok\":true,\"entries\":[{\"name\":\"aaa\",\"kind\":\"directory\",\"size\":0,\"mtimeMs\":1},{\"name\":\"dup\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n",
+            "{\"id\":5,\"ok\":true,\"entries\":[{\"name\":\"dup.txt\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c2\"}\n",
+            "{\"id\":6,\"ok\":true,\"entries\":[{\"name\":\"dup0\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":null}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        let first = fs.ensure_child("/", "aaa").unwrap().unwrap();
+        assert_eq!(first.kind, FileType::Directory);
+        assert_eq!(sent_requests(&fs).len(), 1);
+
+        let node = fs.ensure_child("/", "dup").unwrap().unwrap();
+        assert_eq!(node.kind, FileType::RegularFile);
+        assert_eq!(node.name, "dup");
+        assert_eq!(
+            sent_requests(&fs).len(),
+            6,
+            "the resumed scan must cover the skipped pages before it can stop"
+        );
+    }
+
+    #[test]
+    fn compatible_listing_pages_keep_directory_precedence_over_a_later_file() {
+        use serde_json::json;
+        // Paged readdir scans share the authoritative listing: a directory
+        // interned on an earlier page must not be demoted when a same-named
+        // file arrives on a later compatible page — the same precedence
+        // within-page ordering and ensure_child already enforce.
+        let dup_entry = |kind: &str| {
+            if kind == "directory" {
+                "{\"name\":\"dup\",\"kind\":\"directory\",\"size\":0,\"mtimeMs\":1}"
+            } else {
+                "{\"name\":\"dup\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}"
+            }
+        };
+        for (first, second) in [("directory", "file"), ("file", "directory")] {
+            let wire = format!(
+                "{{\"id\":1,\"ok\":true,\"entries\":[{}],\"nextCursor\":\"c1\"}}\n\
+                 {{\"id\":2,\"ok\":true,\"entries\":[{}],\"nextCursor\":null}}\n",
+                dup_entry(first),
+                dup_entry(second)
+            );
+            let bridge = Bridge::new(
+                BufReader::new(std::io::Cursor::new(wire.into_bytes())),
+                Vec::new(),
+            );
+            let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+                libc::getegid()
+            });
+            fs.state.write().unwrap().directory_handles.insert(
+                8,
+                DirectoryHandleState {
+                    ino: ROOT_INO,
+                    path: "/".into(),
+                    page_start: 0,
+                    page: Vec::new(),
+                    next_cursor: None,
+                    cursors: CursorRing::new(),
+                    pages: 0,
+                    exhausted: false,
+                    started: false,
+                },
+            );
+            fs.load_directory_page(FileHandle(8), 0).unwrap();
+            // Pin whatever "/dup" resolved to on page 1 the way an active
+            // lookup would: once page 2 rotates the handle's item window,
+            // an unreferenced node is pruned and its path mapping retired.
+            let pinned = fs.state.read().unwrap().paths["/dup"];
+            fs.note_lookup(pinned);
+            fs.load_directory_page(FileHandle(8), 1).unwrap();
+            let (directory_ino, file_entry) = {
+                let state = fs.state.read().unwrap();
+                let ino = state.paths["/dup"];
+                assert_eq!(
+                    state.nodes[&ino].kind,
+                    FileType::Directory,
+                    "{first} then {second}: /dup must remain a directory"
+                );
+                (
+                    ino,
+                    serde_json::from_value(json!({
+                        "name": "dup", "kind": "file", "size": 2, "mtimeMs": 2,
+                        "versionId": "v2"
+                    }))
+                    .unwrap(),
+                )
+            };
+            // A later cursorless scan is a new epoch: the directory it
+            // observed is now stale, so a same-named file replaces the
+            // mapping through a fresh inode. Pin the directory the way a
+            // live lookup would so the retired inode stays visible to the
+            // delayed-forget assertions below.
+            fs.note_lookup(directory_ino);
+            let replacement = fs
+                .intern_entries("/", vec![file_entry], None, true)
+                .0
+                .remove(0);
+            assert_eq!(replacement.kind, FileType::RegularFile);
+            assert_ne!(replacement.ino, directory_ino);
+            let state = fs.state.read().unwrap();
+            assert_eq!(state.paths["/dup"], replacement.ino);
+            assert_eq!(state.nodes[&directory_ino].kind, FileType::Directory);
+        }
     }
 
     #[test]
