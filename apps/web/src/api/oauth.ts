@@ -193,7 +193,8 @@ export async function registerClient(body: Record<string, unknown>, ip: string) 
       typeof body.client_name !== 'string' ||
       !body.client_name.trim() ||
       body.client_name.length > 64 ||
-      /[\u0000-\u001f\u007f-\u009f]/u.test(body.client_name) ||
+      // Control characters, and format characters such as bidi overrides that disguise the name.
+      /[\p{Cc}\p{Cf}]/u.test(body.client_name) ||
       body.client_name.trim().startsWith('__')
     )
       throw new OAuthError('invalid_client_metadata', 'client_name is invalid.');

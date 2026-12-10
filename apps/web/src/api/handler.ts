@@ -1207,12 +1207,31 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
   if (parts.length === 2 && parts[0] === 'keys' && method === 'DELETE') {
     manage(auth);
     const keyId = uuid(parts[1], 'key id');
-    const result = await getPool().query(
-      'UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1 AND account_id = $2 RETURNING id, revoked_at',
-      [keyId, auth.accountId],
-    );
-    if (!result.rows[0]) throw new ApiError('not_found', 'API key not found.');
-    return response(result.rows[0]);
+    const row = await withTransaction(async (client) => {
+      // A key's agent and OAuth client never change, so this unlocked read is safe to lock by.
+      const key = await client.query<{ agent_id: string; oauth_client_id: string | null }>(
+        'SELECT agent_id, oauth_client_id FROM api_keys WHERE id = $1 AND account_id = $2',
+        [keyId, auth.accountId],
+      );
+      const owner = key.rows[0];
+      if (owner?.oauth_client_id) {
+        // Same order as token exchange and agent revoke: agent, codes, then keys. Otherwise an
+        // unredeemed code for this app would still mint a new key after the revoke.
+        await client.query('SELECT 1 FROM agents WHERE id = $1 FOR UPDATE', [owner.agent_id]);
+        await client.query(
+          `UPDATE oauth_codes SET consumed_at = now()
+            WHERE agent_id = $1 AND client_id = $2 AND account_id = $3 AND consumed_at IS NULL`,
+          [owner.agent_id, owner.oauth_client_id, auth.accountId],
+        );
+      }
+      const result = await client.query(
+        'UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1 AND account_id = $2 RETURNING id, revoked_at',
+        [keyId, auth.accountId],
+      );
+      return result.rows[0];
+    });
+    if (!row) throw new ApiError('not_found', 'API key not found.');
+    return response(row);
   }
   if (parts.length === 1 && parts[0] === 'usage' && method === 'GET') {
     const isFullAccount = isConsole || auth.scopes.includes('manage');
@@ -2146,6 +2165,14 @@ async function consoleEndpoint(
         [agentId, auth.accountId],
       );
       if (!agent.rows[0]) throw new ApiError('not_found', 'Agent not found.');
+      // Unredeemed remote MCP authorization codes would otherwise still mint a key afterwards; a
+      // consumed code with no key is refused. Codes go before keys because drive deletion locks
+      // them in that order (its cascade deletes codes, then it updates every key's drive_ids).
+      await client.query(
+        `UPDATE oauth_codes SET consumed_at = now()
+          WHERE agent_id = $1 AND account_id = $2 AND consumed_at IS NULL`,
+        [agentId, auth.accountId],
+      );
       const revoked = await client.query(
         `UPDATE api_keys
             SET revoked_at = COALESCE(revoked_at, now())
@@ -2153,16 +2180,10 @@ async function consoleEndpoint(
           RETURNING id`,
         [agentId, auth.accountId],
       );
-      // Approved but unredeemed device logins would otherwise still mint a key afterwards.
+      // The same for approved but unredeemed device logins.
       await client.query(
         `UPDATE device_authorizations SET status = 'denied'
           WHERE agent_id = $1 AND account_id = $2 AND status = 'approved'`,
-        [agentId, auth.accountId],
-      );
-      // The same for remote MCP authorization codes: a consumed code with no key is refused.
-      await client.query(
-        `UPDATE oauth_codes SET consumed_at = now()
-          WHERE agent_id = $1 AND account_id = $2 AND consumed_at IS NULL`,
         [agentId, auth.accountId],
       );
       return revoked.rowCount ?? 0;
