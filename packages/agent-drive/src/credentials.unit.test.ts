@@ -1065,6 +1065,52 @@ describe('env bundle reporting', () => {
       expect.objectContaining({ method: 'POST' }),
     );
   });
+
+  it('does not consume the once-per-process report when config loading fails', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agent-drive-cred-'));
+    dirs.push(dir);
+    vi.stubEnv('AGENT_DRIVE_CONFIG', join(dir, 'config.json'));
+    vi.stubEnv('AGENT_DRIVE_API_URL', '');
+    vi.stubEnv('AGENT_DRIVE_API_KEY', '');
+    const key = generateDriveKey();
+    vi.stubEnv(
+      'AGENT_DRIVE_CREDENTIALS',
+      encodeBundle({
+        v: 1,
+        apiUrl: 'https://x.test/api',
+        apiKey: 'k',
+        driveKeys: { [IA]: key },
+        driveKeyOrigins: { [IA]: 'https://x.test' },
+      }),
+    );
+    vi.resetModules();
+    const fresh = await import('./credentials.js');
+    // A malformed config must surface as a failure, not be swallowed, and the
+    // report stays retryable within this process.
+    await writeFile(join(dir, 'config.json'), '{broken', { mode: 0o600 });
+    await expect(
+      fresh.reportEnvBackups('https://x.test/api', 'k', {
+        fetch: vi.fn() as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/malformed/u);
+    await writeFile(
+      join(dir, 'config.json'),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        driveKeys: { [IA]: key },
+        driveKeyOrigins: { [IA]: 'https://x.test' },
+      }),
+      { mode: 0o600 },
+    );
+    const fetcher = vi.fn(
+      async () => new Response('{}', { status: 200 }),
+    ) as unknown as typeof fetch;
+    await fresh.reportEnvBackups('https://x.test/api', 'k', { fetch: fetcher });
+    expect(fetcher).toHaveBeenCalledWith(
+      `https://x.test/api/v1/drives/${IA}/key-backup`,
+      expect.objectContaining({ method: 'POST' }),
+    );
+  });
 });
 
 describe('review fixes', () => {

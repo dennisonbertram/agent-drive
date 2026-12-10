@@ -751,10 +751,13 @@ export async function reportEnvBackups(
 ) {
   const bundle = envBundle();
   if (!bundle || reportedEnv) return;
-  reportedEnv = true;
   if (bundle.apiKey !== apiKey || originOf(bundle.apiUrl) !== originOf(apiUrl)) return;
   const origin = originOf(apiUrl);
+  // Only mark the report consumed after the effective config loads: a failure
+  // that needs user action (for example a malformed config) must stay visible
+  // and retryable instead of being swallowed by the once-per-process guard.
   const effectiveConfig = await loadConfig(apiUrl);
+  reportedEnv = true;
   const ids: string[] = [];
   for (const [id, key] of Object.entries(bundle.driveKeys))
     if (
@@ -764,4 +767,18 @@ export async function reportEnvBackups(
     )
       ids.push(id);
   await reportKeyBackup(apiUrl, apiKey, ids, 'env', deps);
+}
+
+/**
+ * Startup paths must not block on backup reporting: the fetch already has its own
+ * deadline, and per-drive failures warn inside reportKeyBackup. Failures that need
+ * user action (for example an unreadable config) surface as a stderr warning here
+ * instead of an unhandled rejection or a silent skip.
+ */
+export function reportEnvBackupsInBackground(apiUrl: string, apiKey: string) {
+  void reportEnvBackups(apiUrl, apiKey).catch((error: unknown) => {
+    process.stderr.write(
+      `Warning: could not report the environment key backup: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  });
 }

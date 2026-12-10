@@ -495,6 +495,87 @@ request.destroy();
     await handle.close();
   }, 20_000);
 
+  it('rejects cleanly when the helper exits before reporting its mount path', async () => {
+    const directory = await fixture();
+    const helper = await writeHelper(directory, `process.exit(1);`);
+    vi.stubEnv('AGENT_DRIVE_FINDER_HELPER', helper);
+    await expect(
+      startMacMount({
+        driveId: 'synthetic-drive',
+        requestedMountpoint: join(directory, 'requested-mount'),
+        dispatch: async () => ({}),
+      }),
+    ).rejects.toThrow(/exited before reporting its mount path/u);
+  }, 20_000);
+
+  it('returns a structured error for RPC request id 0', async () => {
+    const directory = await fixture();
+    const actualPath = join(directory, 'finder-root');
+    await mkdir(actualPath);
+    const helper = await writeHelper(
+      directory,
+      `
+const { createInterface } = await import('node:readline');
+const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const line = await new Promise((resolve) => input.once('line', resolve));
+input.close();
+const startup = JSON.parse(line);
+process.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, protocolVersion: 2 }) + '\\n');
+const endpoint = 'http://127.0.0.1:' + startup.port + '/rpc';
+const headers = { authorization: 'Bearer ' + startup.token, 'content-type': 'application/json' };
+const response = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify({ id: 0, op: 'stat', path: '/note.txt' }) });
+const body = await response.json();
+process.exit(response.status === 200 && body.id === 0 && body.ok === false && body.errno === 'EACCES' ? 0 : 42);
+`,
+    );
+    vi.stubEnv('AGENT_DRIVE_FINDER_HELPER', helper);
+    const handle = await startMacMount({
+      driveId: 'synthetic-drive',
+      requestedMountpoint: join(directory, 'requested-mount'),
+      dispatch: async () => {
+        throw Object.assign(new Error('denied'), { code: 'EACCES' });
+      },
+    });
+
+    await expect(handle.waitForExit()).resolves.toMatchObject({ code: 0 });
+    await handle.close();
+  }, 20_000);
+
+  it('closes helper stdin during owned teardown so the helper sees EOF', async () => {
+    const directory = await fixture();
+    const actualPath = join(directory, 'finder-root');
+    await mkdir(actualPath);
+    const eofMarker = join(directory, 'stdin-eof');
+    const helper = await writeHelper(
+      directory,
+      `
+import { writeFileSync } from 'node:fs';
+const { createInterface } = await import('node:readline');
+const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const line = await new Promise((resolve) => input.once('line', resolve));
+input.close();
+JSON.parse(line);
+process.on('SIGTERM', () => {});
+process.stdin.on('end', () => {
+  writeFileSync(${JSON.stringify(eofMarker)}, 'eof');
+  process.exit(0);
+});
+process.stdin.resume();
+process.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, protocolVersion: 2 }) + '\\n');
+`,
+    );
+    vi.stubEnv('AGENT_DRIVE_FINDER_HELPER', helper);
+    const handle = await startMacMount({
+      driveId: 'synthetic-drive',
+      requestedMountpoint: join(directory, 'requested-mount'),
+      dispatch: async () => ({}),
+    });
+
+    await handle.close();
+    await expect(handle.waitForExit()).resolves.toMatchObject({ code: 0 });
+    await expect(readFile(eofMarker, 'utf8')).resolves.toBe('eof');
+  }, 20_000);
+
   it('returns the committed result from one bounded finalizeWrite operation after a slow upload', async () => {
     const directory = await fixture();
     const actualPath = join(directory, 'finder-root');

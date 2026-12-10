@@ -271,6 +271,37 @@ describe('MCP streaming file tools', () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
+
+  it('maps an existing download target to invalid_input', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'agent-drive-mcp-eexist-'));
+    try {
+      const outputPath = join(directory, 'out.bin');
+      await writeFile(outputPath, 'occupied');
+      const stub = {
+        getStream: async () => ({
+          version: fileVersion,
+          plaintextBytes: 3,
+          plaintext: chunks(new TextEncoder().encode('abc')),
+          cancel: async () => {},
+        }),
+      } as unknown as AgentDriveClient;
+      const result = await callTool(stub, 'download', {
+        driveId: 'd',
+        path: '/file',
+        outputPath,
+      });
+      expect(result.isError).toBe(true);
+      const body = JSON.parse(result.content[0]!.text) as {
+        error: { code: string; message: string };
+      };
+      expect(body.error.code).toBe('invalid_input');
+      expect(body.error.message).toContain('already exists');
+      // The pre-existing file is untouched.
+      expect(await readFile(outputPath, 'utf8')).toBe('occupied');
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('MCP put folder link', () => {

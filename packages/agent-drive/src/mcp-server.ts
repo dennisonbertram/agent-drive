@@ -79,6 +79,14 @@ function errorBody(error: unknown, origin: string, locked?: string) {
       message: locked && error.code === 'missing_drive_key' ? locked : error.message,
     };
   if (error instanceof McpInputError) return { code: 'invalid_input', message: error.message };
+  // Local filesystem refusals are caller-fixable input problems, not server faults:
+  // an existing download target maps to the same structured code as bad arguments.
+  if ((error as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') {
+    return {
+      code: 'invalid_input',
+      message: error instanceof Error ? error.message : 'The path already exists.',
+    };
+  }
   return { code: 'operation_failed', message: 'The operation failed.' };
 }
 

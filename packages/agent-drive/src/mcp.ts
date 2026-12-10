@@ -7,7 +7,7 @@ import {
   keysForOrigin,
   machineName,
 } from './config.js';
-import { reportEnvBackups } from './credentials.js';
+import { reportEnvBackupsInBackground } from './credentials.js';
 import { autoSealHeldKeys, sealClientWithDeadline } from './account-seal.js';
 import { createMcpServer } from './mcp-server.js';
 
@@ -17,7 +17,7 @@ export type { McpServerOptions } from './mcp-server.js';
 export async function runMcp() {
   const connection = await resolveConnection();
   const saved = connection.config;
-  await reportEnvBackups(connection.apiUrl, connection.apiKey);
+  reportEnvBackupsInBackground(connection.apiUrl, connection.apiKey);
   const apiOrigin = new URL(connection.apiUrl).origin;
   // One resolver for tools and sealing alike: env per drive, then the saved key — but only
   // when its recorded origin is this API's, so a foreign key is never served or sealed.

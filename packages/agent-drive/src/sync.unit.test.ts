@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { configPath } from './config.js';
 import type { AgentDriveClient } from './client.js';
-import { putStreamAfterPriming, syncDirectory } from './sync.js';
+import { ensurePrivateStateDirectory, putStreamAfterPriming, syncDirectory } from './sync.js';
 
 const temporaryDirectories: string[] = [];
 
@@ -142,7 +142,7 @@ describe('upload-only sync safety', () => {
     ]);
   });
 
-  it.skipIf(process.getuid?.() === 0)(
+  it.skipIf(process.getuid?.() === 0 || process.platform === 'win32')(
     'rejects unreadable new files before requesting a put',
     async () => {
       const { directory } = await fixture();
@@ -229,27 +229,64 @@ describe('upload-only sync safety', () => {
     await syncDirectory(client, 'drive', root);
 
     const stateDirectory = `${configPath()}.state`;
-    expect((await stat(configurationDirectory)).mode & 0o777).toBe(0o755);
-    expect((await stat(stateDirectory)).mode & 0o777).toBe(0o700);
-    expect((await stat(await syncManifestFile(stateDirectory))).mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') {
+      expect((await stat(configurationDirectory)).mode & 0o777).toBe(0o755);
+      expect((await stat(stateDirectory)).mode & 0o777).toBe(0o700);
+      expect((await stat(await syncManifestFile(stateDirectory))).mode & 0o777).toBe(0o600);
+    }
   });
 
-  it('does not change permissions on an existing unsafe state directory', async () => {
-    const { configurationDirectory, root } = await fixture();
-    const stateDirectory = `${configPath()}.state`;
-    await mkdir(stateDirectory);
-    await chmod(stateDirectory, 0o755);
-    await writeFile(join(root, 'file.txt'), 'safe');
-    const { client } = mockClient();
+  it.skipIf(process.platform === 'win32')(
+    'secures an existing unsafe state directory to owner-only access',
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'agent-drive-state-'));
+      temporaryDirectories.push(directory);
+      const stateDirectory = join(directory, 'state');
+      await mkdir(stateDirectory, { mode: 0o755 });
+      // The shared private-directory helper repairs POSIX permissions to
+      // owner-only rather than rejecting the directory.
+      await ensurePrivateStateDirectory(stateDirectory);
+      expect((await stat(stateDirectory)).mode & 0o777).toBe(0o700);
+    },
+  );
 
-    await expect(syncDirectory(client, 'drive', root)).rejects.toThrow(
-      'must be a real directory accessible only to the current user',
-    );
-    expect((await stat(stateDirectory)).mode & 0o777).toBe(0o755);
-    expect((await stat(configurationDirectory)).mode & 0o777).toBe(0o755);
-    await expect(readFile(join(stateDirectory, 'unused'))).rejects.toMatchObject({
-      code: 'ENOENT',
-    });
+  it('fails closed on Windows when directory privacy cannot be verified', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'agent-drive-state-'));
+    temporaryDirectories.push(directory);
+    const originalPlatform = process.platform;
+    try {
+      Object.defineProperty(process, 'platform', { configurable: true, value: 'win32' });
+      const stateDir = join(directory, 'state');
+      await mkdir(stateDir, { mode: 0o777 });
+      // The shared helper must run its ACL verification on Windows — a
+      // permissive POSIX mode is irrelevant, and an unverifiable DACL fails
+      // closed instead of being assumed private.
+      let aclCalls = 0;
+      const run = async () => {
+        aclCalls += 1;
+        throw new Error('ACL tooling unavailable');
+      };
+      await expect(ensurePrivateStateDirectory(stateDir, { run })).rejects.toThrow(
+        /real directory accessible only to the current user/u,
+      );
+      expect(aclCalls).toBeGreaterThan(0);
+      // Symlinks and non-directories are still refused before any ACL work.
+      const link = join(directory, 'state-link');
+      await symlink(stateDir, link, 'dir');
+      await expect(ensurePrivateStateDirectory(link, { run })).rejects.toThrow(
+        /real directory accessible only to the current user/u,
+      );
+      const file = join(directory, 'plain-file');
+      await writeFile(file, 'x');
+      await expect(ensurePrivateStateDirectory(file, { run })).rejects.toThrow(
+        /real directory accessible only to the current user/u,
+      );
+    } finally {
+      Object.defineProperty(process, 'platform', {
+        configurable: true,
+        value: originalPlatform,
+      });
+    }
   });
 
   it('requires explicit guarded adoption of an unknown remote path', async () => {

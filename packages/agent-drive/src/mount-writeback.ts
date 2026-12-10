@@ -1366,11 +1366,18 @@ export async function createMountWriteback(
         const match = /^([0-9a-f-]{36})\.json$/i.exec(entry.name);
         if (!match || !entry.isFile() || entry.isSymbolicLink()) continue;
         const id = match[1]!;
-        const record = parseJournal(
-          await readRegularFile(recordPath(scopePath, id), JOURNAL_MAX_BYTES),
-          scopeId,
-          id,
-        );
+        let record: JournalRecord;
+        try {
+          record = parseJournal(
+            await readRegularFile(recordPath(scopePath, id), JOURNAL_MAX_BYTES),
+            scopeId,
+            id,
+          );
+        } catch {
+          // A corrupt journal cannot be mapped to a folder; skip it here and let
+          // recover() report it instead of blocking every valid entry.
+          continue;
+        }
         if (
           record.state === 'clean' ||
           record.state === 'hydrating' ||
@@ -1461,7 +1468,7 @@ export async function createMountWriteback(
             continue;
           }
           const dataPath = stagePath(scopePath, id);
-          let data: ActiveSession['data'];
+          let data: ActiveSession['data'] | undefined;
           try {
             const info = await lstat(dataPath);
             if (!info.isFile() || info.isSymbolicLink())
@@ -1490,6 +1497,9 @@ export async function createMountWriteback(
               closed: false,
             };
           } catch (error) {
+            // The session was never registered, so nothing else owns this
+            // descriptor: close it on every recovery error path.
+            await data?.close().catch(() => undefined);
             await releasePathLock(lock);
             results.push({
               path: record.path,
