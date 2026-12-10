@@ -177,7 +177,7 @@ Your saved credentials backup has the old API key; run `agent-drive credentials 
 
 ## If the key is lost
 
-- **Cannot be done:** Agent Drive cannot recover, reset or regenerate a drive key. The service never has it. The files stay encrypted and nothing in the service can open them.
+- **Cannot be done:** Agent Drive cannot recover, reset or regenerate a drive key. The service never has it, unless the drive is connected to a hosted assistant through [remote MCP](remote-mcp.md); even then it cannot give the key back to you, but the connected assistant can still read and copy out the files. The files stay encrypted and nothing in the service can open them.
 - **Still possible:** if any one of these exists, you can restore access: a credentials bundle, a recovery file, the config file on any machine, a key in `AGENT_DRIVE_KEY*`, or a browser tab that has the key loaded. In the console, a loaded tab can download the recovery file.
 - **Passphrase unlock:** if you set up a passphrase, the console can open drives that you added to your account. Resetting the passphrase removes every drive from the account and asks for each recovery file again. Files are not deleted.
-- **No backup at all:** the file contents cannot be read. Paths, sizes, tags and version history remain visible in the console. Support cannot read the files either, because the service never holds the drive key.
+- **No backup at all:** the file contents cannot be read. Paths, sizes, tags and version history remain visible in the console. Support cannot read the files either, because the service never holds the drive key (except for a drive connected through remote MCP, which stays readable only through that assistant).

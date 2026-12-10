@@ -134,6 +134,12 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  // Drives first: versions reference agents without a cascade.
+  await pool.query(
+    'DELETE FROM file_events WHERE drive_id IN (SELECT id FROM drives WHERE account_id = ANY($1::uuid[]))',
+    [accountIds],
+  );
+  await pool.query('DELETE FROM drives WHERE account_id = ANY($1::uuid[])', [accountIds]);
   await pool.query('DELETE FROM accounts WHERE id = ANY($1::uuid[])', [accountIds]);
   await pool.query('DELETE FROM oauth_clients WHERE id = ANY($1::uuid[])', [clientIds]);
   await pool.end();

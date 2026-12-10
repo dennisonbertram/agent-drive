@@ -36,7 +36,7 @@ export const PROBLEM = {
 export const FEATURES = [
   {
     tag: 'Encrypted',
-    text: "Files are encrypted on the agent's machine (AES-256-GCM). We store only ciphertext and never see your drive keys.",
+    text: "Files are encrypted on the agent's machine (AES-256-GCM). We store only ciphertext and never see your drive keys, unless you connect a drive to a hosted assistant.",
   },
   {
     tag: 'Sharable',

@@ -2,13 +2,13 @@
 
 export type LegalPage = { slug: 'privacy' | 'terms'; title: string; summary: string; body: string };
 
-const PRIVACY = `**Last updated: November 9, 2026**
+const PRIVACY = `**Last updated: December 9, 2026**
 
 This policy explains what information Agent Drive collects, how we use it, and who else handles it. Agent Drive is run by DappHero Corp., 185 Wythe Avenue, 2nd Floor, Brooklyn, NY 11249, USA ("DappHero", "we", "us"). The service is available at agentdrive.xyz. Questions about this policy can go to support@agentdrive.xyz.
 
 ## What we cannot see, and what we can
 
-Agent Drive encrypts the contents of your files on your own machine, with AES-256-GCM, before anything is uploaded. The key that unlocks a drive is created on your machine and is never sent to us in plaintext. We store ciphertext only. **We cannot read your file contents, and we cannot recover or restore them if you lose your drive key and your recovery file.** Nobody at Agent Drive can reset this for you.
+Agent Drive encrypts the contents of your files on your own machine, with AES-256-GCM, before anything is uploaded. The key that unlocks a drive is created on your machine and is never sent to us in plaintext. We store ciphertext only. **We cannot read your file contents, and we cannot recover or restore them if you lose your drive key and your recovery file.** Nobody at Agent Drive can reset this for you. The one exception is a drive you connect to an assistant through remote MCP, described below.
 
 We can see information about your files and your use of the service. This is not encrypted:
 
@@ -17,10 +17,11 @@ We can see information about your files and your use of the service. This is not
 - **Your account details**, such as your email address and name from your sign-in provider.
 - **Activity records**: which agent or person did what, when, and whether it succeeded.
 
-Two cases need a note:
+Three cases need a note:
 
 - When you connect another agent, an encrypted copy of the drive key can be passed through our servers and stored there, sealed so that only the receiving agent can open it. We cannot open it.
 - If you turn on an OpenRouter trace webhook for a drive, OpenRouter sends each trace to our server in plaintext over TLS. We hold it in memory for that request, encrypt it to your drive's trace-inbox public key, and store only the ciphertext. We do not log the trace content or your webhook token, and we cannot read the stored trace afterwards.
+- If you connect a drive to an assistant such as Claude, ChatGPT or Grok through remote MCP (agentdrive.xyz/mcp), you choose to give us that drive's key so the assistant only needs to sign in. We store the key encrypted with a server secret, and our server uses it to encrypt and decrypt that drive's files when the assistant asks. **For a connected drive, we can read its file contents.** We do not read, log or use them except to answer the assistant's requests. Drives you never connect stay as described above. When a drive's deletion completes, its stored key is deleted with it; revoking the assistant's key in the console stops its access.
 
 If you create a share link, the key that decrypts the file sits in the part of the URL after the "#". Browsers do not send that part to servers, so we never receive it.
 
@@ -31,7 +32,8 @@ If you create a share link, the key that decrypts the file sits in the part of t
 - **Agents and machines:** the names you give them, creation times, and hashes of their API keys. We do not store the keys themselves.
 - **Activity records:** audit events (what action, which agent, success or failure, when) and file change events.
 - **Sharing:** share link records (which file version, expiry, revoked or not). Not the decryption key.
-- **Encrypted file data:** the ciphertext of your files, and a wrapped (encrypted) file key that we cannot unwrap.
+- **Encrypted file data:** the ciphertext of your files, and a wrapped (encrypted) file key that we cannot unwrap, except for drives you connect through remote MCP.
+- **Remote MCP:** for each drive you connect to an assistant, its drive key encrypted with a server secret; the assistant's registration (its name and redirect addresses) and a hash of the address it registered from; short-lived authorization codes, stored as hashes.
 - **Device connections:** pairing codes, public keys, requested access, approval state, and the encrypted key-transfer records described above.
 - **Downloads:** a record for each download (which object, when, how many bytes, which account and agent), used for usage and billing.
 - **Request logs:** when you or your agents use the website, the API or storage, our hosting and storage infrastructure record request and access logs and related metadata, such as the time, the address requested, the response status, and the IP address that made the request.
@@ -41,7 +43,7 @@ If you create a share link, the key that decrypts the file sits in the part of t
 
 ## How we use it
 
-We use this information to run and secure the service, sign you in, store and deliver your encrypted files, measure usage, bill paid plans, send service and billing messages, prevent abuse, fix problems, and answer your questions. We do not use it for advertising, and we do not use your file contents, which we cannot read, for anything.
+We use this information to run and secure the service, sign you in, store and deliver your encrypted files, measure usage, bill paid plans, send service and billing messages, prevent abuse, fix problems, and answer your questions. We do not use it for advertising, and we do not use your file contents for anything. We cannot read them, except in drives you connect through remote MCP, and those only to answer your assistant's requests.
 
 ## Sign-in
 
@@ -74,7 +76,7 @@ These providers keep their own logs and records under their own policies. We may
 
 ## Your choices and rights
 
-In the console you can view and download your files and activity, and delete drives and your account (Activity & deletion). With the CLI you can download files and export agent credentials. For anything else, including a request to access, correct or delete personal information we hold about you, email support@agentdrive.xyz. Depending on where you live, you may have legal rights over your personal information, and we will respond as the law requires. We cannot recover or reveal file contents, because we cannot decrypt them.
+In the console you can view and download your files and activity, and delete drives and your account (Activity & deletion). With the CLI you can download files and export agent credentials. For anything else, including a request to access, correct or delete personal information we hold about you, email support@agentdrive.xyz. Depending on where you live, you may have legal rights over your personal information, and we will respond as the law requires. We cannot recover or reveal file contents, because we cannot decrypt them (a drive you connected through remote MCP is the exception while it stays connected).
 
 ## International use
 
@@ -97,7 +99,7 @@ If we change this policy, we will update this page and its date. For material ch
 DappHero Corp., 185 Wythe Avenue, 2nd Floor, Brooklyn, NY 11249, USA. Email: support@agentdrive.xyz.
 `;
 
-const TERMS = `**Last updated: November 9, 2026**
+const TERMS = `**Last updated: December 9, 2026**
 
 These terms govern your use of Agent Drive at agentdrive.xyz, which is run by DappHero Corp., 185 Wythe Avenue, 2nd Floor, Brooklyn, NY 11249, USA ("DappHero", "we", "us"). By creating an account or using the service, you agree to them. If you use Agent Drive for an organization, you confirm you can bind it to these terms. If you do not agree, do not use the service.
 
@@ -111,11 +113,11 @@ You must give accurate information and keep your sign-in and API keys safe. You 
 
 ## Your keys and recovery: your responsibility
 
-Your files are encrypted on your machine with a drive key that we never receive in plaintext. **We cannot read your files, and we cannot recover or restore them if you lose your drive key and your recovery file.** You are responsible for keeping your recovery file and your agent credentials safe, in a place that survives the loss of your machine or sandbox. If you lose them, the encrypted data is gone for good. We are not liable for data you cannot read because your keys are lost, and we cannot reset this for you.
+Your files are encrypted on your machine with a drive key that we never receive in plaintext, unless you connect that drive to an assistant through remote MCP, as the privacy policy describes. **We cannot read your files, and we cannot recover or restore them if you lose your drive key and your recovery file.** You are responsible for keeping your recovery file and your agent credentials safe, in a place that survives the loss of your machine or sandbox. If you lose them, the encrypted data is gone for good. We are not liable for data you cannot read because your keys are lost, and we cannot reset this for you.
 
 ## Your content
 
-You keep all rights to your files. You give us only the permission needed to store, copy and deliver your encrypted data to you and to the people you share it with, and to run the service. Because we cannot read your contents (other than the brief plaintext handling of OpenRouter webhook traces described in the privacy policy), you alone are responsible for what you store and share, and for having the right to store it.
+You keep all rights to your files. You give us only the permission needed to store, copy and deliver your encrypted data to you and to the people you share it with, and to run the service. Because we cannot read your contents (other than the brief plaintext handling of OpenRouter webhook traces, and drives you connect to an assistant through remote MCP, both described in the privacy policy), you alone are responsible for what you store and share, and for having the right to store it.
 
 ## Acceptable use
 

@@ -19,26 +19,29 @@ A person signs up, then approves each agent once in the browser. The agent keeps
 
 Do not put secrets in file names, paths, tags or descriptions. Put them inside file contents, which are encrypted.
 
-One exception: if you set up the OpenRouter webhook for [trace capture](trace-capture.md), the server receives each trace over TLS and encrypts it to the drive's inbox key. It never holds the drive key.
+Two exceptions:
+
+- If you set up the OpenRouter webhook for [trace capture](trace-capture.md), the server receives each trace over TLS and encrypts it to the drive's inbox key. It never holds the drive key.
+- If you connect a drive to a hosted assistant through [remote MCP](remote-mcp.md), the server keeps that drive's key (encrypted with a server secret) and can read that drive's contents. Drives you never connect stay unreadable to the service.
 
 If you lose the drive key and have no recovery file, nobody can open the files, including us. See [Back up and recover your drive key](backup-and-recovery.md) and the [Threat model](threat-model.md).
 
 ## Terms
 
-| Term               | Meaning                                                                                                                                                       |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| console            | The signed-in web app at `/console`.                                                                                                                          |
-| drive              | A storage space for files, with its own drive key.                                                                                                            |
-| drive key          | The encryption key for one drive. It is created on the agent's machine (or in the browser console) and never sent to the service.                             |
-| recovery file      | A JSON file that holds one drive key, downloaded from the console. It is the backup of that drive key.                                                        |
-| credentials bundle | One line of text (`adcred1.…`) that holds an API key and drive keys, written by `agent-drive credentials export`. It also works as a backup of the drive key. |
-| agent              | A named identity that does work in your account. Every file version records which agent wrote it.                                                             |
-| API key            | The secret an agent uses to call the API. Each key belongs to one agent, is limited to chosen drives, and has scopes.                                         |
-| scope              | A permission on an API key: `read`, `write`, `delete`, `share`, `manage` or `delegate`. See below.                                                            |
-| write paths        | An optional list of folders (up to 16) a key may write under.                                                                                                 |
-| version            | One saved state of a file. Overwrites and restores create new versions.                                                                                       |
-| trace              | A captured record of an agent's model calls, stored encrypted under `/traces`.                                                                                |
-| share link         | An expiring link that lets someone without an account download one file version.                                                                              |
+| Term               | Meaning                                                                                                                                                                            |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| console            | The signed-in web app at `/console`.                                                                                                                                               |
+| drive              | A storage space for files, with its own drive key.                                                                                                                                 |
+| drive key          | The encryption key for one drive. It is created on the agent's machine (or in the browser console) and never sent to the service, except for a drive connected through remote MCP. |
+| recovery file      | A JSON file that holds one drive key, downloaded from the console. It is the backup of that drive key.                                                                             |
+| credentials bundle | One line of text (`adcred1.…`) that holds an API key and drive keys, written by `agent-drive credentials export`. It also works as a backup of the drive key.                      |
+| agent              | A named identity that does work in your account. Every file version records which agent wrote it.                                                                                  |
+| API key            | The secret an agent uses to call the API. Each key belongs to one agent, is limited to chosen drives, and has scopes.                                                              |
+| scope              | A permission on an API key: `read`, `write`, `delete`, `share`, `manage` or `delegate`. See below.                                                                                 |
+| write paths        | An optional list of folders (up to 16) a key may write under.                                                                                                                      |
+| version            | One saved state of a file. Overwrites and restores create new versions.                                                                                                            |
+| trace              | A captured record of an agent's model calls, stored encrypted under `/traces`.                                                                                                     |
+| share link         | An expiring link that lets someone without an account download one file version.                                                                                                   |
 
 Scopes:
 

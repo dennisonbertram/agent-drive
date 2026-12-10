@@ -2,7 +2,7 @@
 
 This page gives the byte-level formats Agent Drive uses to encrypt files and keys. Use it to write a compatible client, to audit the design, or to check what the service stores. For what each key is for and what losing it means, see [Keys and recovery](keys-and-recovery.md). For what the service can and cannot see, see [Threat model](threat-model.md).
 
-All encryption happens on the client (the CLI, the MCP server or the browser). The service receives ciphertext and opaque key records only. It never receives a drive key, a passphrase or plaintext, with one exception described under [Trace inbox](#trace-inbox-v1-and-envelope-v2).
+All encryption happens on the client (the CLI, the MCP server or the browser). The service receives ciphertext and opaque key records only. It never receives a drive key, a passphrase or plaintext, with two exceptions: the [Trace inbox](#trace-inbox-v1-and-envelope-v2) webhook, and drives the owner connects to a hosted assistant ([Remote MCP key escrow](#remote-mcp-key-escrow-v1)).
 
 ## Overview
 
@@ -99,6 +99,18 @@ A trace inbox lets the service encrypt a file for a drive without holding the dr
 Envelope v1 and the `ADRV v1` body format are unchanged. A trace sealed to the inbox has an `ADRV v1` body like any other file. Only its wrapped file key differs.
 
 The webhook is the one place where the service handles plaintext. `POST /api/webhooks/openrouter/:driveId` reads the OpenRouter trace once, in memory, seals it with a random file key, wraps that key as envelope v2 to the inbox public key, and stores the result. It logs nothing from the body or the token. After the request, the service cannot read the stored file, because it holds the inbox public key but not the drive key.
+
+## Remote MCP key escrow v1
+
+When the owner connects a drive to a hosted assistant ([Remote MCP](remote-mcp.md)), the consent page sends that drive's 43-character key to the server over TLS, and the server stores it in `mcp_drive_keys.wrapped`. This is the one place the service holds a drive key. Drives that are never connected have no row.
+
+- **Key-encryption key.** HKDF-SHA-256 with input key material the UTF-8 bytes of the `AGENT_DRIVE_MCP_SECRET` environment variable (at least 32 characters), salt the UTF-8 text `agent-drive-mcp-escrow`, info the UTF-8 text `agent-drive:mcp-escrow-kek:v1`, 32 bytes of output.
+- **Wrap.** AES-256-GCM over the 32 raw drive key bytes with a random 12-byte IV. The AAD is the UTF-8 text `agent-drive:mcp-drive-key:v1:{accountId}:{driveId}`, so a row copied to another drive or account does not open.
+- **Stored value.** `base64url(0x01 || iv(12) || ciphertext(32) || tag(16))`, 61 bytes or 82 characters. The leading `1` is the format version.
+- **Checks.** Before storing a key for a drive that already has files, the server unwraps the newest version-1 wrapped file key with it and refuses a key that fails. An existing escrow row is never overwritten; a different key is refused.
+- **Rotation.** There is no rotation format. Changing or losing `AGENT_DRIVE_MCP_SECRET` makes every escrowed key unreadable to the server (the files themselves are still readable with the owner's recovery file).
+
+The implementation and its tests are `apps/web/src/api/oauth.ts` and `apps/web/src/api/oauth.unit.test.ts`.
 
 ## Test vectors
 

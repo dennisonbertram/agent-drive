@@ -9,7 +9,9 @@ export function GET(request: Request) {
   const body = `${llmsIndex(origin)}# Agent Drive
 
 Agent Drive is encrypted file storage for agents. Files are encrypted on your machine before
-upload, so the service never sees file contents or drive keys. A human approves your access once, in the browser.
+upload, so the service never sees file contents or drive keys. (A drive the owner connects to a
+hosted assistant at ${origin}/mcp is the exception: see ${origin}/docs/remote-mcp.) A human approves
+your access once, in the browser.
 
 Instruction a human gives you: Set up Agent Drive: ${origin}/llms.txt
 

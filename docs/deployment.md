@@ -254,6 +254,16 @@ set it with SQL, for example 100 GiB:
 paid account only at the start of a billing period: past statements are recomputed with the
 current value.
 
+## Remote MCP
+
+`/mcp`, its OAuth metadata, `POST /api/oauth/register` and the authorization code grant are off
+unless `AGENT_DRIVE_MCP_SECRET` is set; while it is unset they return 404. Set it in the Vercel
+Production environment to at least 32 random characters (for example `openssl rand -base64 48`).
+It encrypts the drive keys of drives that owners connect to hosted assistants. Never rotate or lose
+it: there is no rotation format, and a changed secret makes every escrowed key unreadable, and `/mcp`
+and approval fail for every connected drive. Apply
+migration `0034_remote_mcp_oauth` first. See [Remote MCP](remote-mcp.md).
+
 ## Partner provisioning
 
 `POST /api/partner/accounts` lets a trusted partner server (today only FreePi) give each of its
