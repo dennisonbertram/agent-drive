@@ -29,6 +29,7 @@ Menu names change often. If you cannot find the setting, look for "connectors", 
 The assistant gets one drive with the `read`, `write`, `delete` and `share` scopes. Its tools are the same as the local MCP server's ([MCP tools](mcp-tools.md)), with these differences:
 
 - There is no `download` tool, and `put` takes `text` only (up to 3 MiB), not `localPath`. The hosted server has no disk of yours to read or write.
+- To upload many text files, the assistant uses `put_many`: up to 100 files and 3 MiB of text per call, each written like `put`, with per-file results. For a large folder on a machine with a shell, `agent-drive backup <dir>` is faster.
 - `get` returns printable UTF-8 text up to 64 KiB. Use the CLI or the console for larger or binary files.
 - `driveId` is optional everywhere and defaults to the connected drive.
 - The `account` tool shows the plan, subscription status, each allowance with current usage, and links to the billing page. Upgrades and payment happen only on the website; the assistant sends you to the billing page and cannot change the plan or take payment. When a write is refused for a plan limit, the error names the limit and gives the same link.
