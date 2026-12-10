@@ -205,7 +205,7 @@ test.describe('agent-ready site', () => {
     expect(txt).toContain(`${ORIGIN}/docs/quickstart.md`);
     expect(txt).toContain(`${ORIGIN}/pricing.md`);
     expect(txt).toContain(`${ORIGIN}/compare/s3-r2.md`);
-    expect(txt).toContain('## Set up (local agent with a shell)');
+    expect(txt).toContain('## Connect with the CLI');
     const full = await request.get('/llms-full.txt');
     expect(full.status()).toBe(200);
     expect(full.headers()['content-type']).toBe('text/plain; charset=utf-8');

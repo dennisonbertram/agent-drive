@@ -53,6 +53,22 @@ describe('GET /llms.txt', () => {
     expect(body.indexOf('credentials export')).toBeLessThan(body.indexOf('agent-drive check'));
   });
 
+  it('puts the MCP server first and the CLI second, and says which one can read files', async () => {
+    const body = await (await GET(new Request('https://example.test/llms.txt'))).text();
+    const mcp = body.indexOf('## Connect with the MCP server (preferred)');
+    const cli = body.indexOf('## Connect with the CLI');
+    expect(mcp).toBeGreaterThan(-1);
+    expect(cli).toBeGreaterThan(mcp);
+    expect(body).toContain('You have a shell and cannot add a remote MCP server: use the CLI.');
+    expect(body).toContain(
+      "With the MCP server, Agent Drive handles that drive's files while you use it. With the\nCLI, files are encrypted on your machine and Agent Drive cannot read them.",
+    );
+    expect(body).not.toContain('prefer the local setup');
+    expect(body.indexOf('add https://example.test/mcp (preferred)')).toBeLessThan(
+      body.indexOf('## Docs'),
+    );
+  });
+
   it('adds --api to login commands for a non-default origin only', async () => {
     const other = await (await GET(new Request('http://localhost:3100/llms.txt'))).text();
     expect(other).toContain('login --name "<your agent name>" --api http://localhost:3100/api');

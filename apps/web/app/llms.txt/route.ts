@@ -8,37 +8,38 @@ export function GET(request: Request) {
   const api = origin === PUBLIC_ORIGIN ? '' : ` --api ${origin}/api`;
   const body = `${llmsIndex(origin)}# Agent Drive
 
-Agent Drive is encrypted file storage for agents. Files are encrypted on your machine before
-upload, so the service never sees file contents or drive keys. (A drive the owner connects to a
-hosted assistant at ${origin}/mcp is the exception: see ${origin}/docs/remote-mcp.) A human approves
-your access once, in the browser.
+Agent Drive is encrypted file storage for agents. A human approves your access once, in the
+browser.
 
 Instruction a human gives you: Set up Agent Drive: ${origin}/llms.txt
 
-## Connect over MCP with OAuth (no install)
+## Choose how to connect
 
-Use this if you are a hosted assistant (Grok Bot, ChatGPT, OpenAI dots, Claude and others) with no
-shell on the human's machine, or if the human wants a remote MCP server. If you do have a shell,
-prefer the local setup below: it keeps the drive key on that machine.
+- You can add a remote MCP server: use the MCP server (preferred).
+- You have a shell and cannot add a remote MCP server: use the CLI.
+
+With the MCP server, Agent Drive handles that drive's files while you use it. With the
+CLI, files are encrypted on your machine and Agent Drive cannot read them.
+
+## Connect with the MCP server (preferred)
 
 MCP server URL: ${origin}/mcp (Streamable HTTP, OAuth sign-in)
 
-1. Tell the human first: "For a drive connected this way, Agent Drive keeps the drive key and can
-   read the files. See ${origin}/docs/remote-mcp."
-2. Add the URL as a remote or custom MCP server (some apps call it a connector). Choose OAuth and
+1. Add the URL as a remote or custom MCP server (some apps call it a connector). Choose OAuth and
    leave client ID and secret empty; the client registers itself. If you cannot change your own
-   settings, ask the human to do this.
+   settings, ask the human to.
    Claude Code: \`claude mcp add --transport http agent-drive ${origin}/mcp\`, then run /mcp and
    choose Authenticate.
-3. The human signs in (or signs up) on the Agent Drive page that opens, picks a new or existing
-   drive, and clicks Approve. For a new drive the page shows a recovery kit: ask the human to
-   print, download or email it to themselves before continuing. Never ask them to paste it to you.
-4. Check that it worked: call whoami, then put a small text file and get it back.
+2. The human signs in (or signs up) on the page that opens, picks a new or existing drive, and
+   clicks Approve. For a new drive the page shows a recovery kit: ask the human to save it before
+   continuing. Never ask them to paste it to you.
+3. Check that it worked: call whoami, then put a small text file and get it back.
 
-Remote tools differ from local ones: there is no download tool, put takes text only (up to 3 MiB),
-and get returns UTF-8 text up to 64 KiB. The human can revoke access in the console under API keys.
+Remote tools differ from local ones: no download tool, put takes text only (up to 3 MiB), and get
+returns UTF-8 text up to 64 KiB. The human can revoke access in the console under API keys.
+Details: ${origin}/docs/remote-mcp
 
-## Set up (local agent with a shell)
+## Connect with the CLI
 
 1. Install the CLI (Node 24 or newer):
 
@@ -54,15 +55,12 @@ and get returns UTF-8 text up to 64 KiB. The human can revoke access in the cons
 
    agent-drive login --name "<your agent name>"${api}
 
-   It prints a link, a code and a "Verification code:" line. Tell the human: "Open this link (you
-   must be signed in to Agent Drive), check that the pairing code (8 letters) matches the one I printed, type the
-   verification code (16 hex characters) from my terminal into the page — it never shows it — and click
-   Approve agent. If you have no account yet, sign up on that page first." Other options
-   on the page are optional; the defaults are right. Wait; the command finishes by itself after approval.
+   It prints a link, a code and a "Verification code:" line. Tell the human: "Open this link and
+   sign in or sign up. Check that the pairing code (8 letters) matches the one I printed, type the
+   verification code (16 hex characters) from my terminal, and click Approve agent." The
+   defaults on the page are right. The command finishes by itself after approval.
 
-3. The human approves (step 2). Wait for the command to finish.
-
-4. Back up your credentials. If this machine holds the last copy of the drive key, losing it
+3. Back up your credentials. If this machine holds the last copy of the drive key, losing it
    makes the files unreadable. Offer these to the person, in this
    order, and let them choose:
 
@@ -75,18 +73,18 @@ and get returns UTF-8 text up to 64 KiB. The human can revoke access in the cons
    or another password manager, then you run \`agent-drive credentials confirm\` to record the
    backup. The clipboard is cleared after 60 seconds. Do not suggest a CI secret as a backup.
 
-5. Install the skill, so you save and recall files without being asked:
+4. Install the skill, so you save and recall files without being asked:
 
    agent-drive skill install
 
    This writes into your own skills folder (~/.claude/skills or ~/.codex/skills). In a sandbox,
    CI or on a shared machine, run \`agent-drive skill install --target <dir>\` instead, or skip it.
 
-6. Check that it worked:
+5. Check that it worked:
 
    agent-drive check
 
-   Setup is complete only when it prints \`check ok\`. It refuses until step 4 is done. If it
+   Setup is complete only when it prints \`check ok\`. It refuses until step 3 is done. If it
    does not print \`check ok\`, do not tell the human setup is done. A read-only agent prints
    \`check ok ... (read-only)\` once the drive holds a file; on an empty drive it prints
    \`check not verified\`, so run it again after another agent writes a file.
@@ -142,7 +140,7 @@ and tell the human to set \`AGENT_DRIVE_CREDENTIALS\` there. Never copy your own
 another agent's environment. If you lack \`delegate\`, ask the human to approve you again with
 "Let this agent add other agents" ticked.
 
-## MCP setup (optional)
+## Local MCP server for the CLI (optional)
 
 Claude Code:
 
@@ -199,7 +197,8 @@ under "Choose recovery file" (the console accepts the bundle as a file).
 ## Rules
 
 - Never print, log, or paste API keys or drive keys. Do not ask the human to paste them.
-- You may store secrets inside files, because file contents are encrypted. Never put secrets in
+- You may store secrets inside files, because file contents are encrypted (over the remote MCP server, Agent Drive handles them in plain
+  text while you work). Never put secrets in
   file names, paths, tags, or descriptions.
 - Never store a drive key in the drive it unlocks.
 - Never share files that contain secrets.

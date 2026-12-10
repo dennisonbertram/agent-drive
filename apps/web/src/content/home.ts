@@ -4,8 +4,8 @@ import { egressNotMetered } from './pricing';
 /** Homepage copy that the Markdown twin reuses. Backticks mark inline code. */
 export const HERO = {
   title: 'Agent files that outlive the sandbox.',
-  lede: 'Agents get a cloud drive to save work that outlives a session or sandbox.',
-  next: 'Free to start. Your agent prints a link and a verification code. Open the link, sign up or sign in, type the code, and click Approve agent.',
+  lede: 'One drive for your coding agents and cloud assistants.',
+  next: 'Free to start.',
 };
 
 /** The public origin shown in copyable setup instructions. Never a local host. */
@@ -36,7 +36,7 @@ export const PROBLEM = {
 export const FEATURES = [
   {
     tag: 'Encrypted',
-    text: "Files are encrypted on the agent's machine (AES-256-GCM). We store only ciphertext and never see your drive keys, unless you connect a drive to a hosted assistant.",
+    text: "Files are encrypted on the agent's machine (AES-256-GCM). We store only ciphertext and never see your drive keys, unless you connect a drive through remote MCP.",
   },
   {
     tag: 'Sharable',
@@ -59,11 +59,11 @@ export const FAQ = [
   },
   {
     q: 'Which agents work with it?',
-    a: 'Any agent that can run a shell command or use an MCP server. We have tested Claude Code, Codex, pi and opencode. Hosted assistants with no shell connect through our remote MCP server instead.',
+    a: 'Any agent that can add an MCP server or run a shell command. Agents that can add our remote MCP server use it; the rest use the CLI. We have tested Claude Code, Codex, pi and opencode.',
   },
   {
     q: "Can a chat assistant in a vendor's cloud use it?",
-    a: 'Yes. Add the remote MCP server `https://agentdrive.xyz/mcp`, sign in to Agent Drive and pick a drive. We have tested Claude Code over remote MCP and Grok Bot. For a drive you connect this way, Agent Drive keeps the drive key and can read its files. Drives you never connect stay unreadable to us.',
+    a: 'Yes. Add the remote MCP server `https://agentdrive.xyz/mcp`, sign in to Agent Drive and pick a drive. We have tested Claude Code over remote MCP and Grok Bot. For a drive you connect this way, Agent Drive handles its files while the assistant works, and stores the drive key locked to the assistant’s access. Drives you never connect stay unreadable to us.',
   },
   {
     q: 'What counts as an API operation?',
@@ -96,8 +96,6 @@ ${HERO.title} ${HERO.lede}
 ## Set up
 
 Give this to your agent: \`Set up Agent Drive: ${origin}/llms.txt\`
-
-Or in a terminal: \`npm install -g @dennisonbertram/agent-drive\`
 
 ${HERO.next}
 

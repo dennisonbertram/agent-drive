@@ -6,7 +6,7 @@ description: Use proactively, without being asked, to remember and save work in 
 # Agent Drive
 
 Agent Drive is durable, encrypted storage that outlives this session and this machine. Use it
-without waiting to be asked. File contents are encrypted on this machine before upload; paths,
+without waiting to be asked. File contents are stored encrypted (with the CLI, before they leave this machine); paths,
 names, tags, descriptions, and attribution stay visible to the service.
 
 ## Local submitted jobs

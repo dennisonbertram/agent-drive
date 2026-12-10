@@ -141,7 +141,6 @@ function Log({ heading, caption, rows }: { heading: string; caption: string; row
 
 export default function Home() {
   const instruction = `Set up Agent Drive: ${CANONICAL_ORIGIN}/llms.txt`;
-  const install = `npm install -g @dennisonbertram/agent-drive`;
   const paid = paidAvailable();
   const plans = [
     ['Free', PLANS.free],
@@ -173,13 +172,6 @@ export default function Home() {
             <p className="l-lede">{HERO.lede}</p>
             <SetupPanel instruction={instruction} label="Copy agent instruction" />
             <p className="l-next">{HERO.next}</p>
-            <p className="l-cli">
-              <span>or in a terminal:</span>{' '}
-              <span className="l-cmd">
-                <b>{install}</b>{' '}
-                <CopyButton text={install} caption="Copy command" className="l-copy" />
-              </span>
-            </p>
           </div>
           <HeroFigure />
         </div>

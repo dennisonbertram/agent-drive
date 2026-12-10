@@ -3026,7 +3026,7 @@ test('ux round 01: console menu keeps an open drive popover in bounds after resi
   }
 });
 
-test('ux round 03: phone console brand and landing Copy command have usable hitboxes', async ({
+test('ux round 03: phone console brand and landing Copy prompt have usable hitboxes', async ({
   page,
   context,
   baseURL,
@@ -3072,8 +3072,8 @@ test('ux round 03: phone console brand and landing Copy command have usable hitb
     for (const width of [320, 375]) {
       await page.setViewportSize({ width, height: 812 });
       await page.goto('/');
-      const command = page.locator('.l-copy');
-      await expect(command).toHaveAccessibleName('Copy command');
+      const command = page.locator('.l-hero .l-panel button');
+      await expect(command).toHaveAccessibleName('Copy agent instruction');
       await expect(command).toBeVisible();
       await assertTarget(command, width);
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
@@ -3081,7 +3081,7 @@ test('ux round 03: phone console brand and landing Copy command have usable hitb
       );
       await command.click();
       expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
-        'npm install -g @dennisonbertram/agent-drive',
+        'Set up Agent Drive: https://agentdrive.xyz/llms.txt',
       );
     }
     const driveId = await seededDrive(context, baseURL!, userId, 'Phone brand drive', [

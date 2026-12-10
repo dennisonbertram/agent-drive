@@ -8,6 +8,8 @@ Alternative start: give your agent this line, and it follows the same steps from
 Set up Agent Drive: https://agentdrive.xyz/llms.txt
 ```
 
+An agent that can add a remote MCP server connects through `https://agentdrive.xyz/mcp` instead, which is the preferred way. See [Remote MCP for hosted assistants](remote-mcp.md). The steps below are for the CLI.
+
 ## 1. Sign up
 
 Start here. Create your free account at [/sign-up](https://agentdrive.xyz/sign-up). If you skip this step, you can also sign up when the approval link in step 3 asks you to sign in.
