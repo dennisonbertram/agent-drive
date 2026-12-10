@@ -1079,9 +1079,19 @@ test('console files: browse folders like a drive', async ({ page, context, baseU
     await page.goBack();
     await expect(rows).toHaveCount(1);
     await expect(crumbNav.locator('[aria-current="page"]')).toHaveText('inbox');
+    const rootList = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return (
+        url.pathname === `/api/console/drives/${encodeURIComponent(drive.id)}/list` &&
+        url.searchParams.get('delimiter') === '/' &&
+        !url.searchParams.has('prefix')
+      );
+    });
     await crumbNav.getByRole('link', { name: 'All files' }).click();
-    await expect(rows).toHaveCount(7);
     await expect(page).not.toHaveURL(/path=/);
+    const rootListResponse = await rootList;
+    expect(rootListResponse.ok()).toBe(true);
+    await expect(rows).toHaveCount(7);
 
     // A file and a folder share a name; the folder opens, and the Unicode name survives reload.
     await page.getByRole('link', { name: 'reports', exact: true }).click();
