@@ -1514,9 +1514,9 @@ describe('deletion lifecycle', () => {
         Prefix: `objects/${fixture.accountId}/`,
       }),
     );
-    expect(
-      [...(partial.Versions ?? []), ...(partial.DeleteMarkers ?? [])].length,
-    ).toBeLessThan(101);
+    expect([...(partial.Versions ?? []), ...(partial.DeleteMarkers ?? [])].length).toBeLessThan(
+      101,
+    );
 
     // A transient store error retries the same way: the catch path must not
     // clear completed_at for an account job either.
@@ -1793,10 +1793,9 @@ describe('deletion lifecycle', () => {
           )
         ).rows[0]!.consumed_at,
       ).not.toBeNull();
-      await pool.query(
-        'UPDATE deletion_jobs SET not_before=now(),lease_until=NULL WHERE id=$1',
-        [jobId],
-      );
+      await pool.query('UPDATE deletion_jobs SET not_before=now(),lease_until=NULL WHERE id=$1', [
+        jobId,
+      ]);
 
       // Hold the contested authorization-code row so the purge's codes DELETE
       // queues on it inside its final transaction. oauth_codes is keyed by

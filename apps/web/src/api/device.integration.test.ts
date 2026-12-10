@@ -1775,9 +1775,10 @@ describe('client address trust', () => {
       return { status: response.status, body };
     };
     try {
-      const ipHashOf = async (
-        started: { status: number; body: Awaited<ReturnType<typeof json>> },
-      ) => {
+      const ipHashOf = async (started: {
+        status: number;
+        body: Awaited<ReturnType<typeof json>>;
+      }) => {
         expect(started.status).toBe(200);
         const row = await pool.query(
           'SELECT ip_hash FROM device_authorizations WHERE user_code = $1',

@@ -4,11 +4,13 @@ const {
   runDeletionMaintenance,
   cleanupAllExpiredUploads,
   cleanupDeviceAuthorizations,
+  cleanupAllPartnerRateLimits,
   runBillingMaintenance,
 } = vi.hoisted(() => ({
   runDeletionMaintenance: vi.fn(),
   cleanupAllExpiredUploads: vi.fn(),
   cleanupDeviceAuthorizations: vi.fn(),
+  cleanupAllPartnerRateLimits: vi.fn(),
   runBillingMaintenance: vi.fn(),
 }));
 
@@ -16,6 +18,7 @@ vi.mock('@/src/api/deletion', () => ({ runDeletionMaintenance }));
 vi.mock('@/src/api/upload-cleanup', () => ({
   cleanupAllExpiredUploads,
   cleanupDeviceAuthorizations,
+  cleanupAllPartnerRateLimits,
 }));
 vi.mock('@/src/billing/maintenance', () => ({ runBillingMaintenance }));
 
@@ -50,6 +53,7 @@ describe('maintenance cron route', () => {
     expect(response.status).toBe(503);
     expect(runDeletionMaintenance).not.toHaveBeenCalled();
     expect(cleanupAllExpiredUploads).not.toHaveBeenCalled();
+    expect(cleanupAllPartnerRateLimits).not.toHaveBeenCalled();
     expect(runBillingMaintenance).not.toHaveBeenCalled();
   });
 
@@ -59,20 +63,27 @@ describe('maintenance cron route', () => {
     expect(response.status).toBe(401);
     expect(runDeletionMaintenance).not.toHaveBeenCalled();
     expect(cleanupAllExpiredUploads).not.toHaveBeenCalled();
+    expect(cleanupAllPartnerRateLimits).not.toHaveBeenCalled();
     expect(runBillingMaintenance).not.toHaveBeenCalled();
   });
 
-  it('runs both cleanup jobs and not billing', async () => {
+  it('runs all cleanup jobs and not billing', async () => {
     const response = await GET(request('cleanup', `Bearer ${secret}`));
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
       job: 'cleanup',
-      results: { deletion: 'ok', uploads: 'ok', deviceAuthorizations: 'ok' },
+      results: {
+        deletion: 'ok',
+        uploads: 'ok',
+        deviceAuthorizations: 'ok',
+        partnerRateLimits: 'ok',
+      },
     });
     expect(runDeletionMaintenance).toHaveBeenCalledOnce();
     expect(cleanupAllExpiredUploads).toHaveBeenCalledOnce();
     expect(cleanupDeviceAuthorizations).toHaveBeenCalledOnce();
+    expect(cleanupAllPartnerRateLimits).toHaveBeenCalledOnce();
     expect(runBillingMaintenance).not.toHaveBeenCalled();
   });
 
@@ -84,9 +95,10 @@ describe('maintenance cron route', () => {
     expect(runBillingMaintenance).toHaveBeenCalledOnce();
     expect(runDeletionMaintenance).not.toHaveBeenCalled();
     expect(cleanupAllExpiredUploads).not.toHaveBeenCalled();
+    expect(cleanupAllPartnerRateLimits).not.toHaveBeenCalled();
   });
 
-  it('continues to the second cleanup job when the first one fails', async () => {
+  it('continues to the later cleanup jobs when the first one fails', async () => {
     runDeletionMaintenance.mockRejectedValueOnce(new Error('private detail'));
 
     const response = await GET(request('cleanup', `Bearer ${secret}`));
@@ -94,9 +106,39 @@ describe('maintenance cron route', () => {
     expect(response.status).toBe(500);
     expect(await response.json()).toEqual({
       job: 'cleanup',
-      results: { deletion: 'failed', uploads: 'ok', deviceAuthorizations: 'ok' },
+      results: {
+        deletion: 'failed',
+        uploads: 'ok',
+        deviceAuthorizations: 'ok',
+        partnerRateLimits: 'ok',
+      },
     });
     expect(cleanupAllExpiredUploads).toHaveBeenCalledOnce();
+    expect(cleanupDeviceAuthorizations).toHaveBeenCalledOnce();
+    expect(cleanupAllPartnerRateLimits).toHaveBeenCalledOnce();
+    expect(runBillingMaintenance).not.toHaveBeenCalled();
+  });
+
+  it('keeps per-job isolation when partner rate-limit cleanup fails', async () => {
+    cleanupAllPartnerRateLimits.mockRejectedValueOnce(new Error('private detail'));
+
+    const response = await GET(request('cleanup', `Bearer ${secret}`));
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({
+      job: 'cleanup',
+      results: {
+        deletion: 'ok',
+        uploads: 'ok',
+        deviceAuthorizations: 'ok',
+        partnerRateLimits: 'failed',
+      },
+    });
+    expect(runDeletionMaintenance).toHaveBeenCalledOnce();
+    expect(cleanupAllExpiredUploads).toHaveBeenCalledOnce();
+    expect(cleanupDeviceAuthorizations).toHaveBeenCalledOnce();
+    expect(cleanupAllPartnerRateLimits).toHaveBeenCalledOnce();
+    expect(runBillingMaintenance).not.toHaveBeenCalled();
   });
 
   it('returns 400 for an unknown job', async () => {
@@ -105,6 +147,7 @@ describe('maintenance cron route', () => {
     expect(response.status).toBe(400);
     expect(runDeletionMaintenance).not.toHaveBeenCalled();
     expect(cleanupAllExpiredUploads).not.toHaveBeenCalled();
+    expect(cleanupAllPartnerRateLimits).not.toHaveBeenCalled();
     expect(runBillingMaintenance).not.toHaveBeenCalled();
   });
 });

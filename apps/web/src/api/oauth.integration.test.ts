@@ -1322,7 +1322,13 @@ describe('deletion', () => {
         try {
           const exchangeReq = token(raceClientId, code, verifier);
           await waitForLockWaiters('%agents%', 1);
-          const revokeReq = consoleCall(`/agents/${agentId}/revoke`, 'POST', undefined, false, ns.userId);
+          const revokeReq = consoleCall(
+            `/agents/${agentId}/revoke`,
+            'POST',
+            undefined,
+            false,
+            ns.userId,
+          );
           await waitForLockWaiters('%agents%', 2);
           await locker.query('COMMIT');
           const [exchanged, revoked] = await Promise.all([exchangeReq, revokeReq]);
