@@ -8,7 +8,9 @@ import {
 } from './client.js';
 import {
   type AgentDriveConfig,
+  canonicalDriveId,
   configPath,
+  driveRecordEntry,
   isValidDriveKey,
   keysForOrigin,
   machineName,
@@ -238,7 +240,7 @@ export async function deviceLogin(options: DeviceLoginOptions) {
   )
     throw new Error('Agent Drive returned an invalid login grant. Run `agent-drive login` again.');
   const grantedInterval = grant.interval ?? 5;
-  if (!Number.isSafeInteger(grantedInterval))
+  if (!Number.isSafeInteger(grantedInterval) || grantedInterval < 1)
     throw new Error('Agent Drive returned an invalid login grant. Run `agent-drive login` again.');
   // The API response is untrusted terminal input. Accept only the server's fixed user-code
   // alphabet, then build the URL from the API origin the caller configured; never print or open
@@ -259,18 +261,20 @@ export async function deviceLogin(options: DeviceLoginOptions) {
   if (options.openBrowser) openUrl(link);
 
   // Poll on an absolute wall-clock deadline: a stalled or retried fetch can never outlive the
-  // grant, and the interval is clamped into a documented positive range (1s to 60s). `elapsed`
-  // tracks the grant's own schedule for expiry; the wall-clock deadline bounds real time.
+  // grant. The server's interval is honored as given — including values above 60 seconds —
+  // and `elapsed` tracks the grant's own schedule for expiry.
   const deadlineAt = now() + grant.expires_in * 1000;
-  let interval = Math.min(60, Math.max(1, grantedInterval));
+  let interval = grantedInterval;
   let elapsed = 0;
   let failures = 0;
   let token: TokenResponse | undefined;
   while (!token) {
+    // The next permitted poll must land inside BOTH the grant's schedule and the wall-clock
+    // deadline; one that could only arrive after either means the login is already over.
     if (elapsed + interval > grant.expires_in) throw expired();
     const wallRemaining = deadlineAt - now();
-    if (wallRemaining <= 0) throw expired();
-    await sleep(Math.min(interval * 1000, wallRemaining));
+    if (wallRemaining <= interval * 1000) throw expired();
+    await sleep(interval * 1000);
     elapsed += interval;
     if (now() >= deadlineAt) throw expired();
     // Abort the in-flight token request if the deadline passes while it is outstanding. The
@@ -310,7 +314,7 @@ export async function deviceLogin(options: DeviceLoginOptions) {
     }
     const code = result.data.error;
     if (code === 'authorization_pending') continue;
-    if (code === 'slow_down') interval = Math.min(60, interval + 5);
+    if (code === 'slow_down') interval += 5;
     else if (code === 'access_denied')
       throw new Error(
         typeof result.data.error_description === 'string'
@@ -529,9 +533,13 @@ export async function grantLogin(options: {
   // origin and are never offered by grant.
   const driveKeys = keysForOrigin(options.config, client.apiOrigin);
   const ids = Object.keys(driveKeys);
-  const drive = options.drive ?? (ids.length === 1 ? ids[0] : undefined);
-  if (!drive) throw new Error('Pass --drive <id>; this machine holds no single default drive key.');
-  const driveKey = driveKeys[drive];
+  const requested = options.drive ?? (ids.length === 1 ? ids[0] : undefined);
+  if (!requested)
+    throw new Error('Pass --drive <id>; this machine holds no single default drive key.');
+  // --drive is a UUID: normalize its case, then match stored keys case-insensitively so a
+  // legacy uppercase record spelling still resolves.
+  const drive = canonicalDriveId(requested);
+  const driveKey = driveRecordEntry(driveKeys, drive);
   if (!driveKey) throw new Error(`There is no drive key for ${drive} on this machine.`);
   const code = options.code.toUpperCase();
   const who = await client.whoami();

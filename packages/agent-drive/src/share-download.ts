@@ -352,15 +352,43 @@ function abortReason(signal: AbortSignal) {
     : (new DOMException('The operation was aborted.', 'AbortError') as unknown as Error);
 }
 
+// DNS resolution is not abortable, but the wait for it is: an aborted signal settles the
+// transport immediately instead of queueing behind a slow or hung lookup. The underlying
+// lookup promise stays subscribed through the race, so its later settle is handled.
+function lookupWithAbort(
+  lookupAll: CipherLookupAll,
+  hostname: string,
+  signal: AbortSignal | undefined,
+) {
+  const pending = lookupAll(hostname);
+  if (!signal) return pending;
+  if (signal.aborted) return Promise.reject(abortReason(signal));
+  return new Promise<Awaited<ReturnType<CipherLookupAll>>>((resolvePromise, rejectPromise) => {
+    const onAbort = () => rejectPromise(abortReason(signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+    pending.then(
+      (answers) => {
+        signal.removeEventListener('abort', onAbort);
+        resolvePromise(answers);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        rejectPromise(error);
+      },
+    );
+  });
+}
+
 /** HTTPS transport that connects to a single DNS-validated public address. */
 export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTransport {
   const lookupAll = deps.lookupAll ?? defaultCipherLookupAll;
   const request = deps.request ?? httpsRequest;
   return async (url, signal) => {
     const hostname = url.hostname.replace(/^\[|\]$/gu, '');
+    if (signal?.aborted) throw abortReason(signal);
     // Fail closed: a lookup error, an empty answer set, or ANY non-public candidate — including
     // one private address mixed among public ones — rejects before a socket is opened.
-    const answers = await lookupAll(hostname);
+    const answers = await lookupWithAbort(lookupAll, hostname, signal);
     if (answers.length === 0)
       throw new Error('Share download host did not resolve to any address.');
     for (const answer of answers)
@@ -388,13 +416,28 @@ export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTra
       };
       const options = {
         method: 'GET',
+        // No connection pooling: a pooled socket would bypass lookup entirely and could
+        // reuse a connection opened for different resolved addresses.
+        agent: false,
         // The socket connects to exactly the validated address; Host, SNI and certificate
-        // verification still use the URL's hostname.
+        // verification still use the URL's hostname. Node calls lookup with all:true when
+        // autoSelectFamily is in play and expects an array of candidates back; the single
+        // pinned answer must satisfy BOTH callback shapes.
         lookup: (
           _hostname: string,
-          _lookupOptions: unknown,
-          callback: (error: NodeJS.ErrnoException | null, address: string, family: number) => void,
-        ) => callback(null, pinned.address, pinned.family),
+          lookupOptions: { all?: boolean } | undefined,
+          callback: (
+            error: NodeJS.ErrnoException | null,
+            address: string | Array<{ address: string; family: number }>,
+            family?: number,
+          ) => void,
+        ) => {
+          if (lookupOptions?.all === true) {
+            callback(null, [{ address: pinned.address, family: pinned.family }]);
+          } else {
+            callback(null, pinned.address, pinned.family);
+          }
+        },
         ...(isIP(hostname) ? {} : { servername: hostname }),
       };
       const req = request(url, options as RequestOptions, (incoming) => {
@@ -405,7 +448,9 @@ export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTra
         incoming.once('close', releaseAbort);
         const status = incoming.statusCode ?? 0;
         if (status >= 300 && status < 400) {
-          incoming.resume();
+          // Destroy rather than drain: a redirect body is unbounded and is never used, so
+          // resuming it would download attacker-controlled bytes for no reason.
+          incoming.destroy();
           settle(() =>
             rejectPromise(new Error('Share download URL redirected; refusing to follow.')),
           );
@@ -655,6 +700,9 @@ export async function downloadShareToFile(
   const tempPath = join(stagingDir, 'payload.bin');
   let stagingReady = false;
   let stagingId: { dev: number; ino: number } | undefined;
+  // Set once the published destination is verified to be the staged inode: payload.bin is
+  // then the user's output file and must never be scrubbed, even if a later step throws.
+  let committed = false;
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   // Node has no dirfd-relative open/rename, so the staging path can be re-resolved by another
   // local user with write access to the parent at any await point. The helper returns the
@@ -731,6 +779,7 @@ export async function downloadShareToFile(
     // Closing this fully needs dirfd-relative or CAS rename APIs (renameat2/openat2), which
     // Node does not expose — a native addon would require owner approval.
     await assertDestinationUnchanged(destinationPath, expectedDestination);
+    if (options.signal?.aborted) throw abortError(options.signal);
     if (overwrite && expectedDestination) {
       await rename(tempPath, destinationPath);
     } else {
@@ -743,20 +792,24 @@ export async function downloadShareToFile(
       published.dev !== stagedStat.dev ||
       published.ino !== stagedStat.ino
     ) {
-      // Whatever sits at the destination is not the verified staged inode — remove it rather
-      // than leave foreign content at the requested output path.
-      await rm(destinationPath, { force: true }).catch(() => undefined);
+      // Whatever sits at the destination is NOT the verified staged inode — it belongs to
+      // another writer (or was swapped in after publication). It is not ours to remove:
+      // deleting it could destroy a file this process never created.
       throw new Error('Published file does not match the verified staged plaintext.');
     }
-    // The staging path may have been swapped since the last check: only remove it by path
-    // while it still resolves to the verified inode. On a mismatch the directory is left in
-    // place — after publication its payload.bin is the same inode as the output file, so
-    // there is no separate plaintext copy to scrub, and deleting by path could remove a
-    // foreign directory.
+    committed = true;
+    // Verified publication is the commit point: from here the output file exists and is
+    // correct, so a later abort must not turn it into a reported failure. The staging path
+    // may still have been swapped since the last check: only remove it by path while it
+    // still resolves to the verified inode. On a mismatch the directory is left in place —
+    // after publication its payload.bin is the same inode as the output file, so there is
+    // no separate plaintext copy to scrub, and deleting by path could remove a foreign
+    // directory.
     const stagingIntact = await stagingMatches();
-    await handle.close();
+    // Publication already committed: a close error here must not report failure for a file
+    // that is correctly in place.
+    await handle.close().catch(() => undefined);
     handle = undefined;
-    if (options.signal?.aborted) throw abortError(options.signal);
     let cleanupWarning: string | undefined;
     if (stagingIntact) {
       try {
@@ -778,6 +831,18 @@ export async function downloadShareToFile(
   } catch (error) {
     await share.cancel();
     if (stagingReady) {
+      // Publication has not happened on this path, so payload.bin is never the user's output
+      // file: zero the plaintext through the still-open handle FIRST — it follows the inode
+      // even if the directory was moved — because a successful rm only unlinks the name and
+      // the data blocks may persist on disk. After commit the staged inode IS the published
+      // file, so scrubbing is skipped entirely.
+      const openHandle = committed ? undefined : handle;
+      if (openHandle) {
+        await openHandle.truncate(0).catch(() => undefined);
+        await openHandle.sync().catch(() => undefined);
+        await openHandle.close().catch(() => undefined);
+        handle = undefined;
+      }
       // Removing by path is only trustworthy while the parent is intact AND the staging path
       // still resolves to the verified private directory: if either was renamed or replaced,
       // rm(stagingDir) can report success while deleting a foreign directory or leaving
@@ -806,15 +871,6 @@ export async function downloadShareToFile(
         );
       }
       if (!removed || !parentIntact) {
-        // Unlink could not be verified: zero the plaintext through the still-open handle —
-        // it follows the inode to wherever the directory was moved — then report the path.
-        const openHandle = handle;
-        if (openHandle) {
-          await openHandle.truncate(0).catch(() => undefined);
-          await openHandle.sync().catch(() => undefined);
-          await openHandle.close().catch(() => undefined);
-          handle = undefined;
-        }
         stagingReady = false;
         const report = new Error(
           `Download failed and the plaintext staging directory could not be fully removed: ${stagingDir}. ` +

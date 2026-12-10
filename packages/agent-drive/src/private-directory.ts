@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { chmod, lstat, mkdir, stat } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
+import { userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 
 // Creates (or verifies) a directory only the current user can enter, for staging plaintext
@@ -116,12 +117,21 @@ async function currentUserSid(run: PrivateDirectoryCommandRunner, env: NodeJS.Pr
   return match[1];
 }
 
+// Carries the target path to the PowerShell -Command scripts through the environment, never
+// as an interpolated argument: a pathname is data, not code, and $args parsing after -Command
+// has edge cases (leading dashes, quoting) that an environment variable does not.
+const ACL_TARGET_ENV = 'AGENT_DRIVE_ACL_TARGET';
+
+function aclEnvironment(path: string) {
+  return { ...minimalAclEnvironment(), [ACL_TARGET_ENV]: path };
+}
+
 // Grants exactly one ACE — full control for the current user — with inheritance removed, then
 // reads the DACL back and requires every ACE to be that user's non-inherited Allow/FullControl.
 // No SYSTEM, Administrators, or TrustedInstaller principal is added: the staging directory is
 // private scratch space for one download and needs no service access.
 async function ensureWindowsPrivateDirectory(path: string, run: PrivateDirectoryCommandRunner) {
-  const env = minimalAclEnvironment();
+  const env = aclEnvironment(path);
   const sid = await currentUserSid(run, env);
   const system32 = system32Directory(env);
   await run(
@@ -130,7 +140,7 @@ async function ensureWindowsPrivateDirectory(path: string, run: PrivateDirectory
     env,
   );
   const script = [
-    '$p = $args[0]',
+    '$p = $env:AGENT_DRIVE_ACL_TARGET',
     '$acl = Get-Acl -LiteralPath $p',
     'foreach ($ace in $acl.Access) {',
     '  $id = $ace.IdentityReference.Value',
@@ -140,7 +150,7 @@ async function ensureWindowsPrivateDirectory(path: string, run: PrivateDirectory
   ].join('; ');
   const listing = await run(
     join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    ['-NoProfile', '-NonInteractive', '-Command', script, path],
+    ['-NoProfile', '-NonInteractive', '-Command', script],
     env,
   );
   const aceLines = listing.stdout
@@ -182,8 +192,15 @@ export async function ensurePrivateDirectory(
   });
   if (info.isSymbolicLink() || !info.isDirectory())
     throw new Error(`Private directory path is not a real directory: ${path}`);
-  if ((options.platform ?? process.platform) === 'win32') {
-    await ensureWindowsPrivateDirectory(path, options.run ?? defaultRunner);
+  const platform = options.platform ?? process.platform;
+  const run = options.run ?? defaultRunner;
+  if (platform === 'win32') {
+    await ensureWindowsPrivateDirectory(path, run);
+  } else if (platform === 'darwin') {
+    // Mode bits alone do not remove inherited ACLs on macOS: `chmod -N` strips every ACE,
+    // then the mode is set explicitly. The read-back below requires zero remaining ACEs.
+    await run('/bin/chmod', ['-N', path], minimalAclEnvironment());
+    await chmod(path, 0o700);
   } else {
     await chmod(path, 0o700);
   }
@@ -195,9 +212,16 @@ export async function ensurePrivateDirectory(
     !verified.isDirectory() ||
     verified.dev !== info.dev ||
     verified.ino !== info.ino ||
-    ((options.platform ?? process.platform) !== 'win32' && (verified.mode & 0o777) !== 0o700)
+    (platform !== 'win32' && (verified.mode & 0o777) !== 0o700)
   )
     throw new Error(`Private directory could not be verified: ${path}`);
+  if (platform === 'darwin') {
+    const aces = await readDarwinAces(path, run);
+    if (aces.length > 0)
+      throw new Error(
+        `Private directory retains ACL entries after chmod -N: ${path} (${aces[0]!.principal})`,
+      );
+  }
   return verified;
 }
 
@@ -225,10 +249,10 @@ const TRUSTED_PARENT_SIDS = new Set(['S-1-5-18', 'S-1-5-32-544']);
 // then rename staging entries. Deny ACEs cannot grant anything and are ignored. An empty or
 // unparseable listing fails closed — an unreadable or NULL DACL cannot be proven safe.
 async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCommandRunner) {
-  const env = minimalAclEnvironment();
+  const env = aclEnvironment(path);
   const sid = await currentUserSid(run, env);
   const script = [
-    '$p = $args[0]',
+    '$p = $env:AGENT_DRIVE_ACL_TARGET',
     'while ($p) {',
     '  $acl = Get-Acl -LiteralPath $p',
     "  $owner = ''",
@@ -246,7 +270,7 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
   ].join('; ');
   const listing = await run(
     join(system32Directory(env), 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    ['-NoProfile', '-NonInteractive', '-Command', script, path],
+    ['-NoProfile', '-NonInteractive', '-Command', script],
     env,
   );
   const lines = listing.stdout
@@ -288,17 +312,82 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
   }
 }
 
-// POSIX predicate for one directory in the chain: only the owner may write, or the directory
-// is sticky and owned by root or the current user (a foreign owner could chmod the sticky
-// bit away, so ownership — not just the bit — is what makes a shared directory safe).
-function assertPosixTrustedDirectory(dir: string, info: Stats) {
+// POSIX predicate for one directory in the chain. Every level must be owned by root or the
+// effective user even at 0755: a foreign owner can chmod the directory writable later and
+// then rename staging entries. On top of ownership, either only the owner may write, or the
+// directory is sticky (a foreign owner could chmod the sticky bit away, so ownership — not
+// just the bit — is what makes a shared directory safe).
+export function assertPosixTrustedDirectory(dir: string, info: Pick<Stats, 'uid' | 'mode'>) {
+  const uid = process.geteuid?.() ?? process.getuid?.() ?? -1;
+  if (info.uid !== 0 && info.uid !== uid)
+    throw new Error(
+      `Refusing to stage plaintext beneath a directory not owned by root or the current user: ${dir}`,
+    );
   const mode = info.mode & 0o7777;
   if ((mode & 0o022) === 0) return; // only the owner can create, rename, or delete entries
-  if ((mode & 0o1000) !== 0) {
-    const uid = process.getuid?.() ?? -1;
-    if (info.uid === 0 || info.uid === uid) return;
-  }
+  if ((mode & 0o1000) !== 0) return; // sticky, and the owner was proven trusted above
   throw new Error(`Refusing to stage plaintext in a shared writable directory: ${dir}`);
+}
+
+// macOS ACL rights that let a principal create, rename, delete, or retag directory entries.
+// Read/search/list rights cannot tamper with entries and are ignored.
+const DARWIN_DANGEROUS_ACL_RIGHTS = new Set([
+  'add_file',
+  'add_subdirectory',
+  'delete_child',
+  'delete',
+  'write',
+  'writeattr',
+  'writeextattr',
+  'writesecurity',
+  'writeacl',
+  'chown',
+]);
+
+type DarwinAce = { principal: string; allow: boolean; rights: string[] };
+
+// Parses `ls -le` output: the directory's own entry line followed by indented ACE lines of
+// the form `<n>: user:<name> allow <rights>` / `<n>: group:<name> deny <rights>` /
+// `<n>: everyone allow <rights>`.
+function parseDarwinAcls(stdout: string): DarwinAce[] {
+  const aces: DarwinAce[] = [];
+  for (const line of stdout.split(/\r?\n/u)) {
+    const named = /^\s*\d+:\s+(user|group):(.+?)\s+(allow|deny)\s+(.+)$/u.exec(line);
+    const everyone = /^\s*\d+:\s+everyone\s+(allow|deny)\s+(.+)$/u.exec(line);
+    if (!named && !everyone) continue;
+    const principal = named ? `${named[1]}:${named[2]}` : 'everyone';
+    const action = named ? named[3] : everyone![1];
+    const rightsText = named ? named[4] : everyone![2];
+    aces.push({
+      principal,
+      allow: action === 'allow',
+      // macOS prints ACE rights comma-separated on current releases and
+      // space-separated on older ones; right names never contain either, so split on both.
+      rights: (rightsText ?? '').split(/[\s,]+/u).filter(Boolean),
+    });
+  }
+  return aces;
+}
+
+async function readDarwinAces(dir: string, run: PrivateDirectoryCommandRunner) {
+  const listing = await run('/bin/ls', ['-led', dir], minimalAclEnvironment());
+  return parseDarwinAcls(listing.stdout);
+}
+
+// macOS mode bits do not see ACLs: an inherited `group:everyone allow add_file,delete_child…`
+// entry grants write/delete regardless of 0700. Every Allow ACE carrying a dangerous right
+// must name the current user or root; group/everyone entries cannot be membership-verified
+// cheaply, so they fail closed. Deny ACEs cannot grant anything and are ignored.
+async function assertDarwinTrustedAcls(dir: string, run: PrivateDirectoryCommandRunner) {
+  const username = userInfo().username;
+  for (const ace of await readDarwinAces(dir, run)) {
+    if (!ace.allow) continue;
+    if (!ace.rights.some((right) => DARWIN_DANGEROUS_ACL_RIGHTS.has(right))) continue;
+    if (ace.principal === `user:${username}` || ace.principal === 'user:root') continue;
+    throw new Error(
+      `Refusing to stage plaintext in a shared writable directory: ${dir} (${ace.principal})`,
+    );
+  }
 }
 
 /**
@@ -307,20 +396,24 @@ function assertPosixTrustedDirectory(dir: string, info: Stats) {
  * ciphertext is fetched. The full chain is required because an untrusted-writable ancestor
  * can rename the staging parent itself and redirect every path beneath it. POSIX accepts a
  * directory only the owner can write, or a sticky shared directory owned by root or the
- * current user. Windows requires each directory's owner plus every write-capable Allow ACE
- * on its DACL to name the current user, SYSTEM, or Administrators; when a DACL cannot be
- * read back it fails closed. Anything else is rejected as shared-writable.
+ * current user; on macOS, inherited ACLs are checked per directory as well. Windows requires
+ * each directory's owner plus every write-capable Allow ACE on its DACL to name the current
+ * user, SYSTEM, or Administrators; when a DACL cannot be read back it fails closed. Anything
+ * else is rejected as shared-writable.
  */
 export async function assertTrustedStagingParent(
   path: string,
   options: EnsurePrivateDirectoryOptions = {},
 ): Promise<void> {
-  if ((options.platform ?? process.platform) === 'win32') {
+  const platform = options.platform ?? process.platform;
+  if (platform === 'win32') {
     await assertWindowsTrustedParent(path, options.run ?? defaultRunner);
     return;
   }
+  const run = options.run ?? defaultRunner;
   for (let dir = path; ; dir = dirname(dir)) {
     assertPosixTrustedDirectory(dir, await stat(dir));
+    if (platform === 'darwin') await assertDarwinTrustedAcls(dir, run);
     if (dirname(dir) === dir) return;
   }
 }

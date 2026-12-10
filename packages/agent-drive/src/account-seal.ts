@@ -13,8 +13,10 @@ import { mkdir, open, readFile, rename, rm, rmdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AgentDriveApiError, AgentDriveClient } from './client.js';
 import {
+  canonicalDriveId,
   configPath,
   driveKeyEnvironmentName,
+  driveRecordEntry,
   keysForOrigin,
   type AgentDriveConfig,
 } from './config.js';
@@ -448,11 +450,11 @@ export async function sealDrivesToAccount(opts: {
     // origin it was saved for, whatever path (keys, resolveKey, env fallback) supplied it.
     // Explicitly supplied keys (env/--key-file, a just-created drive key) differ from the
     // saved value, so they stay allowed. No network call happens for a refused key.
-    const saved = config.driveKeys?.[target.driveId];
+    const saved = driveRecordEntry(config.driveKeys, target.driveId);
     if (
       saved !== undefined &&
       saved === target.driveKey &&
-      config.driveKeyOrigins?.[target.driveId] !== origin
+      driveRecordEntry(config.driveKeyOrigins, target.driveId) !== origin
     ) {
       result.set(target.driveId, 'wrong origin');
       return false;
@@ -610,22 +612,32 @@ export async function heldSealTargets(opts: {
       ...(opts.agentOnly?.keys() ?? []),
     ],
   );
+  const originKeys = keysForOrigin(opts.config, opts.origin);
+  const selectedDriveId = opts.selectedDriveId && canonicalDriveId(opts.selectedDriveId);
   const targets: SealTarget[] = [];
-  for (const driveId of candidates) {
-    let driveKey = opts.keys?.[driveId] ?? opts.resolveKey?.(driveId);
+  const seen = new Set<string>();
+  for (const rawId of candidates) {
+    // Callers pass --drive ids and stored record keys in whatever case they were written;
+    // canonicalize so one drive is one target and every lookup below is exact.
+    const driveId = canonicalDriveId(rawId);
+    if (seen.has(driveId)) continue;
+    seen.add(driveId);
+    let driveKey =
+      (opts.keys ? driveRecordEntry(opts.keys, driveId) : undefined) ??
+      opts.resolveKey?.(driveId);
     if (!driveKey) {
       const envKey = process.env[driveKeyEnvironmentName(driveId)]?.trim();
       if (envKey) {
         driveKey = envKey;
-      } else if (driveId === opts.selectedDriveId) {
+      } else if (driveId === selectedDriveId) {
         // Identical to the command's own resolution — env-per-drive, AGENT_DRIVE_KEY, key
         // file — except the saved-key fallback must be bound to this origin.
         driveKey =
           process.env.AGENT_DRIVE_KEY?.trim() ||
           (opts.keyFile ? (await readFile(opts.keyFile, 'utf8')).trim() : undefined) ||
-          keysForOrigin(opts.config, opts.origin)[driveId];
+          driveRecordEntry(originKeys, driveId);
       } else {
-        driveKey = keysForOrigin(opts.config, opts.origin)[driveId];
+        driveKey = driveRecordEntry(originKeys, driveId);
       }
     }
     if (!driveKey) continue;
@@ -691,9 +703,10 @@ export async function autoSealHeldKeys(opts: {
   try {
     const origin = opts.client.apiOrigin;
     const held = Object.keys(keysForOrigin(opts.config, origin));
-    const early = new Set(opts.driveIds ?? held);
-    if (opts.selectedDriveId) early.add(opts.selectedDriveId);
-    if (opts.keys) for (const id of Object.keys(opts.keys)) early.add(id);
+    // Throttle state and drive listings are keyed canonically; normalize flag spellings so
+    // an uppercase --drive still hits the 24h check instead of resealing every run.
+    const early = new Set([...(opts.driveIds ?? held), ...(opts.keys ? Object.keys(opts.keys) : [])].map(canonicalDriveId));
+    if (opts.selectedDriveId) early.add(canonicalDriveId(opts.selectedDriveId));
     if (!early.size) return;
     const rawFingerprint = process.env.AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT;
     const expectedFingerprint = expectedAccountFingerprint(rawFingerprint);

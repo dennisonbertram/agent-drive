@@ -262,6 +262,39 @@ describe('import', () => {
     expect(saved.driveKeys).toEqual({ [D1.toUpperCase()]: key });
   });
 
+  it('checks every case-variant spelling for a conflict before treating the key as saved', async () => {
+    const { dir } = await setup();
+    const key = generateDriveKey();
+    const other = generateDriveKey();
+    const upper = IA.toUpperCase();
+    // Two spellings of one drive id from before canonicalization: the first matches the
+    // imported key, the second holds a different one. Checking only the first match would
+    // wrongly skip the write and keep the conflicting key.
+    await writeFile(
+      join(dir, 'config.json'),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        apiKey: 'tok',
+        driveKeys: { [upper]: key, [IA]: other },
+        driveKeyOrigins: { [upper]: 'https://x.test', [IA]: 'https://x.test' },
+      }),
+    );
+    const file = JSON.stringify({ format: 'agent-drive-key-v1', driveId: IA, key });
+    await expect(importCredentials(file, 'file')).rejects.toThrow(/different key/u);
+  });
+
+  it('finds the saved key when --drive uses another UUID case spelling', async () => {
+    const { dir } = await setup();
+    const key = generateDriveKey();
+    await writeConfig({
+      driveKeys: { [IA]: key },
+      driveKeyOrigins: { [IA]: 'https://x.test' },
+    });
+    const path = join(dir, 'out.key.json');
+    await exportRecoveryFile({ drive: IA.toUpperCase(), to: path });
+    expect(JSON.parse(await readFile(path, 'utf8')).key).toBe(key);
+  });
+
   it('exports only a drive-specific key, never the generic AGENT_DRIVE_KEY', async () => {
     const { dir, key } = await setup();
     const generic = generateDriveKey();

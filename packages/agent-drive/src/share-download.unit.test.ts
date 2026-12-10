@@ -1,5 +1,6 @@
 import {
   chmod,
+  link,
   mkdir,
   mkdtemp,
   readdir,
@@ -113,6 +114,27 @@ vi.mock('./private-directory.js', async (importOriginal) => {
   };
 });
 
+// Fires after a successful hard-link publication so a test can act in the exact window
+// between link() and the post-publication inode check. Inert unless a test arms it; the
+// hard-link support probe uses a different target name and is ignored by the hooks below.
+const publicationHooks = vi.hoisted(() => ({
+  afterLink: undefined as undefined | ((newPath: string) => void | Promise<void>),
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    link: (async (
+      existingPath: Parameters<typeof actual.link>[0],
+      newPath: Parameters<typeof actual.link>[1],
+    ) => {
+      await actual.link(existingPath, newPath);
+      await publicationHooks.afterLink?.(String(newPath));
+    }) as typeof actual.link,
+  };
+});
+
 const getRandomValues = <T extends Uint8Array>(array: T) => webcrypto.getRandomValues(array);
 const SHARE_ID = 'abcdefghijklmnopqrstuv';
 const dirs: string[] = [];
@@ -120,6 +142,7 @@ const dirs: string[] = [];
 afterEach(async () => {
   vi.unstubAllGlobals();
   privateDirectoryHooks.afterEnsure = undefined;
+  publicationHooks.afterLink = undefined;
   await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
 
@@ -493,6 +516,39 @@ describe('pinned cipher transport', () => {
     expect(fake.calls).toHaveLength(0);
   });
 
+  it('settles promptly when aborted while the DNS lookup is still pending', async () => {
+    const fake = fakeRequest();
+    // A lookup that never answers on its own: only the abort can settle the transport.
+    const transport = createCipherTransport({
+      lookupAll: () => new Promise(() => undefined),
+      request: fake.request,
+    });
+    const controller = new AbortController();
+    const pending = transport(cipherUrl, controller.signal);
+    // Let the transport reach the pending lookup, then abort.
+    await new Promise((resolve) => setImmediate(resolve));
+    controller.abort();
+    await expect(pending).rejects.toThrow(/abort/iu);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it('rejects an already-aborted signal before resolving DNS', async () => {
+    const fake = fakeRequest();
+    let lookups = 0;
+    const transport = createCipherTransport({
+      lookupAll: async () => {
+        lookups += 1;
+        return [{ address: '93.184.216.34', family: 4 }];
+      },
+      request: fake.request,
+    });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(transport(cipherUrl, controller.signal)).rejects.toThrow(/abort/iu);
+    expect(lookups).toBe(0);
+    expect(fake.calls).toHaveLength(0);
+  });
+
   it('connects through the validated address while preserving Host, SNI, and the query', async () => {
     const fake = fakeRequest();
     const transport = createCipherTransport({
@@ -508,14 +564,26 @@ describe('pinned cipher transport', () => {
     expect(options.servername).toBe('storage.public-cdn.io');
     const lookup = options.lookup as (
       host: string,
-      opts: unknown,
-      cb: (error: Error | null, address: string, family: number) => void,
+      opts: { all?: boolean } | undefined,
+      cb: (
+        error: Error | null,
+        address: string | Array<{ address: string; family: number }>,
+        family?: number,
+      ) => void,
     ) => void;
     const pinned: Array<[Error | null, string, number]> = [];
     lookup('ignored.example', {}, (error, address, family) =>
-      pinned.push([error, address, family]),
+      pinned.push([error, address as string, family ?? -1]),
     );
     expect(pinned).toEqual([[null, '93.184.216.34', 4]]);
+    // Node calls lookup with all:true under autoSelectFamily and expects candidate objects.
+    const allPinned: Array<[Error | null, unknown]> = [];
+    lookup('ignored.example', { all: true }, (error, address) =>
+      allPinned.push([error, address]),
+    );
+    expect(allPinned).toEqual([[null, [{ address: '93.184.216.34', family: 4 }]]]);
+    // No connection pooling: a pooled socket would bypass lookup entirely.
+    expect(options.agent).toBe(false);
     fake.respond(fakeResponse(200, new Uint8Array([1, 2, 3])));
     const reply = await pending;
     expect(reply).toMatchObject({ ok: true, status: 200 });
@@ -544,7 +612,7 @@ describe('pinned cipher transport', () => {
     await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
   });
 
-  it('rejects a redirect without following it and resumes the response body', async () => {
+  it('rejects a redirect by destroying the response instead of draining it', async () => {
     const fake = fakeRequest();
     const transport = createCipherTransport({
       lookupAll: lookupAllOf({ address: '93.184.216.34', family: 4 }),
@@ -552,11 +620,14 @@ describe('pinned cipher transport', () => {
     });
     const pending = transport(cipherUrl, undefined);
     await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
-    const res = fakeResponse(302);
+    const res = fakeResponse(302, new Uint8Array([1, 2, 3]));
     const resume = vi.spyOn(res, 'resume');
+    const destroy = vi.spyOn(res, 'destroy');
     fake.respond(res);
     await expect(pending).rejects.toThrow(/redirected/u);
-    expect(resume).toHaveBeenCalled();
+    // The redirect body is never used and unbounded: it is destroyed, not drained.
+    expect(destroy).toHaveBeenCalled();
+    expect(resume).not.toHaveBeenCalled();
   });
 
   it('surfaces a non-2xx status as a reply the caller rejects', async () => {
@@ -859,6 +930,87 @@ describe('downloadShareToFile publication', () => {
     expect(seen).toEqual(['https://storage.public-cdn.io/bucket/object?X-Amz-Signature=abc']);
     // Only the share metadata request went through fetch; ciphertext stayed on the transport.
     expect(calls.filter((c) => !c.url.includes('/api/shares/'))).toHaveLength(0);
+  });
+
+  it('never removes a foreign destination when the published inode does not match', async () => {
+    const { url, ciphertext } = await fixture('impostor swap');
+    okShareFetch(ciphertext);
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    // A same-UID writer replaces the just-published destination before the inode check: the
+    // hard link briefly made out.txt our payload's inode, then a foreign file took the path.
+    publicationHooks.afterLink = async (newPath) => {
+      if (!newPath.endsWith('out.txt')) return;
+      const foreign = join(dir, 'foreign.txt');
+      await writeFile(foreign, 'foreign content');
+      await rename(foreign, newPath);
+    };
+    try {
+      await expect(downloadShareToFile(url, out)).rejects.toThrow(/does not match/u);
+    } finally {
+      publicationHooks.afterLink = undefined;
+    }
+    // Whatever sits at the destination is not ours to remove: the foreign file survives intact.
+    expect(await readFile(out, 'utf8')).toBe('foreign content');
+    expect((await readdir(dir)).filter((n) => n.includes('agent-drive-share'))).toHaveLength(0);
+  });
+
+  it('treats verified publication as the commit point: a later abort is not a failure', async () => {
+    const { url, ciphertext } = await fixture('commit point');
+    okShareFetch(ciphertext);
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    const controller = new AbortController();
+    // The abort lands after the hard link published the verified inode but before the
+    // function returns: the output file exists and is correct, so this must resolve.
+    publicationHooks.afterLink = async (newPath) => {
+      if (newPath.endsWith('out.txt')) controller.abort();
+    };
+    try {
+      const result = await downloadShareToFile(url, out, { signal: controller.signal });
+      expect(result.bytes).toBeGreaterThan(0);
+    } finally {
+      publicationHooks.afterLink = undefined;
+    }
+    expect(await readFile(out, 'utf8')).toBe('commit point');
+    expect((await readdir(dir)).filter((n) => n.includes('agent-drive-share'))).toHaveLength(0);
+  });
+
+  it('scrubs the payload inode on failure even when staging removal succeeds', async () => {
+    const { url, ciphertext } = await fixture('scrub before rm');
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    // A second hard link keeps the payload inode alive past the staging rm, so the test can
+    // observe whether the plaintext was zeroed before unlink.
+    const survivor = join(dir, 'survivor.bin');
+    let feed: ((chunk: Uint8Array) => void) | undefined;
+    let finish: (() => void) | undefined;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        feed = (chunk) => controller.enqueue(chunk);
+        finish = () => controller.close();
+      },
+    });
+    okShareFetch(ciphertext, { body: () => new Response(stream, { status: 200 }) });
+    const promise = downloadShareToFile(url, out);
+    // Wait for payload.bin, pin its inode, then race a competitor onto the destination and
+    // finish the ciphertext: publication fails the unchanged-destination check.
+    let payloadPath: string | undefined;
+    await vi.waitFor(async () => {
+      const name = (await readdir(dir)).find((entry) => entry.startsWith('.agent-drive-share-'));
+      expect(name).toBeDefined();
+      const candidate = join(dir, name!, 'payload.bin');
+      await stat(candidate);
+      payloadPath = candidate;
+    });
+    await link(payloadPath!, survivor);
+    await writeFile(out, 'competitor');
+    feed!(ciphertext);
+    finish!();
+    await expect(promise).rejects.toThrow(/changed|already exists/u);
+    // rm(stagingDir) succeeded, but the scrub ran first: the surviving inode is zeroed.
+    expect((await stat(survivor)).size).toBe(0);
+    expect(await readFile(out, 'utf8')).toBe('competitor');
   });
 });
 

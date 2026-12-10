@@ -947,28 +947,74 @@ describe('deviceLogin', () => {
       await expect(r.promise).rejects.toThrow(/invalid/iu);
       expect(r.sleeps).toEqual([]);
     }
-    // JSON cannot carry NaN or Infinity; non-number and non-safe-integer interval values are
-    // what the API could send. Unsafe values are rejected, never clamped.
-    for (const interval of ['fast', true, {}, [5], 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    // JSON cannot carry NaN or Infinity; non-number, non-positive, and non-safe-integer
+    // interval values are what the API could send. Unsafe values are rejected, never clamped.
+    for (const interval of ['fast', true, {}, [5], 0.5, 0, -5, Number.MAX_SAFE_INTEGER + 1]) {
       const r = run(() => json(400, {}), { started: { ...start, interval } });
       await expect(r.promise).rejects.toThrow(/invalid/iu);
       expect(r.sleeps).toEqual([]);
     }
   });
 
-  it('clamps the poll interval into the documented positive range', async () => {
+  it('honors server poll intervals above 60 seconds', async () => {
     const token = () => json(200, { access_token: 't', drive_ids: [DD], new_drive_id: DD });
     for (const [interval, expected] of [
-      [0, 1000],
-      [-5, 1000],
-      [120, 60_000],
-      [500, 60_000],
+      [5, 5000],
+      [120, 120_000],
+      [500, 500_000],
     ] as const) {
       await setup();
       const r = run(token, { started: { ...start, interval, expires_in: 600 } });
       await r.promise;
       expect(r.sleeps).toEqual([expected]);
     }
+  });
+
+  it('adds a full 5 seconds on slow_down even beyond the old 60-second cap', async () => {
+    await setup();
+    const r = run(async (n) => {
+      if (n === 0) return json(400, { error: 'slow_down' });
+      return json(200, { access_token: 't', drive_ids: [DD], new_drive_id: DD });
+    }, { started: { ...start, interval: 59, expires_in: 600 } });
+    await r.promise;
+    // 59s initial interval, then slow_down raises it to 64s — never clamped back to 60.
+    expect(r.sleeps).toEqual([59_000, 64_000]);
+  });
+
+  it('stops without sleeping when the next permitted poll would exceed the deadline', async () => {
+    await setup();
+    let clock = 1_000_000;
+    const sleeps: number[] = [];
+    let polls = 0;
+    const fetcher = async (url: RequestInfo | URL) => {
+      if (String(url).endsWith('/oauth/device_authorization'))
+        return json(200, { ...start, expires_in: 10, interval: 5 });
+      polls += 1;
+      // The poll response is slow: it consumes wall-clock budget without advancing the
+      // grant's own interval schedule.
+      clock += 3000;
+      return json(400, { error: 'authorization_pending' });
+    };
+    await expect(
+      deviceLogin({
+        apiUrl: 'https://x.test/api',
+        name: 'bot',
+        machine: 'box',
+        fetch: fetcher as typeof fetch,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          clock += ms;
+        },
+        now: () => clock,
+        log: () => undefined,
+        openBrowser: false,
+      }),
+    ).rejects.toThrow(/expired/iu);
+    // The grant schedule still permits a second poll at t=10s, but wall time ran out at
+    // t=8s after the first slow poll: that poll could never complete, so no truncated
+    // sleep toward the deadline happens — the loop stops immediately.
+    expect(sleeps).toEqual([5000]);
+    expect(polls).toBe(1);
   });
 
   it('aborts a stalled token fetch when the deadline expires', async () => {

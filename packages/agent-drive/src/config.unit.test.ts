@@ -9,6 +9,7 @@ import { encodeBundle } from './credentials.js';
 import {
   configPath,
   DEFAULT_API_URL,
+  driveRecordEntry,
   readConfig,
   resolveConnection,
   resolveDriveKey,
@@ -346,6 +347,13 @@ describe('private CLI configuration', () => {
     it('uses the flag when given', () => {
       expect(resolveDriveId(B, {}, api)).toBe(B);
     });
+    it('normalizes an uppercase --drive UUID to the canonical spelling', () => {
+      const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+      const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      expect(resolveDriveId(upper, {}, api)).toBe(lower);
+      // Non-UUID ids are not drive ids and pass through untouched.
+      expect(resolveDriveId('DriveA', {}, api)).toBe('DriveA');
+    });
     it('defaults to the only drive key saved for this API origin', () => {
       const config = { driveKeys: { [A]: 'k' }, driveKeyOrigins: { [A]: 'https://x.test' } };
       expect(resolveDriveId(undefined, config, api)).toBe(A);
@@ -464,6 +472,36 @@ describe('private CLI configuration', () => {
     it('withholds a saved key with no recorded origin', async () => {
       const unmarked = { driveKeys: { [A]: savedKey } };
       expect(await resolveDriveKey(A, 'https://x.test/api', undefined, unmarked)).toBeUndefined();
+    });
+    it('finds the saved key regardless of request or stored id case', async () => {
+      // A must contain hex letters for case variants to differ; the describe's A is digits.
+      const mixed = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const mixedUpper = mixed.toUpperCase();
+      const lowerSaved = {
+        driveKeys: { [mixed]: savedKey },
+        driveKeyOrigins: { [mixed]: 'https://x.test' },
+      };
+      const upperSaved = {
+        driveKeys: { [mixedUpper]: savedKey },
+        driveKeyOrigins: { [mixedUpper]: 'https://x.test' },
+      };
+      // Uppercase request against canonicalized lowercase records, and a lowercase request
+      // against a legacy uppercase-stored record: both resolve the same key.
+      expect(
+        await resolveDriveKey(mixedUpper, 'https://x.test/api', undefined, lowerSaved),
+      ).toBe(savedKey);
+      expect(await resolveDriveKey(mixed, 'https://x.test/api', undefined, upperSaved)).toBe(
+        savedKey,
+      );
+    });
+    it('driveRecordEntry fails closed on conflicting case-variant spellings', async () => {
+      const mixed = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const conflicting = { [mixed.toUpperCase()]: 'key-a', [mixed]: 'key-b' };
+      expect(() => driveRecordEntry(conflicting, mixed)).toThrow(/case variants/u);
+      // Same-valued spellings are unambiguous and resolve.
+      expect(
+        driveRecordEntry({ [mixed.toUpperCase()]: 'key-a', [mixed]: 'key-a' }, mixed),
+      ).toBe('key-a');
     });
     it('keeps explicit env and --key-file precedence at any origin', async () => {
       const envName = `AGENT_DRIVE_KEY_${A.toUpperCase().replace(/[^A-Z0-9]/gu, '_')}`;

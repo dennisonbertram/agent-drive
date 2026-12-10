@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  assertPosixTrustedDirectory,
   assertTrustedStagingParent,
   ensurePrivateDirectory,
   type PrivateDirectoryCommandRunner,
@@ -114,7 +115,10 @@ describe('ensurePrivateDirectory Windows', () => {
     const ps = calls[2];
     expect(ps?.args).toContain('-NoProfile');
     expect(ps?.args).toContain('-NonInteractive');
-    expect(ps?.args.at(-1)).toBe(target);
+    // The path travels through a fixed environment variable, never as a -Command argument:
+    // a pathname is data, and $args parsing after -Command has quoting edge cases.
+    expect(ps?.args).not.toContain(target);
+    expect(ps?.env.AGENT_DRIVE_ACL_TARGET).toBe(target);
   });
 
   it('passes paths as arguments, never through a shell', async () => {
@@ -151,6 +155,8 @@ describe('ensurePrivateDirectory Windows', () => {
             'HOMEDRIVE',
             'HOMEPATH',
             'OS',
+            // The one deliberate exception: the ACL target path itself, passed as data.
+            'AGENT_DRIVE_ACL_TARGET',
           ]).toContain(key);
         }
       }
@@ -212,6 +218,97 @@ describe('ensurePrivateDirectory Windows', () => {
       await expect(ensurePrivateDirectory(target, { platform: 'win32', run })).rejects.toThrow();
     },
   );
+});
+
+describe('assertPosixTrustedDirectory', () => {
+  const euid = process.geteuid?.() ?? process.getuid?.() ?? 0;
+
+  it('rejects a 0755 directory owned by another user even without write bits', () => {
+    // A foreign owner can chmod the directory writable later and then rename staging entries.
+    expect(() =>
+      assertPosixTrustedDirectory('/x', { uid: 9999, mode: 0o40755 }),
+    ).toThrow(/not owned by root or the current user/u);
+  });
+
+  it('accepts a 0755 directory owned by root or the effective user', () => {
+    expect(() => assertPosixTrustedDirectory('/x', { uid: 0, mode: 0o40755 })).not.toThrow();
+    expect(() => assertPosixTrustedDirectory('/x', { uid: euid, mode: 0o40755 })).not.toThrow();
+  });
+
+  it('rejects a sticky shared directory owned by another user', () => {
+    expect(() =>
+      assertPosixTrustedDirectory('/x', { uid: 9999, mode: 0o41777 }),
+    ).toThrow(/not owned by root or the current user/u);
+  });
+});
+
+describe('ensurePrivateDirectory macOS', () => {
+  function darwinRunner(aclStdout: string) {
+    return fakeAclRunner((call) => {
+      const exe = call.command.split('/').pop();
+      if (exe === 'chmod') return { stdout: '' };
+      if (exe === 'ls') return { stdout: aclStdout };
+      return { stdout: '' };
+    });
+  }
+
+  it('strips inherited ACLs with chmod -N, then requires a clean read-back', async () => {
+    const dir = await tempDir();
+    const target = join(dir, 'staging');
+    const { calls, run } = darwinRunner(`drwx------  2 user  staff  64 Jan  1 00:00 ${target}\n`);
+    await ensurePrivateDirectory(target, { platform: 'darwin', run });
+    const chmodCall = calls.find((c) => c.command === '/bin/chmod');
+    expect(chmodCall?.args).toEqual(['-N', target]);
+    const lsCall = calls.find((c) => c.command === '/bin/ls');
+    expect(lsCall?.args).toEqual(['-led', target]);
+  });
+
+  it('fails closed when an ACL survives chmod -N', async () => {
+    const dir = await tempDir();
+    const target = join(dir, 'staging');
+    const { run } = darwinRunner(
+      `drwx------@ 3 user  staff  96 Jan  1 00:00 ${target}\n` +
+        ' 0: group:everyone deny delete\n',
+    );
+    // A deny ACE still counts as a retained ACL entry: chmod -N must leave zero ACEs.
+    await expect(ensurePrivateDirectory(target, { platform: 'darwin', run })).rejects.toThrow(
+      /retains ACL entries/u,
+    );
+  });
+});
+
+describe('assertTrustedStagingParent macOS', () => {
+  // stat() runs for real against a mkdtemp directory (0700, current user); only the ACL
+  // read-back is faked, keeping the test deterministic on any host.
+  function darwinAclRunner(aclStdout: string) {
+    return fakeAclRunner((call) => {
+      const exe = call.command.split('/').pop();
+      if (exe === 'ls') return { stdout: aclStdout };
+      return { stdout: '' };
+    });
+  }
+
+  it('rejects an Allow ACE granting entry tampering to an untrusted principal', async () => {
+    const dir = await tempDir();
+    const { run } = darwinAclRunner(
+      `drwx------  2 user  staff  64 Jan  1 00:00 ${dir}\n` +
+        ' 0: group:everyone allow add_file,delete_child\n',
+    );
+    await expect(assertTrustedStagingParent(dir, { platform: 'darwin', run })).rejects.toThrow(
+      /shared writable/u,
+    );
+  });
+
+  it('accepts deny ACEs, read-only Allow ACEs, and dangerous rights held by root', async () => {
+    const dir = await tempDir();
+    const { run } = darwinAclRunner(
+      `drwx------@ 4 user  staff  128 Jan  1 00:00 ${dir}\n` +
+        ' 0: group:everyone deny delete\n' +
+        ' 1: user:root allow add_file,delete_child\n' +
+        ' 2: group:staff allow list,search,readattr\n',
+    );
+    await assertTrustedStagingParent(dir, { platform: 'darwin', run });
+  });
 });
 
 describe('assertTrustedStagingParent POSIX', () => {

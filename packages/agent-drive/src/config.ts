@@ -40,10 +40,12 @@ export async function resolveLoginApiUrl(flag: string | undefined) {
 
 /** The --drive flag, else the only drive key saved for this API origin, else an error naming the choices. */
 export function resolveDriveId(flag: string | undefined, config: AgentDriveConfig, apiUrl: string) {
-  if (flag) return flag;
+  // Drive ids are case-insensitive UUIDs; an explicit flag is normalized so every downstream
+  // lookup and record write sees the canonical spelling.
+  if (flag) return canonicalDriveId(flag);
   const origin = originOf(apiUrl);
   const ids = Object.keys(config.driveKeys ?? {}).filter(
-    (id) => config.driveKeyOrigins?.[id] === origin,
+    (id) => driveRecordEntry(config.driveKeyOrigins, id) === origin,
   );
   if (ids.length === 1) return ids[0]!;
   throw new Error(
@@ -199,6 +201,46 @@ function canonicalizeDriveRecords(config: AgentDriveConfig): AgentDriveConfig {
     out.driveKeySources = canonicalizeDriveRecord(config.driveKeySources);
   if (config.keyBackup !== undefined) out.keyBackup = canonicalizeDriveRecord(config.keyBackup);
   return out;
+}
+
+/** Canonical lowercase form of a UUID-shaped drive id; anything else passes through. */
+export function canonicalDriveId(id: string) {
+  return DRIVE_ID_KEY.test(id) ? id.toLowerCase() : id;
+}
+
+/**
+ * Case-insensitive lookup in a drive-id-keyed config record. Records written before
+ * canonicalization may still carry another spelling of the same UUID, and callers may pass a
+ * --drive id in any case, so EVERY stored spelling of the id must agree before a value is
+ * returned — an exact match does not exempt the other spellings from the conflict check.
+ * Two stored spellings whose values differ fail closed — which is authoritative is
+ * unknowable. Non-UUID keys match exactly only.
+ */
+export function driveRecordEntry<T>(
+  record: Record<string, T> | undefined,
+  id: string,
+): T | undefined {
+  if (record === undefined) return undefined;
+  if (!DRIVE_ID_KEY.test(id))
+    return Object.hasOwn(record, id) ? record[id] : undefined;
+  const lower = id.toLowerCase();
+  let found: T | undefined;
+  let matched = false;
+  for (const [key, value] of Object.entries(record)) {
+    // A case-variant of a UUID-shaped id is itself UUID-shaped, so case-insensitive
+    // equality is the whole match — no shape check on the stored key is needed.
+    if (key.toLowerCase() !== lower) continue;
+    if (matched) {
+      const same =
+        typeof found === 'object' && found !== null && typeof value === 'object' && value !== null
+          ? JSON.stringify(found) === JSON.stringify(value)
+          : found === value;
+      if (!same) throw new Error('Saved config contains case variants of the same drive id.');
+    }
+    found = value;
+    matched = true;
+  }
+  return matched ? found : undefined;
 }
 
 export function writeConfig(config: AgentDriveConfig, options?: WriteConfigOptions) {
@@ -608,7 +650,7 @@ export function machineName() {
 export function keysForOrigin(config: AgentDriveConfig, origin: string) {
   return Object.fromEntries(
     Object.entries(config.driveKeys ?? {}).filter(
-      ([id, key]) => config.driveKeyOrigins?.[id] === origin && isValidDriveKey(key),
+      ([id, key]) => driveRecordEntry(config.driveKeyOrigins, id) === origin && isValidDriveKey(key),
     ),
   );
 }
@@ -653,8 +695,10 @@ export async function resolveDriveKey(
   const origin = originOf(apiUrl);
   if (origin === undefined) return undefined;
   const saved = config ?? {};
-  const key = saved.driveKeys?.[driveId];
-  return key !== undefined && saved.driveKeyOrigins?.[driveId] === origin && isValidDriveKey(key)
+  const key = driveRecordEntry(saved.driveKeys, driveId);
+  return key !== undefined &&
+    driveRecordEntry(saved.driveKeyOrigins, driveId) === origin &&
+    isValidDriveKey(key)
     ? key
     : undefined;
 }

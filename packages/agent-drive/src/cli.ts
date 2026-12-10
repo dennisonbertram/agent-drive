@@ -30,9 +30,11 @@ import {
 } from './credentials.js';
 import { installSkill, packagedSkillPath } from './skill.js';
 import {
+  canonicalDriveId,
   configPath,
   DEFAULT_API_URL,
   driveKeyEnvironmentName,
+  driveRecordEntry,
   keysForOrigin,
   machineName,
   originOf,
@@ -242,7 +244,8 @@ async function connect(
   } catch (error) {
     missingDrive = error instanceof Error ? error.message : undefined;
   }
-  const drive = args.values.drive?.[0] ?? defaultDrive;
+  const driveFlag = args.values.drive?.[0];
+  const drive = driveFlag ? canonicalDriveId(driveFlag) : defaultDrive;
   const driveKey = drive
     ? await resolveDriveKey(drive, connection.apiUrl, args.values['key-file'], connection.config)
     : undefined;
@@ -303,7 +306,7 @@ async function sealSavedConnectionAfterKeyChange() {
 function requiredDrive(args: ReturnType<typeof parse>) {
   const id = args.values.drive?.[0] ?? defaultDrive;
   if (!id) throw new Error(missingDrive ?? 'A --drive ID is required.');
-  return id;
+  return canonicalDriveId(id);
 }
 
 function parsePositiveInt(flag: string, value: string | undefined) {
@@ -685,7 +688,8 @@ async function run(command: string, raw: string[]) {
     } else {
       if (
         args.values.drive !== undefined &&
-        (args.values.drive.length !== 1 || args.values.drive[0] !== registryMount.driveId)
+        (args.values.drive.length !== 1 ||
+          canonicalDriveId(args.values.drive[0]!) !== canonicalDriveId(registryMount.driveId))
       )
         throw new Error(`--drive does not match the drive registered for '${name}'.`);
       if (args.values.api !== undefined && args.values.api !== registryMount.apiUrl)
@@ -1060,10 +1064,11 @@ async function run(command: string, raw: string[]) {
         drives: Object.fromEntries(
           Object.keys(config.driveKeys ?? {}).map((id) => {
             const keyFrom = keySourceLabel(id, { config, checkedDriveId: id });
+            const backup = driveRecordEntry(config.keyBackup, id);
             return [
               id,
-              config.keyBackup?.[id]
-                ? { backedUp: true, ...config.keyBackup[id], ...(keyFrom ? { keyFrom } : {}) }
+              backup
+                ? { backedUp: true, ...backup, ...(keyFrom ? { keyFrom } : {}) }
                 : keyFrom
                   ? { backedUp: true, keyFrom }
                   : { backedUp: false },
@@ -2054,14 +2059,14 @@ async function run(command: string, raw: string[]) {
       keyBackup: Object.fromEntries(
         Object.keys(config.driveKeys ?? {})
           .filter((id) => !who.driveIds || who.driveIds.includes(id))
-          .map((id) => [id, config.keyBackup?.[id] ?? null]),
+          .map((id) => [id, driveRecordEntry(config.keyBackup, id) ?? null]),
       ),
     });
   }
   if (command === 'check') {
     const who = await client.whoami();
     const candidates = who.driveIds ?? Object.keys(connection.config.driveKeys ?? {});
-    const explicit = args.values.drive?.[0];
+    const explicit = args.values.drive?.[0] ? canonicalDriveId(args.values.drive[0]) : undefined;
     const keys = await localKeyMap([...candidates, ...(explicit ? [explicit] : [])], (id) =>
       resolveDriveKey(id, connection.apiUrl, args.values['key-file'], connection.config),
     );

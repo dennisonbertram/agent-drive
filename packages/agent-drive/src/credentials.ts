@@ -14,7 +14,9 @@ import {
 import {
   readConfig,
   resolveDriveKey,
+  canonicalDriveId,
   driveKeyEnvironmentName,
+  driveRecordEntry,
   resolveDriveId,
   resolveLoginApiUrl,
   writeConfig,
@@ -255,7 +257,7 @@ function originOf(url: string) {
 }
 
 export function unbackedUp(config: AgentDriveConfig, driveIds: string[]) {
-  return driveIds.filter((id) => !config.keyBackup?.[id]);
+  return driveIds.filter((id) => driveRecordEntry(config.keyBackup, id) === undefined);
 }
 
 type Io = { isTTY: boolean; write: (text: string) => Promise<void> };
@@ -474,7 +476,7 @@ export async function exportRecoveryFile(options: {
     throw new Error(`${options.to} already exists; pass --force to overwrite it.`);
   await requireParentFolder(options.to);
   const key = await recoveryKey(options);
-  const file = { format: 'agent-drive-key-v1', driveId: options.drive, key };
+  const file = { format: 'agent-drive-key-v1', driveId: canonicalDriveId(options.drive), key };
   await writeBundleFile(options.to, JSON.stringify(file, null, 2), options.force);
 }
 
@@ -487,7 +489,7 @@ export async function copyDriveKey(
   deps: TargetDeps = realTargetDeps,
 ) {
   const key = await recoveryKey(options);
-  const file = { format: 'agent-drive-key-v1', driveId: options.drive, key };
+  const file = { format: 'agent-drive-key-v1', driveId: canonicalDriveId(options.drive), key };
   return copyToClipboard(
     JSON.stringify(file),
     Boolean(options.keepClipboard),
@@ -503,10 +505,10 @@ async function recoveryKey(options: { drive: string; apiUrl?: string }) {
   // Only a key that is specifically for this drive: its per-drive env var, or the saved key
   // recorded for this drive at this origin. AGENT_DRIVE_KEY is not bound to a drive id.
   const origin = originOf(apiUrl);
-  const savedKey = config.driveKeys?.[options.drive];
+  const savedKey = driveRecordEntry(config.driveKeys, options.drive);
   const key =
     process.env[driveKeyEnvironmentName(options.drive)]?.trim() ||
-    (origin !== undefined && config.driveKeyOrigins?.[options.drive] === origin
+    (origin !== undefined && driveRecordEntry(config.driveKeyOrigins, options.drive) === origin
       ? savedKey
       : undefined);
   if (!key) throw new Error(`This machine has no saved key for drive ${options.drive}.`);
@@ -530,7 +532,7 @@ export async function confirmCredentials(method: 'stdout' | 'file' = 'stdout') {
     throw new Error(
       'There is no matching credentials export to confirm. Run `agent-drive credentials export` first.',
     );
-  const ids = pending.driveIds.filter((id) => config.driveKeys?.[id]);
+  const ids = pending.driveIds.filter((id) => driveRecordEntry(config.driveKeys, id) !== undefined);
   const at = new Date().toISOString();
   await writeConfig({
     keyBackup: Object.fromEntries(ids.map((id) => [id, { at, method }])),
@@ -568,17 +570,19 @@ export async function importCredentials(text: string, method: 'file' | 'stdout',
         {
           guard: (current) => {
             // Drive ids are case-insensitive UUIDs; a saved record may still carry another
-            // spelling until the next write canonicalizes it.
-            const existingEntry = Object.entries(current.driveKeys ?? {}).find(
+            // spelling until the next write canonicalizes it. EVERY case-insensitive match
+            // must agree with the imported key before the already-saved no-op is allowed —
+            // checking only the first match could miss a second spelling holding a
+            // different key, which is a conflict, not a duplicate.
+            const existingEntries = Object.entries(current.driveKeys ?? {}).filter(
               ([id]) => id.toLowerCase() === file.driveId.toLowerCase(),
             );
-            const existing = existingEntry?.[1];
-            if (existing === undefined) return;
-            if (existing !== file.key)
-              throw new Error(
-                `This machine already has a different key for drive ${file.driveId}. Nothing was changed.`,
-              );
-            throw SKIP_WRITE;
+            for (const [, existing] of existingEntries)
+              if (existing !== file.key)
+                throw new Error(
+                  `This machine already has a different key for drive ${file.driveId}. Nothing was changed.`,
+                );
+            if (existingEntries.length > 0) throw SKIP_WRITE;
           },
         },
       );
@@ -667,8 +671,8 @@ export async function reportEnvBackups(
   const ids: string[] = [];
   for (const [id, key] of Object.entries(bundle.driveKeys))
     if (
-      effectiveConfig.driveKeyOrigins?.[id] === origin &&
-      effectiveConfig.driveKeys?.[id] === key &&
+      driveRecordEntry(effectiveConfig.driveKeyOrigins, id) === origin &&
+      driveRecordEntry(effectiveConfig.driveKeys, id) === key &&
       (await resolveDriveKey(id, apiUrl, undefined, effectiveConfig)) === key
     )
       ids.push(id);
