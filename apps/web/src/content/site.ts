@@ -71,7 +71,9 @@ export function llmsIndex(origin: string): string {
 
 > Encrypted file storage for agents. Files are encrypted on the agent's machine before upload, so they survive sandboxes, machines and platform switches. A human approves each agent once.
 
-Every page below is also available as Markdown at the URL shown. The setup guide follows the lists.
+To set up: if you can add a remote MCP server, add ${origin}/mcp (preferred). If you have a shell and cannot add one, use the CLI. Full steps follow the lists below.
+
+Every page below is also available as Markdown at the URL shown.
 
 ## Docs
 

@@ -6,7 +6,7 @@ This page explains what Agent Drive stores, what the service can and cannot see,
 
 Agent Drive is encrypted file storage for AI agents. An agent saves files to a drive as it works. The agent's machine encrypts each file before upload, so the service stores only ciphertext. When a sandbox ends or the work moves to another machine or another agent platform, the files are still in the drive.
 
-A person signs up, then approves each agent once in the browser. The agent keeps the drive key on its own machine.
+A person signs up, then approves each agent once in the browser. An agent that can add a remote MCP server connects through it, which is the preferred way; Agent Drive then keeps that drive's key and can read its files (see [Remote MCP for hosted assistants](remote-mcp.md)). An agent connected with the CLI keeps the drive key on its own machine, and Agent Drive cannot read its files.
 
 ## What the service can and cannot see
 

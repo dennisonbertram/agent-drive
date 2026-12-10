@@ -13,7 +13,6 @@ import {
   FEATURES,
   GAMES,
   HERO,
-  HOSTED,
   PROBLEM,
   PROTEIN,
   RELAY,
@@ -142,7 +141,6 @@ function Log({ heading, caption, rows }: { heading: string; caption: string; row
 
 export default function Home() {
   const instruction = `Set up Agent Drive: ${CANONICAL_ORIGIN}/llms.txt`;
-  const install = `npm install -g @dennisonbertram/agent-drive`;
   const paid = paidAvailable();
   const plans = [
     ['Free', PLANS.free],
@@ -168,40 +166,14 @@ export default function Home() {
 
       <section className="l-hero">
         <div className="l-wrap l-g">
-          <div className="l-main">
+          <div>
             <div className="l-tag">Portable storage for agents</div>
             <h1>{HERO.title}</h1>
             <p className="l-lede">{HERO.lede}</p>
             <SetupPanel instruction={instruction} label="Copy agent instruction" />
             <p className="l-next">{HERO.next}</p>
-            <p className="l-cli">
-              <span>or in a terminal:</span>{' '}
-              <span className="l-cmd">
-                <b>{install}</b>{' '}
-                <CopyButton text={install} caption="Copy command" className="l-copy" />
-              </span>
-            </p>
           </div>
           <HeroFigure />
-          <div className="l-asst">
-            <div className="l-tag">{HOSTED.tag}</div>
-            <p>{HOSTED.text}</p>
-            <p className="l-url">
-              <b>{HOSTED.url}</b>{' '}
-              <CopyButton
-                text={HOSTED.url}
-                label="Copy MCP server URL"
-                caption="Copy URL"
-                className="l-copy"
-              />
-            </p>
-            <p>
-              {HOSTED.privacy}{' '}
-              <Link href="/docs/remote-mcp#what-the-service-can-read">
-                What the service can read
-              </Link>
-            </p>
-          </div>
         </div>
       </section>
 

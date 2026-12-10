@@ -230,7 +230,7 @@ export function TeFigure({
     let raf = 0;
     let last = 0;
     const tick = (now: number) => {
-      t += Math.min(now - last, 100) / 1000;
+      t += cl(now - last, 0, 100) / 1000; // the first rAF time can precede `last`
       last = now;
       paint();
       raf = requestAnimationFrame(tick);

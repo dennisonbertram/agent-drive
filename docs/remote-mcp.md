@@ -1,6 +1,6 @@
 # Remote MCP for hosted assistants
 
-Hosted assistants such as Claude, ChatGPT, OpenAI dots and Grok Bot cannot run the `agent-drive` command or keep a drive key on a machine of their own. For them, Agent Drive runs an MCP server at `https://agentdrive.xyz/mcp`. You add that address to the assistant, sign in to Agent Drive once, pick a drive, and the assistant can read and write that drive.
+The remote MCP server at `https://agentdrive.xyz/mcp` is the preferred way to connect any agent or assistant that can add a remote MCP server, including hosted assistants such as Claude, ChatGPT, OpenAI dots and Grok Bot. You add that address to the assistant, sign in to Agent Drive once, pick a drive, and the assistant can read and write that drive. An agent with a shell that cannot add a remote MCP server uses the [CLI](quickstart.md) instead.
 
 Read [What the service can read](#what-the-service-can-read) before you connect a drive. Signing in is all an assistant needs, so the service keeps the drive's key for it.
 

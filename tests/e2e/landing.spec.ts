@@ -31,12 +31,7 @@ test.describe('landing page', () => {
   test('says what happens next under the hero copy box', async ({ page }) => {
     await page.goto('/');
     await expect(
-      page
-        .locator('.l-hero')
-        .getByText(
-          'Free to start. Your agent prints a link and a verification code. Open the link, sign up or sign in, type the code, and click Approve agent.',
-          { exact: true },
-        ),
+      page.locator('.l-hero').getByText('Free to start.', { exact: true }),
     ).toBeVisible();
   });
 
@@ -64,18 +59,12 @@ test.describe('landing page', () => {
     await expect(page.locator('#games svg[role="img"], #protein svg[role="img"]')).toHaveCount(2);
   });
 
-  test('hero offers the hosted-assistant MCP address with its privacy note', async ({ page }) => {
+  test('hero has one setup path and no hosted-assistant block', async ({ page }) => {
     await page.goto('/');
-    const block = page.locator('.l-hero .l-asst');
-    await expect(block.locator('.l-url b')).toHaveText('https://agentdrive.xyz/mcp');
-    await expect(block.getByRole('button', { name: 'Copy MCP server URL' })).toHaveText('Copy URL');
-    await expect(block).toContainText(
-      'For a drive you connect this way, Agent Drive keeps the drive key and can read its files.',
-    );
-    await expect(block.getByRole('link', { name: 'What the service can read' })).toHaveAttribute(
-      'href',
-      '/docs/remote-mcp#what-the-service-can-read',
-    );
+    const hero = page.locator('.l-hero');
+    await expect(hero.getByRole('button')).toHaveCount(1);
+    await expect(hero).not.toContainText('npm install');
+    await expect(hero).not.toContainText('can read its files');
   });
 
   test('shows no localhost and no paid-checkout notice', async ({ page }) => {
