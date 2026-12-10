@@ -233,6 +233,13 @@ describe('share download URL policy', () => {
     'https://[fd00::1]/bucket/object',
     'https://[fe80::1]/bucket/object',
     'https://[::ffff:192.168.1.1]/bucket/object',
+    'https://[64:ff9b::192.168.1.1]/bucket/object',
+    // Reserved IETF space outside global unicast 2000::/3.
+    'https://[200::1]/bucket/object',
+    'https://[4000::1]/bucket/object',
+    // NAT64 is global only as the exact well-known 64:ff9b::/96 prefix.
+    'https://[64:ff9b:1::1]/bucket/object',
+    'https://[64:ff9b:0:1::]/bucket/object',
     'https://storage.local/bucket/object',
     'https://minio.internal/bucket/object',
     'https://nas.lan/bucket/object',
@@ -259,6 +266,30 @@ describe('share download URL policy', () => {
     const out = join(dir, 'out.txt');
     await downloadShareToFile(url, out);
     expect(await readFile(out, 'utf8')).toBe('ip literal');
+  });
+
+  it('allows a public IPv6 storage origin', async () => {
+    const { url, ciphertext } = await fixture('v6 literal');
+    okShareFetch(ciphertext, {
+      downloadUrl: 'https://[2606:4700:4700::1111]/bucket/object?sig=1',
+    });
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    await downloadShareToFile(url, out);
+    expect(await readFile(out, 'utf8')).toBe('v6 literal');
+  });
+
+  it.each([
+    ['IPv4-mapped', 'https://[::ffff:93.184.216.34]/bucket/object'],
+    ['well-known NAT64', 'https://[64:ff9b::93.184.216.34]/bucket/object'],
+    ['6to4', 'https://[2002:5db8:d822::]/bucket/object'],
+  ])('allows a public embedded IPv4 storage origin (%s)', async (_label, downloadUrl) => {
+    const { url, ciphertext } = await fixture(`v6 ${_label}`);
+    okShareFetch(ciphertext, { downloadUrl });
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    await downloadShareToFile(url, out);
+    expect(await readFile(out, 'utf8')).toBe(`v6 ${_label}`);
   });
 
   it('allows the configured share origin itself even on a loopback https origin', async () => {

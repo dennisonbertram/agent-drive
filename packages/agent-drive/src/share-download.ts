@@ -136,12 +136,11 @@ function isPublicIpv6(groups: number[]) {
   if (groups.every((g) => g === 0)) return false;
   if (groups.slice(0, 7).every((g) => g === 0) && g7 === 1) return false;
   // IPv4-mapped (::ffff:0:0/96) and well-known NAT64 (64:ff9b::/96) embed an IPv4 address; the
-  // embedded address must itself be public. Local-use NAT64 (64:ff9b:1::/48) is not global.
+  // embedded address must itself be public. Only the exact /96 prefix is global — local-use
+  // NAT64 (64:ff9b:1::/48) and every other non-/96 address in this space is reserved.
   if (g0 === 0x0064 && g1 === 0xff9b) {
-    if (g2 === 0x0001) return false;
-    if (groups.slice(2, 6).every((g) => g === 0))
-      return isPublicIpv4Int((((g6 << 16) | g7) >>> 0) as number);
-    return true;
+    if (!groups.slice(2, 6).every((g) => g === 0)) return false;
+    return isPublicIpv4Int((((g6 << 16) | g7) >>> 0) as number);
   }
   if (groups.slice(0, 5).every((g) => g === 0) && g5 === 0xffff)
     return isPublicIpv4Int((((g6 << 16) | g7) >>> 0) as number);
@@ -153,7 +152,9 @@ function isPublicIpv6(groups: number[]) {
   if (g0 === 0x2001 && (g1 & 0xfe00) === 0) return false; // 2001::/23 IETF special-purpose
   if (g0 === 0x2001 && g1 === 0x0db8) return false; // 2001:db8::/32 documentation
   if ((g0 & 0xfff0) === 0x3ff0) return false; // 3fff::/20 documentation
-  return true;
+  // Only global unicast (2000::/3) is a plausible public destination; reserved IETF space
+  // outside it (e.g. 200::/8, 4000::/3) fails closed.
+  return (g0 & 0xe000) === 0x2000;
 }
 
 // Whether a distinct ciphertext origin is a plausible public destination. IP literals must be
