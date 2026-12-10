@@ -1030,14 +1030,15 @@ describe('key locking', () => {
     const full = await connect({ driveId: driveA, driveKey: keyA });
     const kit = await session(full, (call) => call('recovery_kit'));
     expect(kit.isError).toBe(false);
-    expect(kit.body).toMatchObject({
+    // The drive name is user-controlled, so the result carries the untrusted-data notice.
+    expect(kit.body.untrusted).toBe(true);
+    expect(kit.body.data).toMatchObject({
       driveName: 'Assistant',
       driveId: driveA,
       key: keyA,
       recoveryFile: { format: 'agent-drive-key-v1', driveId: driveA, key: keyA },
     });
-    expect(kit.body.text).toContain(`Key: ${keyA}`);
-    expect(kit.body.instructions).toMatch(/email/u);
+    expect(kit.body.data.text).toContain(`Key: ${keyA}`);
     const keyId = (
       await pool.query('SELECT id FROM api_keys WHERE token_hash = $1', [hashOf(full)])
     ).rows[0].id;
@@ -1059,6 +1060,7 @@ describe('key locking', () => {
     // Narrower than full access to this one drive: refused.
     for (const narrow of [
       "scopes = ARRAY['read']",
+      "scopes = ARRAY['read','write','delete','share','manage']",
       "write_paths = ARRAY['/notes']",
       `drive_ids = ARRAY['${driveA}', '${driveL}']::uuid[]`,
     ]) {
@@ -1071,6 +1073,21 @@ describe('key locking', () => {
         expect(JSON.stringify(refused.body)).not.toContain(keyA);
       });
     }
+
+    // Exports count against the key's rate limit like any other request.
+    const limited = await connect({ driveId: driveA, driveKey: keyA });
+    await pool.query(
+      `INSERT INTO api_key_rate_limits (api_key_id, window_start, requests)
+       SELECT id, date_trunc('minute', now()) + interval '1 hour', 10000 FROM api_keys
+        WHERE token_hash = $1`,
+      [hashOf(limited)],
+    );
+    await session(limited, async (call) => {
+      const refused = await call('recovery_kit');
+      expect(refused.isError).toBe(true);
+      expect(refused.body.error.code).toBe('rate_limited');
+      expect(JSON.stringify(refused.body)).not.toContain(keyA);
+    });
   });
 
   it('removes wraps when a key or an agent is revoked', async () => {

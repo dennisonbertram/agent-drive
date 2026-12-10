@@ -162,9 +162,10 @@ export default function Authorize({ query, email }: { query: string; email: stri
         </span>
         <h1>Save your recovery kit</h1>
         <p>
-          This is the key to your new drive. Save it now: Agent Drive cannot show it again after
-          this page. <bdi>{request.clientName}</bdi> does not need it. You need it to open the drive
-          yourself.
+          This is the key to your new drive. You need it to open the drive yourself, so save it now.
+          This page does not show it again, but <bdi>{request.clientName}</bdi> can fetch it while
+          connected, for example to email it to you. Revoking its access does not take back a key it
+          already has.
         </p>
         <dl className="connect-facts recovery-kit">
           <div className="connect-fact">
@@ -240,7 +241,8 @@ export default function Authorize({ query, email }: { query: string; email: stri
       </h1>
       {email && <p className="connect-account">Signed in as {email}</p>}
       <p className="connect-summary">
-        It will be able to read, write, delete and share files in one drive.
+        It will be able to read, write, delete and share files in one drive, and fetch that drive’s
+        key. Revoking its access later does not take back a key it already has.
       </p>
       <dl className="connect-facts authorize-target">
         <div className="connect-fact">

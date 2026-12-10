@@ -6,6 +6,7 @@ import {
   type FetchLike,
 } from '@dennisonbertram/agent-drive/mcp-server';
 import { billingOrigin } from '../billing/policy';
+import { ApiError } from './errors';
 import { handleApiRequest } from './handler';
 import {
   authenticateMcp,
@@ -98,7 +99,14 @@ export async function handleMcpRequest(request: Request): Promise<Response> {
     unlock: (code) => unlockWithRecoveryCode(caller, code),
     recoveryCode: () => issueRecoveryCode(caller),
     recoveryKit: async () => {
-      const kit = await recoveryKitFor(caller);
+      const kit = await recoveryKitFor(caller).catch((error: unknown) => {
+        // The rate limiter throws the API's own error; the tool reports API errors by code.
+        if (error instanceof ApiError)
+          throw new AgentDriveApiError(error.code, error.status, error.message, {
+            retryAfter: error.details.retryAfter,
+          });
+        throw error;
+      });
       if (kit === 'denied')
         throw new AgentDriveApiError(
           'permission_denied',

@@ -11,7 +11,7 @@ import type { PoolClient } from 'pg';
 import { unwrapFileKey } from '../../../../packages/agent-drive/src/crypto.ts';
 import { getPool, withTransaction } from '../db/client';
 import { billingOrigin } from '../billing/policy';
-import { enforceWriteBudget, lockBillingAccount } from '../billing/ledger';
+import { enforceKeyRateLimit, enforceWriteBudget, lockBillingAccount } from '../billing/ledger';
 import { ApiError } from './errors';
 import { jsonBody, objectBody, stringField, uuid } from './validation';
 
@@ -802,17 +802,19 @@ export async function unlockWithRecoveryCode(caller: McpCaller, code: string) {
 
 /**
  * The raw drive key, for the hosted recovery_kit tool. null while locked; 'denied' unless the
- * key still has every scope an OAuth connection gets, no write-path limit, and only this drive.
- * Records that a kit was exported, never the key.
+ * key has exactly the scopes an OAuth connection gets, no write-path limit, and only this drive.
+ * Counts against the key's rate limit like any API call. Records that a kit was exported, never
+ * the key.
  */
 export async function recoveryKitFor(caller: McpCaller) {
+  await enforceKeyRateLimit(caller.keyId);
   const key = caller.driveKey;
   if (!key) return null;
   const found = await getPool().query<{ name: string }>(
     `SELECT d.name FROM api_keys k
        JOIN drives d ON d.id = $2 AND d.account_id = k.account_id AND d.deleting_at IS NULL
       WHERE k.id = $1 AND k.revoked_at IS NULL AND k.drive_ids = ARRAY[$2]::uuid[]
-        AND k.scopes @> $3::text[] AND cardinality(k.write_paths) = 0`,
+        AND k.scopes @> $3::text[] AND k.scopes <@ $3::text[] AND cardinality(k.write_paths) = 0`,
     [caller.keyId, caller.driveId, TOKEN_SCOPES],
   );
   const driveName = found.rows[0]?.name;

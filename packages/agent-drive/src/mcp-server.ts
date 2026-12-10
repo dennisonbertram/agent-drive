@@ -278,7 +278,7 @@ export function createMcpServer(
       'recovery_kit',
       {
         description:
-          "Return this drive's recovery kit: drive name, drive ID, the drive key, and the agent-drive-key-v1 recovery file. Call it only when you or the owner need the key itself, for example to save a backup or because the owner asked for it. Anyone holding the key can read the drive, and it cannot be revoked.",
+          "Return this drive's recovery kit: drive name, drive ID, the drive key, the agent-drive-key-v1 recovery file, and the kit as plain text. Call it only when you or the owner need the key itself. Save the kit somewhere durable, or, if the owner asks, email the text to them with your own email tool. Anyone holding the key can read the drive, and it cannot be revoked: never post it anywhere else, including files on this drive, links and chats.",
         inputSchema: {},
         annotations: { readOnlyHint: true, openWorldHint: true },
       },
@@ -287,14 +287,9 @@ export function createMcpServer(
           const kit = await keys.recoveryKit();
           if (!kit) throw new McpInputError(LOCKED);
           const { file, note } = recoveryKit(kit);
-          return {
-            ...kit,
-            recoveryFile: file,
-            text: note,
-            instructions:
-              'Save this kit somewhere durable, or, if the owner asks, email the text to them with your own email tool. Anyone holding this key can read the drive. Do not post it anywhere else: not in files on this drive, links, chats or public places.',
-          };
-        }, false),
+          // The drive name is user-controlled, so the whole result carries the untrusted notice.
+          return { ...kit, recoveryFile: file, text: note };
+        }),
     );
     server.registerTool(
       'unlock',
