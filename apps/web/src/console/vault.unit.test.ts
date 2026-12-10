@@ -84,7 +84,7 @@ function makeVault(
   persisted?: PersistedStore,
   owner?: () => string | null,
   extra?: {
-    peers?: { notify: () => void; subscribe: (onLock: () => void) => void };
+    peers?: { notify: () => void; subscribe: (onLock: () => void) => () => void };
     onNotice?: (line: string) => void;
   },
 ) {
@@ -1078,6 +1078,7 @@ describe('browser-held key', () => {
 
   it('drops its in-memory key when another tab locks the browser', async () => {
     let peerLock: (() => void) | undefined;
+    let subscribed = 0;
     const { vault, locked } = makeVault(
       base(),
       undefined,
@@ -1089,11 +1090,18 @@ describe('browser-held key', () => {
         peers: {
           notify: () => {},
           subscribe: (onLock) => {
+            subscribed += 1;
             peerLock = onLock;
+            return () => {};
           },
         },
       },
     );
+    // The constructor must not subscribe: React render can be discarded by Strict Mode, and
+    // only a committed effect may own the listener.
+    expect(subscribed).toBe(0);
+    const detach = vault.subscribePeers();
+    expect(subscribed).toBe(1);
     await vault.load();
     await vault.unlock(PASSPHRASE);
     expect(vault.status).toBe('unlocked');
@@ -1101,6 +1109,45 @@ describe('browser-held key', () => {
     expect(vault.status).toBe('locked');
     expect(locked).toEqual(['manual']);
     expect(await vault.keyFor(DRIVE, '/a.txt')).toEqual({ status: 'none' });
+    detach();
+  }, 30_000);
+
+  it('unsubscribe detaches the peer listener and a remount can subscribe again', async () => {
+    let peerLock: (() => void) | undefined;
+    let subscribed = 0;
+    const { vault, locked } = makeVault(
+      base(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        peers: {
+          notify: () => {},
+          subscribe: (onLock) => {
+            subscribed += 1;
+            peerLock = onLock;
+            return () => {
+              peerLock = undefined;
+            };
+          },
+        },
+      },
+    );
+    // Strict Mode mount/discard/remount: the discarded mount's detach leaves nothing behind.
+    const first = vault.subscribePeers();
+    first();
+    expect(peerLock).toBeUndefined();
+    const second = vault.subscribePeers();
+    expect(subscribed).toBe(2);
+    await vault.load();
+    await vault.unlock(PASSPHRASE);
+    peerLock!();
+    expect(vault.status).toBe('locked');
+    expect(locked).toEqual(['manual']);
+    second();
+    expect(peerLock).toBeUndefined();
   }, 30_000);
 
   it('Lock this browser deletes the key, tells the other tabs, then locks', async () => {
@@ -1121,7 +1168,7 @@ describe('browser-held key', () => {
           notify: () => {
             events.push('notify');
           },
-          subscribe: () => {},
+          subscribe: () => () => {},
         },
       },
     );

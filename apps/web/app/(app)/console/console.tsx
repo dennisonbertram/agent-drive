@@ -52,7 +52,7 @@ import {
 } from '@/src/console/vault';
 import { persistedAccountKey, vaultLockPeers } from '@/src/console/persisted-key';
 import { PreviewBody, type PreviewView } from './preview-panel';
-import { PREVIEW_MAX_BYTES, previewKind } from '@/src/console/preview';
+import { PREVIEW_MAX_BYTES, PreviewPlaintext, previewKind } from '@/src/console/preview';
 import { FileIcon } from './file-icon';
 import { MenuButton } from './menu-button';
 import { Toast, type Announcement, type ToastItem } from './toast';
@@ -248,8 +248,9 @@ function shareOf(part: number, total: number) {
 // Identical GETs started within half a second of each other share one request (React strict mode
 // and a refresh that overlaps a page load would otherwise ask twice).
 const inflight = new Map<string, { request: Promise<unknown>; at: number }>();
-function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
-  if (method !== 'GET') return send<T>(path, method, body);
+function api<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
+  // A caller-owned signal cannot share another request's fetch: two abort owners, one body.
+  if (method !== 'GET' || signal) return send<T>(path, method, body, signal);
   // Only a request that just started is shared; a Retry later must ask again.
   const known = inflight.get(path);
   if (known && Date.now() - known.at < 500) return known.request as Promise<T>;
@@ -276,7 +277,9 @@ async function send<T>(
         ? {}
         : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
     });
-  } catch {
+  } catch (error) {
+    // An aborted fetch stays a cancellation, not a network error.
+    if (signal?.aborted) throw error;
     throw new Error('Could not reach Agent Drive. Check your connection and try again.');
   }
   if (result.status === 401) {
@@ -590,7 +593,7 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
         strict: (path, method, body) => strictApi(path, method, body),
         envelope: async (driveId, path) => {
           const result = await api<{ items: { wrappedKey?: string }[] }>(
-            `drives/${driveId}/versions?path=${encodeURIComponent(path)}&limit=1`,
+            `drives/${encodeURIComponent(driveId)}/versions?path=${encodeURIComponent(path)}&limit=1`,
           );
           const wrapped = result.items[0]?.wrappedKey;
           if (!wrapped) throw new Error('The file’s key could not be read.');
@@ -598,17 +601,23 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
         },
         anyPath: async (driveId) => {
           const result = await api<{ items: { path: string }[] }>(
-            `drives/${driveId}/search?limit=1`,
+            `drives/${encodeURIComponent(driveId)}/search?limit=1`,
           );
           const live = result.items[0]?.path;
           if (live) return live;
           // Trash retains versions too. Check one retained path so a key can still be proven
           // when every file has been deleted.
-          const trash = await api<{ items: { path: string }[] }>(`drives/${driveId}/trash?limit=1`);
+          const trash = await api<{ items: { path: string }[] }>(
+            `drives/${encodeURIComponent(driveId)}/trash?limit=1`,
+          );
           return trash.items[0]?.path;
         },
         inbox: async (driveId) =>
-          (await api<{ inbox: TraceInboxRecord | null }>(`drives/${driveId}/trace-inbox`)).inbox,
+          (
+            await api<{ inbox: TraceInboxRecord | null }>(
+              `drives/${encodeURIComponent(driveId)}/trace-inbox`,
+            )
+          ).inbox,
         persisted: persistedAccountKey,
         peers: vaultLockPeers,
         owner: () => identityRef.current.userId,
@@ -617,6 +626,9 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
         onNotice: (line) => setNotice(line),
       }),
   );
+  // Peer tabs' "Lock this browser" drops this tab's in-memory key. The subscription lives and
+  // dies with this committed effect — a Strict Mode-discarded render never attaches one.
+  useEffect(() => vault.subscribePeers(), [vault]);
   const [unlockMode, setUnlockMode] = useState<UnlockMode>('recovery');
   const [recoveryNote, setRecoveryNote] = useState('');
   // WebAuthn + PRF support, probed once; drives the passkey affordances in menu and dialog.
@@ -665,6 +677,13 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
     drives: 0,
     agents: 0,
     keys: 0,
+  });
+  // The epoch that owns each collection's in-flight load-more spinner, so a failed refresh
+  // can retire a stale spinner without clearing a newer request's.
+  const collectionLoadEpoch = useRef<Record<'drives' | 'agents' | 'keys', number>>({
+    drives: -1,
+    agents: -1,
+    keys: -1,
   });
   const [usage, setUsage] = useState<Usage | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
@@ -754,7 +773,13 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
   const webhookAttempt = useRef(0);
   // The open preview. The decrypted bytes live only here; closing sets it to null.
   const [preview, setPreview] = useState<{ file: FileEntry; view: PreviewView } | null>(null);
+  // The displayed plaintext's explicit owner: hold() on every painted view, release() on
+  // every dismissal, so the buffer is zeroed rather than merely dereferenced.
+  const [previewPlaintext] = useState(() => new PreviewPlaintext());
   const previewRequest = useRef(0);
+  // The in-flight preview fetch's AbortController; the request counter above decides which
+  // response may still paint, this decides which network work may still run.
+  const previewAbort = useRef<AbortController | null>(null);
   // The file whose Share dialog is open, and the drive's share links (loaded when a dialog or the Shared view opens).
   const [shareFile, setShareFile] = useState<FileEntry | null>(null);
   const [shares, setShares] = useState<SharesState | null>(null);
@@ -1028,6 +1053,18 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
       setFileRefresh((value) => value + 1);
     } catch (reason) {
       if (owner === refreshOwner.current) {
+        // This refresh's epoch bump retired every in-flight load-more; when it fails before
+        // installing first pages, those stale requests' finally blocks no longer clear their
+        // spinners — retire them here, but only where the spinner still belongs to a stale
+        // epoch. A load-more started under the new epoch keeps its own flag.
+        setCollectionPages((current) => {
+          const next = { ...current };
+          for (const collection of ['drives', 'agents', 'keys'] as const) {
+            if (collectionLoadEpoch.current[collection] !== collectionEpoch.current[collection])
+              next[collection] = { ...next[collection], loading: false };
+          }
+          return next;
+        });
         if (!readyNow.current) setLoadFailed(true);
         throw reason;
       }
@@ -1046,6 +1083,7 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
     if (collectionLoads.current.has(collection)) return;
     collectionLoads.current.add(collection);
     const epoch = collectionEpoch.current[collection];
+    collectionLoadEpoch.current[collection] = epoch;
     setCollectionPages((current) => ({
       ...current,
       [collection]: { ...current[collection], loading: true, error: '' },
@@ -1081,11 +1119,15 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
         },
       }));
     } finally {
+      // The load slot is a mutex, not epoch state: only this request can hold it (a newer
+      // load cannot start until it is released), so release unconditionally. The loading
+      // flag is epoch state — a stale request must not clear a newer request's spinner.
       collectionLoads.current.delete(collection);
-      setCollectionPages((current) => ({
-        ...current,
-        [collection]: { ...current[collection], loading: false },
-      }));
+      if (epoch === collectionEpoch.current[collection])
+        setCollectionPages((current) => ({
+          ...current,
+          [collection]: { ...current[collection], loading: false },
+        }));
     }
   }
 
@@ -1142,7 +1184,7 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
       const recent = tab === 'Files' && view === 'recent';
       // Recent lists the newest changes under the open folder (all of them at the root).
       const prefix = browse || recent ? listPrefix(folder) : null;
-      const path = `drives/${selected}/${tab === 'Trash' ? 'trash' : 'list'}`;
+      const path = `drives/${encodeURIComponent(selected)}/${tab === 'Trash' ? 'trash' : 'list'}`;
       // Browse, Trash, and search show a page first. Recent fills up to 50 visible files
       // (internal rows do not count), with a bounded traversal for sparse roots.
       const items: FileEntry[] = [];
@@ -1219,7 +1261,12 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
     let active = true;
     void (async () => {
       try {
-        await send(`drives/${selected}/get?${receiptQuery}`, 'GET', undefined, controller.signal);
+        await send(
+          `drives/${encodeURIComponent(selected)}/get?${receiptQuery}`,
+          'GET',
+          undefined,
+          controller.signal,
+        );
         if (active)
           setJobClaim({
             key,
@@ -1259,7 +1306,12 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
         const approval = await send<{
           path?: string;
           jobApproval?: boolean;
-        }>(`drives/${selected}/get?${approvalQuery}`, 'GET', undefined, controller.signal);
+        }>(
+          `drives/${encodeURIComponent(selected)}/get?${approvalQuery}`,
+          'GET',
+          undefined,
+          controller.signal,
+        );
         if (active)
           setJobClaim({
             key,
@@ -1311,7 +1363,7 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
       const searched = page.searched;
       const browse = tab === 'Files' && view === 'browse';
       const recent = tab === 'Files' && view === 'recent';
-      const path = `drives/${selected}/${tab === 'Trash' ? 'trash' : 'list'}`;
+      const path = `drives/${encodeURIComponent(selected)}/${tab === 'Trash' ? 'trash' : 'list'}`;
       const query = new URLSearchParams({ limit: '100', cursor: page.next });
       if (tab === 'Files') {
         if (searched) query.set('q', searchTerm);
@@ -1403,11 +1455,14 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
       actionEpoch.current += 1;
       vault.cancelUnlock();
       previewRequest.current += 1;
+      previewAbort.current?.abort();
+      previewAbort.current = null;
+      previewPlaintext.release();
       setPreview(null);
     };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
-  }, [vault]);
+  }, [vault, previewPlaintext]);
   // After opening a folder by link, keep keyboard users' place at the current folder.
   useEffect(() => {
     if (!focusCrumb.current) return;
@@ -1542,8 +1597,11 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
   // Everything that depends on a key goes away at once. Called by Lock, idle and stale records.
   function lockAll(message: string) {
     actionEpoch.current += 1;
-    // Plaintext must not stay on screen after the key is cleared.
+    // Plaintext must not stay on screen after the key is cleared, and its fetch must stop.
     previewRequest.current += 1;
+    previewAbort.current?.abort();
+    previewAbort.current = null;
+    previewPlaintext.release();
     setPreview(null);
     // Closing the dialogs unmounts them, which clears typed passphrases and pasted keys and
     // cancels any recovery-file read still in flight.
@@ -1632,14 +1690,39 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
     readyNow.current = false;
     setReady(false);
     setLoadFailed(false);
+    // Downloads hold the old account's key material; retry banners point at its drives.
+    for (const controller of downloadAborters.current.values()) controller.abort();
+    downloadAborters.current.clear();
+    setMemoryDownloadFile(null);
+    setPickerRetry(null);
     lockAll('');
     void vault.load();
     refreshQuietly();
   }, [identity.userId, refresh, vault]);
-  // A key prompt or resume belongs to one drive.
+  // A key prompt or resume belongs to one drive — and so do its downloads and preview.
   useEffect(() => {
     actionEpoch.current += 1;
-  }, [selected]);
+    previewRequest.current += 1;
+    previewAbort.current?.abort();
+    previewAbort.current = null;
+    previewPlaintext.release();
+    setPreview(null);
+    for (const controller of downloadAborters.current.values()) controller.abort();
+    downloadAborters.current.clear();
+    setMemoryDownloadFile(null);
+    setPickerRetry(null);
+  }, [selected, previewPlaintext]);
+  // Unmount retires every in-flight download and preview fetch: their controllers and any
+  // staged plaintext belong to this page's lifetime.
+  useEffect(
+    () => () => {
+      previewAbort.current?.abort();
+      previewPlaintext.release();
+      for (const controller of downloadAborters.current.values()) controller.abort();
+      downloadAborters.current.clear();
+    },
+    [previewPlaintext],
+  );
 
   async function act(operation: () => Promise<void>) {
     setBusy(true);
@@ -1916,7 +1999,12 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
         wrappedKey: string;
         downloadUrl: string;
         ciphertextSize: number;
-      }>(`drives/${selected}/get?path=${encodeURIComponent(file.path)}${versionQuery}`);
+      }>(
+        `drives/${encodeURIComponent(selected)}/get?path=${encodeURIComponent(file.path)}${versionQuery}`,
+        'GET',
+        undefined,
+        controller.signal,
+      );
       if (Number(metadata.ciphertextSize) !== listedCiphertextBytes)
         throw new Error(
           'This file changed since the list loaded. Refresh the file list and try again.',
@@ -1935,22 +2023,30 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
           throw new DOMException('The download was canceled.', 'AbortError');
         }
         bytesWritten += bytes.byteLength;
-        await sink.write(bytes);
+        try {
+          await sink.write(bytes);
+        } catch (error) {
+          // A rejected write still owns plaintext: wipe the chunk before it propagates.
+          bytes.fill(0);
+          throw error;
+        }
       }
       if (bytesWritten !== expectedPlaintextBytes)
         throw new Error('The decrypted file did not match its expected size.');
-      await sink.finish();
+      await sink.finish(controller.signal);
       sink = undefined;
       setMemoryDownloadFile(null);
       setPickerRetry(null);
       showToast(`Download started: ${name}. Check your downloads.`);
       idleLock.current?.touch();
     } catch (reason) {
-      await sink?.abort(reason).catch(() => {
+      // The sink reports whether its staged plaintext is actually gone; a failed removal is
+      // surfaced — and on cancel it outranks the ordinary "Download canceled" message.
+      const cleaned = sink ? await sink.abort(reason).catch(() => false) : true;
+      if (!cleaned)
         reason = new Error(
           'The download failed, and the temporary plaintext file could not be removed.',
         );
-      });
       if (
         (reason instanceof DownloadSaveError && reason.code === 'unsupported-large-download') ||
         (reason instanceof DOMException && reason.name === 'QuotaExceededError')
@@ -1965,8 +2061,9 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
           'Your browser needs a fresh save click. Choose Save file again to select a destination.',
         );
       } else if (
-        controller.signal.aborted ||
-        (reason instanceof DOMException && reason.name === 'AbortError')
+        cleaned &&
+        (controller.signal.aborted ||
+          (reason instanceof DOMException && reason.name === 'AbortError'))
       ) {
         showToast('Download canceled.');
       } else {
@@ -2013,45 +2110,81 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
     key: string,
     expectedCiphertextBytes: number,
     versionId?: string,
+    signal?: AbortSignal,
   ): Promise<Uint8Array> {
     const metadata = await api<{
       wrappedKey: string;
       downloadUrl: string;
       ciphertextSize: number;
     }>(
-      `drives/${driveId}/get?path=${encodeURIComponent(path)}${versionId ? `&versionId=${versionId}` : ''}`,
+      `drives/${encodeURIComponent(driveId)}/get?path=${encodeURIComponent(path)}${versionId ? `&versionId=${encodeURIComponent(versionId)}` : ''}`,
+      'GET',
+      undefined,
+      signal,
     );
     if (Number(metadata.ciphertextSize) !== expectedCiphertextBytes)
       throw new Error(
         'This file changed since the list loaded. Refresh the file list and try again.',
       );
-    return openVersion(api, driveId, metadata, key, inboxCache.current, PREVIEW_MAX_BYTES);
+    return openVersion(api, driveId, metadata, key, inboxCache.current, PREVIEW_MAX_BYTES, signal);
   }
 
   function closePreview() {
     previewRequest.current += 1;
+    previewAbort.current?.abort();
+    previewAbort.current = null;
+    previewPlaintext.release();
     setPreview(null);
   }
 
   async function openPreview(file: FileEntry, key?: string) {
     const mine = ++previewRequest.current;
+    // A newer preview retires the previous request's fetch and its plaintext.
+    previewAbort.current?.abort();
+    previewAbort.current = null;
     const name = file.path.split('/').at(-1) || file.path;
     const show = (view: PreviewView) => {
-      if (mine === previewRequest.current) setPreview({ file, view });
+      if (mine !== previewRequest.current) return;
+      previewPlaintext.hold(view.status === 'ready' ? view.bytes : null);
+      setPreview({ file, view });
     };
     open('preview');
     show({ status: 'loading' });
     const kind = previewKind(name);
     const listed = Number(file.ciphertext_size ?? 0);
     if (kind === 'none') return show({ status: 'unsupported' });
-    if (listed > PREVIEW_MAX_BYTES) return show({ status: 'too-large', sizeLabel: size(listed) });
+    // The cap is on plaintext; the listing carries ciphertext bytes, so convert before deciding.
+    let listedPlaintext: number | null = null;
+    try {
+      listedPlaintext = plaintextSize(listed);
+    } catch {
+      // An unreadable listing size is rejected again by the metadata check after the fetch.
+    }
+    if (listedPlaintext !== null && listedPlaintext > PREVIEW_MAX_BYTES)
+      return show({ status: 'too-large', sizeLabel: size(listedPlaintext) });
+    const controller = new AbortController();
+    previewAbort.current = controller;
     try {
       key ??= await keyFor(file, 'preview');
-      if (mine !== previewRequest.current || !key) return;
+      if (mine !== previewRequest.current || !key || controller.signal.aborted) return;
       // Pin the listed version, so the size checked above is the size fetched.
-      const bytes = await fetchPlaintext(selected, file.path, key, listed, file.version_id);
-      if (bytes.length > PREVIEW_MAX_BYTES)
+      const bytes = await fetchPlaintext(
+        selected,
+        file.path,
+        key,
+        listed,
+        file.version_id,
+        controller.signal,
+      );
+      if (controller.signal.aborted || mine !== previewRequest.current) {
+        // Stale or canceled plaintext never reaches the screen.
+        bytes.fill(0);
+        return;
+      }
+      if (bytes.length > PREVIEW_MAX_BYTES) {
+        bytes.fill(0);
         return show({ status: 'too-large', sizeLabel: size(bytes.length) });
+      }
       show({ status: 'ready', kind, bytes });
       if (mine === previewRequest.current) idleLock.current?.touch();
     } catch (reason) {
@@ -2059,12 +2192,14 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
         status: 'error',
         message: reason instanceof Error ? reason.message : 'The file could not be previewed.',
       });
+    } finally {
+      if (previewAbort.current === controller) previewAbort.current = null;
     }
   }
 
   async function showVersions(path: string) {
     const result = await all<Version>(
-      `drives/${selected}/versions?path=${encodeURIComponent(path)}`,
+      `drives/${encodeURIComponent(selected)}/versions?path=${encodeURIComponent(path)}`,
     );
     setVersions(result);
     setSelectedPath(path);
@@ -2150,7 +2285,10 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
   }
 
   async function restore(driveId: string, path: string, versionId?: string) {
-    await api(`drives/${driveId}/restore`, 'POST', { path, ...(versionId ? { versionId } : {}) });
+    await api(`drives/${encodeURIComponent(driveId)}/restore`, 'POST', {
+      path,
+      ...(versionId ? { versionId } : {}),
+    });
     unhide(driveId, path);
     setModal(null);
     await refresh();
@@ -2188,7 +2326,7 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
           path: `/jobs/.agent-drive/claims/${jobId}.json`,
           metadataOnly: '1',
         });
-        await send(`drives/${driveId}/get?${query}`, 'GET');
+        await send(`drives/${encodeURIComponent(driveId)}/get?${query}`, 'GET');
         if (stillHere()) {
           setJobClaim({
             key: `${driveId}:${folder}`,
@@ -2214,7 +2352,7 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
           return;
         }
       }
-      await api(`drives/${driveId}/rename`, 'POST', {
+      await api(`drives/${encodeURIComponent(driveId)}/rename`, 'POST', {
         path: file.path,
         destinationPath,
         ifSourceVersionId: versionId,
@@ -2255,7 +2393,9 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
     )?.focus();
     setHiddenRows((current) => new Map(current).set(hideKey, { driveId, path: file.path }));
     let toastId = 0;
-    const moved = api(`drives/${driveId}/delete`, 'POST', { path: file.path }).then(
+    const moved = api(`drives/${encodeURIComponent(driveId)}/delete`, 'POST', {
+      path: file.path,
+    }).then(
       () => {
         // A Trash list that loaded while the delete was running would miss this file.
         if (tabNow.current === 'Trash' && driveId === selectedNow.current)
@@ -2281,7 +2421,9 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
           if (!(await moved)) return;
           try {
             // No versionId: the same call as the Trash tab, so a newer write by an agent stays current.
-            await api(`drives/${driveId}/restore`, 'POST', { path: file.path });
+            await api(`drives/${encodeURIComponent(driveId)}/restore`, 'POST', {
+              path: file.path,
+            });
           } catch (reason) {
             showToast(
               `Could not restore “${name}”. ${reason instanceof Error ? reason.message : ''} It is still in Trash.`,
@@ -2323,14 +2465,16 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
 
   async function fetchShareCount(driveId: string, path: string) {
     const query = new URLSearchParams({ path, countOnly: '1' });
-    const result = await api<{ count: number }>(`drives/${driveId}/shares?${query}`);
+    const result = await api<{ count: number }>(
+      `drives/${encodeURIComponent(driveId)}/shares?${query}`,
+    );
     return result.count;
   }
   async function fetchSharePage(driveId: string, cursor?: string | null, path?: string) {
     const query = new URLSearchParams({ limit: '100' });
     if (path) query.set('path', path);
     if (cursor) query.set('cursor', cursor);
-    return api<Page<ShareRow>>(`drives/${driveId}/shares?${query}`);
+    return api<Page<ShareRow>>(`drives/${encodeURIComponent(driveId)}/shares?${query}`);
   }
   async function loadShares(driveId: string, path?: string) {
     const mine = ++sharesSeq.current;
@@ -2417,7 +2561,10 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
     });
   }
   async function revokeShare(driveId: string, id: string) {
-    const result = await api<{ revokedAt: string }>(`drives/${driveId}/shares/${id}`, 'DELETE');
+    const result = await api<{ revokedAt: string }>(
+      `drives/${encodeURIComponent(driveId)}/shares/${encodeURIComponent(id)}`,
+      'DELETE',
+    );
     updateShares(driveId, (items) =>
       items.map((row) =>
         row.id === id ? { ...row, revokedAt: result.revokedAt, status: 'revoked' } : row,
@@ -2702,7 +2849,9 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
   async function recordBackup(driveId: string) {
     let recorded: { keyBackupAt: string; keyBackupMethod: string };
     try {
-      recorded = await api(`drives/${driveId}/key-backup`, 'POST', { method: 'file' });
+      recorded = await api(`drives/${encodeURIComponent(driveId)}/key-backup`, 'POST', {
+        method: 'file',
+      });
     } catch {
       throw new Error(
         'The backup was not recorded. Use Download recovery file, then I saved it, to try again.',

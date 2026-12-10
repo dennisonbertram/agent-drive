@@ -76,17 +76,35 @@ test('console pages large synthetic lists after first paint and recovers from a 
   const heldUsage = new Promise<void>((resolve) => {
     releaseUsage = resolve;
   });
+  let releaseHeldKeys!: () => void;
+  const heldKeysPage = new Promise<void>((resolve) => {
+    releaseHeldKeys = resolve;
+  });
+  let holdKeysPage = false;
+  let failFirstPages = false;
 
   await browser.route('**/api/console/**', async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname.replace('/api/console/', '');
     const collection = path === 'drives' || path === 'agents' || path === 'keys' ? path : null;
     if (collection) {
-      record(`${collection}:${url.searchParams.get('cursor') ?? 'first'}`);
+      const cursor = url.searchParams.get('cursor');
+      record(`${collection}:${cursor ?? 'first'}`);
+      if (!cursor && failFirstPages) {
+        await route.fulfill({
+          status: 503,
+          json: { error: { message: 'Synthetic refresh failure. Try again.' } },
+        });
+        return;
+      }
+      if (collection === 'keys' && cursor === 'keys:200' && holdKeysPage) {
+        holdKeysPage = false;
+        await heldKeysPage;
+      }
       const entries: Array<
         (typeof drives)[number] | (typeof agents)[number] | (typeof keys)[number]
       > = collection === 'drives' ? availableDrives : collection === 'agents' ? agents : keys;
-      await route.fulfill({ json: page(collection, url.searchParams.get('cursor'), entries) });
+      await route.fulfill({ json: page(collection, cursor, entries) });
       return;
     }
     if (path === 'usage') {
@@ -209,6 +227,18 @@ test('console pages large synthetic lists after first paint and recovers from a 
   await browser.getByRole('button', { name: 'Load more API keys' }).click();
   await expect(browser.getByText('Synthetic key 149', { exact: true })).toBeVisible();
 
+  // A refresh that fails after retiring an in-flight load-more must clear the orphaned
+  // spinner itself: the stale request's finally no longer owns the loading flag. The held
+  // page request keeps the race deterministic — interception is observed before refreshing.
+  holdKeysPage = true;
+  failFirstPages = true;
+  await browser.getByRole('button', { name: 'Load more API keys' }).click();
+  await expect.poll(() => calls.get('keys:keys:200')).toBe(1);
+  await browser.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect(browser.getByRole('button', { name: 'Load more API keys' })).toBeEnabled();
+  releaseHeldKeys();
+  failFirstPages = false;
+
   await browser.getByRole('button', { name: 'Files', exact: true }).click();
   await browser.getByRole('button', { name: 'Shared', exact: true }).click();
   await expect(browser.getByText('file-000.txt', { exact: true })).toBeVisible();
@@ -300,4 +330,98 @@ test('console pages large synthetic lists after first paint and recovers from a 
   await browser.getByRole('button', { name: 'Load more drives' }).click();
   await expect(browser.getByRole('option', { name: 'Synthetic drive 149' })).toBeAttached();
   expect(calls.get('drives:drives:100')).toBe(5);
+});
+
+test('settings audit ignores an obsolete first page after a newer reload', async ({
+  page: browser,
+  context,
+}) => {
+  const authSecret = process.env.AGENT_DRIVE_TEST_AUTH_SECRET;
+  if (!authSecret) throw new Error('The isolated pagination test auth secret is missing.');
+  const session = await context.request.post('/api/test-session', {
+    headers: { Authorization: `Bearer ${authSecret}` },
+    data: { userId: 'e2e_pagination_volume_test' },
+  });
+  expect(session.status()).toBe(200);
+
+  // Each reload installs a distinguishable first page. The second reload's audit response
+  // is held so a third reload can supersede it before it lands — the held request is the
+  // only audit call without consoleReads, which also identifies its response.
+  const auditItem = (id: string, action: string) => ({
+    id,
+    action,
+    outcome: 'success',
+    httpStatus: 200,
+    errorCode: null,
+    createdAt: new Date(0).toISOString(),
+    agentName: null,
+    keyLabel: null,
+    userId: 'e2e_pagination_volume_test',
+  });
+  const markers = [
+    { id: 'audit-first', action: 'drive.get' },
+    { id: 'audit-stale', action: 'drive.search' },
+    { id: 'audit-fresh', action: 'drive.list' },
+  ];
+  let auditCalls = 0;
+  let releaseSecondAudit!: () => void;
+  const secondAuditGate = new Promise<void>((resolve) => {
+    releaseSecondAudit = resolve;
+  });
+  let secondAuditArrived!: () => void;
+  const arrived = new Promise<void>((resolve) => {
+    secondAuditArrived = resolve;
+  });
+  await browser.route('**/api/console/**', async (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname.replace('/api/console/', '');
+    if (path === 'audit') {
+      auditCalls += 1;
+      const call = auditCalls;
+      if (call === 2) {
+        secondAuditArrived();
+        await secondAuditGate;
+      }
+      const marker = markers[Math.min(call, markers.length) - 1]!;
+      await route.fulfill({
+        json: { items: [auditItem(marker.id, marker.action)], nextCursor: null },
+      });
+      return;
+    }
+    if (path === 'deletions') {
+      await route.fulfill({ json: { items: [], nextCursor: null } });
+      return;
+    }
+    if (path === 'drives') {
+      await route.fulfill({ json: { items: [], nextCursor: null } });
+      return;
+    }
+    if (path === 'account-key') {
+      await route.fulfill({ json: { accountKey: null } });
+      return;
+    }
+    await route.fulfill({ status: 404, json: { error: { message: `Unexpected ${path}` } } });
+  });
+
+  await browser.goto('/console/settings');
+  await expect(browser.getByText('Downloaded a file', { exact: true })).toBeVisible();
+  // "Show my page views" starts reload two; its audit response stays in flight.
+  await browser.getByLabel('Show my page views').click();
+  await arrived;
+  // Toggling back starts reload three while reload two is still waiting on its audit page.
+  await browser.getByLabel('Show my page views').click();
+  await expect(browser.getByText('Listed files', { exact: true })).toBeVisible();
+  // The obsolete response lands last and must not overwrite the newer first page.
+  const staleResponse = browser.waitForResponse(
+    (response) =>
+      response.url().includes('/api/console/audit') && !response.url().includes('consoleReads'),
+  );
+  releaseSecondAudit();
+  await staleResponse;
+  await staleResponse.finished();
+  // Let the page run the guarded continuation before asserting the table kept reload three.
+  await browser.evaluate(() => Promise.resolve());
+  await expect(browser.getByText('Listed files', { exact: true })).toBeVisible();
+  await expect(browser.getByText('Searched files', { exact: true })).toHaveCount(0);
+  await expect(browser.getByText('Downloaded a file', { exact: true })).toHaveCount(0);
 });

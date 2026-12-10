@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPersistedStore, type PersistedBackend } from './persisted-key';
+
+afterEach(() => vi.unstubAllGlobals());
 
 const RECORD = 'account-private-key';
 const LOCK_GENERATION = 'lockGeneration';
@@ -126,5 +128,84 @@ describe('createPersistedStore ordering', () => {
     await expect(store.readLockGeneration()).rejects.toThrow('idb gone');
     // ...while writes still degrade silently.
     await expect(store.write('k1', fakeKey, null, 0)).resolves.toBe(false);
+  });
+});
+
+// A BroadcastChannel stand-in: records posts and lets a test deliver messages to listeners.
+class FakeChannel {
+  static instances: FakeChannel[] = [];
+  readonly listeners = new Set<(event: MessageEvent) => void>();
+  readonly posted: unknown[] = [];
+  constructor(readonly name: string) {
+    FakeChannel.instances.push(this);
+  }
+  addEventListener(type: string, listener: (event: MessageEvent) => void) {
+    if (type === 'message') this.listeners.add(listener);
+  }
+  removeEventListener(type: string, listener: (event: MessageEvent) => void) {
+    if (type === 'message') this.listeners.delete(listener);
+  }
+  postMessage(data: unknown) {
+    this.posted.push(data);
+  }
+  deliver(data: unknown) {
+    for (const listener of [...this.listeners]) listener({ data } as MessageEvent);
+  }
+}
+
+async function freshPeers() {
+  // resetModules gives each test a fresh `channel` singleton.
+  vi.resetModules();
+  return (await import('./persisted-key')).vaultLockPeers;
+}
+
+describe('vaultLockPeers', () => {
+  it('subscribe returns an unsubscribe that detaches the lock listener', async () => {
+    FakeChannel.instances = [];
+    vi.stubGlobal('BroadcastChannel', FakeChannel);
+    const peers = await freshPeers();
+    const locks: string[] = [];
+    const detach = peers.subscribe(() => locks.push('locked'));
+    const channel = FakeChannel.instances.at(-1)!;
+    channel.deliver('lock');
+    channel.deliver('something-else');
+    expect(locks).toEqual(['locked']);
+    detach();
+    channel.deliver('lock');
+    expect(locks).toEqual(['locked']);
+    expect(channel.listeners.size).toBe(0);
+  });
+
+  it('notify posts the lock message on the channel', async () => {
+    FakeChannel.instances = [];
+    vi.stubGlobal('BroadcastChannel', FakeChannel);
+    const peers = await freshPeers();
+    peers.notify();
+    expect(FakeChannel.instances.at(-1)!.posted).toContain('lock');
+  });
+
+  it('subscribe and notify stay safe when BroadcastChannel is unavailable', async () => {
+    vi.stubGlobal('BroadcastChannel', undefined);
+    const peers = await freshPeers();
+    const detach = peers.subscribe(() => {});
+    expect(typeof detach).toBe('function');
+    expect(() => detach()).not.toThrow();
+    expect(() => peers.notify()).not.toThrow();
+  });
+
+  it('subscribe and notify stay safe when channel creation throws', async () => {
+    vi.stubGlobal(
+      'BroadcastChannel',
+      class {
+        constructor() {
+          throw new Error('denied');
+        }
+      },
+    );
+    const peers = await freshPeers();
+    const detach = peers.subscribe(() => {});
+    expect(typeof detach).toBe('function');
+    expect(() => detach()).not.toThrow();
+    expect(() => peers.notify()).not.toThrow();
   });
 });

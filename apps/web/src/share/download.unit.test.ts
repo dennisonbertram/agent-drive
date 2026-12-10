@@ -235,4 +235,190 @@ describe('large download fallback', () => {
     expect(writable.abort).toHaveBeenCalledTimes(1);
     expect(removeEntry).toHaveBeenCalledTimes(1);
   });
+
+  it('reports a failed OPFS scratch removal and never lets a second abort mask it', async () => {
+    const removeEntry = vi.fn(async (_name: string) => {
+      throw new Error('IndexedDB is gone');
+    });
+    const writable = {
+      write: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+      abort: vi.fn(async () => undefined),
+    };
+    const directory = {
+      entries: async function* () {},
+      getFileHandle: vi.fn(async () => ({
+        createWritable: async () => writable,
+        getFile: async () => new File([], 'large.bin'),
+      })),
+      removeEntry,
+    };
+    installOpfs(directory);
+    const sink = await createDownloadSink('large.bin', LARGE_BYTES);
+    await sink.write(new Uint8Array([7]));
+    expect(await sink.abort()).toBe(false);
+    // The first outcome is remembered: cleanup ran once and still reports the failure.
+    expect(await sink.abort()).toBe(false);
+    expect(removeEntry).toHaveBeenCalledTimes(1);
+    await expect(sink.write(new Uint8Array([7]))).rejects.toThrow(
+      'The download is no longer active.',
+    );
+  });
+
+  it('reports a failed picker-writable abort and remembers it', async () => {
+    const abortWritable = vi.fn(async () => {
+      throw new Error('the stream is gone');
+    });
+    const writable = {
+      write: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+      abort: abortWritable,
+    };
+    vi.stubGlobal('window', {
+      showSaveFilePicker: async () => ({ createWritable: async () => writable }),
+    });
+    vi.stubGlobal('navigator', {});
+    const sink = await createDownloadSink('large.bin', LARGE_BYTES);
+    await sink.write(new Uint8Array([7]));
+    expect(await sink.abort()).toBe(false);
+    expect(await sink.abort()).toBe(false);
+    expect(abortWritable).toHaveBeenCalledTimes(1);
+  });
+
+  it('remembers a synchronous abort() throw and never retries the writable', async () => {
+    // A later call would succeed; only the first outcome may be reported.
+    const abortWritable = vi.fn(() => {
+      if (abortWritable.mock.calls.length === 1) throw new Error('sync failure');
+      return Promise.resolve();
+    });
+    const writable = {
+      write: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+      abort: abortWritable,
+    };
+    vi.stubGlobal('window', {
+      showSaveFilePicker: async () => ({ createWritable: async () => writable }),
+    });
+    vi.stubGlobal('navigator', {});
+    const sink = await createDownloadSink('large.bin', LARGE_BYTES);
+    await sink.write(new Uint8Array([7]));
+    expect(await sink.abort()).toBe(false);
+    expect(await sink.abort()).toBe(false);
+    expect(abortWritable).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels OPFS finalization during getFile: no download click, scratch removed', async () => {
+    const removeEntry = vi.fn(async (_name: string) => undefined);
+    let releaseGetFile!: () => void;
+    const getFileGate = new Promise<void>((resolve) => (releaseGetFile = resolve));
+    let getFileEntered!: () => void;
+    const entered = new Promise<void>((resolve) => (getFileEntered = resolve));
+    const writable = {
+      write: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+      abort: vi.fn(async () => undefined),
+    };
+    const directory = {
+      entries: async function* () {},
+      getFileHandle: vi.fn(async () => ({
+        createWritable: async () => writable,
+        getFile: vi.fn(async () => {
+          getFileEntered();
+          await getFileGate;
+          return new File([], 'large.bin');
+        }),
+      })),
+      removeEntry,
+    };
+    installOpfs(directory);
+    const sink = await createDownloadSink('large.bin', LARGE_BYTES);
+    await sink.write(new Uint8Array(LARGE_BYTES));
+    const controller = new AbortController();
+    const pending = sink.finish(controller.signal);
+    await entered;
+    controller.abort();
+    releaseGetFile();
+    // The abort wins over publication: no object URL is ever made for the snapshot.
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(removeEntry).toHaveBeenCalledTimes(1);
+    expect(await sink.abort()).toBe(true);
+  });
+
+  it('discards a picker save aborted before close through the caller abort', async () => {
+    const abortWritable = vi.fn(async () => undefined);
+    const writable = {
+      write: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+      abort: abortWritable,
+    };
+    vi.stubGlobal('window', {
+      showSaveFilePicker: async () => ({ createWritable: async () => writable }),
+    });
+    vi.stubGlobal('navigator', {});
+    const sink = await createDownloadSink('large.bin', LARGE_BYTES);
+    await sink.write(new Uint8Array(LARGE_BYTES));
+    const controller = new AbortController();
+    controller.abort();
+    await expect(sink.finish(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    // finish() never touches the writable itself; the caller's abort owns the discard.
+    expect(writable.close).not.toHaveBeenCalled();
+    expect(abortWritable).not.toHaveBeenCalled();
+    expect(await sink.abort()).toBe(true);
+    expect(abortWritable).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a picker save whose close resolves after cancel and leaves the discard to abort()', async () => {
+    let releaseClose!: () => void;
+    const closeGate = new Promise<void>((resolve) => (releaseClose = resolve));
+    let closeEntered!: () => void;
+    const entered = new Promise<void>((resolve) => (closeEntered = resolve));
+    const abortWritable = vi.fn(async () => undefined);
+    const writable = {
+      write: vi.fn(async () => undefined),
+      close: vi.fn(async () => {
+        closeEntered();
+        await closeGate;
+      }),
+      abort: abortWritable,
+    };
+    vi.stubGlobal('window', {
+      showSaveFilePicker: async () => ({ createWritable: async () => writable }),
+    });
+    vi.stubGlobal('navigator', {});
+    const sink = await createDownloadSink('large.bin', LARGE_BYTES);
+    await sink.write(new Uint8Array(LARGE_BYTES));
+    const controller = new AbortController();
+    const pending = sink.finish(controller.signal);
+    await entered;
+    controller.abort();
+    releaseClose();
+    // close() resolving must not launder a cancellation into a reported save.
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    // finish() left settled untouched, so the caller's abort() still owns the discard —
+    // and its outcome stays observable rather than being swallowed.
+    expect(await sink.abort()).toBe(true);
+    expect(abortWritable).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects an aborted memory-sink finish without publishing a blob URL', async () => {
+    vi.stubGlobal('window', { showSaveFilePicker: undefined });
+    vi.stubGlobal('navigator', {});
+    const sink = await createDownloadSink('small.txt', 1);
+    await sink.write(new Uint8Array([7]));
+    const controller = new AbortController();
+    controller.abort();
+    await expect(sink.finish(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(await sink.abort()).toBe(true);
+  });
+
+  it('resolves true from the memory sink once its chunks are wiped', async () => {
+    vi.stubGlobal('window', { showSaveFilePicker: undefined });
+    vi.stubGlobal('navigator', {});
+    const sink = await createDownloadSink('small.txt', 1);
+    const chunk = new Uint8Array([7]);
+    await sink.write(chunk);
+    expect(await sink.abort()).toBe(true);
+    expect(chunk[0]).toBe(0);
+    expect(await sink.abort()).toBe(true);
+  });
 });

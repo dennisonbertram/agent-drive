@@ -2047,26 +2047,46 @@ test('console preview: decrypts in the tab, shows HTML as source, renders SVG wi
     await expect(page.getByRole('dialog')).toHaveCount(0);
 
     // A stalled ciphertext fetch stays dismissible and closing it cancels its visible result.
+    // The preview's AbortSignal cancels the request, so no response — and no 502 — ever
+    // arrives; synchronize on the route interception and the request's failure instead.
     let releasePreview!: () => void;
     const heldPreview = new Promise<void>((resolve) => {
       releasePreview = resolve;
     });
+    let previewIntercepted!: () => void;
+    const intercepted = new Promise<void>((resolve) => {
+      previewIntercepted = resolve;
+    });
+    let previewSettled!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      previewSettled = resolve;
+    });
     const getRoute = '**/api/console/drives/*/get?*';
     await page.route(getRoute, async (route) => {
+      previewIntercepted();
       await heldPreview;
-      await route.fulfill({ status: 502, contentType: 'application/json', body: '{}' });
+      // The request may already be canceled; fulfilling a dead route rejects, so settle
+      // the handler best-effort either way.
+      await route
+        .fulfill({ status: 502, contentType: 'application/json', body: '{}' })
+        .catch(() => undefined);
+      previewSettled();
     });
-    const pendingResponse = page.waitForResponse(
-      (response) => response.url().includes('/get?') && response.status() === 502,
+    const previewRequest = page.waitForRequest((request) => request.url().includes('/get?'));
+    const canceledRequest = page.waitForEvent('requestfailed', (request) =>
+      request.url().includes('/get?'),
     );
     await nameButton('evil.html').click();
+    await previewRequest;
+    await intercepted;
     await expect(
       preview('evil.html').getByText('Decrypting evil.html in your browser…'),
     ).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(page.getByRole('dialog')).toHaveCount(0);
+    await canceledRequest;
     releasePreview();
-    await pendingResponse;
+    await settled;
     await page.unroute(getRoute);
     expect(pageErrors).toEqual([]);
 

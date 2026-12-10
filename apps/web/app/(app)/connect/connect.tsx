@@ -281,21 +281,24 @@ export default function Connect({
 
   async function loadMoreDrives() {
     if (!driveCursor || drivesLoading) return;
+    const startedAt = generation.current;
+    const live = () => startedAt === generation.current;
     setDrivesLoading(true);
     setDrivesError('');
     try {
       const page: { items: Drive[]; nextCursor: string | null } = await api(
         `drives?limit=100&cursor=${encodeURIComponent(driveCursor)}`,
       );
+      if (!live()) return;
       setAccountDrives((current) => {
         const known = new Set(current.map((drive) => drive.id));
         return [...current, ...page.items.filter((drive) => !known.has(drive.id))];
       });
       setDriveCursor(page.nextCursor);
     } catch (error) {
-      setDrivesError(error instanceof Error ? error.message : 'Could not load drives.');
+      if (live()) setDrivesError(error instanceof Error ? error.message : 'Could not load drives.');
     } finally {
-      setDrivesLoading(false);
+      if (live()) setDrivesLoading(false);
     }
   }
 
