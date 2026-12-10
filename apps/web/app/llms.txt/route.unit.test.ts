@@ -10,6 +10,9 @@ describe('GET /llms.txt', () => {
     const body = await res.text();
     expect(body).toContain('Set up Agent Drive: https://example.test/llms.txt');
     expect(body).toContain('npm install -g @dennisonbertram/agent-drive');
+    expect(body).toContain('MCP server URL: https://example.test/mcp');
+    expect(body).toContain('Choose OAuth');
+    expect(body).not.toContain('are not\nsupported');
     expect(body).toContain('npx -y @dennisonbertram/agent-drive@latest');
     expect(body).toContain('agent-drive login --name');
     expect(body).toContain('agent-drive check');
