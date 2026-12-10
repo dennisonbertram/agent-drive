@@ -15,6 +15,29 @@ your access once, in the browser.
 
 Instruction a human gives you: Set up Agent Drive: ${origin}/llms.txt
 
+## Connect over MCP with OAuth (no install)
+
+Use this if you are a hosted assistant (Grok Bot, ChatGPT, OpenAI dots, Claude and others) with no
+shell on the human's machine, or if the human wants a remote MCP server. If you do have a shell,
+prefer the local setup below: it keeps the drive key on that machine.
+
+MCP server URL: ${origin}/mcp (Streamable HTTP, OAuth sign-in)
+
+1. Tell the human first: "For a drive connected this way, Agent Drive keeps the drive key and can
+   read the files. See ${origin}/docs/remote-mcp."
+2. Add the URL as a remote or custom MCP server (some apps call it a connector). Choose OAuth and
+   leave client ID and secret empty; the client registers itself. If you cannot change your own
+   settings, ask the human to do this.
+   Claude Code: \`claude mcp add --transport http agent-drive ${origin}/mcp\`, then run /mcp and
+   choose Authenticate.
+3. The human signs in (or signs up) on the Agent Drive page that opens, picks a new or existing
+   drive, and clicks Approve. For a new drive the page shows a recovery kit: ask the human to
+   print, download or email it to themselves before continuing. Never ask them to paste it to you.
+4. Check that it worked: call whoami, then put a small text file and get it back.
+
+Remote tools differ from local ones: there is no download tool, put takes text only (up to 3 MiB),
+and get returns UTF-8 text up to 64 KiB. The human can revoke access in the console under API keys.
+
 ## Set up (local agent with a shell)
 
 1. Install the CLI (Node 24 or newer):
@@ -118,11 +141,6 @@ A sandbox, CI job, or anything set up without a browser: if your key has \`deleg
 and tell the human to set \`AGENT_DRIVE_CREDENTIALS\` there. Never copy your own bundle into
 another agent's environment. If you lack \`delegate\`, ask the human to approve you again with
 "Let this agent add other agents" ticked.
-
-## Hosted assistants
-
-Chat assistants that run in a vendor's cloud and have no shell on your machine are not
-supported, because encryption happens on the agent's own machine. Tell the human this.
 
 ## MCP setup (optional)
 
