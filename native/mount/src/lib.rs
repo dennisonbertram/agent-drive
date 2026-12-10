@@ -27,6 +27,18 @@ const FUSE_MAX_WRITE: usize = 16 * 1024 * 1024;
 // Bound on cached per-directory listing cursors in `state.dirs`.
 const MAX_DIR_CACHE_ENTRIES: usize = 1024;
 
+/// Local `write` request validation applied before anything is
+/// transmitted: the payload must fit one bridge write and the end offset
+/// must stay within the safe-integer range. `Bridge::write` and the FUSE
+/// write path share this so a provably unsent chunk is never mistaken for
+/// an ambiguous post-send failure.
+fn write_request_valid(offset: u64, len: usize) -> bool {
+    len <= MAX_WRITE
+        && offset
+            .checked_add(len as u64)
+            .is_some_and(|end| end <= MAX_SAFE_INTEGER)
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
@@ -416,11 +428,7 @@ impl<R: BufRead, W: Write> Bridge<R, W> {
         offset: u64,
         data: &[u8],
     ) -> Result<usize, MountError> {
-        if data.len() > MAX_WRITE
-            || offset
-                .checked_add(data.len() as u64)
-                .is_none_or(|end| end > MAX_SAFE_INTEGER)
-        {
+        if !write_request_valid(offset, data.len()) {
             return Err(MountError::InvalidResponse);
         }
         if data.is_empty() {
@@ -1699,6 +1707,15 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             let mut bridge = self.bridge.lock().unwrap();
             while !rest.is_empty() {
                 let want = rest.len().min(chunk);
+                // A chunk the bridge would reject before transmitting was
+                // never sent, so it cannot have ambiguous staged bytes:
+                // fail the write without retiring the handle.
+                if !write_request_valid(position, want) {
+                    if written == 0 {
+                        return Err(libc::EIO);
+                    }
+                    break;
+                }
                 match bridge.write(&handle_id, position, &rest[..want]) {
                     Ok(accepted) => {
                         if accepted == 0 {
@@ -5838,6 +5855,64 @@ mod tests {
         assert_eq!(requests[0]["offset"], 2);
         assert_eq!(requests[1]["offset"], 6);
         assert!(fs.state.read().unwrap().handles.is_empty());
+    }
+
+    #[test]
+    fn write_data_keeps_the_stage_when_local_validation_rejects_before_send() {
+        // offset + chunk exceeds MAX_SAFE_INTEGER, so Bridge::write rejects
+        // the request locally before anything is transmitted. The staged
+        // handle must survive: a later valid write and flush still succeed
+        // and no closeWrite is issued for bytes that never left.
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":2,\"ok\":true,\"version\":{\"id\":\"v2\",\"path\":\"/docs/f.txt\"}}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(4, &["write", "flush", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/f.txt");
+        insert_file_node(&fs, &node);
+        fs.state.write().unwrap().handles.insert(
+            5,
+            FileHandleState {
+                node,
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "s1".into(),
+                    recovery_path: None,
+                    current_version_id: None,
+                    dirty: false,
+                }),
+            },
+        );
+
+        assert_eq!(
+            fs.write_data(5, MAX_SAFE_INTEGER, &[7u8; 4]),
+            Err(libc::EIO)
+        );
+        assert!(
+            sent_requests(&fs).is_empty(),
+            "a locally rejected chunk must not transmit a request"
+        );
+        {
+            let state = fs.state.read().unwrap();
+            let handle = state
+                .handles
+                .get(&5)
+                .expect("pre-send rejection must preserve the staged handle");
+            assert!(!handle.staged.as_ref().unwrap().dirty);
+            assert_eq!(handle.node.size, 0);
+        }
+
+        assert_eq!(fs.write_data(5, 0, &[9u8; 4]).unwrap(), 4);
+        fs.flush_stage(5).unwrap();
+        let requests = sent_requests(&fs);
+        let ops: Vec<_> = requests
+            .iter()
+            .map(|request| request["op"].as_str().unwrap())
+            .collect();
+        assert_eq!(ops, ["write", "flush"]);
     }
 
     #[test]
