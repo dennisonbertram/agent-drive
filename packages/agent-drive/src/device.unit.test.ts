@@ -33,6 +33,9 @@ const DB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const DC = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const DD = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const D9 = '99999999-9999-4999-8999-999999999999';
+// Deterministic valid v4-shaped UUIDs for boundary-count fixtures.
+const uuid = (n: number) =>
+  `${n.toString(16).padStart(8, '0')}-0000-4000-8000-${n.toString(16).padStart(12, '0')}`;
 afterEach(async () => {
   vi.unstubAllEnvs();
   await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
@@ -545,8 +548,8 @@ describe('deviceLogin', () => {
       { drive_ids: ['aaaaaaaa-aaaa-faaa-8aaa-aaaaaaaaaaaa'] },
       { drive_ids: ['aaaaaaaa-aaaa-4aaa-0aaa-aaaaaaaaaaaa'] },
       { drive_ids: ['aaaaaaaa-aaaa-4aaa-caaa-aaaaaaaaaaaa'] },
-      // The API caps approvals at 100 drives.
-      { drive_ids: Array.from({ length: 101 }, () => DA) },
+      // The API approves at most 100 drives plus the new one (101 ids): 102 is beyond it.
+      { drive_ids: Array.from({ length: 102 }, (_, i) => uuid(i + 1)) },
     ];
     for (const fields of bad) {
       const r = run(() => json(200, { access_token: 't', ...fields }));
@@ -732,6 +735,58 @@ describe('deviceLogin', () => {
     expect(saved.apiKey).toBeUndefined();
   });
 
+  it('normalizes a saved uppercase drive id on re-login instead of duplicating it', async () => {
+    const path = await setup();
+    // A config written before canonicalization (or by hand) can hold an uppercase UUID. The
+    // lowercase seal in the login response is the same drive: the write must collapse them to
+    // one canonical entry, not persist both spellings.
+    await writeFile(
+      path,
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        apiKey: 'adk_OLD',
+        driveKeys: { [DA.toUpperCase()]: K1 },
+        driveKeyOrigins: { [DA.toUpperCase()]: 'https://x.test' },
+        driveKeySources: { [DA.toUpperCase()]: 'generated' },
+        keyBackup: { [DA.toUpperCase()]: { at: 'now', method: 'file' } },
+      }),
+    );
+    const r = run(async (_n, publicKey) =>
+      json(200, {
+        access_token: 'adk_NEW',
+        drive_ids: [DA],
+        sealed_drive_keys: { [DA]: await seal(publicKey, DA, K1) },
+      }),
+    );
+    await r.promise;
+    const saved = JSON.parse(await readFile(path, 'utf8')) as {
+      apiKey: string;
+      driveKeys: Record<string, string>;
+      driveKeyOrigins: Record<string, string>;
+      driveKeySources: Record<string, string>;
+      keyBackup: Record<string, unknown>;
+    };
+    expect(saved.apiKey).toBe('adk_NEW');
+    expect(saved.driveKeys).toEqual({ [DA]: K1 });
+    expect(saved.driveKeyOrigins).toEqual({ [DA]: 'https://x.test' });
+    expect(Object.keys(saved.driveKeySources)).toEqual([DA]);
+    expect(Object.keys(saved.keyBackup)).toEqual([DA]);
+    // A subsequent login sees exactly one canonical record and does not trip the collision
+    // guard that two persisted spellings would cause.
+    const again = run(async (_n, publicKey) =>
+      json(200, {
+        access_token: 'adk_NEWER',
+        drive_ids: [DA],
+        sealed_drive_keys: { [DA]: await seal(publicKey, DA, K1) },
+      }),
+    );
+    await again.promise;
+    const resaved = JSON.parse(await readFile(path, 'utf8')) as {
+      driveKeys: Record<string, string>;
+    };
+    expect(resaved.driveKeys).toEqual({ [DA]: K1 });
+  });
+
   it('rejects a token response without a usable access token or with malformed fields', async () => {
     await setup();
     for (const fields of [
@@ -787,9 +842,61 @@ describe('deviceLogin', () => {
 
   it('fails fast when a device endpoint returns an oversized body', async () => {
     await setup();
-    const r = run(() => new Response('x'.repeat(70 * 1024), { status: 200 }));
+    const r = run(() => new Response('x'.repeat(600 * 1024), { status: 200 }));
     await expect(r.promise).rejects.toThrow(/byte limit|exceeds/iu);
     expect(r.sleeps).toEqual([5000]);
+  });
+
+  it('accepts the maximum legitimate response: 101 drive ids, 100 seals, 16 write paths', async () => {
+    await setup();
+    const ids = Array.from({ length: 101 }, (_, i) => uuid(i + 1));
+    const r = run(async (_n, publicKey) =>
+      json(200, {
+        access_token: 'adk_T',
+        drive_ids: ids,
+        new_drive_id: ids[100],
+        // Sealed entries only cover non-new drives; unusable seals are skipped, not fatal.
+        sealed_drive_keys: Object.fromEntries(
+          ids.slice(0, 100).map((id) => [id, { epk: 'bad', iv: 'bad', ct: 'bad' }]),
+        ),
+        write_paths: Array.from({ length: 16 }, (_, i) => `/w${i}/${'p'.repeat(1019)}`),
+      }),
+    );
+    await r.promise;
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    [
+      '101 sealed drive keys',
+      {
+        sealed_drive_keys: Object.fromEntries(
+          Array.from({ length: 101 }, (_, i) => [uuid(i + 1), { epk: 'e', iv: 'i', ct: 'c' }]),
+        ),
+      },
+    ],
+    ['17 write paths', { write_paths: Array.from({ length: 17 }, (_, i) => `/p${i}`) }],
+    ['a 1025-character write path', { write_paths: ['/' + 'p'.repeat(1024)] }],
+    ['an empty write path', { write_paths: [''] }],
+    ['a non-string write path', { write_paths: [42] }],
+  ])('rejects %s beyond the API contract', async (_label, extra) => {
+    await setup();
+    const fields: Record<string, unknown> = {
+      access_token: 't',
+      drive_ids: [DA],
+      new_drive_id: DA,
+      ...extra,
+    };
+    if (extra.sealed_drive_keys !== undefined) {
+      // Seal entries must name listed non-new drives; pad drive_ids so the count check is
+      // what rejects, not membership.
+      fields.drive_ids = Array.from({ length: 101 }, (_, i) => uuid(i + 1));
+      delete fields.new_drive_id;
+      fields.sealed_drive_keys = Object.fromEntries(
+        (fields.drive_ids as string[]).map((id) => [id, { epk: 'e', iv: 'i', ct: 'c' }]),
+      );
+    }
+    const r = run(() => json(200, fields));
+    await expect(r.promise).rejects.toThrow(/invalid login response/iu);
   });
 
   it('rejects the whole write when a reused saved key changes during polling', async () => {

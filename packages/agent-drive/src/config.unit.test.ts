@@ -92,6 +92,51 @@ describe('private CLI configuration', () => {
     expect(config.driveKeySources).toEqual({ driveB: 'bundle' });
   });
 
+  it('canonicalizes drive-id record keys to lowercase when merging', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    // A config written before canonicalization (or by hand) can hold an uppercase spelling.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        driveKeys: { [upper]: 'key-a' },
+        driveKeyOrigins: { [upper]: 'https://x.test' },
+        driveKeySources: { [upper]: 'generated' },
+        keyBackup: { [upper]: { at: 'now', method: 'file' } },
+      }),
+    );
+    await writeConfig({
+      driveKeys: { [lower]: 'key-a' },
+      driveKeyOrigins: { [lower]: 'https://x.test' },
+    });
+    const config = await readConfig();
+    expect(config.driveKeys).toEqual({ [lower]: 'key-a' });
+    expect(config.driveKeyOrigins).toEqual({ [lower]: 'https://x.test' });
+    expect(config.driveKeySources).toEqual({ [lower]: 'generated' });
+    expect(Object.keys(config.keyBackup ?? {})).toEqual([lower]);
+  });
+
+  it('fails closed on case-variant drive ids carrying different values', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    await writeFile(
+      configPath(),
+      JSON.stringify({ driveKeys: { [upper]: 'key-a', [lower]: 'key-b' } }),
+    );
+    await expect(writeConfig({ apiKey: 'tok' })).rejects.toThrow(/case variants/u);
+    // Same-valued aliases are unambiguous and collapse to one entry instead.
+    await writeFile(
+      configPath(),
+      JSON.stringify({ driveKeys: { [upper]: 'key-a', [lower]: 'key-a' } }),
+    );
+    await writeConfig({ apiKey: 'tok' });
+    await expect(readConfig()).resolves.toMatchObject({
+      driveKeys: { [lower]: 'key-a' },
+    });
+  });
+
   it('does not release a live SQLite lock when a same-process writer opens the lock file', async () => {
     await isolatedConfig();
     const lockDbPath = `${configPath()}.lock.sqlite`;

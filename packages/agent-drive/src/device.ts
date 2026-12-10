@@ -34,11 +34,16 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3
 // most that: a larger "safe" expiry would overflow the deadline arithmetic and fail confusingly.
 const MAX_GRANT_EXPIRES_IN_SECONDS = 600;
 
-// Device-flow JSON bodies are small: a token response carries at most the account's approved
-// drives (the API caps approvals at 100) plus one sealed key per listed non-new drive.
-const MAX_DEVICE_JSON_BYTES = 64 * 1024;
-const MAX_DEVICE_DRIVE_IDS = 100;
-const MAX_SEALED_DRIVE_KEYS = MAX_DEVICE_DRIVE_IDS;
+// Device-flow JSON bodies are bounded by the largest response the API contract can produce:
+// 100 approved drives plus the newly created one (101 ids), one sealed key per listed
+// non-new drive (100), and at most 16 write paths of up to 1024 characters each. At the seal
+// decode bounds (epk 96, iv 32, ct 4096 chars) 100 seals alone approach ~430 KiB, so the byte
+// cap is sized for that worst case plus token/URL/agent fields — still a finite hard cap.
+const MAX_DEVICE_JSON_BYTES = 512 * 1024;
+const MAX_DEVICE_DRIVE_IDS = 101;
+const MAX_SEALED_DRIVE_KEYS = 100;
+const MAX_DEVICE_WRITE_PATHS = 16;
+const MAX_DEVICE_WRITE_PATH_CHARS = 1024;
 
 function canonicalUuid(id: string) {
   return id.toLowerCase();
@@ -334,7 +339,13 @@ export async function deviceLogin(options: DeviceLoginOptions) {
     (token.agent_name !== undefined && typeof token.agent_name !== 'string') ||
     (token.write_paths !== undefined &&
       (!Array.isArray(token.write_paths) ||
-        token.write_paths.some((path) => typeof path !== 'string')))
+        token.write_paths.length > MAX_DEVICE_WRITE_PATHS ||
+        token.write_paths.some(
+          (path) =>
+            typeof path !== 'string' ||
+            path.length === 0 ||
+            path.length > MAX_DEVICE_WRITE_PATH_CHARS,
+        )))
   )
     throw invalidLogin();
   const rawDriveIds = token.drive_ids ?? [];

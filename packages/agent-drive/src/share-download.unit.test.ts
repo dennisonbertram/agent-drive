@@ -4,6 +4,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   stat,
   symlink,
@@ -12,6 +13,8 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { webcrypto } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { Readable, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { seal } from './crypto-format.js';
 import { encodeBase64Url } from './crypto.js';
@@ -19,9 +22,96 @@ import {
   downloadShareToFile,
   downloadShareToStream,
   downloadShareToText,
+  createCipherTransport,
   parseShareUrl,
+  type CipherLookupAll,
+  type CipherTransport,
+  type CipherTransportDeps,
 } from './share-download.js';
-import { Writable } from 'node:stream';
+
+// Distinct HTTPS ciphertext origins now fetch through a pinned-DNS https.request transport
+// rather than fetch. Route it back through the same fetch stub: DNS resolves to a fixed
+// public address, and the Response body is adapted into a lazy Node stream (highWaterMark 0
+// reads only on demand) so ciphertext pull timing — backpressure, aborts, cleanup — is
+// preserved exactly.
+vi.mock('node:dns/promises', () => ({
+  lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+}));
+
+vi.mock('node:https', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:https')>();
+  const { Readable } = await import('node:stream');
+  const { EventEmitter } = await import('node:events');
+  const request = (url: unknown, options: unknown, callback?: unknown) => {
+    const respond = (typeof options === 'function' ? options : callback) as (res: unknown) => void;
+    const target = String(url);
+    const req = new EventEmitter() as EventEmitter & {
+      end: () => void;
+      destroy: (error?: unknown) => void;
+    };
+    req.end = () => {
+      void (async () => {
+        try {
+          const response = await globalThis.fetch(target, { redirect: 'error' });
+          const reader = response.body?.getReader();
+          const res = new Readable({
+            highWaterMark: 0,
+            read(this: Readable) {
+              if (!reader) {
+                this.push(null);
+                return;
+              }
+              void reader.read().then(
+                ({ done, value }) =>
+                  this.push(done || value === undefined ? null : Buffer.from(value)),
+                (error: unknown) => this.destroy(error as Error),
+              );
+            },
+          });
+          (res as { statusCode?: number }).statusCode = response.status;
+          // 'close' only fires on a later tick, which lands after the caller's rejection
+          // has already propagated. Propagate cancellation synchronously through destroy
+          // so source-stream cancel observers see it before the download promise settles.
+          const destroy = res.destroy.bind(res);
+          res.destroy = ((error?: Error | null) => {
+            void reader?.cancel().catch(() => undefined);
+            return destroy(error ?? undefined);
+          }) as typeof res.destroy;
+          res.on('close', () => {
+            void reader?.cancel().catch(() => undefined);
+          });
+          respond(res);
+        } catch (error) {
+          queueMicrotask(() => req.emit('error', error as Error));
+        }
+      })();
+    };
+    req.destroy = (error?: unknown) => {
+      if (error !== undefined) queueMicrotask(() => req.emit('error', error as Error));
+    };
+    return req;
+  };
+  return { ...actual, request };
+});
+
+// Lets a test swap the staging directory in the exact window between the private-directory
+// helper's verification and share-download's open() of payload.bin. Inert unless a test
+// installs the hook.
+const privateDirectoryHooks = vi.hoisted(() => ({
+  afterEnsure: undefined as undefined | ((path: string) => void | Promise<void>),
+}));
+
+vi.mock('./private-directory.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./private-directory.js')>();
+  return {
+    ...actual,
+    ensurePrivateDirectory: async (path: string) => {
+      const info = await actual.ensurePrivateDirectory(path);
+      await privateDirectoryHooks.afterEnsure?.(path);
+      return info;
+    },
+  };
+});
 
 const getRandomValues = <T extends Uint8Array>(array: T) => webcrypto.getRandomValues(array);
 const SHARE_ID = 'abcdefghijklmnopqrstuv';
@@ -29,6 +119,7 @@ const dirs: string[] = [];
 
 afterEach(async () => {
   vi.unstubAllGlobals();
+  privateDirectoryHooks.afterEnsure = undefined;
   await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
 
@@ -240,6 +331,13 @@ describe('share download URL policy', () => {
     // NAT64 is global only as the exact well-known 64:ff9b::/96 prefix.
     'https://[64:ff9b:1::1]/bucket/object',
     'https://[64:ff9b:0:1::]/bucket/object',
+    // Inside 2000::/3 but not IANA-allocated: reserved for future allocation, so they fail
+    // closed even though the coarse global-unicast mask would have admitted them.
+    'https://[3000::1]/bucket/object',
+    'https://[2d00::1]/bucket/object',
+    'https://[3f00::1]/bucket/object',
+    // An unallocated gap between the allocated 2001:0e00::/23 and 2001:1200::/23 blocks.
+    'https://[2001:1000::1]/bucket/object',
     'https://storage.local/bucket/object',
     'https://minio.internal/bucket/object',
     'https://nas.lan/bucket/object',
@@ -268,15 +366,16 @@ describe('share download URL policy', () => {
     expect(await readFile(out, 'utf8')).toBe('ip literal');
   });
 
-  it('allows a public IPv6 storage origin', async () => {
-    const { url, ciphertext } = await fixture('v6 literal');
-    okShareFetch(ciphertext, {
-      downloadUrl: 'https://[2606:4700:4700::1111]/bucket/object?sig=1',
-    });
+  it.each([
+    ['Cloudflare', 'https://[2606:4700:4700::1111]/bucket/object?sig=1'],
+    ['Google DNS', 'https://[2001:4860:4860::8888]/bucket/object?sig=1'],
+  ])('allows a public IPv6 storage origin (%s)', async (_label, downloadUrl) => {
+    const { url, ciphertext } = await fixture(`v6 ${_label}`);
+    okShareFetch(ciphertext, { downloadUrl });
     const dir = await tempDir();
     const out = join(dir, 'out.txt');
     await downloadShareToFile(url, out);
-    expect(await readFile(out, 'utf8')).toBe('v6 literal');
+    expect(await readFile(out, 'utf8')).toBe(`v6 ${_label}`);
   });
 
   it.each([
@@ -305,6 +404,283 @@ describe('share download URL policy', () => {
   });
 });
 
+describe('pinned cipher transport', () => {
+  const cipherUrl = new URL('https://storage.public-cdn.io/bucket/object?X-Amz-Signature=abc');
+
+  type FakeRequest = {
+    calls: Array<{ url: unknown; options: Record<string, unknown> }>;
+    respond: (res: unknown) => void;
+    request: NonNullable<CipherTransportDeps['request']>;
+  };
+
+  // A minimal https.request stand-in: records the call, hands the test a way to answer with a
+  // fake IncomingMessage, and exposes the request object for destroy/error assertions.
+  function fakeRequest() {
+    const state: FakeRequest & {
+      reqs: Array<EventEmitter & { end: () => void; destroy: (e?: unknown) => void }>;
+    } = {
+      calls: [],
+      reqs: [],
+      respond: () => undefined,
+      request: ((url: unknown, options: unknown, callback?: unknown) => {
+        const respond = (typeof options === 'function' ? options : callback) as (
+          res: unknown,
+        ) => void;
+        state.calls.push({ url, options: options as Record<string, unknown> });
+        state.respond = respond;
+        const req = new EventEmitter() as EventEmitter & {
+          end: () => void;
+          destroy: (e?: unknown) => void;
+        };
+        req.end = () => undefined;
+        req.destroy = (error?: unknown) => {
+          if (error !== undefined) queueMicrotask(() => req.emit('error', error as Error));
+        };
+        state.reqs.push(req);
+        return req;
+      }) as NonNullable<CipherTransportDeps['request']>,
+    };
+    return state;
+  }
+
+  function fakeResponse(status: number, body?: Uint8Array) {
+    const res = new Readable({ read() {} });
+    (res as { statusCode?: number }).statusCode = status;
+    if (body) {
+      res.push(Buffer.from(body));
+      res.push(null);
+    }
+    return res;
+  }
+
+  function lookupAllOf(...answers: Array<{ address: string; family: number }>): CipherLookupAll {
+    return async () => answers;
+  }
+
+  it.each([
+    ['private-only', [{ address: '10.0.0.1', family: 4 }]],
+    [
+      'mixed public/private',
+      [
+        { address: '93.184.216.34', family: 4 },
+        { address: '192.168.1.1', family: 4 },
+      ],
+    ],
+    ['loopback', [{ address: '127.0.0.1', family: 4 }]],
+    ['private IPv6', [{ address: 'fd00::1', family: 6 }]],
+    ['empty answer set', [] as Array<{ address: string; family: number }>],
+  ])('rejects a %s DNS answer before opening a socket', async (_label, answers) => {
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf(...answers),
+      request: fake.request,
+    });
+    await expect(transport(cipherUrl, undefined)).rejects.toThrow(
+      /did not resolve|non-public address/u,
+    );
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it('rejects when DNS resolution itself fails', async () => {
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: async () => {
+        throw new Error('ENOTFOUND storage.public-cdn.io');
+      },
+      request: fake.request,
+    });
+    await expect(transport(cipherUrl, undefined)).rejects.toThrow(/ENOTFOUND/u);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it('connects through the validated address while preserving Host, SNI, and the query', async () => {
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf({ address: '93.184.216.34', family: 4 }),
+      request: fake.request,
+    });
+    const pending = transport(cipherUrl, undefined);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    const { url, options } = fake.calls[0]!;
+    // The request targets the original URL (presigned query intact); the custom lookup pins
+    // the socket to the single validated address.
+    expect(String(url)).toBe(cipherUrl.href);
+    expect(options.servername).toBe('storage.public-cdn.io');
+    const lookup = options.lookup as (
+      host: string,
+      opts: unknown,
+      cb: (error: Error | null, address: string, family: number) => void,
+    ) => void;
+    const pinned: Array<[Error | null, string, number]> = [];
+    lookup('ignored.example', {}, (error, address, family) =>
+      pinned.push([error, address, family]),
+    );
+    expect(pinned).toEqual([[null, '93.184.216.34', 4]]);
+    fake.respond(fakeResponse(200, new Uint8Array([1, 2, 3])));
+    const reply = await pending;
+    expect(reply).toMatchObject({ ok: true, status: 200 });
+    expect(new Uint8Array(await new Response(reply.body).arrayBuffer())).toEqual(
+      new Uint8Array([1, 2, 3]),
+    );
+  });
+
+  it('pins a validated public IPv6 answer', async () => {
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf({ address: '2606:4700:4700::1111', family: 6 }),
+      request: fake.request,
+    });
+    const pending = transport(cipherUrl, undefined);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    const lookup = fake.calls[0]!.options.lookup as (
+      host: string,
+      opts: unknown,
+      cb: (error: Error | null, address: string, family: number) => void,
+    ) => void;
+    const pinned: Array<[Error | null, string, number]> = [];
+    lookup('x', {}, (error, address, family) => pinned.push([error, address, family]));
+    expect(pinned).toEqual([[null, '2606:4700:4700::1111', 6]]);
+    fake.respond(fakeResponse(200));
+    await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
+  });
+
+  it('rejects a redirect without following it and resumes the response body', async () => {
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf({ address: '93.184.216.34', family: 4 }),
+      request: fake.request,
+    });
+    const pending = transport(cipherUrl, undefined);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    const res = fakeResponse(302);
+    const resume = vi.spyOn(res, 'resume');
+    fake.respond(res);
+    await expect(pending).rejects.toThrow(/redirected/u);
+    expect(resume).toHaveBeenCalled();
+  });
+
+  it('surfaces a non-2xx status as a reply the caller rejects', async () => {
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf({ address: '93.184.216.34', family: 4 }),
+      request: fake.request,
+    });
+    const pending = transport(cipherUrl, undefined);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    fake.respond(fakeResponse(500));
+    await expect(pending).resolves.toMatchObject({ ok: false, status: 500 });
+  });
+
+  it('destroys the request when the caller aborts', async () => {
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf({ address: '93.184.216.34', family: 4 }),
+      request: fake.request,
+    });
+    const controller = new AbortController();
+    const pending = transport(cipherUrl, controller.signal);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    const destroyed = vi.fn();
+    const req = fake.reqs[0]!;
+    const originalDestroy = req.destroy;
+    req.destroy = (error?: unknown) => {
+      destroyed(error);
+      originalDestroy(error);
+    };
+    controller.abort();
+    await expect(pending).rejects.toThrow(/abort/iu);
+    expect(destroyed).toHaveBeenCalled();
+  });
+
+  it('keeps abort ownership through a pending response body', async () => {
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf({ address: '93.184.216.34', family: 4 }),
+      request: fake.request,
+    });
+    const controller = new AbortController();
+    const pending = transport(cipherUrl, controller.signal);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    // Headers arrive but the body never produces data: the ciphertext is still streaming.
+    const res = new Readable({ read() {} });
+    (res as { statusCode?: number }).statusCode = 200;
+    fake.respond(res);
+    const reply = await pending;
+    expect(reply).toMatchObject({ ok: true, status: 200 });
+    const req = fake.reqs[0]!;
+    const reqDestroy = vi.spyOn(req, 'destroy');
+    const resDestroy = vi.spyOn(res, 'destroy');
+    controller.abort();
+    // Abort must still reach both ends: the request socket and the streaming response body.
+    await vi.waitFor(() => {
+      expect(reqDestroy).toHaveBeenCalled();
+      expect(resDestroy).toHaveBeenCalled();
+    });
+    // The aborted body rejects the pending read instead of hanging.
+    await expect(reply.body!.getReader().read()).rejects.toThrow(/abort/iu);
+  });
+
+  it('releases abort ownership when the response body reaches EOF', async () => {
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf({ address: '93.184.216.34', family: 4 }),
+      request: fake.request,
+    });
+    const controller = new AbortController();
+    const pending = transport(cipherUrl, controller.signal);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    const res = fakeResponse(200, new Uint8Array([1, 2, 3]));
+    const closed = new Promise((resolve) => res.once('close', resolve));
+    fake.respond(res);
+    const reply = await pending;
+    await new Response(reply.body).arrayBuffer();
+    await closed;
+    const req = fake.reqs[0]!;
+    const reqDestroy = vi.spyOn(req, 'destroy');
+    controller.abort();
+    await new Promise((resolve) => setImmediate(resolve));
+    // EOF already released ownership: a later abort must not tear down a finished exchange.
+    expect(reqDestroy).not.toHaveBeenCalled();
+  });
+
+  it('releases abort ownership when the caller cancels the body', async () => {
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf({ address: '93.184.216.34', family: 4 }),
+      request: fake.request,
+    });
+    const controller = new AbortController();
+    const pending = transport(cipherUrl, controller.signal);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    const res = new Readable({ read() {} });
+    (res as { statusCode?: number }).statusCode = 200;
+    const closed = new Promise((resolve) => res.once('close', resolve));
+    fake.respond(res);
+    const reply = await pending;
+    await reply.body!.cancel();
+    // Cancellation must terminate the response so ownership can be released.
+    await closed;
+    const req = fake.reqs[0]!;
+    const reqDestroy = vi.spyOn(req, 'destroy');
+    controller.abort();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(reqDestroy).not.toHaveBeenCalled();
+  });
+
+  it('rejects when the request errors', async () => {
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf({ address: '93.184.216.34', family: 4 }),
+      request: fake.request,
+    });
+    const pending = transport(cipherUrl, undefined);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    const req = fake.reqs[0]!;
+    queueMicrotask(() => req.emit('error', new Error('socket hangup')));
+    await expect(pending).rejects.toThrow(/socket hangup/u);
+  });
+});
+
 describe('downloadShareToFile publication', () => {
   it('does not replace a destination created during the download', async () => {
     const { url, ciphertext } = await fixture('share body');
@@ -328,7 +704,7 @@ describe('downloadShareToFile publication', () => {
     });
     await expect(downloadShareToFile(url, out)).rejects.toThrow(/changed|already exists/u);
     expect(await readFile(out, 'utf8')).toBe('competitor');
-    expect((await readdir(dir)).filter((n) => n.includes('.tmp'))).toHaveLength(0);
+    expect((await readdir(dir)).filter((n) => n.includes('agent-drive-share'))).toHaveLength(0);
   });
 
   it('refuses a symlink destination before any fetch', async () => {
@@ -393,16 +769,16 @@ describe('downloadShareToFile publication', () => {
     expect((await readdir(dir)).filter((n) => n.includes('agent-drive'))).toHaveLength(0);
   });
 
-  it('reports plaintext temp cleanup failure with the primary error as cause', async () => {
+  it('reports plaintext staging cleanup failure with the primary error as cause', async () => {
     const { url, ciphertext } = await fixture('cleanup report');
     const dir = await tempDir();
     const out = join(dir, 'out.txt');
     await writeFile(out, 'old');
     let pulls = 0;
     // ReadableStream calls pull() eagerly to fill its queue, so the first pull runs before the
-    // temp file exists. The second pull only fires after the ciphertext chunk was consumed —
-    // i.e. after open() — so locking the directory there fails publication and temp cleanup
-    // while leaving the primary failure as the rename error.
+    // staging directory exists. The second pull only fires after the ciphertext chunk was
+    // consumed — i.e. after open() — so locking the directory there fails publication and
+    // staging cleanup while leaving the primary failure as the rename error.
     const stream = new ReadableStream<Uint8Array>({
       async pull(controller) {
         pulls += 1;
@@ -423,16 +799,87 @@ describe('downloadShareToFile publication', () => {
     } finally {
       await chmod(dir, 0o755);
     }
-    expect(failure?.message).toMatch(/temporary file could not be removed/u);
+    expect(failure?.message).toMatch(/staging directory could not be fully removed/u);
     expect(failure?.message).toContain('.agent-drive-share-');
     expect((failure as { cause?: Error } | undefined)?.cause?.message).toMatch(
       /EACCES|permission denied/iu,
     );
-    // The plaintext temp really is left behind and is identifiable for manual removal.
+    // The plaintext staging directory really is left behind and is identifiable for manual
+    // removal (its payload was scrubbed through the still-open handle where possible).
     const leftovers = (await readdir(dir)).filter((n) => n.includes('.agent-drive-share-'));
     expect(leftovers).toHaveLength(1);
-    await rm(join(dir, leftovers[0]!), { force: true });
+    await rm(join(dir, leftovers[0]!), { recursive: true, force: true });
   });
+
+  it('scrubs the staged plaintext through the open handle when the parent is renamed', async () => {
+    const { url, ciphertext } = await fixture('moved parent');
+    const dir = await tempDir();
+    const parent = join(dir, 'parent');
+    await mkdir(parent);
+    const out = join(parent, 'out.txt');
+    const moved = join(dir, 'parent-moved');
+    let pulls = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        pulls += 1;
+        if (pulls === 1) {
+          controller.enqueue(ciphertext);
+          return;
+        }
+        // The parent directory is renamed after the staging file was opened: rm() on the old
+        // staging path cannot reach the plaintext, which now lives under the moved directory.
+        await rename(parent, moved);
+        controller.close();
+      },
+    });
+    okShareFetch(ciphertext, { body: () => new Response(stream, { status: 200 }) });
+    await expect(downloadShareToFile(url, out)).rejects.toThrow(
+      /staging directory could not be fully removed/u,
+    );
+    // The retained handle followed the inode: the payload inside the moved staging directory
+    // was truncated to zero rather than left with plaintext.
+    const staging = (await readdir(moved)).find((n) => n.includes('.agent-drive-share-'));
+    expect(staging).toBeDefined();
+    const payload = await readFile(join(moved, staging!, 'payload.bin'));
+    expect(payload.byteLength).toBe(0);
+  });
+
+  it('routes the ciphertext request through an injected cipher transport', async () => {
+    const { url, ciphertext } = await fixture('via transport');
+    const calls = okShareFetch(ciphertext);
+    const seen: string[] = [];
+    const transport: CipherTransport = async (cipherUrl) => {
+      seen.push(cipherUrl.href);
+      return { ok: true, status: 200, body: new Response(ciphertext).body };
+    };
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    await downloadShareToFile(url, out, { cipherTransport: transport });
+    expect(await readFile(out, 'utf8')).toBe('via transport');
+    expect(seen).toEqual(['https://storage.public-cdn.io/bucket/object?X-Amz-Signature=abc']);
+    // Only the share metadata request went through fetch; ciphertext stayed on the transport.
+    expect(calls.filter((c) => !c.url.includes('/api/shares/'))).toHaveLength(0);
+  });
+});
+
+describe('output path separators', () => {
+  it.each(['report/', 'report\\', 'sub/report/'])(
+    'rejects a trailing separator in %s before any fetch or path work',
+    async (suffix) => {
+      const { url, ciphertext } = await fixture('x');
+      const calls = stubFetch(() => {
+        throw new Error('fetch must not be called');
+      });
+      const dir = await tempDir();
+      // A same-named file exists: without the separator check, basename() would collapse the
+      // path and overwrite it.
+      const report = join(dir, 'report');
+      await writeFile(report, 'keep me');
+      await expect(downloadShareToFile(url, join(dir, suffix))).rejects.toThrow(/separator/u);
+      expect(calls).toHaveLength(0);
+      expect(await readFile(report, 'utf8')).toBe('keep me');
+    },
+  );
 });
 
 describe('response body cleanup', () => {
@@ -445,7 +892,7 @@ describe('response body cleanup', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('cancels the ciphertext body when the temp file cannot be created', async () => {
+  it('cancels the ciphertext body when the staging directory cannot be created', async () => {
     const { url, ciphertext } = await fixture('data');
     const { response, state } = openCipherBody(ciphertext);
     okShareFetch(ciphertext, { body: () => response });
@@ -453,7 +900,8 @@ describe('response body cleanup', () => {
     const out = join(dir, 'out.txt');
     await writeFile(out, 'old');
     // Overwrite mode skips the pre-egress link probe, so the read-only directory lets the
-    // download reach temp creation before failing — the ciphertext body must still be cancelled.
+    // download reach staging creation before failing — the ciphertext body must still be
+    // cancelled.
     await chmod(dir, 0o555);
     try {
       await expect(downloadShareToFile(url, out, { overwrite: true })).rejects.toThrow();
@@ -461,7 +909,7 @@ describe('response body cleanup', () => {
     } finally {
       await chmod(dir, 0o755);
     }
-    expect((await readdir(dir)).filter((n) => n.includes('.tmp'))).toHaveLength(0);
+    expect((await readdir(dir)).filter((n) => n.includes('agent-drive-share'))).toHaveLength(0);
   });
 
   it('rejects an implausible declared ciphertext size before ciphertext egress', async () => {
@@ -474,7 +922,7 @@ describe('response body cleanup', () => {
     expect(calls.filter((c) => !c.url.includes('/api/shares/'))).toHaveLength(0);
   });
 
-  it('cancels the body and cleans the temp file on decryption failure', async () => {
+  it('cancels the body and removes the staging directory on decryption failure', async () => {
     const { ciphertext } = await fixture('data');
     const wrongKey = shareKey();
     const { response, state } = openCipherBody(ciphertext);
@@ -483,7 +931,7 @@ describe('response body cleanup', () => {
     const url = `https://x.test/s/${SHARE_ID}#k=${wrongKey}`;
     await expect(downloadShareToFile(url, join(dir, 'out.txt'))).rejects.toThrow();
     expect(state.cancelled).toBe(true);
-    expect((await readdir(dir)).filter((n) => n.includes('.tmp'))).toHaveLength(0);
+    expect((await readdir(dir)).filter((n) => n.includes('agent-drive-share'))).toHaveLength(0);
   });
 
   it('surfaces an output EPIPE, removes listeners, and cancels the body', async () => {
@@ -540,10 +988,12 @@ describe('response body cleanup', () => {
     const { url, ciphertext } = await fixture('abort drain');
     const { response, state } = openCipherBody(ciphertext);
     okShareFetch(ciphertext, { body: () => response });
+    let pendingWrite: ((err?: Error | null) => void) | undefined;
     const output = new Writable({
       highWaterMark: 1,
-      write(_chunk, _encoding, _callback) {
-        // Never completes: the stream stays backpressured until the caller aborts.
+      write(_chunk, _encoding, callback) {
+        // Held open until the test completes it, like a stalled socket write.
+        pendingWrite = callback;
       },
     });
     const controller = new AbortController();
@@ -552,9 +1002,40 @@ describe('response body cleanup', () => {
     controller.abort();
     await expect(promise).rejects.toThrow(/abort/iu);
     expect(state.cancelled).toBe(true);
+    // The write is still outstanding: listeners stay until it reports back so a late callback
+    // error or 'error' emit cannot surface unhandled.
+    expect(output.listenerCount('error')).toBe(1);
+    pendingWrite?.();
+    await new Promise((resolve) => setImmediate(resolve));
     expect(output.listenerCount('error')).toBe(0);
     expect(output.listenerCount('close')).toBe(0);
     expect(output.listenerCount('drain')).toBe(0);
+  });
+
+  it('absorbs a late write error after abort without an unhandled error or listener leak', async () => {
+    const { url, ciphertext } = await fixture('late epipe');
+    const { response, state } = openCipherBody(ciphertext);
+    okShareFetch(ciphertext, { body: () => response });
+    let pendingWrite: ((err?: Error | null) => void) | undefined;
+    const output = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _encoding, callback) {
+        pendingWrite = callback;
+      },
+    });
+    const controller = new AbortController();
+    const promise = downloadShareToStream(url, output, { signal: controller.signal });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    controller.abort();
+    await expect(promise).rejects.toThrow(/abort/iu);
+    // The outstanding write now fails: its callback error and the stream's 'error' emit must
+    // both be absorbed by the retained listener — no unhandled 'error', no leaked listeners.
+    pendingWrite?.(new Error('EPIPE: broken pipe'));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(output.listenerCount('error')).toBe(0);
+    expect(output.listenerCount('close')).toBe(0);
+    expect(output.listenerCount('drain')).toBe(0);
+    expect(state.cancelled).toBe(true);
   });
 
   it('settles when a custom writable reports failure only through the write callback', async () => {
@@ -682,6 +1163,127 @@ describe('response body cleanup', () => {
     // Abort after the ciphertext fetch has started streaming.
     setTimeout(() => controller.abort(), 10);
     await expect(promise).rejects.toThrow();
-    expect((await readdir(dir)).filter((n) => n.includes('.tmp'))).toHaveLength(0);
+    expect((await readdir(dir)).filter((n) => n.includes('agent-drive-share'))).toHaveLength(0);
+  });
+
+  it('rejects without writing plaintext when the staging directory is replaced after verification', async () => {
+    const { url, ciphertext } = await fixture('staging swap before open');
+    const { response, state } = openCipherBody(ciphertext);
+    okShareFetch(ciphertext, { body: () => response });
+    const dir = await tempDir();
+    const outputPath = join(dir, 'report.bin');
+    let stagingPath: string | undefined;
+    const movedPath = join(dir, 'staging-original');
+    // Simulates another local user renaming the verified private directory and planting a
+    // replacement at the same path in the window before payload.bin is opened.
+    privateDirectoryHooks.afterEnsure = async (path) => {
+      stagingPath = path;
+      await rename(path, movedPath);
+      await mkdir(path, { mode: 0o777 });
+    };
+    try {
+      await expect(downloadShareToFile(url, outputPath)).rejects.toThrow(
+        /staging|changed|removed/iu,
+      );
+    } finally {
+      privateDirectoryHooks.afterEnsure = undefined;
+    }
+    expect(stagingPath).toBeDefined();
+    // The replacement directory must never receive plaintext: payload.bin is absent or empty.
+    const payload = await readFile(join(stagingPath!, 'payload.bin')).catch(() => undefined);
+    expect(payload === undefined || payload.byteLength === 0).toBe(true);
+    await expect(stat(outputPath)).rejects.toThrow();
+    expect(state.cancelled).toBe(true);
+  });
+
+  it('scrubs staged plaintext when the staging directory is replaced during the write', async () => {
+    const { url, ciphertext } = await fixture('staging swap mid-write');
+    const dir = await tempDir();
+    const outputPath = join(dir, 'report.bin');
+    // A ciphertext body the test feeds only after the swap, so plaintext flows while the
+    // staging path resolves to the replacement directory.
+    let feed: ((chunk: Uint8Array) => void) | undefined;
+    let finish: (() => void) | undefined;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        feed = (chunk) => controller.enqueue(chunk);
+        finish = () => controller.close();
+      },
+    });
+    const response = new Response(stream, { status: 200 });
+    okShareFetch(ciphertext, { body: () => response });
+    let stagingPath: string | undefined;
+    const movedPath = join(dir, 'staging-original');
+    const promise = downloadShareToFile(url, outputPath);
+    // Wait for payload.bin to exist: the staging directory was verified and the file opened.
+    await vi.waitFor(async () => {
+      const name = (await readdir(dir)).find((entry) => entry.startsWith('.agent-drive-share-'));
+      expect(name).toBeDefined();
+      stagingPath = join(dir, name!);
+      const payload = await stat(join(stagingPath, 'payload.bin')).catch(() => undefined);
+      expect(payload).toBeDefined();
+    });
+    // Swap after the file is open: the handle keeps writing to the verified inode, which now
+    // lives in the moved directory while the staging path resolves to the replacement.
+    await rename(stagingPath!, movedPath);
+    await mkdir(stagingPath!, { mode: 0o777 });
+    feed!(ciphertext);
+    finish!();
+    await expect(promise).rejects.toThrow();
+    // The moved directory keeps our 0700 inode: cleanup must not delete the replacement, and
+    // the plaintext must be zeroed through the still-open handle.
+    await expect(stat(stagingPath!)).resolves.toMatchObject({});
+    const scrubbed = await stat(join(movedPath, 'payload.bin'));
+    expect(scrubbed.size).toBe(0);
+    const impostor = await readFile(join(stagingPath!, 'payload.bin')).catch(() => undefined);
+    expect(impostor === undefined || impostor.byteLength === 0).toBe(true);
+    await expect(stat(outputPath)).rejects.toThrow();
+  });
+
+  it('rejects a world-writable non-sticky output parent before any fetch', async () => {
+    const { url, ciphertext } = await fixture('shared parent');
+    const calls = okShareFetch(ciphertext);
+    const dir = await tempDir();
+    const shared = join(dir, 'shared');
+    await mkdir(shared);
+    await chmod(shared, 0o777);
+    await expect(downloadShareToFile(url, join(shared, 'report.txt'))).rejects.toThrow(
+      /shared writable/u,
+    );
+    // The trust check runs before ciphertext egress: not even the metadata probe may fire.
+    expect(calls).toHaveLength(0);
+    expect((await readdir(shared)).filter((n) => n.includes('agent-drive-share'))).toHaveLength(0);
+  });
+
+  it('rejects output nested under a shared-writable ancestor before any fetch', async () => {
+    const { url, ciphertext } = await fixture('nested shared');
+    const calls = okShareFetch(ciphertext);
+    const dir = await tempDir();
+    const shared = join(dir, 'shared');
+    await mkdir(shared);
+    await chmod(shared, 0o777);
+    // The immediate parent is private, but the shared grandparent can rename it — the whole
+    // ancestor chain must be trusted before ciphertext egress.
+    const privateChild = join(shared, 'private');
+    await mkdir(privateChild);
+    await chmod(privateChild, 0o700);
+    await expect(downloadShareToFile(url, join(privateChild, 'report.txt'))).rejects.toThrow(
+      /shared writable/u,
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  it('downloads into a sticky shared parent owned by the current user', async () => {
+    const { url, ciphertext } = await fixture('sticky parent ok');
+    okShareFetch(ciphertext);
+    const dir = await tempDir();
+    const shared = join(dir, 'shared');
+    await mkdir(shared);
+    await chmod(shared, 0o1777);
+    const outputPath = join(shared, 'report.txt');
+    const result = await downloadShareToFile(url, outputPath);
+    expect(result.bytes).toBeGreaterThan(0);
+    expect(await readFile(outputPath, 'utf8')).toBe('sticky parent ok');
+    expect((await readdir(shared)).filter((n) => n.includes('agent-drive-share'))).toHaveLength(0);
   });
 });

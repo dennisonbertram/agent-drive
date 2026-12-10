@@ -199,6 +199,69 @@ describe('import', () => {
     expect(await readConfig()).toEqual(before);
   });
 
+  it('lets exactly one of two concurrent conflicting imports win under the write lock', async () => {
+    await setup();
+    const keyA = generateDriveKey();
+    const keyB = generateDriveKey();
+    const file = (k: string) =>
+      JSON.stringify({ format: 'agent-drive-key-v1', driveId: D2, key: k });
+    // Both imports pass their own pre-write checks; the conflict decision inside writeConfig's
+    // guard is what makes the second writer fail closed instead of silently overwriting.
+    const results = await Promise.allSettled([
+      importCredentials(file(keyA), 'file'),
+      importCredentials(file(keyB), 'file'),
+    ]);
+    const won = results.filter((r) => r.status === 'fulfilled');
+    const lost = results.filter((r) => r.status === 'rejected');
+    expect(won).toHaveLength(1);
+    expect(lost).toHaveLength(1);
+    expect((lost[0] as PromiseRejectedResult).reason.message).toMatch(/different key/u);
+    const saved = await readConfig();
+    expect([keyA, keyB]).toContain(saved.driveKeys?.[D2]);
+  });
+
+  it('treats concurrent same-key imports as idempotent', async () => {
+    await setup();
+    const key = generateDriveKey();
+    const file = () => JSON.stringify({ format: 'agent-drive-key-v1', driveId: D2, key });
+    const results = await Promise.all([
+      importCredentials(file(), 'file'),
+      importCredentials(file(), 'file'),
+    ]);
+    expect(results).toHaveLength(2);
+    const saved = await readConfig();
+    expect(saved.driveKeys?.[D2]).toBe(key);
+    expect(saved.driveKeySources?.[D2]).toBe('recovery-file');
+  });
+
+  it('matches a saved drive id case-insensitively in the import conflict check', async () => {
+    const { dir, key } = await setup();
+    // A config written before canonicalization (or by hand) can hold an uppercase spelling;
+    // write the file directly since writeConfig now normalizes on the way in. The guard must
+    // still recognize it as the same drive.
+    await writeFile(
+      join(dir, 'config.json'),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        apiKey: 'tok',
+        driveKeys: { [D1.toUpperCase()]: key },
+        driveKeyOrigins: { [D1.toUpperCase()]: 'https://x.test' },
+      }),
+    );
+    const file = (k: string) =>
+      JSON.stringify({ format: 'agent-drive-key-v1', driveId: D1, key: k });
+    await expect(importCredentials(file(generateDriveKey()), 'file')).rejects.toThrow(
+      /different key/u,
+    );
+    await expect(importCredentials(file(key), 'file')).resolves.toMatchObject({
+      kind: 'recovery-file',
+    });
+    // The same-key import is a no-op: the existing spelling is reused and no lowercase
+    // duplicate appears.
+    const saved = await readConfig();
+    expect(saved.driveKeys).toEqual({ [D1.toUpperCase()]: key });
+  });
+
   it('exports only a drive-specific key, never the generic AGENT_DRIVE_KEY', async () => {
     const { dir, key } = await setup();
     const generic = generateDriveKey();

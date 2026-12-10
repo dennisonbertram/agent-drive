@@ -1,6 +1,8 @@
+import type { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -8,6 +10,62 @@ import { AgentDriveClient } from './client.js';
 import { writeConfig } from './config.js';
 import { encryptFile, generateDriveKey, unwrapFileKey } from './crypto.js';
 import { createMcpServer } from './mcp.js';
+
+// `share get` fetches distinct HTTPS ciphertext origins through a pinned-DNS https.request
+// transport. Route it back through the per-test fetch stub the same way
+// share-download.unit.test.ts does: fixed public DNS answer, and the Response body adapted
+// into a lazy Node stream so pull timing is preserved.
+vi.mock('node:dns/promises', () => ({
+  lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+}));
+
+vi.mock('node:https', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:https')>();
+  const { Readable } = await import('node:stream');
+  const { EventEmitter } = await import('node:events');
+  const request = (url: unknown, options: unknown, callback?: unknown) => {
+    const respond = (typeof options === 'function' ? options : callback) as (res: unknown) => void;
+    const target = String(url);
+    const req = new EventEmitter() as EventEmitter & {
+      end: () => void;
+      destroy: (error?: unknown) => void;
+    };
+    req.end = () => {
+      void (async () => {
+        try {
+          const response = await globalThis.fetch(target, { redirect: 'error' });
+          const reader = response.body?.getReader();
+          const res = new Readable({
+            highWaterMark: 0,
+            read(this: Readable) {
+              if (!reader) {
+                this.push(null);
+                return;
+              }
+              void reader.read().then(
+                ({ done, value }) =>
+                  this.push(done || value === undefined ? null : Buffer.from(value)),
+                (error: unknown) => this.destroy(error as Error),
+              );
+            },
+          });
+          (res as { statusCode?: number }).statusCode = response.status;
+          res.on('close', () => {
+            void reader?.cancel().catch(() => undefined);
+          });
+          respond(res);
+        } catch (error) {
+          queueMicrotask(() => req.emit('error', error as Error));
+        }
+      })();
+    };
+    req.destroy = (error?: unknown) => {
+      if (error !== undefined) queueMicrotask(() => req.emit('error', error as Error));
+    };
+    return req;
+  };
+  return { ...actual, request };
+});
 
 const A = '11111111-1111-4111-8111-111111111111';
 const SHARE_ID = 'AbCdEfGhIjKlMnOpQrStUv';

@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { constants } from 'node:fs';
 import { link, lstat, open, realpath, rename, rm, stat } from 'node:fs/promises';
+import type { IncomingMessage } from 'node:http';
+import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { isIP } from 'node:net';
 import { basename, dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
 import type { Writable } from 'node:stream';
 import { decodeDriveKey, decryptWithFileKeyStream } from './crypto.js';
 import { plaintextSize } from './crypto-format.js';
@@ -13,6 +17,7 @@ import {
   destinationStat,
   type DestinationSnapshot,
 } from './node-transfer.js';
+import { assertTrustedStagingParent, ensurePrivateDirectory } from './private-directory.js';
 
 const SHARE_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/u;
 
@@ -129,6 +134,67 @@ function parseIpv6(host: string): number[] | undefined {
   return [...head, ...new Array<number>(missing).fill(0), ...tail];
 }
 
+// IANA "IPv6 Global Unicast Address Space" allocations (table last updated 2025-10-10). Every
+// prefix inside 2000::/3 that the table does not list as ALLOCATED is reserved for future
+// allocation, so this list — not the /3 mask — decides what is a plausible public destination.
+// Entries already filtered above (2001::/23 special-purpose, 2002::/16 6to4, and the reserved
+// documentation ranges) stay rejected before this list is consulted.
+const IPV6_ALLOCATED: ReadonlyArray<readonly [string, number]> = [
+  ['2001::', 23],
+  ['2001:200::', 23],
+  ['2001:400::', 23],
+  ['2001:600::', 23],
+  ['2001:800::', 22],
+  ['2001:c00::', 23],
+  ['2001:e00::', 23],
+  ['2001:1200::', 23],
+  ['2001:1400::', 22],
+  ['2001:1800::', 23],
+  ['2001:1a00::', 23],
+  ['2001:1c00::', 22],
+  ['2001:2000::', 19],
+  ['2001:4000::', 23],
+  ['2001:4200::', 23],
+  ['2001:4400::', 23],
+  ['2001:4600::', 23],
+  ['2001:4800::', 23],
+  ['2001:4a00::', 23],
+  ['2001:4c00::', 23],
+  ['2001:5000::', 20],
+  ['2001:8000::', 19],
+  ['2001:a000::', 20],
+  ['2001:b000::', 20],
+  ['2002::', 16], // 6to4 — handled by the embedded-IPv4 branch before this list is consulted
+  ['2003::', 18],
+  ['2400::', 12],
+  ['2410::', 12],
+  ['2600::', 12],
+  ['2610::', 23],
+  ['2620::', 23],
+  ['2630::', 12],
+  ['2800::', 12],
+  ['2a00::', 12],
+  ['2a10::', 12],
+  ['2c00::', 12],
+];
+
+const IPV6_ALLOCATED_PREFIXES = IPV6_ALLOCATED.map(([text, bits]) => {
+  const groups = parseIpv6(text);
+  if (!groups) throw new Error(`Invalid IANA IPv6 prefix: ${text}`);
+  return { groups, bits };
+});
+
+function isAllocatedIpv6(groups: number[]) {
+  return IPV6_ALLOCATED_PREFIXES.some(({ groups: network, bits }) => {
+    const whole = Math.floor(bits / 16);
+    const rest = bits % 16;
+    for (let i = 0; i < whole; i++) if (groups[i] !== network[i]) return false;
+    if (rest === 0) return true;
+    const mask = (0xffff << (16 - rest)) & 0xffff;
+    return ((groups[whole] ?? 0) & mask) === ((network[whole] ?? 0) & mask);
+  });
+}
+
 function isPublicIpv6(groups: number[]) {
   if (groups.length !== 8) return false;
   const [g0 = 0, g1 = 0, g2 = 0, , , g5 = 0, g6 = 0, g7 = 0] = groups;
@@ -152,9 +218,10 @@ function isPublicIpv6(groups: number[]) {
   if (g0 === 0x2001 && (g1 & 0xfe00) === 0) return false; // 2001::/23 IETF special-purpose
   if (g0 === 0x2001 && g1 === 0x0db8) return false; // 2001:db8::/32 documentation
   if ((g0 & 0xfff0) === 0x3ff0) return false; // 3fff::/20 documentation
-  // Only global unicast (2000::/3) is a plausible public destination; reserved IETF space
-  // outside it (e.g. 200::/8, 4000::/3) fails closed.
-  return (g0 & 0xe000) === 0x2000;
+  // Only prefixes IANA lists as allocated global unicast are plausible public destinations;
+  // reserved IETF space — outside 2000::/3 (200::/8, 4000::/3) and the unallocated gaps inside
+  // it (2d00::/8, 3000::/5, 3ffe::/16, …) — fails closed.
+  return isAllocatedIpv6(groups);
 }
 
 // Whether a distinct ciphertext origin is a plausible public destination. IP literals must be
@@ -241,10 +308,149 @@ async function* streamChunks(stream: ReadableStream<Uint8Array>): AsyncIterable<
   }
 }
 
+// ---- Pinned-DNS transport for distinct ciphertext origins ----
+//
+// The public-destination policy above validates the URL literal, but a hostname can still
+// resolve to a private address. For the one server-supplied distinct HTTPS ciphertext request,
+// this transport resolves the name once, requires EVERY returned address to be public, and
+// connects to exactly that validated address. The original hostname is preserved for the Host
+// header, TLS SNI and certificate verification, and the presigned query string is untouched.
+// The pin covers the single lookup used for this connection; it does not protect against a DNS
+// answer that changes after the connection is made.
+export type CipherAddress = { address: string; family: number };
+export type CipherLookupAll = (hostname: string) => Promise<readonly CipherAddress[]>;
+export type CipherReply = {
+  ok: boolean;
+  status: number;
+  body: ReadableStream<Uint8Array> | null;
+};
+export type CipherTransport = (url: URL, signal: AbortSignal | undefined) => Promise<CipherReply>;
+export type CipherTransportDeps = {
+  lookupAll?: CipherLookupAll;
+  request?: typeof httpsRequest;
+};
+
+const defaultCipherLookupAll: CipherLookupAll = (hostname) =>
+  dnsLookup(hostname, { all: true, verbatim: true });
+
+function isPublicCipherAddress(answer: CipherAddress) {
+  if (answer.family === 4) {
+    const value = ipv4ToInt(answer.address);
+    return value !== undefined && isPublicIpv4Int(value);
+  }
+  if (answer.family === 6) {
+    const groups = parseIpv6(answer.address);
+    return groups !== undefined && isPublicIpv6(groups);
+  }
+  return false;
+}
+
+function abortReason(signal: AbortSignal) {
+  const reason: unknown = signal.reason;
+  return reason instanceof Error
+    ? reason
+    : (new DOMException('The operation was aborted.', 'AbortError') as unknown as Error);
+}
+
+/** HTTPS transport that connects to a single DNS-validated public address. */
+export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTransport {
+  const lookupAll = deps.lookupAll ?? defaultCipherLookupAll;
+  const request = deps.request ?? httpsRequest;
+  return async (url, signal) => {
+    const hostname = url.hostname.replace(/^\[|\]$/gu, '');
+    // Fail closed: a lookup error, an empty answer set, or ANY non-public candidate — including
+    // one private address mixed among public ones — rejects before a socket is opened.
+    const answers = await lookupAll(hostname);
+    if (answers.length === 0)
+      throw new Error('Share download host did not resolve to any address.');
+    for (const answer of answers)
+      if (!isPublicCipherAddress(answer))
+        throw new Error('Share download host resolves to a non-public address.');
+    const pinned = answers[0]!;
+    return await new Promise<CipherReply>((resolvePromise, rejectPromise) => {
+      let settled = false;
+      let res: IncomingMessage | undefined;
+      let onAbort: (() => void) | undefined;
+      // Abort ownership is released only when the exchange is fully over — never at the
+      // response headers, while the ciphertext body may still be streaming. 'close' on the
+      // response covers EOF, stream error, caller cancellation, and destroy; a request that
+      // dies before any response releases through the request's own 'error'/'close'.
+      const releaseAbort = () => {
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
+        }
+      };
+      const settle = (complete: () => void) => {
+        if (settled) return;
+        settled = true;
+        complete();
+      };
+      const options = {
+        method: 'GET',
+        // The socket connects to exactly the validated address; Host, SNI and certificate
+        // verification still use the URL's hostname.
+        lookup: (
+          _hostname: string,
+          _lookupOptions: unknown,
+          callback: (error: NodeJS.ErrnoException | null, address: string, family: number) => void,
+        ) => callback(null, pinned.address, pinned.family),
+        ...(isIP(hostname) ? {} : { servername: hostname }),
+      };
+      const req = request(url, options as RequestOptions, (incoming) => {
+        res = incoming;
+        // Belt for the web-stream adapter: an 'error' with no listener would crash the
+        // process if the consumer already walked away; toWeb still receives every event.
+        incoming.on('error', () => undefined);
+        incoming.once('close', releaseAbort);
+        const status = incoming.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          incoming.resume();
+          settle(() =>
+            rejectPromise(new Error('Share download URL redirected; refusing to follow.')),
+          );
+          return;
+        }
+        settle(() =>
+          resolvePromise({
+            ok: status >= 200 && status < 300,
+            status,
+            body: Readable.toWeb(incoming) as unknown as ReadableStream<Uint8Array>,
+          }),
+        );
+      });
+      req.on('error', (error) => {
+        settle(() => rejectPromise(error));
+        if (res === undefined) releaseAbort();
+      });
+      req.on('close', () => {
+        if (res === undefined) releaseAbort();
+      });
+      if (signal) {
+        if (signal.aborted) {
+          req.destroy(abortReason(signal));
+          return;
+        }
+        onAbort = () => {
+          const reason = abortReason(signal);
+          // Destroy both ends: the request socket and the response body still streaming.
+          req.destroy(reason);
+          res?.destroy(reason);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      req.end();
+    });
+  };
+}
+
+const defaultCipherTransport = createCipherTransport();
+
 async function fetchPublicShare(
   parsed: ParsedShareUrl,
   signal?: AbortSignal,
   maxPlaintextBytes?: number,
+  transport: CipherTransport = defaultCipherTransport,
 ) {
   const endpoint = `${parsed.origin}/api/shares/${encodeURIComponent(parsed.shareId)}`;
   const metaResponse = await fetch(endpoint, {
@@ -278,23 +484,24 @@ async function fetchPublicShare(
   // A distinct HTTPS storage origin must be a public destination: private/loopback/link-local/
   // unspecified/multicast/reserved IP literals and local hostname forms are rejected before
   // ciphertext egress. The share origin itself is exempt because it is the origin the user
-  // configured. DNS rebinding remains possible — this checks the URL literal only.
-  if (
-    cipherUrl.protocol === 'https:' &&
-    cipherUrl.origin !== parsed.origin &&
-    !isPublicDownloadHost(cipherUrl.hostname)
-  )
+  // configured. For a distinct HTTPS origin the request also goes through the pinned-DNS
+  // transport, which validates every resolved address and connects to exactly one of them;
+  // the pin covers that single lookup, not later DNS changes.
+  const distinctHttpsOrigin = cipherUrl.protocol === 'https:' && cipherUrl.origin !== parsed.origin;
+  if (distinctHttpsOrigin && !isPublicDownloadHost(cipherUrl.hostname))
     throw new Error('Share download URL must use a public HTTPS origin.');
   // Validate the declared ciphertext size — and therefore the plaintext bound — before any
   // ciphertext bytes are fetched.
   const expectedPlaintextBytes = plaintextSize(body.ciphertextSize);
   if (maxPlaintextBytes !== undefined && expectedPlaintextBytes > maxPlaintextBytes)
     throw new Error('Binary or large output requires --output.');
-  const cipherResponse = await fetch(cipherUrl, {
-    method: 'GET',
-    redirect: 'error',
-    ...(signal ? { signal } : {}),
-  });
+  const cipherResponse: CipherReply = distinctHttpsOrigin
+    ? await transport(cipherUrl, signal)
+    : await fetch(cipherUrl, {
+        method: 'GET',
+        redirect: 'error',
+        ...(signal ? { signal } : {}),
+      });
   if (!cipherResponse.ok || !cipherResponse.body) {
     await cipherResponse.body?.cancel().catch(() => undefined);
     throw new Error(`Could not download shared ciphertext (${cipherResponse.status}).`);
@@ -355,8 +562,17 @@ async function assertHardLinkSupported(directory: string) {
 export async function downloadShareToFile(
   shareUrl: string,
   outputPath: string,
-  options: { overwrite?: boolean; apiUrl?: string; signal?: AbortSignal } = {},
+  options: {
+    overwrite?: boolean;
+    apiUrl?: string;
+    signal?: AbortSignal;
+    cipherTransport?: CipherTransport;
+  } = {},
 ) {
+  // A trailing platform separator would make basename() collapse to the parent name, so an
+  // output like `report/` could overwrite the file `report`. Reject it before any path work.
+  if (/[\\/]$/u.test(outputPath))
+    throw new Error(`Output path must not end with a path separator: ${outputPath}`);
   const parsed = parseShareUrl(shareUrl, options.apiUrl);
   const overwrite = options.overwrite ?? false;
   // The requested parent directory itself must be a real directory: lstat checks the final
@@ -381,18 +597,20 @@ export async function downloadShareToFile(
     throw error;
   });
   const parentInfo = await stat(parentReal);
-  const assertParentUnchanged = async () => {
+  const parentUnchanged = async () => {
     const [real, current] = await Promise.all([
       realpath(outputDirectory).catch(() => undefined),
       stat(parentReal).catch(() => undefined),
     ]);
-    if (
-      real !== parentReal ||
-      current === undefined ||
-      current.dev !== parentInfo.dev ||
-      current.ino !== parentInfo.ino
-    )
-      throw parentChangedError(outputDirectory);
+    return (
+      real === parentReal &&
+      current !== undefined &&
+      current.dev === parentInfo.dev &&
+      current.ino === parentInfo.ino
+    );
+  };
+  const assertParentUnchanged = async () => {
+    if (!(await parentUnchanged())) throw parentChangedError(outputDirectory);
   };
   const destinationPath = join(parentReal, basename(outputPath));
   const initialDestination = await destinationStat(destinationPath);
@@ -413,25 +631,69 @@ export async function downloadShareToFile(
         mode: initialDestination.mode & 0o777,
       }
     : undefined;
+  // Prove the staging parent AND every ancestor resists rename/delete of its entries by
+  // other local users BEFORE any ciphertext egress: an owner-only directory or a
+  // correctly-owned sticky shared directory passes at each level; anything else fails
+  // closed so plaintext is never staged where another user could swap the verified staging
+  // directory or redirect the output path by renaming an ancestor.
+  await assertTrustedStagingParent(parentReal);
   // Publication is a no-replace hard link unless overwriting an existing regular file. Probe
   // link support now so unsupported filesystems fail before ciphertext egress.
   const willPublishByLink = !(overwrite && expectedDestination);
   if (willPublishByLink) await assertHardLinkSupported(parentReal);
-  const share = await fetchPublicShare(parsed, options.signal);
-  // The temporary file lives in the destination directory so publication stays on one
-  // filesystem; it is private (0600) and created with O_EXCL|O_NOFOLLOW.
-  const tempPath = join(parentReal, `.agent-drive-share-${randomUUID()}.tmp`);
+  const share = await fetchPublicShare(
+    parsed,
+    options.signal,
+    undefined,
+    options.cipherTransport ?? defaultCipherTransport,
+  );
+  // Plaintext is staged in a random private directory next to the destination: the helper
+  // creates it owner-only (0700 on POSIX, a current-user-only DACL on Windows) and verifies
+  // that, so no other local user can read or swap the staged file. Every temporary path stays
+  // inside it and only this exact directory is removed.
+  const stagingDir = join(parentReal, `.agent-drive-share-${randomUUID()}`);
+  const tempPath = join(stagingDir, 'payload.bin');
+  let stagingReady = false;
+  let stagingId: { dev: number; ino: number } | undefined;
   let handle: Awaited<ReturnType<typeof open>> | undefined;
-  let created = false;
+  // Node has no dirfd-relative open/rename, so the staging path can be re-resolved by another
+  // local user with write access to the parent at any await point. The helper returns the
+  // verified inode identity; every later path use must still resolve to it. A mismatch means
+  // the entry was swapped — fail closed rather than operate on the replacement.
+  const stagingMatches = async () => {
+    const id = stagingId;
+    if (id === undefined) return false;
+    const entry = await lstat(stagingDir).then(
+      (s) => (s.isDirectory() && !s.isSymbolicLink() ? s : undefined),
+      () => undefined,
+    );
+    return entry !== undefined && entry.dev === id.dev && entry.ino === id.ino;
+  };
   try {
     await assertParentUnchanged();
     await assertDestinationUnchanged(destinationPath, expectedDestination);
+    // Marked before the helper runs so a failure after mkdir still removes the exact staging
+    // directory it may have created; rm() on a symlink removes only the link itself.
+    stagingReady = true;
+    const stagingInfo = await ensurePrivateDirectory(stagingDir);
+    stagingId = { dev: stagingInfo.dev, ino: stagingInfo.ino };
+    // Verify the staging path still resolves to the verified inode before creating payload.bin
+    // at all — open() resolves the directory by pathname.
+    if (!(await stagingMatches())) throw new Error('Staging directory changed during download.');
     handle = await open(
       tempPath,
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
       0o600,
     );
-    created = true;
+    // The open resolved stagingDir by path: if the entry was swapped after verification the
+    // file now lives in a foreign directory. Writes would still go to the opened inode, but
+    // plaintext must not be staged outside the verified private directory — check before the
+    // first byte is written.
+    if (!(await stagingMatches())) {
+      await handle.close();
+      handle = undefined;
+      throw new Error('Staging directory changed during download.');
+    }
     let bytesWritten = 0;
     for await (const chunk of share.plaintext) {
       if (options.signal?.aborted) throw abortError(options.signal);
@@ -444,68 +706,138 @@ export async function downloadShareToFile(
       bytesWritten += chunk.byteLength;
     }
     await handle.sync();
-    await handle.close();
-    handle = undefined;
+    // The open handle pins the verified inode: the staged path must still resolve to it, and
+    // after publication the destination must be that same inode — a swapped staged entry
+    // cannot be published under the verified identity. The handle stays open until after the
+    // inode checks so cleanup can still scrub the plaintext if unlink cannot be verified.
+    const stagedStat = await handle.stat();
+    const stagedEntry = await lstat(tempPath);
+    if (
+      !stagedEntry.isFile() ||
+      stagedEntry.dev !== stagedStat.dev ||
+      stagedEntry.ino !== stagedStat.ino
+    )
+      throw new Error('Staged plaintext changed during download.');
     if (options.signal?.aborted) throw abortError(options.signal);
     await assertParentUnchanged();
-    // Recheck immediately before publication; rename still cannot atomically compare-and-swap,
-    // so a swap landing in this window remains a residual race.
+    if (!(await stagingMatches())) throw new Error('Staging directory changed during download.');
+    // Recheck immediately before publication. Residual race, irreducible with Node's APIs:
+    // rename(2) cannot compare-and-swap the destination inode, so a same-UID process (the
+    // only principal still able to write the trusted parent — other users were excluded by
+    // assertTrustedStagingParent) can substitute destinationPath between this check and the
+    // rename, and the rename would then replace that substitute. Such a process can already
+    // delete or replace the destination itself, so no privilege boundary is crossed; the
+    // post-rename inode check below still verifies OUR staged file is what got published.
+    // Closing this fully needs dirfd-relative or CAS rename APIs (renameat2/openat2), which
+    // Node does not expose — a native addon would require owner approval.
     await assertDestinationUnchanged(destinationPath, expectedDestination);
     if (overwrite && expectedDestination) {
       await rename(tempPath, destinationPath);
     } else {
       // A hard link publishes a new file without replacing a path created during the download.
       await link(tempPath, destinationPath);
-      created = false;
-      try {
-        await rm(tempPath);
-      } catch (cleanupError) {
-        return {
-          name: share.metadata.name,
-          path: outputPath,
-          bytes: bytesWritten,
-          expiresAt: share.metadata.expiresAt,
-          cleanupWarning: `Downloaded file was published to ${outputPath}, but removing the temporary file ${tempPath} failed: ${(cleanupError as Error).message}`,
-        };
-      }
     }
-    created = false;
+    const published = await lstat(destinationPath);
+    if (
+      !published.isFile() ||
+      published.dev !== stagedStat.dev ||
+      published.ino !== stagedStat.ino
+    ) {
+      // Whatever sits at the destination is not the verified staged inode — remove it rather
+      // than leave foreign content at the requested output path.
+      await rm(destinationPath, { force: true }).catch(() => undefined);
+      throw new Error('Published file does not match the verified staged plaintext.');
+    }
+    // The staging path may have been swapped since the last check: only remove it by path
+    // while it still resolves to the verified inode. On a mismatch the directory is left in
+    // place — after publication its payload.bin is the same inode as the output file, so
+    // there is no separate plaintext copy to scrub, and deleting by path could remove a
+    // foreign directory.
+    const stagingIntact = await stagingMatches();
+    await handle.close();
+    handle = undefined;
+    if (options.signal?.aborted) throw abortError(options.signal);
+    let cleanupWarning: string | undefined;
+    if (stagingIntact) {
+      try {
+        await rm(stagingDir, { recursive: true, force: true });
+      } catch (cleanupError) {
+        cleanupWarning = `Downloaded file was published to ${outputPath}, but removing the plaintext staging directory ${stagingDir} failed: ${(cleanupError as Error).message}`;
+      }
+    } else {
+      cleanupWarning = `Downloaded file was published to ${outputPath}, but the staging directory ${stagingDir} was replaced during download and could not be removed.`;
+    }
+    stagingReady = false;
     return {
       name: share.metadata.name,
       path: outputPath,
       bytes: bytesWritten,
       expiresAt: share.metadata.expiresAt,
+      ...(cleanupWarning ? { cleanupWarning } : {}),
     };
   } catch (error) {
     await share.cancel();
-    if (handle) await handle.close().catch(() => undefined);
-    if (created) {
-      try {
-        await rm(tempPath, { force: true });
-      } catch (cleanupError) {
-        // The download already failed; if the plaintext temp file also cannot be removed
-        // (for example the parent directory was swapped mid-download), say so explicitly
-        // rather than leaving an unexplained private file behind. The primary failure is
-        // preserved as the cause.
+    if (stagingReady) {
+      // Removing by path is only trustworthy while the parent is intact AND the staging path
+      // still resolves to the verified private directory: if either was renamed or replaced,
+      // rm(stagingDir) can report success while deleting a foreign directory or leaving
+      // plaintext behind under the moved one. Verify before trusting it.
+      const parentIntact = await parentUnchanged();
+      let removed = false;
+      if (stagingId !== undefined) {
+        if (await stagingMatches()) {
+          try {
+            await rm(stagingDir, { recursive: true, force: true });
+            removed = await lstat(stagingDir).then(
+              () => false,
+              (statError: NodeJS.ErrnoException) => statError.code === 'ENOENT',
+            );
+          } catch {
+            removed = false;
+          }
+        }
+      } else {
+        // The helper never returned a verified identity, so there is no inode to pin: an
+        // unverifiable directory at the path is left alone rather than deleted sight-unseen.
+        // Only an absent path counts as clean.
+        removed = await lstat(stagingDir).then(
+          () => false,
+          (statError: NodeJS.ErrnoException) => statError.code === 'ENOENT',
+        );
+      }
+      if (!removed || !parentIntact) {
+        // Unlink could not be verified: zero the plaintext through the still-open handle —
+        // it follows the inode to wherever the directory was moved — then report the path.
+        const openHandle = handle;
+        if (openHandle) {
+          await openHandle.truncate(0).catch(() => undefined);
+          await openHandle.sync().catch(() => undefined);
+          await openHandle.close().catch(() => undefined);
+          handle = undefined;
+        }
+        stagingReady = false;
         const report = new Error(
-          `Download failed and the plaintext temporary file could not be removed: ${tempPath}. ` +
-            `Remove it manually. (${(error as Error).message})`,
+          `Download failed and the plaintext staging directory could not be fully removed: ${stagingDir}. ` +
+            `Plaintext may remain; remove it manually. (${(error as Error).message})`,
         );
         report.cause = error;
         throw report;
       }
     }
+    if (handle) await handle.close().catch(() => undefined);
     throw error;
   }
 }
 
 // Writes one chunk to the output stream, settling on the write callback, 'drain', 'error',
-// premature 'close', or caller abort — whichever comes first — and removing every listener on
-// every terminal path. A write callback that reports an error does not settle immediately:
-// Node streams also emit 'error' for the same failure, and settling first would strip the
-// listener before that emit. The callback error is kept as a fallback so a custom Writable
-// that reports only through the callback still settles on the next macrotask instead of
-// hanging.
+// premature 'close', or caller abort. Listeners are NOT removed the moment the promise
+// settles: an aborted or drained write can still have a callback or 'error' emit outstanding
+// (e.g. EPIPE), and stripping the 'error' listener first would surface it as an unhandled
+// error. Every listener stays until the write callback reports back — the last possible
+// terminal signal — then the whole set is removed on that macrotask. A write callback that
+// reports an error schedules a deferred settle so a following 'error' emit (which Node
+// delivers before setImmediate) is still absorbed, while a custom Writable that reports only
+// through the callback still settles instead of hanging.
 function writeChunk(output: Writable, chunk: Uint8Array, signal?: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
     // writableClosed exists at runtime on Node Writables but is missing from older typings.
@@ -517,22 +849,38 @@ function writeChunk(output: Writable, chunk: Uint8Array, signal?: AbortSignal) {
     }
     let settled = false;
     let drainRegistered = false;
+    let drained = false;
     let abortRegistered = false;
-    let callbackErrorFallback: NodeJS.Immediate | undefined;
-    const finish = (err?: Error | null) => {
-      if (settled) return;
-      settled = true;
-      if (callbackErrorFallback) clearImmediate(callbackErrorFallback);
+    let writeReported = false;
+    let deferredCleanup: NodeJS.Immediate | undefined;
+    const cleanup = () => {
+      if (deferredCleanup) clearImmediate(deferredCleanup);
       output.off('error', onError);
       output.off('close', onClose);
       if (drainRegistered) output.off('drain', onDrain);
       if (abortRegistered) signal?.removeEventListener('abort', onAbort);
+    };
+    const finish = (err?: Error | null) => {
+      if (settled) return;
+      settled = true;
       if (err) reject(err);
       else resolve();
     };
-    const onError = (err: Error) => finish(err);
-    const onDrain = () => finish();
-    const onClose = () => finish(new Error('Output stream closed during download.'));
+    const onError = (err: Error) => {
+      finish(err);
+      cleanup();
+    };
+    const onDrain = () => {
+      drained = true;
+      finish();
+      // 'drain' means the buffer emptied; if the write callback already ran this was the
+      // last outstanding signal, otherwise the callback path above cleans up.
+      if (writeReported) cleanup();
+    };
+    const onClose = () => {
+      finish(new Error('Output stream closed during download.'));
+      cleanup();
+    };
     const onAbort = () =>
       finish(signal ? abortError(signal) : new Error('The operation was aborted.'));
     output.once('error', onError);
@@ -540,6 +888,7 @@ function writeChunk(output: Writable, chunk: Uint8Array, signal?: AbortSignal) {
     if (signal) {
       if (signal.aborted) {
         finish(abortError(signal));
+        cleanup();
         return;
       }
       abortRegistered = true;
@@ -548,15 +897,27 @@ function writeChunk(output: Writable, chunk: Uint8Array, signal?: AbortSignal) {
     let ok: boolean;
     try {
       ok = output.write(chunk, (err) => {
+        writeReported = true;
         if (err) {
-          if (!settled && callbackErrorFallback === undefined)
-            callbackErrorFallback = setImmediate(() => finish(err as Error));
+          // The write failed: settle on the next macrotask so a same-tick 'error' emit is
+          // absorbed by the still-attached listener first (Node emits it before immediates).
+          if (!settled && deferredCleanup === undefined)
+            deferredCleanup = setImmediate(() => {
+              finish(err as Error);
+              cleanup();
+            });
+          else deferredCleanup ??= setImmediate(cleanup);
           return;
         }
-        if (ok) finish();
+        finish();
+        // Backpressured and 'drain' has not fired yet: that is still the outstanding terminal
+        // signal, so the listeners stay until it arrives.
+        if (!ok && !drained) return;
+        cleanup();
       });
     } catch (err) {
       finish(err as Error);
+      cleanup();
       return;
     }
     if (!ok) {
@@ -569,10 +930,15 @@ function writeChunk(output: Writable, chunk: Uint8Array, signal?: AbortSignal) {
 export async function downloadShareToStream(
   shareUrl: string,
   output: Writable,
-  options: { apiUrl?: string; signal?: AbortSignal } = {},
+  options: { apiUrl?: string; signal?: AbortSignal; cipherTransport?: CipherTransport } = {},
 ) {
   const parsed = parseShareUrl(shareUrl, options.apiUrl);
-  const share = await fetchPublicShare(parsed, options.signal);
+  const share = await fetchPublicShare(
+    parsed,
+    options.signal,
+    undefined,
+    options.cipherTransport ?? defaultCipherTransport,
+  );
   try {
     for await (const chunk of share.plaintext) {
       if (options.signal?.aborted) throw abortError(options.signal);
@@ -590,7 +956,12 @@ const MAX_INLINE_TEXT_BYTES = 1024 * 1024;
 
 export async function downloadShareToText(
   shareUrl: string,
-  options: { apiUrl?: string; signal?: AbortSignal; maxBytes?: number } = {},
+  options: {
+    apiUrl?: string;
+    signal?: AbortSignal;
+    maxBytes?: number;
+    cipherTransport?: CipherTransport;
+  } = {},
 ) {
   const maxBytes = options.maxBytes ?? MAX_INLINE_TEXT_BYTES;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > MAX_INLINE_TEXT_BYTES)
@@ -625,7 +996,12 @@ export async function downloadShareToText(
   }
   // fetchPublicShare rejects the authoritative ciphertextSize against maxBytes before the
   // ciphertext GET starts, even when the metadataOnly precheck reported a smaller size.
-  const share = await fetchPublicShare(parsed, options.signal, maxBytes);
+  const share = await fetchPublicShare(
+    parsed,
+    options.signal,
+    maxBytes,
+    options.cipherTransport ?? defaultCipherTransport,
+  );
   const { plaintext } = share;
   const chunks: Uint8Array[] = [];
   let length = 0;

@@ -156,6 +156,51 @@ export type WriteConfigOptions = {
   guard?: (current: AgentDriveConfig) => void;
 };
 
+// Drive-id-keyed records are canonicalized to lowercase before merging: drive ids are
+// case-insensitive UUIDs, and persisting two spellings of one id would collide on the next
+// read (exact-match lookups such as resolveDriveKey would also miss). Only UUID-shaped keys
+// are treated as drive ids — anything else passes through untouched. A case collision
+// carrying different values inside one record fails closed; across the saved config and the
+// incoming write the incoming value wins.
+const DRIVE_ID_KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+function canonicalizeDriveRecord<T>(record: Record<string, T>): Record<string, T>;
+function canonicalizeDriveRecord<T>(
+  record: Record<string, T> | undefined,
+): Record<string, T> | undefined;
+function canonicalizeDriveRecord<T>(record: Record<string, T> | undefined) {
+  if (record === undefined) return undefined;
+  const out: Record<string, T> = {};
+  for (const [id, value] of Object.entries(record)) {
+    const key = DRIVE_ID_KEY.test(id) ? id.toLowerCase() : id;
+    if (Object.hasOwn(out, key)) {
+      const existing = out[key];
+      const same =
+        typeof existing === 'object' &&
+        existing !== null &&
+        typeof value === 'object' &&
+        value !== null
+          ? JSON.stringify(existing) === JSON.stringify(value)
+          : existing === value;
+      if (!same) throw new Error('Saved config contains case variants of the same drive id.');
+      continue;
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+function canonicalizeDriveRecords(config: AgentDriveConfig): AgentDriveConfig {
+  const out: AgentDriveConfig = { ...config };
+  if (config.driveKeys !== undefined) out.driveKeys = canonicalizeDriveRecord(config.driveKeys);
+  if (config.driveKeyOrigins !== undefined)
+    out.driveKeyOrigins = canonicalizeDriveRecord(config.driveKeyOrigins);
+  if (config.driveKeySources !== undefined)
+    out.driveKeySources = canonicalizeDriveRecord(config.driveKeySources);
+  if (config.keyBackup !== undefined) out.keyBackup = canonicalizeDriveRecord(config.keyBackup);
+  return out;
+}
+
 export function writeConfig(config: AgentDriveConfig, options?: WriteConfigOptions) {
   const path = resolve(configPath());
   return withConfigWriteLock(`${path}.lock.sqlite`, () =>
@@ -196,36 +241,57 @@ async function writeConfigUnlocked(
 
     const current = await readConfig();
     options?.guard?.(current);
+    // Canonicalize drive-id-keyed records under the same lock, before merging, so a saved
+    // uppercase id and an incoming lowercase id become one entry rather than two.
+    const savedRecords = canonicalizeDriveRecords(current);
+    const incomingRecords = canonicalizeDriveRecords(config);
     // A new API key makes an exported bundle's API key stale, but a drive key that did not
     // change is still backed up there. Only records of drive keys that changed are dropped;
     // backupsCleared tells the caller to mention the stale API key in that bundle.
     const keyChanged = config.apiKey !== undefined && config.apiKey !== current.apiKey;
-    backupsCleared = keyChanged && Object.keys(current.keyBackup ?? {}).length > 0;
-    const mergedDriveKeys = { ...current.driveKeys, ...config.driveKeys };
+    backupsCleared = keyChanged && Object.keys(savedRecords.keyBackup ?? {}).length > 0;
+    const mergedDriveKeys = { ...savedRecords.driveKeys, ...incomingRecords.driveKeys };
     const previousBackup = keyChanged
       ? Object.fromEntries(
-          Object.entries(current.keyBackup ?? {}).filter(
-            ([id]) => current.driveKeys?.[id] === mergedDriveKeys[id],
+          Object.entries(savedRecords.keyBackup ?? {}).filter(
+            ([id]) => savedRecords.driveKeys?.[id] === mergedDriveKeys[id],
           ),
         )
-      : current.keyBackup;
+      : savedRecords.keyBackup;
     const merged: AgentDriveConfig = {
-      ...current,
-      ...Object.fromEntries(Object.entries(config).filter(([, value]) => value !== undefined)),
-      ...(current.driveKeys || config.driveKeys ? { driveKeys: mergedDriveKeys } : {}),
-      ...(current.driveKeyOrigins || config.driveKeyOrigins
-        ? { driveKeyOrigins: { ...current.driveKeyOrigins, ...config.driveKeyOrigins } }
+      ...savedRecords,
+      ...Object.fromEntries(
+        Object.entries(incomingRecords).filter(([, value]) => value !== undefined),
+      ),
+      ...(savedRecords.driveKeys || incomingRecords.driveKeys
+        ? { driveKeys: mergedDriveKeys }
         : {}),
-      ...(current.driveKeySources || config.driveKeySources
-        ? { driveKeySources: { ...current.driveKeySources, ...config.driveKeySources } }
+      ...(savedRecords.driveKeyOrigins || incomingRecords.driveKeyOrigins
+        ? {
+            driveKeyOrigins: {
+              ...savedRecords.driveKeyOrigins,
+              ...incomingRecords.driveKeyOrigins,
+            },
+          }
         : {}),
-      ...(Object.keys(previousBackup ?? {}).length || config.keyBackup
-        ? { keyBackup: { ...previousBackup, ...config.keyBackup } }
+      ...(savedRecords.driveKeySources || incomingRecords.driveKeySources
+        ? {
+            driveKeySources: {
+              ...savedRecords.driveKeySources,
+              ...incomingRecords.driveKeySources,
+            },
+          }
+        : {}),
+      ...(Object.keys(previousBackup ?? {}).length || incomingRecords.keyBackup
+        ? { keyBackup: { ...previousBackup, ...incomingRecords.keyBackup } }
         : {}),
     };
     // A key overwritten without a new source must not inherit the previous value's provenance.
-    for (const [id, key] of Object.entries(config.driveKeys ?? {}))
-      if (key !== current.driveKeys?.[id] && config.driveKeySources?.[id] === undefined)
+    for (const [id, key] of Object.entries(incomingRecords.driveKeys ?? {}))
+      if (
+        key !== savedRecords.driveKeys?.[id] &&
+        incomingRecords.driveKeySources?.[id] === undefined
+      )
         delete merged.driveKeySources?.[id];
     if (keyChanged && !config.keyBackup && !Object.keys(previousBackup ?? {}).length)
       delete merged.keyBackup;

@@ -551,21 +551,41 @@ export async function importCredentials(text: string, method: 'file' | 'stdout',
   const at = new Date().toISOString();
   if (text.trimStart().startsWith('{')) {
     const file = decodeRecoveryFile(text);
-    const existing = (await readConfig()).driveKeys?.[file.driveId];
-    if (existing !== undefined && existing !== file.key)
-      throw new Error(
-        `This machine already has a different key for drive ${file.driveId}. Nothing was changed.`,
-      );
     const url = apiUrl ?? (await resolveLoginApiUrl(undefined));
-    // The same key is already saved: nothing to change.
-    if (existing !== undefined)
-      return { kind: 'recovery-file' as const, driveIds: [file.driveId], apiUrl: url };
-    await writeConfig({
-      driveKeys: { [file.driveId]: file.key },
-      driveKeyOrigins: { [file.driveId]: new URL(url).origin },
-      driveKeySources: { [file.driveId]: 'recovery-file' },
-      keyBackup: { [file.driveId]: { at, method } },
-    });
+    // The conflict decision runs inside writeConfig's guard, under the same lock as the write:
+    // a check before the lock could be raced by a concurrent login or import that saves a
+    // different key for this drive in between. The sentinel aborts the write for the
+    // already-saved case so same-key imports stay a no-op that preserves origin and source.
+    const SKIP_WRITE = new Error('recovery-file already saved');
+    try {
+      await writeConfig(
+        {
+          driveKeys: { [file.driveId]: file.key },
+          driveKeyOrigins: { [file.driveId]: new URL(url).origin },
+          driveKeySources: { [file.driveId]: 'recovery-file' },
+          keyBackup: { [file.driveId]: { at, method } },
+        },
+        {
+          guard: (current) => {
+            // Drive ids are case-insensitive UUIDs; a saved record may still carry another
+            // spelling until the next write canonicalizes it.
+            const existingEntry = Object.entries(current.driveKeys ?? {}).find(
+              ([id]) => id.toLowerCase() === file.driveId.toLowerCase(),
+            );
+            const existing = existingEntry?.[1];
+            if (existing === undefined) return;
+            if (existing !== file.key)
+              throw new Error(
+                `This machine already has a different key for drive ${file.driveId}. Nothing was changed.`,
+              );
+            throw SKIP_WRITE;
+          },
+        },
+      );
+    } catch (error) {
+      if (error !== SKIP_WRITE) throw error;
+    }
+    // Whether the key was just written or already saved, the outcome is the same.
     return { kind: 'recovery-file' as const, driveIds: [file.driveId], apiUrl: url };
   }
   let bundle: Bundle;

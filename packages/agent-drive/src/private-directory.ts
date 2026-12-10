@@ -1,0 +1,326 @@
+import { execFile } from 'node:child_process';
+import { chmod, lstat, mkdir, stat } from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+// Creates (or verifies) a directory only the current user can enter, for staging plaintext
+// before it is published. POSIX gets an explicit 0700 mode; Windows gets an explicit DACL
+// granting the current user alone — no inherited ACEs and no service principals, because the
+// staging directory needs no access beyond the downloading user. Anything that cannot be
+// verified fails closed: a staging directory with uncertain permissions is never used.
+
+export type PrivateDirectoryAclResult = { stdout: string; stderr: string };
+
+/** Runs one ACL command. Injectable so tests can observe arguments, environment, and output. */
+export type PrivateDirectoryCommandRunner = (
+  command: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+) => Promise<PrivateDirectoryAclResult>;
+
+export type EnsurePrivateDirectoryOptions = {
+  platform?: NodeJS.Platform;
+  run?: PrivateDirectoryCommandRunner;
+};
+
+const ACL_COMMAND_TIMEOUT_MS = 15_000;
+const ACL_COMMAND_MAX_BUFFER = 256 * 1024;
+
+// The child environment is an explicit whitelist: OS plumbing only. AGENT_DRIVE_* variables,
+// tokens, and every unrelated secret stay out of the ACL helpers' environment.
+const ACL_ENV_NAMES = [
+  'SystemRoot',
+  'windir',
+  'SYSTEMDRIVE',
+  'PATH',
+  'PATHEXT',
+  'COMSPEC',
+  'TEMP',
+  'TMP',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'OS',
+] as const;
+
+function minimalAclEnvironment(): NodeJS.ProcessEnv {
+  const env: Record<string, string> = {};
+  for (const name of ACL_ENV_NAMES) {
+    const value = process.env[name];
+    if (value !== undefined) env[name] = value;
+  }
+  return env as NodeJS.ProcessEnv;
+}
+
+const defaultRunner: PrivateDirectoryCommandRunner = (command, args, env) =>
+  new Promise((resolvePromise, rejectPromise) => {
+    execFile(
+      command,
+      [...args],
+      {
+        env,
+        timeout: ACL_COMMAND_TIMEOUT_MS,
+        maxBuffer: ACL_COMMAND_MAX_BUFFER,
+        windowsHide: true,
+        encoding: 'utf8',
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          const detail = String(stderr || stdout || error.message)
+            .replace(/[\u0000-\u001f\u007f]/gu, ' ')
+            .slice(0, 400);
+          rejectPromise(
+            new Error(
+              `Private directory ACL command failed (${command} ${args[0] ?? ''}): ${detail}`,
+            ),
+          );
+          return;
+        }
+        resolvePromise({ stdout: String(stdout), stderr: String(stderr) });
+      },
+    );
+  });
+
+function isEnoent(error: unknown) {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as NodeJS.ErrnoException).code === 'ENOENT'
+  );
+}
+
+function isEexist(error: unknown) {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as NodeJS.ErrnoException).code === 'EEXIST'
+  );
+}
+
+function system32Directory(env: NodeJS.ProcessEnv) {
+  const root = env.SystemRoot ?? env.windir ?? 'C:\\Windows';
+  return join(root, 'System32');
+}
+
+async function currentUserSid(run: PrivateDirectoryCommandRunner, env: NodeJS.ProcessEnv) {
+  const result = await run(
+    join(system32Directory(env), 'whoami.exe'),
+    ['/user', '/fo', 'csv', '/nh'],
+    env,
+  );
+  const match = /"(S-1-[^"]+)"/u.exec(result.stdout) ?? /(S-1-\d[\d-]*)/u.exec(result.stdout);
+  if (!match?.[1])
+    throw new Error('Could not determine the current user SID for the private directory.');
+  return match[1];
+}
+
+// Grants exactly one ACE — full control for the current user — with inheritance removed, then
+// reads the DACL back and requires every ACE to be that user's non-inherited Allow/FullControl.
+// No SYSTEM, Administrators, or TrustedInstaller principal is added: the staging directory is
+// private scratch space for one download and needs no service access.
+async function ensureWindowsPrivateDirectory(path: string, run: PrivateDirectoryCommandRunner) {
+  const env = minimalAclEnvironment();
+  const sid = await currentUserSid(run, env);
+  const system32 = system32Directory(env);
+  await run(
+    join(system32, 'icacls.exe'),
+    [path, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`],
+    env,
+  );
+  const script = [
+    '$p = $args[0]',
+    '$acl = Get-Acl -LiteralPath $p',
+    'foreach ($ace in $acl.Access) {',
+    '  $id = $ace.IdentityReference.Value',
+    '  try { $id = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}',
+    "  '{0}|{1}|{2}|{3}' -f $id, $ace.AccessControlType, $ace.IsInherited, $ace.FileSystemRights",
+    '}',
+  ].join('; ');
+  const listing = await run(
+    join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command', script, path],
+    env,
+  );
+  const aceLines = listing.stdout
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.includes('|'));
+  if (aceLines.length === 0)
+    throw new Error(`Private directory DACL could not be verified (no ACEs reported): ${path}`);
+  for (const line of aceLines) {
+    const [id, type, inherited, rights] = line.split('|');
+    if (id !== sid || type !== 'Allow' || inherited !== 'False' || !rights?.includes('FullControl'))
+      throw new Error(
+        `Private directory DACL grants more than the current user: ${path} (${line})`,
+      );
+  }
+}
+
+/**
+ * Ensures `path` is a real directory only the current user can access. Creates it when missing
+ * (never recursively — every ancestor must already exist), rejects symlinks and non-directories,
+ * and verifies the resulting permissions instead of trusting the create call. Returns the stats
+ * of the verified directory so callers can pin its dev+inode identity across later path lookups.
+ */
+export async function ensurePrivateDirectory(
+  path: string,
+  options: EnsurePrivateDirectoryOptions = {},
+): Promise<Stats> {
+  try {
+    await mkdir(path, { mode: 0o700 });
+  } catch (error) {
+    if (!isEexist(error)) throw error;
+    // Lost a create race or the path already exists: the lstat below decides whether it is
+    // usable. EEXIST on a symlink or non-directory still fails closed there.
+  }
+  const info = await lstat(path).catch((error: unknown) => {
+    if (isEnoent(error))
+      throw new Error(`Private directory could not be created: ${path}`, { cause: error });
+    throw error;
+  });
+  if (info.isSymbolicLink() || !info.isDirectory())
+    throw new Error(`Private directory path is not a real directory: ${path}`);
+  if ((options.platform ?? process.platform) === 'win32') {
+    await ensureWindowsPrivateDirectory(path, options.run ?? defaultRunner);
+  } else {
+    await chmod(path, 0o700);
+  }
+  // Re-verify after securing: permissions must hold AND the path must still resolve to the
+  // same inode — a swap during chmod or the (slow) Windows ACL commands fails closed.
+  const verified = await lstat(path);
+  if (
+    verified.isSymbolicLink() ||
+    !verified.isDirectory() ||
+    verified.dev !== info.dev ||
+    verified.ino !== info.ino ||
+    ((options.platform ?? process.platform) !== 'win32' && (verified.mode & 0o777) !== 0o700)
+  )
+    throw new Error(`Private directory could not be verified: ${path}`);
+  return verified;
+}
+
+// FileSystemRights bits that cannot create, rename, delete, or retag directory entries.
+// Any Allow ACE carrying a bit outside this read-only set lets its principal tamper with
+// staging entries, so it must belong to a trusted SID.
+const FS_READ_ONLY_MASK =
+  0x00000001 | // ReadData / ListDirectory
+  0x00000008 | // ReadExtendedAttributes
+  0x00000020 | // ExecuteFile / Traverse
+  0x00000080 | // ReadAttributes
+  0x00020000 | // ReadPermissions
+  0x00100000; // Synchronize
+
+// Principals trusted to hold write-capable rights on a staging parent: SYSTEM and
+// Administrators. The current user's SID is trusted in addition to these.
+const TRUSTED_PARENT_SIDS = new Set(['S-1-5-18', 'S-1-5-32-544']);
+
+// Reads the owner and DACL of the path AND every ancestor, and requires each directory's
+// owner plus every write-capable Allow ACE to name the current user, SYSTEM, or
+// Administrators. The whole chain matters: an untrusted-writable ancestor lets another user
+// rename the staging parent itself, redirecting every path resolved beneath it. The owner
+// check matters because an owner holds implicit WRITE_DAC/WRITE_OWNER rights that never
+// appear as ACEs — an untrusted owner could otherwise loosen the DACL after this check and
+// then rename staging entries. Deny ACEs cannot grant anything and are ignored. An empty or
+// unparseable listing fails closed — an unreadable or NULL DACL cannot be proven safe.
+async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCommandRunner) {
+  const env = minimalAclEnvironment();
+  const sid = await currentUserSid(run, env);
+  const script = [
+    '$p = $args[0]',
+    'while ($p) {',
+    '  $acl = Get-Acl -LiteralPath $p',
+    "  $owner = ''",
+    '  try { $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch {}',
+    "  'DIR|{0}|{1}' -f $p, $owner",
+    '  foreach ($ace in $acl.Access) {',
+    '    $id = $ace.IdentityReference.Value',
+    '    try { $id = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}',
+    "    'ACE|{0}|{1}|{2}|{3}' -f $p, $id, $ace.AccessControlType, [int]$ace.FileSystemRights",
+    '  }',
+    '  $parent = Split-Path $p -Parent',
+    '  if (-not $parent -or $parent -eq $p) { break }',
+    '  $p = $parent',
+    '}',
+  ].join('; ');
+  const listing = await run(
+    join(system32Directory(env), 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command', script, path],
+    env,
+  );
+  const lines = listing.stdout
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.includes('|'));
+  type Ace = { id: string | undefined; type: string | undefined; rightsRaw: string | undefined };
+  const entries = new Map<string, { owner: string | undefined; aces: Ace[] }>();
+  for (const line of lines) {
+    const parts = line.split('|');
+    if (parts[0] === 'DIR' && parts[1] !== undefined) {
+      entries.set(parts[1], { owner: parts[2] || undefined, aces: [] });
+    } else if (parts[0] === 'ACE' && parts[1] !== undefined) {
+      const entry = entries.get(parts[1]) ?? { owner: undefined, aces: [] };
+      entry.aces.push({ id: parts[2], type: parts[3], rightsRaw: parts[4] });
+      entries.set(parts[1], entry);
+    }
+  }
+  const trusted = (id: string | undefined) =>
+    id !== undefined && (id === sid || TRUSTED_PARENT_SIDS.has(id));
+  // The leaf directory must be the first record — anything less means the script did not
+  // cover the path itself and the chain cannot be proven.
+  const leaf = lines.find((line) => line.startsWith('DIR|'))?.split('|')[1];
+  if (leaf !== path || entries.size === 0)
+    throw new Error(`Staging parent DACL could not be verified: ${path}`);
+  for (const [dir, entry] of entries) {
+    if (!trusted(entry.owner) || entry.aces.length === 0)
+      throw new Error(`Staging parent DACL could not be verified: ${dir}`);
+    for (const ace of entry.aces) {
+      if (ace.type !== 'Allow') continue;
+      const rights = Number.parseInt(ace.rightsRaw ?? '', 10);
+      if (!Number.isFinite(rights))
+        throw new Error(`Staging parent DACL could not be verified: ${dir} (${ace.rightsRaw})`);
+      if ((rights & ~FS_READ_ONLY_MASK) !== 0 && !trusted(ace.id))
+        throw new Error(
+          `Refusing to stage plaintext in a shared writable directory: ${dir} (${ace.id})`,
+        );
+    }
+  }
+}
+
+// POSIX predicate for one directory in the chain: only the owner may write, or the directory
+// is sticky and owned by root or the current user (a foreign owner could chmod the sticky
+// bit away, so ownership — not just the bit — is what makes a shared directory safe).
+function assertPosixTrustedDirectory(dir: string, info: Stats) {
+  const mode = info.mode & 0o7777;
+  if ((mode & 0o022) === 0) return; // only the owner can create, rename, or delete entries
+  if ((mode & 0o1000) !== 0) {
+    const uid = process.getuid?.() ?? -1;
+    if (info.uid === 0 || info.uid === uid) return;
+  }
+  throw new Error(`Refusing to stage plaintext in a shared writable directory: ${dir}`);
+}
+
+/**
+ * Proves the directory that will parent a staging directory — and every ancestor up to the
+ * filesystem root — resists rename/delete of its entries by other local users, BEFORE any
+ * ciphertext is fetched. The full chain is required because an untrusted-writable ancestor
+ * can rename the staging parent itself and redirect every path beneath it. POSIX accepts a
+ * directory only the owner can write, or a sticky shared directory owned by root or the
+ * current user. Windows requires each directory's owner plus every write-capable Allow ACE
+ * on its DACL to name the current user, SYSTEM, or Administrators; when a DACL cannot be
+ * read back it fails closed. Anything else is rejected as shared-writable.
+ */
+export async function assertTrustedStagingParent(
+  path: string,
+  options: EnsurePrivateDirectoryOptions = {},
+): Promise<void> {
+  if ((options.platform ?? process.platform) === 'win32') {
+    await assertWindowsTrustedParent(path, options.run ?? defaultRunner);
+    return;
+  }
+  for (let dir = path; ; dir = dirname(dir)) {
+    assertPosixTrustedDirectory(dir, await stat(dir));
+    if (dirname(dir) === dir) return;
+  }
+}
