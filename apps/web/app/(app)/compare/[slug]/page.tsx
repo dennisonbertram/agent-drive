@@ -60,15 +60,15 @@ export default async function ComparePage({ params }: { params: Promise<{ slug: 
       </div>
       <section className="doc-prose">
         <h2>When to choose which</h2>
-        <h3>Choose {c.other} when</h3>
-        <ul>
-          {c.chooseOther.map((x) => (
-            <li key={x}>{x}</li>
-          ))}
-        </ul>
         <h3>Choose Agent Drive when</h3>
         <ul>
           {c.chooseAgentDrive.map((x) => (
+            <li key={x}>{x}</li>
+          ))}
+        </ul>
+        <h3>Choose {c.other} when</h3>
+        <ul>
+          {c.chooseOther.map((x) => (
             <li key={x}>{x}</li>
           ))}
         </ul>

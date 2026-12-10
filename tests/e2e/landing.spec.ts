@@ -16,7 +16,7 @@ const QUESTIONS = [
   'What happens if I lose the drive key?',
   'How is this different from S3, git or Dropbox?',
   'Which agents work with it?',
-  "Can a chat assistant in a vendor's cloud use it?",
+  'Can hosted chat assistants use Agent Drive too?',
   'What counts as an API operation?',
 ];
 

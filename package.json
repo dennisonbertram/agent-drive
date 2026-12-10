@@ -9,8 +9,9 @@
   "scripts": {
     "prepare": "node apps/web/scripts/gen-docs.mjs",
     "format": "prettier --write .",
-    "lint": "eslint . && prettier --check .",
-    "typecheck": "tsc --noEmit --project tsconfig.tools.json && pnpm --recursive --workspace-concurrency=1 typecheck",
+    "lint": "eslint . && prettier --check . && node scripts/check-migrations.mjs",
+    "check:migrations": "node scripts/check-migrations.mjs",
+    "typecheck": "pnpm --filter @dennisonbertram/agent-drive build && tsc --noEmit --project tsconfig.tools.json && pnpm --recursive --workspace-concurrency=1 typecheck",
     "check:fast": "pnpm lint && pnpm typecheck && pnpm test:unit",
     "preflight": "node scripts/preflight.mjs",
     "hooks:install": "git config core.hooksPath .githooks",
@@ -21,6 +22,7 @@
     "test:mcp": "vitest run --config vitest.mcp.config.ts",
     "test:e2e": "playwright test",
     "agent-drive": "node packages/agent-drive/dist/cli.js",
+    "smoke:canary": "node scripts/canary-smoke.mjs",
     "smoke:release": "pnpm --filter ./packages/agent-drive build && node scripts/release-smoke.mjs",
     "release": "node scripts/release.mjs",
     "build": "pnpm --recursive --workspace-concurrency=1 build"

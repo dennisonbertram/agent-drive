@@ -1,0 +1,13 @@
+# High-blast-radius paths require human review before merge.
+# Routine features, UI, CLI, docs, and additive changes can ship autonomously once CI is green.
+
+/packages/agent-drive/src/crypto* @dennisonbertram
+/packages/agent-drive/src/account-seal* @dennisonbertram
+/apps/web/src/api/oauth.ts @dennisonbertram
+/apps/web/src/api/claim.ts @dennisonbertram
+/apps/web/src/api/partner* @dennisonbertram
+/apps/web/src/billing/ @dennisonbertram
+/apps/web/scripts/stripe-* @dennisonbertram
+/apps/web/drizzle/*.sql @dennisonbertram
+/infra/ @dennisonbertram
+/.github/workflows/release-*.yml @dennisonbertram
