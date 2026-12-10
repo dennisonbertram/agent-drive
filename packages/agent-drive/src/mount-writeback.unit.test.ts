@@ -277,6 +277,18 @@ describe('mount writeback journal protocol', () => {
     ]);
     expect(fake.uploads).toHaveLength(0);
     expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('staged');
+    // A same-path reopen fails closed while the quarantined record retains
+    // pending data; the recovery file stays readable for manual recovery.
+    await expect(restarted.openWrite('/doc.txt', null, 0, true)).rejects.toMatchObject({
+      code: 'EBUSY',
+      path: '/doc.txt',
+      recoveryPath: handle.recoveryPath,
+    });
+    expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('staged');
+    // Resolving the quarantine manually — removing the retained journal and
+    // stage — unblocks the path for a fresh write session.
+    await rm(handle.recoveryPath);
+    await rm(handle.recoveryPath.replace(/\.data$/u, '.json'));
     const next = await restarted.openWrite('/doc.txt', null, 0, true);
     await expect(restarted.listStaged('/')).resolves.toEqual([
       expect.objectContaining({ path: '/doc.txt', handleId: next.handleId }),
@@ -287,7 +299,6 @@ describe('mount writeback journal protocol', () => {
       path: '/doc.txt',
     });
     expect(fake.uploads).toHaveLength(1);
-    expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('staged');
     await restarted.close();
   });
 
@@ -923,6 +934,139 @@ describe('mount writeback journal protocol', () => {
     // persisted mutation: the staged bytes are untouched.
     expect(await readFile(recoveryPath, 'utf8')).toBe('partial');
     await restarted.close();
+  });
+
+  it('fails closed on a clean manual-recovery journal when reopening the path', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    // mutate() persists the pending mutation and MANUAL_RECOVERY marker
+    // before applyPendingMutation marks the record dirty; a failure in
+    // between leaves state 'clean' on disk while the stage still holds the
+    // only copy of the edit. Reopening the same path must not unlink it.
+    const persisted = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'base-version',
+        state: 'clean',
+        size: 10,
+        generation: 0,
+        committedGeneration: 0,
+        versionId: 'base-version',
+        errorCode: 'MANUAL_RECOVERY',
+        pendingMutation: {
+          kind: 'write',
+          offset: 0,
+          data: Buffer.from('MUTANTS!').toString('base64'),
+        },
+      },
+      'abcdefghij',
+    );
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+
+    // The same-path reopen must fail closed while the quarantined record
+    // retains pending data, exposing the preserved recovery location.
+    await expect(journal.openWrite('/doc.txt', 'base-version')).rejects.toMatchObject({
+      code: 'EBUSY',
+      path: '/doc.txt',
+      recoveryPath: persisted.recoveryPath,
+    });
+    // The quarantined journal and its staged bytes survive untouched.
+    expect(await readFile(persisted.recoveryPath, 'utf8')).toBe('abcdefghij');
+    const retained = JSON.parse(
+      await readFile(persisted.recoveryPath.replace(/\.data$/u, '.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    expect(retained.errorCode).toBe('MANUAL_RECOVERY');
+    expect(retained.pendingMutation).toMatchObject({ kind: 'write' });
+
+    // Recovery still surfaces the retained record for manual recovery
+    // instead of publishing or deleting it.
+    await expect(journal.recover()).resolves.toMatchObject([
+      { path: '/doc.txt', state: 'pending', recoveryPath: persisted.recoveryPath },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    expect(await readFile(persisted.recoveryPath, 'utf8')).toBe('abcdefghij');
+    await journal.close();
+  });
+
+  it('fails closed on a manual-recovery marker without other pending signals', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    // A quarantined record whose pending signals were already resolved
+    // still carries the marker; reopen and recovery must retain it for a
+    // human rather than treating it as an ordinary clean journal.
+    const persisted = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'base-version',
+        state: 'clean',
+        size: 10,
+        generation: 1,
+        committedGeneration: 1,
+        versionId: 'committed-v1',
+        errorCode: 'MANUAL_RECOVERY',
+      },
+      'abcdefghij',
+    );
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+
+    await expect(journal.openWrite('/doc.txt', 'base-version')).rejects.toMatchObject({
+      code: 'EBUSY',
+      path: '/doc.txt',
+      recoveryPath: persisted.recoveryPath,
+    });
+    expect(await readFile(persisted.recoveryPath, 'utf8')).toBe('abcdefghij');
+    // recover() reports the quarantine and must not delete the retained
+    // stage while releasing the recovered session.
+    await expect(journal.recover()).resolves.toMatchObject([
+      { path: '/doc.txt', state: 'pending', recoveryPath: persisted.recoveryPath },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    expect(await readFile(persisted.recoveryPath, 'utf8')).toBe('abcdefghij');
+    await journal.close();
+  });
+
+  it('still retires an ordinary clean journal when reopening the same path', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const persisted = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'base-version',
+        state: 'clean',
+        size: 10,
+        generation: 1,
+        committedGeneration: 1,
+        versionId: 'committed-v1',
+      },
+      'abcdefghij',
+    );
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+
+    const reopened = await journal.openWrite('/doc.txt', 'base-version');
+    await expect(stat(persisted.recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(stat(persisted.recoveryPath.replace(/\.data$/u, '.json'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    await journal.closeWithoutFlush(reopened.handleId);
+    await journal.close();
   });
 
   it('replays a durable pending mutation before committing on recovery', async () => {

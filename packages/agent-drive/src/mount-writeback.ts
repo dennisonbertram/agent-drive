@@ -924,6 +924,7 @@ export async function createMountWriteback(
       session.record.state === 'conflict' ||
       session.record.state === 'uploading' ||
       session.record.state === 'uploaded' ||
+      session.record.errorCode === 'MANUAL_RECOVERY' ||
       session.record.generation !== session.record.committedGeneration;
     if (!recoveryPath && !pending) await removeJournalFiles(session);
     else {
@@ -965,7 +966,14 @@ export async function createMountWriteback(
         record.state === 'uploaded' ||
         record.state === 'conflict' ||
         record.generation !== record.committedGeneration;
-      if (hasPendingData && record.errorCode !== 'MANUAL_RECOVERY') {
+      // Any retained pending data fails closed: recoverable records must
+      // be committed through recover() first, and MANUAL_RECOVERY records
+      // are quarantined for manual recovery — in both cases the stage
+      // bytes are the sole copy of uncommitted edits, so a same-path
+      // reopen must not proceed until they are resolved. The marker alone
+      // also fails closed: every path that could clear it is guarded by the
+      // marker itself, so a quarantined record can never reach one.
+      if (hasPendingData || record.errorCode === 'MANUAL_RECOVERY') {
         throw new MountWritebackError('EBUSY', `Recover local edits before opening this path.`, {
           path,
           recoveryPath: stagePath(scopePath, id),
@@ -1283,7 +1291,15 @@ export async function createMountWriteback(
             });
             continue;
           }
-          if (record.state === 'hydrating' && record.producerComplete !== false) {
+          // An interrupted hydration is disposable only when it carries no
+          // pending data: a retained mutation or MANUAL_RECOVERY marker
+          // means the stage bytes may be the sole copy of local edits.
+          if (
+            record.state === 'hydrating' &&
+            record.producerComplete !== false &&
+            record.pendingMutation === undefined &&
+            record.errorCode !== 'MANUAL_RECOVERY'
+          ) {
             await unlinkOwnedRegular(stagePath(scopePath, id)).catch(() => undefined);
             await unlinkJournalRecord(scopePath, scopeId, id).catch(() => undefined);
             await releasePathLock(lock);
