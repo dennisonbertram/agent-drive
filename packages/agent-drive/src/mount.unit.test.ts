@@ -891,6 +891,66 @@ describe('mount bridge', () => {
     }
   });
 
+  it('retires a staged handle when the writeback cannot close without flushing', async () => {
+    const client = { browse: vi.fn(), openRangeReader: vi.fn() };
+    const writeback = {
+      openWrite: vi.fn(async () => ({
+        handleId: 'stage-x',
+        recoveryPath: '/private/stage-x',
+        size: 0,
+      })),
+      write: vi.fn(async (_handleId: string, _offset: number, data: Uint8Array) => ({
+        bytesWritten: data.byteLength,
+      })),
+      // No closeWithoutFlush: an injected writeback without no-flush support.
+      flush: vi.fn(),
+      release: vi.fn(async () => ({})),
+      listStaged: vi.fn(async () => []),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const bridge = await createMountBridge(client, DRIVE, {
+      capabilities: {
+        readOnly: false,
+        write: true,
+        delete: false,
+        writePaths: ['/docs'],
+        maxReadBytes: 1024 * 1024,
+        maxWriteBytes: 1024 * 1024,
+        ops: ['openWrite', 'write', 'closeWrite'],
+      },
+      writeback: writeback as never,
+    });
+    try {
+      await expect(
+        bridge.request({
+          id: 'open',
+          op: 'openWrite',
+          path: '/docs/new.txt',
+          baseVersionId: null,
+        }),
+      ).resolves.toMatchObject({ ok: true });
+      await expect(
+        bridge.request({ id: 'close', op: 'closeWrite', handleId: 'stage-x' }),
+      ).resolves.toMatchObject({ ok: false, errno: 'EIO' });
+      // The staged handle was retired: later operations fail instead of
+      // reaching the session, and nothing falls back to a flushing release.
+      await expect(
+        bridge.request({
+          id: 'write',
+          op: 'write',
+          handleId: 'stage-x',
+          offset: 0,
+          data: Buffer.from('x').toString('base64'),
+        }),
+      ).resolves.toMatchObject({ ok: false });
+      expect(writeback.flush).not.toHaveBeenCalled();
+      expect(writeback.release).not.toHaveBeenCalled();
+    } finally {
+      await bridge.close();
+    }
+  });
+
   it('requires delete capability for unlink, rmdir, and replacement rename', async () => {
     const client = {
       browse: vi.fn(),
@@ -2355,5 +2415,52 @@ process.stdin.on('data', (chunk) => {
       }),
     ).rejects.toThrow('The Agent Drive mount helper is missing or not executable.');
     expect(factory).not.toHaveBeenCalled();
+  });
+
+  it('forwards native helper stderr diagnostics to the parent process', async () => {
+    const root = await scratch();
+    const helper = join(root, 'stderr-helper');
+    await writeFile(
+      helper,
+      `#!/usr/bin/env node
+process.stderr.write('helper diagnostic line\\n');
+process.stdout.write(JSON.stringify({ id: 'ws-list', op: 'list', path: '/' }) + '\\n');
+let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  input += chunk;
+  if (!input.includes('\\n')) return;
+  const response = JSON.parse(input.slice(0, input.indexOf('\\n')));
+  process.exit(response.ok === true && response.id === 'ws-list' ? 0 : 66);
+});
+`,
+      { mode: 0o700 },
+    );
+    await chmod(helper, 0o700);
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await expect(
+        runLinuxMountBridge(
+          join(root, 'mountpoint'),
+          () => ({
+            request: async (input: unknown) => ({
+              id: (input as { id: string }).id,
+              ok: true as const,
+              entries: [],
+              nextCursor: null,
+            }),
+            close: async () => {},
+          }),
+          { helperPath: helper },
+        ),
+      ).resolves.toEqual({ code: 0, signal: null });
+      await vi.waitFor(() => {
+        expect(
+          stderr.mock.calls.some(([chunk]) => String(chunk).includes('helper diagnostic line')),
+        ).toBe(true);
+      });
+    } finally {
+      stderr.mockRestore();
+    }
   });
 });

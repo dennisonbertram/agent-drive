@@ -959,10 +959,16 @@ export async function createMountBridge(
             return { id: request.id, ok: true } as MountResponse;
           }
           const writer = requireWriteback();
-          if (!writer.closeWithoutFlush)
+          if (!writer.closeWithoutFlush) {
+            // Retire the staged handle locally so later operations fail instead
+            // of silently falling back to a flushing release; the residual
+            // writeback session is preserved for non-flushing teardown.
+            stagedHandles.delete(request.handleId);
+            activeWriteHandles.delete(request.handleId);
             throw Object.assign(new Error('No-flush write-handle close is unavailable.'), {
               code: 'EIO',
             });
+          }
           let result: { recoveryPath?: string };
           try {
             try {
@@ -1355,7 +1361,11 @@ export async function runLinuxMountBridge(
     child = runningChild;
     if (!runningChild.stdin || !runningChild.stdout || !runningChild.stderr)
       throw new Error('Mount helper pipes are unavailable.');
-    runningChild.stderr.resume(); // Diagnostics from the native helper are intentionally not forwarded.
+    // Forward native-helper diagnostics (including staged recovery paths
+    // printed to stderr) to the parent process instead of draining them.
+    runningChild.stderr.on('data', (chunk: Buffer) => {
+      process.stderr.write(chunk);
+    });
     const decoder = new StringDecoder('utf8');
     let pending = '';
     let queue = Promise.resolve();

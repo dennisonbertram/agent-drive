@@ -599,7 +599,20 @@ async function applyPendingMutation(session: ActiveSession): Promise<void> {
 }
 
 async function mutate(session: ActiveSession, mutation: PendingMutation): Promise<void> {
+  if (session.record.errorCode === 'MANUAL_RECOVERY') {
+    throw new MountWritebackError(
+      'EINPROGRESS',
+      'This staged copy was retained for manual recovery and will not accept new mutations.',
+      { path: session.record.path, recoveryPath: session.dataPath },
+    );
+  }
+  // The non-publishable marker is persisted in the same write-ahead record as
+  // the mutation itself: if applying or syncing the mutation fails, recovery
+  // must never replay or publish the ambiguous bytes without depending on a
+  // second best-effort disk write. applyPendingMutation clears the marker
+  // only after the mutation and the final journal record persist together.
   session.record.pendingMutation = mutation;
+  session.record.errorCode = 'MANUAL_RECOVERY';
   await persistRecord(dirname(session.journalPath), session.record);
   await applyPendingMutation(session);
 }
@@ -786,7 +799,6 @@ export async function createMountWriteback(
 
   const commitSession = async (session: ActiveSession): Promise<WritebackVersion> => {
     const record = session.record;
-    if (record.pendingMutation) await applyPendingMutation(session);
     if (record.errorCode === 'MANUAL_RECOVERY') {
       throw new MountWritebackError(
         'EINPROGRESS',
@@ -794,6 +806,7 @@ export async function createMountWriteback(
         { path: record.path, recoveryPath: session.dataPath },
       );
     }
+    if (record.pendingMutation) await applyPendingMutation(session);
     if (record.producerComplete === false) {
       throw new MountWritebackError(
         'EINPROGRESS',
@@ -1070,6 +1083,13 @@ export async function createMountWriteback(
           );
         }
         if (session.record.producerComplete) return;
+        if (session.record.errorCode === 'MANUAL_RECOVERY') {
+          throw new MountWritebackError(
+            'EINPROGRESS',
+            'This staged copy was retained for manual recovery and will not be uploaded automatically.',
+            { path: session.record.path, recoveryPath: session.dataPath },
+          );
+        }
         if (session.record.pendingMutation) await applyPendingMutation(session);
         const info = await session.data.stat();
         if (!info.isFile() || info.size < session.record.size) {
@@ -1158,7 +1178,8 @@ export async function createMountWriteback(
       return await serialized(session, async () => {
         try {
           if (
-            session.record.generation !== session.record.committedGeneration &&
+            (session.record.pendingMutation !== undefined ||
+              session.record.generation !== session.record.committedGeneration) &&
             session.record.state !== 'uploaded' &&
             session.record.state !== 'conflict'
           ) {
@@ -1276,7 +1297,7 @@ export async function createMountWriteback(
               throw new MountWritebackError('EIO', 'The staging file is unsafe.');
             data = await open(dataPath, constants.O_RDWR | constants.O_NOFOLLOW);
             await data.chmod(0o600);
-            if (record.pendingMutation) {
+            if (record.pendingMutation && record.errorCode !== 'MANUAL_RECOVERY') {
               session = {
                 record,
                 journalPath: path,
@@ -1382,8 +1403,14 @@ export async function createMountWriteback(
     async close() {
       const failures: string[] = [];
       for (const session of [...sessions.values()]) {
-        const result = await writeback.release(session.record.id);
-        if (result.recoveryPath) failures.push(result.recoveryPath);
+        // Teardown must never publish residual staged data; close each session
+        // without flushing so uncommitted local bytes stay recoverable.
+        try {
+          const result = await serialized(session, async () => releaseSession(session, false));
+          if (result.recoveryPath) failures.push(result.recoveryPath);
+        } catch {
+          failures.push(session.dataPath);
+        }
       }
       if (failures.length) {
         throw new MountWritebackError(

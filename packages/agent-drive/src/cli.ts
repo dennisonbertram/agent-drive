@@ -1974,7 +1974,7 @@ async function run(command: string, raw: string[]) {
     const platformWriteOps =
       process.platform === 'darwin'
         ? ['finalizeWrite', 'flushStatus', 'closeWrite']
-        : ['flush', 'release'];
+        : ['flush', 'release', 'closeWrite'];
     const mountCapabilities = {
       readOnly: !writeEnabled,
       write: writeEnabled,

@@ -1,8 +1,8 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fuser::{
-    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner,
-    OpenAccMode, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
-    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow, WriteFlags,
+    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, KernelConfig,
+    LockOwner, OpenAccMode, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,6 +19,13 @@ const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
 const MAX_DATA_LINE_BYTES: usize = 1536 * 1024;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const ROOT_INO: u64 = 1;
+// Largest single FUSE read reply assembled from bridge chunks.
+const MAX_READ_REPLY: usize = 16 * 1024 * 1024;
+// KernelConfig bounds enforced by fuser's set_max_write (pub(crate) there).
+const FUSE_MIN_WRITE: usize = 4096;
+const FUSE_MAX_WRITE: usize = 16 * 1024 * 1024;
+// Bound on cached per-directory listing cursors in `state.dirs`.
+const MAX_DIR_CACHE_ENTRIES: usize = 1024;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -182,6 +189,8 @@ pub enum MountError {
     },
     #[error("bridge returned an unexpected response")]
     InvalidResponse,
+    #[error("bridge protocol state is unrecoverable")]
+    Poisoned,
     #[error("invalid canonical drive path")]
     InvalidPath,
 }
@@ -190,6 +199,7 @@ pub struct Bridge<R: BufRead, W: Write> {
     reader: R,
     writer: W,
     next_id: u64,
+    poisoned: bool,
 }
 impl<R: BufRead, W: Write> Bridge<R, W> {
     pub fn new(reader: R, writer: W) -> Self {
@@ -197,9 +207,13 @@ impl<R: BufRead, W: Write> Bridge<R, W> {
             reader,
             writer,
             next_id: 1,
+            poisoned: false,
         }
     }
     fn request<T: Serialize>(&mut self, op: &str, args: T) -> Result<Response, MountError> {
+        if self.poisoned {
+            return Err(MountError::Poisoned);
+        }
         let id = self.next_id;
         if id > MAX_SAFE_INTEGER {
             return Err(MountError::InvalidResponse);
@@ -218,11 +232,24 @@ impl<R: BufRead, W: Write> Bridge<R, W> {
         if request.len() > request_limit {
             return Err(MountError::InvalidResponse);
         }
-        self.writer.write_all(&request)?;
-        self.writer.flush()?;
+        if let Err(error) = self.writer.write_all(&request) {
+            self.poisoned = true;
+            return Err(MountError::Io(error));
+        }
+        if let Err(error) = self.writer.flush() {
+            self.poisoned = true;
+            return Err(MountError::Io(error));
+        }
         let mut line = Vec::new();
         loop {
-            let available = self.reader.fill_buf()?;
+            let available = match self.reader.fill_buf() {
+                Ok(available) => available,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    self.poisoned = true;
+                    return Err(MountError::Io(error));
+                }
+            };
             if available.is_empty() {
                 if line.is_empty() {
                     return Err(MountError::Io(std::io::Error::new(
@@ -230,21 +257,42 @@ impl<R: BufRead, W: Write> Bridge<R, W> {
                         "bridge closed",
                     )));
                 }
+                // EOF before the response's newline: a partial frame was
+                // consumed, so the stream can never be trusted again.
+                self.poisoned = true;
                 return Err(MountError::InvalidResponse);
             }
             let count = available
                 .iter()
                 .position(|byte| *byte == b'\n')
                 .map_or(available.len(), |index| index + 1);
+            let complete = available.get(count.wrapping_sub(1)) == Some(&b'\n');
             let response_limit = if matches!(op, "read" | "readStaged") {
                 MAX_DATA_LINE_BYTES
             } else {
                 MAX_CONTROL_LINE_BYTES
             };
             if line.len().saturating_add(count) > response_limit {
+                if complete {
+                    // The oversized frame's newline is already in this slice;
+                    // consume through it so the stream is back on a response
+                    // boundary for the next reply.
+                    self.reader.consume(count);
+                } else {
+                    // The frame's end is not visible in the buffered slice and
+                    // waiting for it could block forever, so the stream can
+                    // never be trusted again.
+                    self.poisoned = true;
+                }
                 return Err(MountError::InvalidResponse);
             }
-            let complete = available.get(count.wrapping_sub(1)) == Some(&b'\n');
+            if !complete && line.len().saturating_add(count) == response_limit {
+                // The accumulated bytes reached the limit with no terminator
+                // in view, so the frame is already oversized and waiting for
+                // more input could block forever.
+                self.poisoned = true;
+                return Err(MountError::InvalidResponse);
+            }
             line.extend_from_slice(&available[..count]);
             self.reader.consume(count);
             if complete {
@@ -317,7 +365,14 @@ impl<R: BufRead, W: Write> Bridge<R, W> {
 
     pub fn capabilities(&mut self) -> Result<MountCapabilities, MountError> {
         let response = self.request("capabilities", serde_json::Value::Null)?;
-        Ok(serde_json::from_value::<CapabilitiesResponse>(response.body)?.capabilities)
+        let capabilities =
+            serde_json::from_value::<CapabilitiesResponse>(response.body)?.capabilities;
+        if capabilities.max_read_bytes == 0
+            || (capabilities.write && capabilities.max_write_bytes == 0)
+        {
+            return Err(MountError::InvalidResponse);
+        }
+        Ok(capabilities)
     }
 
     pub fn open_write(
@@ -461,6 +516,18 @@ impl<R: BufRead, W: Write> Bridge<R, W> {
         }
         let _ = self.request("release", Args { handle_id })?;
         Ok(())
+    }
+
+    /// Close a staged write handle without flushing or publishing its staged
+    /// mutation. Returns the remote recovery path when one is reported.
+    pub fn close_write(&mut self, handle_id: &str) -> Result<Option<String>, MountError> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Args<'a> {
+            handle_id: &'a str,
+        }
+        let response = self.request("closeWrite", Args { handle_id })?;
+        Ok(response.recovery_path)
     }
 
     pub fn mkdir(&mut self, path: &str) -> Result<(), MountError> {
@@ -762,35 +829,42 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         fetched_at: now,
                     },
                 );
+                Self::bound_dir_cache(&mut state, path);
                 fresh_scan = true;
             }
         }
+        // A file match is provisional until every listing page has been
+        // scanned: a legacy duplicate directory entry on a later page must
+        // still win, matching the deterministic within-page ordering.
+        let mut file_fallback: Option<Node> = None;
         loop {
-            let cached = {
-                let state = self.state.read().unwrap();
-                let cache = state.dirs.get(path).expect("directory cache initialized");
-                state
-                    .paths
-                    .get(&full_path)
-                    .and_then(|ino| state.nodes.get(ino))
-                    .filter(|node| node.observed_at >= cache.started_at)
-                    .cloned()
-            };
-            if cached.is_some() {
-                return Ok(cached);
-            }
-            let (cursor, exhausted, seen) = {
+            let (cached, cursor, exhausted, seen) = {
                 let state = self.state.read().unwrap();
                 let cache = state.dirs.get(path).expect("directory cache initialized");
                 (
+                    state
+                        .paths
+                        .get(&full_path)
+                        .and_then(|ino| state.nodes.get(ino))
+                        .filter(|node| node.observed_at >= cache.started_at)
+                        .cloned(),
                     cache.cursor.clone(),
                     cache.exhausted,
                     cache.seen_cursors.clone(),
                 )
             };
+            match cached {
+                // A directory always wins over a same-named file, and a fully
+                // scanned listing has already proven no directory duplicate.
+                Some(node) if node.kind == FileType::Directory || exhausted => {
+                    return Ok(Some(node));
+                }
+                Some(node) => file_fallback = Some(node),
+                None => {}
+            }
             if exhausted {
                 if fresh_scan {
-                    return Ok(None);
+                    return Ok(file_fallback);
                 }
                 let mut state = self.state.write().unwrap();
                 let now = Instant::now();
@@ -804,6 +878,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         fetched_at: now,
                     },
                 );
+                Self::bound_dir_cache(&mut state, path);
                 fresh_scan = true;
                 continue;
             }
@@ -818,7 +893,14 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     return Err(libc::EIO);
                 }
             }
-            let nodes = self.intern_entries(path, page.entries);
+            // Intern only entries that can satisfy this lookup; retaining every
+            // entry from every scanned page would grow state without bound.
+            let matching: Vec<Entry> = page
+                .entries
+                .into_iter()
+                .filter(|entry| entry.name == name)
+                .collect();
+            let nodes = self.intern_entries(path, matching);
             let found = nodes.into_iter().find(|node| node.name == name);
             let mut state = self.state.write().unwrap();
             let cache = state
@@ -831,9 +913,29 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             }
             cache.exhausted = page.next_cursor.is_none();
             cache.fetched_at = Instant::now();
-            if found.is_some() {
-                return Ok(found);
+            match found {
+                Some(node) if node.kind == FileType::Directory => return Ok(Some(node)),
+                Some(node) => file_fallback = Some(node),
+                None => {}
             }
+        }
+    }
+    /// Bound the per-directory scan cache, evicting the oldest scans but never
+    /// the directory currently being scanned or interned.
+    fn bound_dir_cache(state: &mut State, protect: &str) {
+        if state.dirs.len() <= MAX_DIR_CACHE_ENTRIES {
+            return;
+        }
+        let mut by_age: Vec<(String, Instant)> = state
+            .dirs
+            .iter()
+            .filter(|(key, _)| key.as_str() != protect)
+            .map(|(key, cache)| (key.clone(), cache.fetched_at))
+            .collect();
+        by_age.sort_by_key(|(_, fetched_at)| *fetched_at);
+        let excess = state.dirs.len() - MAX_DIR_CACHE_ENTRIES;
+        for (key, _) in by_age.into_iter().take(excess) {
+            state.dirs.remove(&key);
         }
     }
     fn intern_entries(&self, path: &str, mut entries: Vec<Entry>) -> Vec<Node> {
@@ -860,6 +962,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             });
         let mut children = Vec::new();
         let mut child_ids = HashSet::new();
+        let mut last_name: Option<String> = None;
+        let mut replaced = Vec::new();
         for entry in entries {
             if entry.name.is_empty()
                 || entry.name == "."
@@ -879,11 +983,19 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 "directory" => FileType::Directory,
                 _ => continue,
             };
+            // Entries are sorted by name then kind, so duplicates of one legacy
+            // flat-path name are adjacent; the first valid entry wins.
+            if last_name.as_deref() == Some(entry.name.as_str()) {
+                continue;
+            }
+            last_name = Some(entry.name.clone());
             let now = Instant::now();
             let ino = if let Some(existing_ino) = state.paths.get(&child_path).copied() {
-                if let Some(existing) = state.nodes.get_mut(&existing_ino) {
-                    if existing.kind != FileType::Directory || kind == FileType::Directory {
-                        existing.kind = kind;
+                let existing_kind = state.nodes.get(&existing_ino).map(|node| node.kind);
+                match existing_kind {
+                    None => continue,
+                    Some(old_kind) if old_kind == kind => {
+                        let existing = state.nodes.get_mut(&existing_ino).expect("node checked");
                         existing.size = if kind == FileType::RegularFile {
                             entry.size
                         } else {
@@ -897,11 +1009,43 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         };
                         existing.read_only = entry.read_only;
                         existing.mode = self.entry_mode(&child_path, kind, existing.read_only);
+                        existing.observed_at = now;
+                        existing.clone()
                     }
-                    existing.observed_at = now;
-                    existing.clone()
-                } else {
-                    continue;
+                    Some(_) => {
+                        // A file/directory kind replacement must not mutate the
+                        // inode old references or handles can still observe;
+                        // allocate a fresh inode and leave the old node for
+                        // delayed forgets to retire.
+                        replaced.push(existing_ino);
+                        let ino = state.next_ino;
+                        state.next_ino = state.next_ino.saturating_add(1);
+                        let node = Node {
+                            ino,
+                            path: child_path.clone(),
+                            name: entry.name.clone(),
+                            kind,
+                            size: if kind == FileType::RegularFile {
+                                entry.size
+                            } else {
+                                0
+                            },
+                            mtime_ms: entry.mtime_ms,
+                            version_id: if kind == FileType::RegularFile {
+                                entry.version_id.clone()
+                            } else {
+                                None
+                            },
+                            read_only: entry.read_only,
+                            observed_at: now,
+                            mode: self.entry_mode(&child_path, kind, entry.read_only),
+                            uid: self.uid,
+                            gid: self.gid,
+                        };
+                        state.paths.insert(child_path.clone(), ino);
+                        state.nodes.insert(ino, node.clone());
+                        node
+                    }
                 }
             } else {
                 let ino = state.next_ino;
@@ -936,6 +1080,11 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 children.push(ino);
             }
         }
+        // Bound the per-directory listing cache, evicting the oldest scans but
+        // never the directory currently being interned.
+        Self::bound_dir_cache(&mut state, path);
+        drop(state);
+        self.prune_nodes(replaced);
         children
     }
     fn load_directory_page(
@@ -1063,7 +1212,12 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 continue;
             }
             if let Some(node) = state.nodes.remove(&ino) {
-                state.paths.remove(&node.path);
+                // A kind replacement may have re-pointed the path at a fresh
+                // inode; only retire the mapping while it still names this one
+                // so a delayed forget cannot remove the replacement.
+                if state.paths.get(&node.path) == Some(&ino) {
+                    state.paths.remove(&node.path);
+                }
                 state.lookup_refs.remove(&ino);
             }
         }
@@ -1137,6 +1291,161 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             }
         }
     }
+    fn read_chunk_size(&self) -> usize {
+        self.capabilities.max_read_bytes.min(MAX_READ).max(1)
+    }
+    fn write_chunk_size(&self) -> usize {
+        self.capabilities.max_write_bytes.min(MAX_WRITE).max(1)
+    }
+    fn read_data(&self, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
+        let handle = self
+            .state
+            .read()
+            .unwrap()
+            .handles
+            .get(&fh)
+            .cloned()
+            .ok_or(libc::EBADF)?;
+        if !handle.readable {
+            return Err(libc::EACCES);
+        }
+        let chunk = self.read_chunk_size();
+        let target = (size as usize).min(MAX_READ_REPLY);
+        let mut data = Vec::new();
+        if let Some(stage) = handle.staged.as_ref() {
+            if !self.capabilities.supports("readStaged") {
+                return Err(libc::EROFS);
+            }
+            let mut bridge = self.bridge.lock().unwrap();
+            while data.len() < target {
+                let want = chunk.min(target - data.len());
+                match bridge.read_staged(&stage.handle_id, offset + data.len() as u64, want) {
+                    Ok((bytes, eof)) => {
+                        let short = bytes.len() < want;
+                        data.extend_from_slice(&bytes);
+                        if eof || short {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        if data.is_empty() {
+                            return Err(Self::errno(error));
+                        }
+                        break;
+                    }
+                }
+            }
+            return Ok(data);
+        }
+        let Some(version) = handle.node.version_id.as_deref() else {
+            return Err(libc::ESTALE);
+        };
+        if !self.capabilities.supports("read") {
+            return Err(libc::EROFS);
+        }
+        let path = handle.node.path.clone();
+        let mut bridge = self.bridge.lock().unwrap();
+        while data.len() < target {
+            let want = chunk.min(target - data.len());
+            match bridge.read(&path, version, offset + data.len() as u64, want) {
+                Ok(bytes) => {
+                    let short = bytes.len() < want;
+                    data.extend_from_slice(&bytes);
+                    if short {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    if data.is_empty() {
+                        return Err(Self::errno(error));
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(data)
+    }
+    fn write_data(&self, fh: u64, offset: u64, data: &[u8]) -> Result<usize, i32> {
+        let handle = self
+            .state
+            .read()
+            .unwrap()
+            .handles
+            .get(&fh)
+            .cloned()
+            .ok_or(libc::EBADF)?;
+        if !handle.writable {
+            return Err(libc::EBADF);
+        }
+        let Some(stage) = handle.staged else {
+            return Err(libc::EROFS);
+        };
+        if handle.node.read_only
+            || !self.capabilities.supports("write")
+            || !self.can_write_path(&handle.node.path)
+        {
+            return Err(libc::EACCES);
+        }
+        let chunk = self.write_chunk_size();
+        let handle_id = stage.handle_id.clone();
+        let mut written = 0usize;
+        let mut position = offset;
+        let mut rest = data;
+        let mut bridge_error = None;
+        {
+            let mut bridge = self.bridge.lock().unwrap();
+            while !rest.is_empty() {
+                let want = rest.len().min(chunk);
+                match bridge.write(&handle_id, position, &rest[..want]) {
+                    Ok(accepted) => {
+                        if accepted == 0 {
+                            if written == 0 {
+                                bridge_error = Some(MountError::InvalidResponse);
+                            }
+                            break;
+                        }
+                        written += accepted;
+                        position += accepted as u64;
+                        rest = &rest[accepted..];
+                        if accepted < want {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        bridge_error = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(error) = bridge_error {
+            self.update_recovery_path(fh, &error);
+            // The failed chunk's outcome is unknown and the staged file may
+            // hold bytes FUSE never acknowledged, including a preexisting
+            // suffix beyond the write. Whether or not earlier chunks were
+            // accepted, retire the handle without flushing so the stage is
+            // marked for manual recovery and no later flush, release, or
+            // remount can publish uncertain bytes; every local byte,
+            // including the suffix, stays available at the recovery path.
+            self.close_handle_without_flush(fh);
+            if written == 0 {
+                return Err(Self::errno(error));
+            }
+        }
+        if written > 0 {
+            let mut state = self.state.write().unwrap();
+            if let Some(current) = state.handles.get_mut(&fh) {
+                current.node.size = current.node.size.max(position);
+                current.node.observed_at = Instant::now();
+                if let Some(stage) = current.staged.as_mut() {
+                    stage.dirty = true;
+                }
+                let updated = current.node.clone();
+                state.nodes.insert(updated.ino, updated);
+            }
+        }
+        Ok(written)
+    }
     fn flush_stage(&self, fh: u64) -> Result<(), i32> {
         let _listing = self.list_lock.lock().unwrap();
         let handle = self
@@ -1198,6 +1507,71 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             }
         }
     }
+    fn remove_handle(&self, fh: u64) -> Option<u64> {
+        let released = self
+            .state
+            .write()
+            .unwrap()
+            .handles
+            .remove(&fh)
+            .map(|handle| handle.node.ino);
+        if let Some(ino) = released {
+            self.prune_nodes([ino]);
+        }
+        released
+    }
+    /// Close a staged write handle without flushing it, then retire the local
+    /// handle even when the remote close fails. Used only for failed staged
+    /// mutations; ordinary closes go through `finish_release`/`release`,
+    /// which publish staged data first.
+    fn close_handle_without_flush(&self, fh: u64) -> Option<String> {
+        let staged = self
+            .state
+            .read()
+            .unwrap()
+            .handles
+            .get(&fh)
+            .and_then(|handle| handle.staged.as_ref())
+            .map(|stage| (stage.handle_id.clone(), stage.recovery_path.clone()));
+        // A recovery path reported by an earlier failed staged mutation must
+        // survive cleanup even when the close itself reports none.
+        let mut recovery_path = staged.as_ref().and_then(|stage| stage.1.clone());
+        if let Some((handle_id, _)) = staged {
+            if self.capabilities.supports("closeWrite") {
+                match self.bridge.lock().unwrap().close_write(&handle_id) {
+                    Ok(path) => {
+                        if path.is_some() {
+                            recovery_path = path;
+                        }
+                    }
+                    Err(error) => {
+                        self.update_recovery_path(fh, &error);
+                        if let MountError::Remote {
+                            recovery_path: remote,
+                            ..
+                        } = &error
+                        {
+                            if remote.is_some() {
+                                recovery_path = remote.clone();
+                            }
+                        }
+                        eprintln!(
+                            "agent-drive-mount: could not close staged write {handle_id} without flushing: {error}"
+                        );
+                    }
+                }
+            } else {
+                eprintln!(
+                    "agent-drive-mount: staged write {handle_id} cannot be closed without flushing; leaving it for mount recovery"
+                );
+            }
+        }
+        self.remove_handle(fh);
+        if let Some(path) = recovery_path.as_ref() {
+            eprintln!("agent-drive-mount: staged write retained for recovery at {path}");
+        }
+        recovery_path
+    }
     fn finish_release(&self, fh: u64) -> Result<(), i32> {
         let handle = self.state.read().unwrap().handles.get(&fh).cloned();
         let mut release_error = None;
@@ -1212,16 +1586,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 release_error.get_or_insert_with(|| Self::errno(error));
             }
         }
-        let released = self
-            .state
-            .write()
-            .unwrap()
-            .handles
-            .remove(&fh)
-            .map(|handle| handle.node.ino);
-        if let Some(ino) = released {
-            self.prune_nodes([ino]);
-        }
+        self.remove_handle(fh);
         match release_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -1282,11 +1647,20 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     }
     fn insert_node(&self, mut node: Node) -> Node {
         let mut state = self.state.write().unwrap();
-        if let Some(ino) = state.paths.get(&node.path).copied() {
-            node.ino = ino;
-        } else {
-            node.ino = state.next_ino;
-            state.next_ino = state.next_ino.saturating_add(1);
+        let reusable = state
+            .paths
+            .get(&node.path)
+            .copied()
+            .and_then(|ino| state.nodes.get(&ino).map(|existing| (ino, existing.kind)));
+        match reusable {
+            // Reuse the inode only when it already has the same kind; a stale
+            // path mapping to the opposite kind must not mutate an inode old
+            // references or handles can still observe.
+            Some((ino, kind)) if kind == node.kind => node.ino = ino,
+            _ => {
+                node.ino = state.next_ino;
+                state.next_ino = state.next_ino.saturating_add(1);
+            }
         }
         state.paths.insert(node.path.clone(), node.ino);
         state.nodes.insert(node.ino, node.clone());
@@ -1446,8 +1820,143 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             flags: 0,
         }
     }
+    /// Resolve the node a size setattr applies to, performing any staged
+    /// truncate. Handles opened here by this call are temporary: they are
+    /// always retired, and failed staged mutations are closed without
+    /// flushing so cleanup can never publish remote data.
+    fn setattr_node(
+        &self,
+        ino: INodeNo,
+        size: Option<u64>,
+        fh: Option<FileHandle>,
+    ) -> Result<Node, i32> {
+        let Some(size) = size else {
+            if let Some(fh) = fh {
+                return self
+                    .state
+                    .read()
+                    .unwrap()
+                    .handles
+                    .get(&fh.0)
+                    .map(|handle| handle.node.clone())
+                    .or_else(|| self.node(ino.0))
+                    .ok_or(libc::ENOENT);
+            }
+            return self.node(ino.0).ok_or(libc::ENOENT);
+        };
+        let opened_here = if let Some(fh) = fh {
+            Some((fh.0, false))
+        } else {
+            let existing_stage = self
+                .state
+                .read()
+                .unwrap()
+                .handles
+                .iter()
+                .find(|(_, handle)| handle.node.ino == ino.0 && handle.staged.is_some())
+                .map(|(fh, _)| *fh);
+            if let Some(fh) = existing_stage {
+                Some((fh, false))
+            } else {
+                let Some(node) = self.node(ino.0) else {
+                    return Err(libc::ENOENT);
+                };
+                if node.version_id.is_none() {
+                    return Err(libc::ESTALE);
+                }
+                match self.open_write_handle(node, true, true, false) {
+                    Ok(fh) => Some((fh, true)),
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        let Some((fh, opened_here)) = opened_here else {
+            return Err(libc::EBADF);
+        };
+        let node = match self.truncate_stage(fh, size) {
+            Ok(node) => node,
+            Err(error) => {
+                if opened_here {
+                    self.close_handle_without_flush(fh);
+                }
+                return Err(error);
+            }
+        };
+        if opened_here {
+            if let Err(error) = self.flush_stage(fh) {
+                self.close_handle_without_flush(fh);
+                return Err(error);
+            }
+            let handle_id = self
+                .state
+                .read()
+                .unwrap()
+                .handles
+                .get(&fh)
+                .and_then(|handle| handle.staged.as_ref())
+                .map(|stage| stage.handle_id.clone());
+            let Some(handle_id) = handle_id else {
+                return Err(libc::EBADF);
+            };
+            if let Err(error) = self.bridge.lock().unwrap().release(&handle_id) {
+                self.update_recovery_path(fh, &error);
+                // update_recovery_path merges the release error's path into the
+                // staged state; log it before remove_handle drops the handle so
+                // the failed operation keeps its only recovery reference.
+                let recovery_path = self
+                    .state
+                    .read()
+                    .unwrap()
+                    .handles
+                    .get(&fh)
+                    .and_then(|handle| handle.staged.as_ref())
+                    .and_then(|stage| stage.recovery_path.clone());
+                if let Some(path) = recovery_path.as_ref() {
+                    eprintln!("agent-drive-mount: staged write retained for recovery at {path}");
+                }
+                self.remove_handle(fh);
+                return Err(Self::errno(error));
+            }
+            self.remove_handle(fh);
+        }
+        Ok(self.node(ino.0).unwrap_or(node))
+    }
+}
+/// Decide which version id a successful rename leaves on the destination
+/// inode. Returns the version id plus a flag marking the node stale so the
+/// next lookup refreshes remote metadata. A response without a valid
+/// destination `versionId` is always stale: the source version is never
+/// reused as fresh metadata, whether or not the rename overwrote a target.
+fn renamed_version_id(entry: Option<&serde_json::Value>) -> (Option<String>, bool) {
+    if let Some(version) = entry
+        .and_then(|entry| entry.get("versionId"))
+        .and_then(|value| value.as_str())
+        .filter(|version| !version.is_empty() && version.len() <= 256)
+    {
+        return (Some(version.to_owned()), false);
+    }
+    (None, true)
 }
 impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for DriveFs<R, W> {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
+        if self.capabilities.max_read_bytes == 0
+            || (self.capabilities.write && self.capabilities.max_write_bytes == 0)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the bridge reported a zero read or write limit",
+            ));
+        }
+        // Advertise the bridge's per-request limits where the kernel's
+        // accepted range permits; the filesystem callbacks chunk anything
+        // larger regardless of what the kernel sends.
+        let _ = config.set_max_write(
+            self.write_chunk_size()
+                .clamp(FUSE_MIN_WRITE, FUSE_MAX_WRITE) as u32,
+        );
+        let _ = config.set_max_readahead(self.read_chunk_size() as u32);
+        Ok(())
+    }
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &std::ffi::OsStr, reply: ReplyEntry) {
         let Some(parent_node) = self.node(parent.0) else {
             reply.error(Errno::ENOENT);
@@ -1792,6 +2301,9 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             match self.truncate_stage(fh, 0) {
                 Ok(updated) => node = updated,
                 Err(error) => {
+                    // Retire only the handle this create opened; other open
+                    // handles on the same inode are caller-owned.
+                    self.close_handle_without_flush(fh);
                     reply.error(Errno::from_i32(error));
                     return;
                 }
@@ -1818,10 +2330,6 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        if data.len() > MAX_WRITE.min(self.capabilities.max_write_bytes) {
-            reply.error(Errno::EINVAL);
-            return;
-        }
         if offset
             .checked_add(data.len() as u64)
             .is_none_or(|end| end > MAX_SAFE_INTEGER)
@@ -1833,51 +2341,10 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             reply.written(0);
             return;
         }
-        let Some(handle) = self.state.read().unwrap().handles.get(&fh.0).cloned() else {
-            reply.error(Errno::EBADF);
-            return;
-        };
-        if !handle.writable {
-            reply.error(Errno::EBADF);
-            return;
+        match self.write_data(fh.0, offset, data) {
+            Ok(written) => reply.written(u32::try_from(written).unwrap_or(u32::MAX)),
+            Err(error) => reply.error(Errno::from_i32(error)),
         }
-        let Some(stage) = handle.staged else {
-            reply.error(Errno::EROFS);
-            return;
-        };
-        if handle.node.read_only
-            || !self.capabilities.supports("write")
-            || !self.can_write_path(&handle.node.path)
-        {
-            reply.error(Errno::EACCES);
-            return;
-        }
-        let written = match self
-            .bridge
-            .lock()
-            .unwrap()
-            .write(&stage.handle_id, offset, data)
-        {
-            Ok(written) => written,
-            Err(error) => {
-                self.update_recovery_path(fh.0, &error);
-                reply.error(Errno::from_i32(Self::errno(error)));
-                return;
-            }
-        };
-        let mut state = self.state.write().unwrap();
-        let Some(current) = state.handles.get_mut(&fh.0) else {
-            reply.error(Errno::EBADF);
-            return;
-        };
-        current.node.size = current.node.size.max(offset.saturating_add(written as u64));
-        current.node.observed_at = Instant::now();
-        if let Some(stage) = current.staged.as_mut() {
-            stage.dirty = true;
-        }
-        let updated = current.node.clone();
-        state.nodes.insert(updated.ino, updated);
-        reply.written(written as u32);
     }
     fn flush(
         &self,
@@ -1928,96 +2395,10 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             reply.error(Errno::EPERM);
             return;
         }
-        let node = if let Some(size) = size {
-            let opened_here = if let Some(fh) = fh {
-                Some((fh.0, false))
-            } else {
-                let existing_stage = self
-                    .state
-                    .read()
-                    .unwrap()
-                    .handles
-                    .iter()
-                    .find(|(_, handle)| handle.node.ino == ino.0 && handle.staged.is_some())
-                    .map(|(fh, _)| *fh);
-                if let Some(fh) = existing_stage {
-                    Some((fh, false))
-                } else {
-                    let Some(node) = self.node(ino.0) else {
-                        reply.error(Errno::ENOENT);
-                        return;
-                    };
-                    if node.version_id.is_none() {
-                        reply.error(Errno::ESTALE);
-                        return;
-                    }
-                    match self.open_write_handle(node, true, true, false) {
-                        Ok(fh) => Some((fh, true)),
-                        Err(error) => {
-                            reply.error(Errno::from_i32(error));
-                            return;
-                        }
-                    }
-                }
-            };
-            let Some((fh, opened_here)) = opened_here else {
-                reply.error(Errno::EBADF);
-                return;
-            };
-            let node = match self.truncate_stage(fh, size) {
-                Ok(node) => node,
-                Err(error) => {
-                    reply.error(Errno::from_i32(error));
-                    return;
-                }
-            };
-            if opened_here {
-                if let Err(error) = self.flush_stage(fh) {
-                    reply.error(Errno::from_i32(error));
-                    return;
-                }
-                let handle_id = self
-                    .state
-                    .read()
-                    .unwrap()
-                    .handles
-                    .get(&fh)
-                    .and_then(|handle| handle.staged.as_ref())
-                    .map(|stage| stage.handle_id.clone());
-                let Some(handle_id) = handle_id else {
-                    reply.error(Errno::EBADF);
-                    return;
-                };
-                let release_result = self.bridge.lock().unwrap().release(&handle_id);
-                if let Err(error) = release_result {
-                    self.update_recovery_path(fh, &error);
-                    reply.error(Errno::from_i32(Self::errno(error)));
-                    return;
-                }
-                self.state.write().unwrap().handles.remove(&fh);
-            }
-            self.node(ino.0).unwrap_or(node)
-        } else if let Some(fh) = fh {
-            let node = self
-                .state
-                .read()
-                .unwrap()
-                .handles
-                .get(&fh.0)
-                .map(|handle| handle.node.clone())
-                .or_else(|| self.node(ino.0));
-            let Some(node) = node else {
-                reply.error(Errno::ENOENT);
-                return;
-            };
-            node
-        } else if let Some(node) = self.node(ino.0) {
-            node
-        } else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        reply.attr(&TTL, &self.attr(&node));
+        match self.setattr_node(ino, size, fh) {
+            Ok(node) => reply.attr(&TTL, &self.attr(&node)),
+            Err(error) => reply.error(Errno::from_i32(error)),
+        }
     }
     fn mkdir(
         &self,
@@ -2246,10 +2627,6 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
                 return;
             }
         };
-        if source_path == destination_path {
-            reply.ok();
-            return;
-        }
         if !self.can_write_path(&source_path)
             || !self.can_write_path(&destination_path)
             || !self.can_change_directory(&parent_node.path)
@@ -2269,6 +2646,11 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
                 return;
             }
         };
+        // A self-rename is a no-op, but only once the source is known to exist.
+        if source_path == destination_path {
+            reply.ok();
+            return;
+        }
         if source.kind != FileType::RegularFile {
             reply.error(Errno::EISDIR);
             return;
@@ -2352,13 +2734,16 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
                 .unwrap_or(source.clone());
             moved.path = destination_path.clone();
             moved.name = destination_name;
-            moved.observed_at = Instant::now();
+            let (version_id, stale_metadata) = renamed_version_id(renamed.as_ref());
+            moved.observed_at = if stale_metadata {
+                // The overwrite may have produced a new destination version;
+                // mark the node stale so the next lookup refreshes it.
+                Instant::now().checked_sub(TTL).unwrap_or_else(Instant::now)
+            } else {
+                Instant::now()
+            };
             moved.mode = self.entry_mode(&moved.path, moved.kind, moved.read_only);
-            moved.version_id = renamed
-                .as_ref()
-                .and_then(|entry| entry.get("versionId"))
-                .and_then(|value| value.as_str())
-                .map(str::to_owned);
+            moved.version_id = version_id;
             if let Some(entry) = renamed.as_ref() {
                 if let Some(size) = entry.get("size").and_then(|value| value.as_u64()) {
                     moved.size = size;
@@ -2398,10 +2783,6 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        if size as usize > MAX_READ.min(self.capabilities.max_read_bytes) {
-            reply.error(Errno::EINVAL);
-            return;
-        }
         if offset
             .checked_add(size as u64)
             .is_none_or(|end| end > MAX_SAFE_INTEGER)
@@ -2409,46 +2790,9 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             reply.error(Errno::EINVAL);
             return;
         }
-        let Some(handle) = self.state.read().unwrap().handles.get(&fh.0).cloned() else {
-            reply.error(Errno::EBADF);
-            return;
-        };
-        if !handle.readable {
-            reply.error(Errno::EACCES);
-            return;
-        }
-        if let Some(stage) = handle.staged.as_ref() {
-            if !self.capabilities.supports("readStaged") {
-                reply.error(Errno::EROFS);
-                return;
-            }
-            let result =
-                self.bridge
-                    .lock()
-                    .unwrap()
-                    .read_staged(&stage.handle_id, offset, size as usize);
-            match result {
-                Ok((data, _eof)) => reply.data(&data),
-                Err(error) => reply.error(Errno::from_i32(Self::errno(error))),
-            }
-            return;
-        }
-        let Some(version) = handle.node.version_id.as_deref() else {
-            reply.error(Errno::ESTALE);
-            return;
-        };
-        if !self.capabilities.supports("read") {
-            reply.error(Errno::EROFS);
-            return;
-        }
-        match self
-            .bridge
-            .lock()
-            .unwrap()
-            .read(&handle.node.path, version, offset, size as usize)
-        {
+        match self.read_data(fh.0, offset, size) {
             Ok(data) => reply.data(&data),
-            Err(e) => reply.error(Errno::from_i32(Self::errno(e))),
+            Err(error) => reply.error(Errno::from_i32(error)),
         }
     }
     fn release(
@@ -3297,5 +3641,1034 @@ mod tests {
         assert!(capabilities.can_change_directory("/"));
         assert!(capabilities.can_change_directory("/docs/nested"));
         assert!(!capabilities.can_change_directory("/archive"));
+    }
+
+    struct InterruptingReader {
+        inner: std::io::Cursor<Vec<u8>>,
+        interrupts: usize,
+    }
+    impl std::io::Read for InterruptingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.interrupts > 0 {
+                self.interrupts -= 1;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "interrupted",
+                ));
+            }
+            std::io::Read::read(&mut self.inner, buf)
+        }
+    }
+    impl std::io::BufRead for InterruptingReader {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if self.interrupts > 0 {
+                self.interrupts -= 1;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "interrupted",
+                ));
+            }
+            std::io::BufRead::fill_buf(&mut self.inner)
+        }
+        fn consume(&mut self, amount: usize) {
+            std::io::BufRead::consume(&mut self.inner, amount);
+        }
+    }
+    struct FailingWriter;
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "bridge closed",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn write_capabilities(max_write_bytes: usize, ops: &[&str]) -> MountCapabilities {
+        MountCapabilities {
+            read_only: false,
+            write: true,
+            delete: false,
+            write_paths: vec!["/".into()],
+            max_read_bytes: MAX_READ,
+            max_write_bytes,
+            ops: ops.iter().map(|op| (*op).to_owned()).collect(),
+        }
+    }
+    fn staged_file_node(ino: u64, path: &str) -> Node {
+        Node {
+            ino,
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap_or("").into(),
+            kind: FileType::RegularFile,
+            size: 0,
+            mtime_ms: 0,
+            version_id: Some("v1".into()),
+            read_only: false,
+            observed_at: Instant::now(),
+            mode: 0o600,
+            uid: 1000,
+            gid: 1000,
+        }
+    }
+    fn insert_file_node<R: BufRead + Send, W: Write + Send>(fs: &DriveFs<R, W>, node: &Node) {
+        let mut state = fs.state.write().unwrap();
+        state.nodes.insert(node.ino, node.clone());
+        state.paths.insert(node.path.clone(), node.ino);
+    }
+    fn sent_requests<R: BufRead + Send>(fs: &DriveFs<R, Vec<u8>>) -> Vec<serde_json::Value> {
+        String::from_utf8(fs.bridge.lock().unwrap().writer.clone())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn bridge_retries_interrupted_fill_buf_then_returns_the_response() {
+        let input = b"{\"id\":1,\"ok\":true,\"entries\":[],\"nextCursor\":null}\n".to_vec();
+        let reader = InterruptingReader {
+            inner: std::io::Cursor::new(input),
+            interrupts: 3,
+        };
+        let mut bridge = Bridge::new(reader, Vec::new());
+        let page = bridge.list("/", None).unwrap();
+        assert!(page.entries.is_empty());
+        assert!(page.next_cursor.is_none());
+    }
+
+    #[test]
+    fn bridge_drains_a_complete_oversized_response_before_the_next_request() {
+        let pad = "x".repeat(MAX_CONTROL_LINE_BYTES);
+        let oversized = format!("{{\"id\":1,\"ok\":true,\"pad\":\"{pad}\"}}\n");
+        let valid = "{\"id\":2,\"ok\":true,\"entries\":[],\"nextCursor\":null}\n";
+        let input = format!("{oversized}{valid}").into_bytes();
+        // A capacity larger than the whole input keeps the oversized frame's
+        // newline inside a single fill_buf slice, as the drain path requires.
+        let mut bridge = Bridge::new(
+            BufReader::with_capacity(1 << 18, std::io::Cursor::new(input)),
+            Vec::new(),
+        );
+        assert!(matches!(
+            bridge.list("/", None),
+            Err(MountError::InvalidResponse)
+        ));
+        let page = bridge.list("/", None).unwrap();
+        assert!(page.entries.is_empty());
+        assert!(page.next_cursor.is_none());
+    }
+
+    /// A reader whose stream ends in a partial oversized frame: it errors if
+    /// `fill_buf` is ever called at end of input instead of reporting EOF, so
+    /// a bridge that waited for the missing newline would fail differently.
+    struct PartialFrameReader {
+        inner: std::io::Cursor<Vec<u8>>,
+    }
+    impl std::io::Read for PartialFrameReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.inner, buf)
+        }
+    }
+    impl std::io::BufRead for PartialFrameReader {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            let available = std::io::BufRead::fill_buf(&mut self.inner)?;
+            if available.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "fill_buf called after the partial oversized frame",
+                ));
+            }
+            Ok(available)
+        }
+        fn consume(&mut self, amount: usize) {
+            std::io::BufRead::consume(&mut self.inner, amount);
+        }
+    }
+
+    #[test]
+    fn bridge_poisons_the_stream_after_a_partial_oversized_response() {
+        let pad = "x".repeat(MAX_CONTROL_LINE_BYTES);
+        // No newline and no EOF: the oversized frame's end is not visible, so
+        // the bridge must fail immediately rather than block for more bytes.
+        let partial = format!("{{\"id\":1,\"ok\":true,\"pad\":\"{pad}\"}}");
+        let mut bridge = Bridge::new(
+            PartialFrameReader {
+                inner: std::io::Cursor::new(partial.into_bytes()),
+            },
+            Vec::new(),
+        );
+        assert!(matches!(
+            bridge.list("/", None),
+            Err(MountError::InvalidResponse)
+        ));
+        assert!(matches!(bridge.list("/", None), Err(MountError::Poisoned)));
+        let sent = String::from_utf8(bridge.writer.clone()).unwrap();
+        assert_eq!(
+            sent.lines().count(),
+            1,
+            "a poisoned bridge must never issue another request"
+        );
+        assert_eq!(
+            bridge.reader.inner.position(),
+            0,
+            "the partial oversized frame must not be drained waiting for a newline"
+        );
+    }
+
+    #[test]
+    fn bridge_poisons_the_stream_when_writing_the_request_fails() {
+        let mut bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(Vec::<u8>::new())),
+            FailingWriter,
+        );
+        assert!(matches!(bridge.list("/", None), Err(MountError::Io(_))));
+        assert!(matches!(bridge.list("/", None), Err(MountError::Poisoned)));
+    }
+
+    #[test]
+    fn bridge_rejects_an_oversized_request_without_poisoning_the_stream() {
+        let valid = "{\"id\":2,\"ok\":true,\"entries\":[],\"nextCursor\":null}\n";
+        let mut bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(valid.as_bytes().to_vec())),
+            Vec::new(),
+        );
+        let long_path = format!("/{}", "a".repeat(MAX_CONTROL_LINE_BYTES));
+        assert!(matches!(
+            bridge.list(&long_path, None),
+            Err(MountError::InvalidResponse)
+        ));
+        assert!(
+            bridge.writer.is_empty(),
+            "a request rejected before submission must not be written"
+        );
+        let page = bridge.list("/", None).unwrap();
+        assert!(page.entries.is_empty());
+    }
+
+    #[test]
+    fn capabilities_reject_zero_io_limits() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"capabilities\":{\"readOnly\":false,\"write\":true,\"delete\":false,\"writePaths\":[],\"maxReadBytes\":0,\"maxWriteBytes\":1048576,\"ops\":[\"read\"]}}\n",
+            "{\"id\":2,\"ok\":true,\"capabilities\":{\"readOnly\":false,\"write\":true,\"delete\":false,\"writePaths\":[],\"maxReadBytes\":1048576,\"maxWriteBytes\":0,\"ops\":[\"read\"]}}\n"
+        );
+        let mut bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        assert!(matches!(
+            bridge.capabilities(),
+            Err(MountError::InvalidResponse)
+        ));
+        assert!(matches!(
+            bridge.capabilities(),
+            Err(MountError::InvalidResponse)
+        ));
+    }
+
+    #[test]
+    fn close_write_returns_the_remote_recovery_path() {
+        let input = "{\"id\":1,\"ok\":true,\"recoveryPath\":\"/tmp/stage-9\"}\n";
+        let mut bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        assert_eq!(
+            bridge.close_write("stage-9").unwrap().as_deref(),
+            Some("/tmp/stage-9")
+        );
+        let sent = String::from_utf8(bridge.writer).unwrap();
+        let request: serde_json::Value = serde_json::from_str(sent.trim()).unwrap();
+        assert_eq!(request["op"], "closeWrite");
+        assert_eq!(request["handleId"], "stage-9");
+    }
+
+    #[test]
+    fn setattr_truncate_failure_closes_the_temporary_handle_without_flushing() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-tmp\",\"size\":8}\n",
+            "{\"id\":2,\"ok\":false,\"errno\":\"EIO\",\"recoveryPath\":\"/tmp/stage-tmp\"}\n",
+            "{\"id\":3,\"ok\":true,\"recoveryPath\":\"/tmp/stage-tmp\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(
+            MAX_WRITE,
+            &["openWrite", "write", "truncate", "flush", "release", "closeWrite"],
+        );
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/report.txt");
+        insert_file_node(&fs, &node);
+
+        assert_eq!(fs.setattr_node(INodeNo(2), Some(3), None).unwrap_err(), libc::EIO);
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert!(fs.mount_activity().is_idle());
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["openWrite", "truncate", "closeWrite"]);
+    }
+
+    #[test]
+    fn setattr_flush_failure_closes_the_temporary_handle_without_flushing() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-tmp\",\"size\":8}\n",
+            "{\"id\":2,\"ok\":true,\"size\":3}\n",
+            "{\"id\":3,\"ok\":false,\"errno\":\"ESTALE\",\"recoveryPath\":\"/tmp/stage-tmp\",\"currentVersionId\":\"v-remote\"}\n",
+            "{\"id\":4,\"ok\":true,\"recoveryPath\":\"/tmp/stage-tmp\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(
+            MAX_WRITE,
+            &["openWrite", "write", "truncate", "flush", "release", "closeWrite"],
+        );
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/report.txt");
+        insert_file_node(&fs, &node);
+
+        assert_eq!(
+            fs.setattr_node(INodeNo(2), Some(3), None).unwrap_err(),
+            libc::ESTALE
+        );
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert!(fs.mount_activity().is_idle());
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["openWrite", "truncate", "flush", "closeWrite"]);
+    }
+
+    #[test]
+    fn setattr_close_failure_still_retires_the_temporary_handle() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-tmp\",\"size\":8}\n",
+            "{\"id\":2,\"ok\":false,\"errno\":\"EIO\",\"recoveryPath\":\"/tmp/stage-tmp\"}\n",
+            "{\"id\":3,\"ok\":false,\"errno\":\"EIO\",\"recoveryPath\":\"/tmp/stage-tmp\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(
+            MAX_WRITE,
+            &["openWrite", "write", "truncate", "flush", "release", "closeWrite"],
+        );
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/report.txt");
+        insert_file_node(&fs, &node);
+
+        assert_eq!(fs.setattr_node(INodeNo(2), Some(3), None).unwrap_err(), libc::EIO);
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert!(fs.mount_activity().is_idle());
+    }
+
+    #[test]
+    fn setattr_release_failure_still_retires_the_temporary_handle() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-tmp\",\"size\":8}\n",
+            "{\"id\":2,\"ok\":true,\"size\":3}\n",
+            "{\"id\":3,\"ok\":true,\"version\":{\"id\":\"v2\",\"path\":\"/docs/report.txt\"}}\n",
+            "{\"id\":4,\"ok\":false,\"errno\":\"EIO\",\"recoveryPath\":\"/tmp/stage-tmp\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(
+            MAX_WRITE,
+            &["openWrite", "write", "truncate", "flush", "release", "closeWrite"],
+        );
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/report.txt");
+        insert_file_node(&fs, &node);
+
+        assert_eq!(fs.setattr_node(INodeNo(2), Some(3), None).unwrap_err(), libc::EIO);
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert!(fs.mount_activity().is_idle());
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["openWrite", "truncate", "flush", "release"]);
+    }
+
+    #[test]
+    fn failed_stage_cleanup_retires_the_handle_and_reports_recovery() {
+        let input = "{\"id\":1,\"ok\":true,\"recoveryPath\":\"/tmp/stage-9\"}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(MAX_WRITE, &["closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/report.txt");
+        insert_file_node(&fs, &node);
+        fs.state.write().unwrap().handles.insert(
+            5,
+            FileHandleState {
+                node,
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "stage-9".into(),
+                    recovery_path: None,
+                    current_version_id: None,
+                    dirty: true,
+                }),
+            },
+        );
+
+        assert_eq!(
+            fs.close_handle_without_flush(5).as_deref(),
+            Some("/tmp/stage-9")
+        );
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert!(fs.mount_activity().is_idle());
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["closeWrite"]);
+    }
+
+    #[test]
+    fn failed_stage_cleanup_preserves_a_prior_recovery_path() {
+        // closeWrite succeeds without reporting a path; the recovery path an
+        // earlier failed staged mutation recorded must not be dropped.
+        let input = "{\"id\":1,\"ok\":true}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(MAX_WRITE, &["closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/report.txt");
+        insert_file_node(&fs, &node);
+        fs.state.write().unwrap().handles.insert(
+            5,
+            FileHandleState {
+                node,
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "stage-9".into(),
+                    recovery_path: Some("/tmp/stage-prior".into()),
+                    current_version_id: None,
+                    dirty: true,
+                }),
+            },
+        );
+
+        assert_eq!(
+            fs.close_handle_without_flush(5).as_deref(),
+            Some("/tmp/stage-prior")
+        );
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert!(fs.mount_activity().is_idle());
+    }
+
+    #[test]
+    fn failed_stage_cleanup_without_close_write_still_retires_the_handle() {
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(Vec::<u8>::new())),
+            Vec::new(),
+        );
+        let capabilities = write_capabilities(MAX_WRITE, &["write"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/report.txt");
+        insert_file_node(&fs, &node);
+        fs.state.write().unwrap().handles.insert(
+            5,
+            FileHandleState {
+                node,
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "stage-9".into(),
+                    recovery_path: None,
+                    current_version_id: None,
+                    dirty: true,
+                }),
+            },
+        );
+
+        assert_eq!(fs.close_handle_without_flush(5), None);
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert!(fs.mount_activity().is_idle());
+        assert!(
+            fs.bridge.lock().unwrap().writer.is_empty(),
+            "an unsupported closeWrite must not reach the bridge"
+        );
+    }
+
+    #[test]
+    fn kind_replacement_allocates_a_fresh_inode_and_survives_delayed_forget() {
+        use serde_json::json;
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(Vec::<u8>::new())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        let file = fs
+            .intern_entries(
+                "/",
+                vec![
+                    serde_json::from_value(json!({
+                        "name": "swap", "kind": "file", "size": 3, "mtimeMs": 1, "versionId": "v1"
+                    }))
+                    .unwrap(),
+                ],
+            )
+            .remove(0);
+        fs.note_lookup(file.ino);
+        let directory = fs
+            .intern_entries(
+                "/",
+                vec![
+                    serde_json::from_value(json!({
+                        "name": "swap", "kind": "directory", "size": 0, "mtimeMs": 2
+                    }))
+                    .unwrap(),
+                ],
+            )
+            .remove(0);
+        assert_ne!(directory.ino, file.ino);
+        assert_eq!(directory.kind, FileType::Directory);
+        assert_eq!(fs.state.read().unwrap().paths["/swap"], directory.ino);
+        assert_eq!(
+            fs.node(file.ino).unwrap().kind,
+            FileType::RegularFile,
+            "the replaced inode keeps its old kind for existing references"
+        );
+        // A delayed forget of the old inode must not remove the replacement.
+        fs.state.write().unwrap().lookup_refs.remove(&file.ino);
+        fs.prune_nodes([file.ino]);
+        assert_eq!(fs.state.read().unwrap().paths["/swap"], directory.ino);
+        assert!(fs.node(file.ino).is_none());
+        assert!(fs.node(directory.ino).is_some());
+        // Directory-to-file replacement gets the same treatment; keep a kernel
+        // reference on the directory inode so it survives replacement pruning.
+        fs.note_lookup(directory.ino);
+        let replacement = fs
+            .intern_entries(
+                "/",
+                vec![
+                    serde_json::from_value(json!({
+                        "name": "swap", "kind": "file", "size": 5, "mtimeMs": 3, "versionId": "v2"
+                    }))
+                    .unwrap(),
+                ],
+            )
+            .remove(0);
+        assert_ne!(replacement.ino, directory.ino);
+        assert_eq!(replacement.kind, FileType::RegularFile);
+        assert_eq!(fs.state.read().unwrap().paths["/swap"], replacement.ino);
+        assert_eq!(fs.node(directory.ino).unwrap().kind, FileType::Directory);
+    }
+
+    #[test]
+    fn duplicate_legacy_entries_resolve_deterministically() {
+        use serde_json::json;
+        let file_entry = || {
+            serde_json::from_value(json!({
+                "name": "dup", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v1"
+            }))
+            .unwrap()
+        };
+        let dir_entry = || {
+            serde_json::from_value(json!({
+                "name": "dup", "kind": "directory", "size": 0, "mtimeMs": 1
+            }))
+            .unwrap()
+        };
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(Vec::<u8>::new())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        let children = fs.intern_entries("/", vec![file_entry(), dir_entry()]);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].kind, FileType::Directory);
+        let paths = fs.state.read().unwrap().paths.clone();
+        assert_eq!(paths.len(), 2, "only the winning duplicate keeps a path");
+        assert!(paths.contains_key("/dup"));
+    }
+
+    #[test]
+    fn missing_child_lookup_does_not_intern_every_listing_entry() {
+        use serde_json::json;
+        let mut wire = String::new();
+        for page in 0..3 {
+            let entries: Vec<_> = (0..50)
+                .map(|index| {
+                    json!({
+                        "name": format!("f{}-{:02}", page, index),
+                        "kind": "file",
+                        "size": 1,
+                        "mtimeMs": 1,
+                        "versionId": format!("v{}-{}", page, index)
+                    })
+                })
+                .collect();
+            let response = json!({
+                "id": page + 1,
+                "ok": true,
+                "entries": entries,
+                "nextCursor": if page == 2 { serde_json::Value::Null } else { json!(format!("c{}", page + 1)) }
+            });
+            wire.push_str(&response.to_string());
+            wire.push('\n');
+        }
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(wire.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        assert!(fs.ensure_child("/", "absent").unwrap().is_none());
+        let state = fs.state.read().unwrap();
+        assert_eq!(
+            state.nodes.len(),
+            1,
+            "a missing child must not retain every scanned listing entry"
+        );
+        assert_eq!(state.paths.len(), 1);
+        assert_eq!(
+            String::from_utf8(fs.bridge.lock().unwrap().writer.clone())
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn directory_scan_cache_is_bounded() {
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(Vec::<u8>::new())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        for index in 0..MAX_DIR_CACHE_ENTRIES + 64 {
+            fs.intern_entries(&format!("/dir-{index}"), Vec::new());
+        }
+        let dirs = fs.state.read().unwrap().dirs.len();
+        assert!(dirs <= MAX_DIR_CACHE_ENTRIES, "dirs cache grew to {dirs}");
+    }
+
+    #[test]
+    fn write_data_chunks_at_the_negotiated_limit_and_reports_accepted_bytes() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":2,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":3,\"ok\":true,\"bytesWritten\":2}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(4, &["write"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/f.txt");
+        insert_file_node(&fs, &node);
+        fs.state.write().unwrap().handles.insert(
+            5,
+            FileHandleState {
+                node,
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "s1".into(),
+                    recovery_path: None,
+                    current_version_id: None,
+                    dirty: false,
+                }),
+            },
+        );
+        let data = vec![7u8; 10];
+        assert_eq!(fs.write_data(5, 0, &data).unwrap(), 10);
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0]["offset"], 0);
+        assert_eq!(requests[1]["offset"], 4);
+        assert_eq!(requests[2]["offset"], 8);
+        for (request, expected) in requests.iter().zip([4usize, 4, 2]) {
+            assert_eq!(
+                STANDARD
+                    .decode(request["data"].as_str().unwrap())
+                    .unwrap()
+                    .len(),
+                expected
+            );
+        }
+        let state = fs.state.read().unwrap();
+        assert_eq!(state.handles[&5].node.size, 10);
+        assert!(state.handles[&5].staged.as_ref().unwrap().dirty);
+    }
+
+    #[test]
+    fn write_data_returns_accepted_bytes_on_a_short_bridge_write() {
+        let input = "{\"id\":1,\"ok\":true,\"bytesWritten\":3}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(4, &["write"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/f.txt");
+        insert_file_node(&fs, &node);
+        fs.state.write().unwrap().handles.insert(
+            5,
+            FileHandleState {
+                node,
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "s1".into(),
+                    recovery_path: None,
+                    current_version_id: None,
+                    dirty: false,
+                }),
+            },
+        );
+        assert_eq!(fs.write_data(5, 0, &[7u8; 10]).unwrap(), 3);
+        assert_eq!(sent_requests(&fs).len(), 1);
+        assert_eq!(fs.state.read().unwrap().handles[&5].node.size, 3);
+    }
+
+    #[test]
+    fn write_data_retires_the_stage_without_flushing_when_a_later_chunk_fails() {
+        // An existing 10-byte staged file, a write at offset 2: the first
+        // chunk is accepted, the second fails with unknown outcome. The stage
+        // must be closed without flushing — never truncated — so the
+        // preexisting suffix and the uncertain chunk stay recoverable.
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":2,\"ok\":false,\"errno\":\"EIO\",\"recoveryPath\":\"/tmp/stage-9\"}\n",
+            "{\"id\":3,\"ok\":true,\"recoveryPath\":\"/tmp/stage-9\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(4, &["write", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let mut node = staged_file_node(2, "/docs/f.txt");
+        node.size = 10;
+        insert_file_node(&fs, &node);
+        fs.state.write().unwrap().handles.insert(
+            5,
+            FileHandleState {
+                node,
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "s1".into(),
+                    recovery_path: None,
+                    current_version_id: None,
+                    dirty: false,
+                }),
+            },
+        );
+        // The accepted prefix is reported as a short write.
+        assert_eq!(fs.write_data(5, 2, &[7u8; 10]).unwrap(), 4);
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 3);
+        let ops: Vec<_> = requests
+            .iter()
+            .map(|request| request["op"].as_str().unwrap())
+            .collect();
+        assert_eq!(ops, ["write", "write", "closeWrite"]);
+        assert!(
+            !ops.contains(&"truncate"),
+            "a failed chunk must never shrink the staged file"
+        );
+        assert_eq!(requests[0]["offset"], 2);
+        assert_eq!(requests[1]["offset"], 6);
+        assert!(fs.state.read().unwrap().handles.is_empty());
+    }
+
+    #[test]
+    fn write_data_retires_the_handle_when_the_no_flush_close_fails() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":2,\"ok\":false,\"errno\":\"EIO\",\"recoveryPath\":\"/tmp/stage-9\"}\n",
+            "{\"id\":3,\"ok\":false,\"errno\":\"EIO\",\"recoveryPath\":\"/tmp/stage-9\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(4, &["write", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/f.txt");
+        insert_file_node(&fs, &node);
+        fs.state.write().unwrap().handles.insert(
+            5,
+            FileHandleState {
+                node,
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "s1".into(),
+                    recovery_path: None,
+                    current_version_id: None,
+                    dirty: false,
+                }),
+            },
+        );
+        // Even when the no-flush close fails, the local handle is retired and
+        // the accepted prefix is still reported.
+        assert_eq!(fs.write_data(5, 0, &[7u8; 10]).unwrap(), 4);
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["write", "write", "closeWrite"]);
+    }
+
+    #[test]
+    fn write_data_retires_the_handle_when_the_first_chunk_fails() {
+        // A bridge failure on the very first chunk is just as ambiguous: the
+        // staged file may hold bytes FUSE never acknowledged. The handle must
+        // still be retired through closeWrite — never flushed, released, or
+        // truncated — the original errno returned, and the recovery path the
+        // close reports retained by the staged-cleanup diagnostic.
+        let input = concat!(
+            "{\"id\":1,\"ok\":false,\"errno\":\"EIO\",\"recoveryPath\":\"/tmp/stage-first\"}\n",
+            "{\"id\":2,\"ok\":true,\"recoveryPath\":\"/tmp/stage-first\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(4, &["write", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/f.txt");
+        insert_file_node(&fs, &node);
+        fs.state.write().unwrap().handles.insert(
+            5,
+            FileHandleState {
+                node,
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "s1".into(),
+                    recovery_path: None,
+                    current_version_id: None,
+                    dirty: false,
+                }),
+            },
+        );
+        assert_eq!(fs.write_data(5, 0, &[7u8; 10]).unwrap_err(), libc::EIO);
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 2);
+        let ops: Vec<_> = requests
+            .iter()
+            .map(|request| request["op"].as_str().unwrap())
+            .collect();
+        assert_eq!(ops, ["write", "closeWrite"]);
+        assert_eq!(requests[1]["handleId"], "s1");
+        assert!(fs.state.read().unwrap().handles.is_empty());
+    }
+
+    #[test]
+    fn read_data_chunks_at_the_negotiated_limit() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"data\":\"AQIDBA==\"}\n",
+            "{\"id\":2,\"ok\":true,\"data\":\"BQYHCA==\"}\n",
+            "{\"id\":3,\"ok\":true,\"data\":\"CQo=\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = MountCapabilities {
+            max_read_bytes: 4,
+            ops: vec!["read".into()],
+            ..write_capabilities(MAX_WRITE, &[])
+        };
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/f.txt");
+        insert_file_node(&fs, &node);
+        fs.state.write().unwrap().handles.insert(
+            6,
+            FileHandleState {
+                node,
+                writable: false,
+                readable: true,
+                staged: None,
+            },
+        );
+        let expected: Vec<u8> = (1u8..=10).collect();
+        assert_eq!(fs.read_data(6, 0, 10).unwrap(), expected);
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0]["offset"], 0);
+        assert_eq!(requests[0]["size"], 4);
+        assert_eq!(requests[1]["offset"], 4);
+        assert_eq!(requests[2]["offset"], 8);
+        assert_eq!(requests[2]["size"], 2);
+    }
+
+    #[test]
+    fn read_data_stops_at_staged_eof() {
+        let input = "{\"id\":1,\"ok\":true,\"data\":\"AQIDBA==\",\"eof\":true}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = MountCapabilities {
+            max_read_bytes: 4,
+            ops: vec!["readStaged".into()],
+            ..write_capabilities(MAX_WRITE, &[])
+        };
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/f.txt");
+        insert_file_node(&fs, &node);
+        fs.state.write().unwrap().handles.insert(
+            6,
+            FileHandleState {
+                node,
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "s1".into(),
+                    recovery_path: None,
+                    current_version_id: None,
+                    dirty: true,
+                }),
+            },
+        );
+        assert_eq!(fs.read_data(6, 0, 10).unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(sent_requests(&fs).len(), 1);
+    }
+
+    #[test]
+    fn renamed_version_id_never_reuses_the_source_version() {
+        let with_version = serde_json::json!({"versionId": "dest-v2", "size": 9});
+        assert_eq!(
+            renamed_version_id(Some(&with_version)),
+            (Some("dest-v2".into()), false)
+        );
+        // A missing destination versionId is stale metadata even when the
+        // rename did not overwrite an existing destination; the source
+        // version is never reused as fresh metadata.
+        assert_eq!(renamed_version_id(None), (None, true));
+        let without_version = serde_json::json!({"size": 9});
+        assert_eq!(renamed_version_id(Some(&without_version)), (None, true));
+        // Malformed version ids are not trusted.
+        let bad_version = serde_json::json!({"versionId": ""});
+        assert_eq!(renamed_version_id(Some(&bad_version)), (None, true));
+    }
+
+    #[test]
+    fn bridge_poisons_when_an_unterminated_frame_reaches_the_exact_limit() {
+        // Exactly MAX_CONTROL_LINE_BYTES with no newline: the frame is already
+        // oversized, so the bridge must fail without consuming or blocking.
+        let partial = vec![b'x'; MAX_CONTROL_LINE_BYTES];
+        let mut bridge = Bridge::new(
+            PartialFrameReader {
+                inner: std::io::Cursor::new(partial),
+            },
+            Vec::new(),
+        );
+        assert!(matches!(
+            bridge.capabilities(),
+            Err(MountError::InvalidResponse)
+        ));
+        assert!(matches!(bridge.capabilities(), Err(MountError::Poisoned)));
+        assert_eq!(
+            bridge.reader.inner.position(),
+            0,
+            "an unterminated frame at the limit must not be drained"
+        );
+        assert_eq!(
+            String::from_utf8(bridge.writer.clone())
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "a poisoned bridge must never issue another request"
+        );
+    }
+
+    #[test]
+    fn capabilities_permits_a_zero_write_limit_only_for_read_only_bridges() {
+        let read_only = "{\"id\":1,\"ok\":true,\"capabilities\":{\"readOnly\":true,\"write\":false,\"delete\":false,\"writePaths\":[],\"maxReadBytes\":1048576,\"maxWriteBytes\":0,\"ops\":[\"read\"]}}\n";
+        let mut bridge = Bridge::new(BufReader::new(read_only.as_bytes()), Vec::new());
+        let capabilities = bridge.capabilities().unwrap();
+        assert!(!capabilities.write);
+        assert_eq!(capabilities.max_write_bytes, 0);
+
+        let writable = "{\"id\":2,\"ok\":true,\"capabilities\":{\"readOnly\":false,\"write\":true,\"delete\":false,\"writePaths\":[],\"maxReadBytes\":1048576,\"maxWriteBytes\":0,\"ops\":[\"write\"]}}\n";
+        let mut bridge = Bridge::new(BufReader::new(writable.as_bytes()), Vec::new());
+        assert!(matches!(
+            bridge.capabilities(),
+            Err(MountError::InvalidResponse)
+        ));
+
+        let zero_read = "{\"id\":3,\"ok\":true,\"capabilities\":{\"readOnly\":true,\"write\":false,\"delete\":false,\"writePaths\":[],\"maxReadBytes\":0,\"maxWriteBytes\":0,\"ops\":[\"read\"]}}\n";
+        let mut bridge = Bridge::new(BufReader::new(zero_read.as_bytes()), Vec::new());
+        assert!(matches!(
+            bridge.capabilities(),
+            Err(MountError::InvalidResponse)
+        ));
+    }
+
+    #[test]
+    fn duplicate_names_across_listing_pages_resolve_to_the_directory() {
+        // Page order one: the file arrives first, the directory on a later
+        // page; the directory must still win.
+        let wire = concat!(
+            "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"dup\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n",
+            "{\"id\":2,\"ok\":true,\"entries\":[{\"name\":\"dup\",\"kind\":\"directory\",\"size\":0,\"mtimeMs\":1}],\"nextCursor\":null}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        let node = fs.ensure_child("/", "dup").unwrap().unwrap();
+        assert_eq!(node.kind, FileType::Directory);
+        assert_eq!(node.path, "/dup");
+
+        // Page order two: the directory arrives first and wins immediately.
+        let wire = concat!(
+            "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"dup\",\"kind\":\"directory\",\"size\":0,\"mtimeMs\":1}],\"nextCursor\":\"c1\"}\n",
+            "{\"id\":2,\"ok\":true,\"entries\":[{\"name\":\"dup\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":null}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        let node = fs.ensure_child("/", "dup").unwrap().unwrap();
+        assert_eq!(node.kind, FileType::Directory);
+    }
+
+    #[test]
+    fn insert_node_allocates_a_fresh_inode_for_an_opposite_kind_stale_path() {
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(Vec::<u8>::new())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        // File to directory: a stale file mapping must not be mutated.
+        let file = staged_file_node(100, "/swap");
+        insert_file_node(&fs, &file);
+        let mut directory = file.clone();
+        directory.ino = 0;
+        directory.kind = FileType::Directory;
+        directory.version_id = None;
+        let inserted = fs.insert_node(directory);
+        assert_ne!(inserted.ino, file.ino);
+        assert_eq!(fs.state.read().unwrap().paths["/swap"], inserted.ino);
+        assert_eq!(fs.node(file.ino).unwrap().kind, FileType::RegularFile);
+        // Directory to file gets the same treatment.
+        let mut replacement = inserted.clone();
+        replacement.ino = 0;
+        replacement.kind = FileType::RegularFile;
+        replacement.version_id = Some("v9".into());
+        let inserted = fs.insert_node(replacement);
+        assert_ne!(inserted.ino, file.ino);
+        let state = fs.state.read().unwrap();
+        assert_eq!(state.paths["/swap"], inserted.ino);
+        assert_eq!(state.nodes[&inserted.ino].kind, FileType::RegularFile);
+        assert!(state.nodes.values().any(|node| node.kind == FileType::Directory));
+    }
+
+    #[test]
+    fn failed_list_scans_keep_the_directory_cache_bounded() {
+        let mut wire = String::new();
+        for index in 1..=(MAX_DIR_CACHE_ENTRIES + 64) {
+            wire.push_str(&format!("{{\"id\":{index},\"ok\":false,\"errno\":\"EIO\"}}\n"));
+        }
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(wire.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        for index in 0..MAX_DIR_CACHE_ENTRIES + 64 {
+            assert_eq!(
+                fs.ensure_child(&format!("/dir-{index}"), "x").unwrap_err(),
+                libc::EIO
+            );
+        }
+        let dirs = fs.state.read().unwrap().dirs.len();
+        assert!(dirs <= MAX_DIR_CACHE_ENTRIES, "dirs cache grew to {dirs}");
     }
 }
