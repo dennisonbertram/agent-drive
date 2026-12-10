@@ -1219,7 +1219,7 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
         // unredeemed code for this app would still mint a new key after the revoke.
         await client.query('SELECT 1 FROM agents WHERE id = $1 FOR UPDATE', [owner.agent_id]);
         await client.query(
-          `UPDATE oauth_codes SET consumed_at = now()
+          `UPDATE oauth_codes SET consumed_at = now(), mcp_wrapped = NULL
             WHERE agent_id = $1 AND client_id = $2 AND account_id = $3 AND consumed_at IS NULL`,
           [owner.agent_id, owner.oauth_client_id, auth.accountId],
         );
@@ -2022,6 +2022,12 @@ async function consoleEndpoint(
         );
         await client.query('DELETE FROM account_key_slots WHERE drive_id = $1', [driveId]);
         await client.query('DELETE FROM mcp_drive_keys WHERE drive_id = $1', [driveId]);
+        await client.query('DELETE FROM mcp_recovery_keys WHERE drive_id = $1', [driveId]);
+        await client.query(
+          `UPDATE oauth_codes SET consumed_at = COALESCE(consumed_at, now()), mcp_wrapped = NULL
+            WHERE drive_id = $1`,
+          [driveId],
+        );
         await client.query(
           'UPDATE shares SET revoked_at = COALESCE(revoked_at, now()) WHERE drive_id = $1',
           [driveId],
@@ -2065,6 +2071,12 @@ async function consoleEndpoint(
         );
         await client.query('DELETE FROM account_keys WHERE account_id = $1', [auth.accountId]);
         await client.query('DELETE FROM mcp_drive_keys WHERE account_id = $1', [auth.accountId]);
+        await client.query('DELETE FROM mcp_recovery_keys WHERE account_id = $1', [auth.accountId]);
+        await client.query(
+          `UPDATE oauth_codes SET consumed_at = COALESCE(consumed_at, now()), mcp_wrapped = NULL
+            WHERE account_id = $1`,
+          [auth.accountId],
+        );
         await client.query(
           'UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) WHERE account_id = $1',
           [auth.accountId],
@@ -2189,7 +2201,7 @@ async function consoleEndpoint(
       // consumed code with no key is refused. Codes go before keys because drive deletion locks
       // them in that order (its cascade deletes codes, then it updates every key's drive_ids).
       await client.query(
-        `UPDATE oauth_codes SET consumed_at = now()
+        `UPDATE oauth_codes SET consumed_at = now(), mcp_wrapped = NULL
           WHERE agent_id = $1 AND account_id = $2 AND consumed_at IS NULL`,
         [agentId, auth.accountId],
       );
@@ -2206,6 +2218,12 @@ async function consoleEndpoint(
           WHERE agent_id = $1 AND account_id = $2 AND status = 'approved'`,
         [agentId, auth.accountId],
       );
+      // Its remote MCP recovery codes stop working; each key's own wrap is cleared by the
+      // api_keys trigger (migration 0035).
+      await client.query('DELETE FROM mcp_recovery_keys WHERE agent_id = $1 AND account_id = $2', [
+        agentId,
+        auth.accountId,
+      ]);
       return revoked.rowCount ?? 0;
     });
     return response({ id: agentId, revokedKeys: result });

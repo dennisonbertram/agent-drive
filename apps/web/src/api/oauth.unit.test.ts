@@ -1,6 +1,6 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { unwrapDriveKey, validRedirectUri, wrapDriveKey } from './oauth';
+import { recoveryCode, unwrapDriveKey, validRedirectUri, wrapDriveKey } from './oauth';
 
 const secret = 'x'.repeat(40);
 const account = '11111111-1111-4111-8111-111111111111';
@@ -30,6 +30,50 @@ describe('drive key escrow', () => {
   it('rejects a malformed drive key', () => {
     expect(() => wrapDriveKey('short', account, drive, secret)).toThrow();
     expect(() => wrapDriveKey(`${driveKey.slice(0, 42)}=`, account, drive, secret)).toThrow();
+  });
+});
+
+describe('locked drive key wraps (v2)', () => {
+  const token = `adk_${randomBytes(30).toString('hex')}`;
+  const lock = { kind: 'token' as const, credential: token };
+
+  it('round-trips with version 2 and needs the credential as well as the secret', () => {
+    const wrapped = wrapDriveKey(driveKey, account, drive, secret, lock);
+    const bytes = Buffer.from(wrapped, 'base64url');
+    expect(bytes).toHaveLength(61);
+    expect(bytes[0]).toBe(2);
+    expect(unwrapDriveKey(wrapped, account, drive, secret, lock)).toBe(driveKey);
+    // The secret alone (the legacy path) cannot open it.
+    expect(() => unwrapDriveKey(wrapped, account, drive, secret)).toThrow();
+    expect(() =>
+      unwrapDriveKey(wrapped, account, drive, secret, { kind: 'token', credential: `${token}x` }),
+    ).toThrow();
+    expect(() => unwrapDriveKey(wrapped, account, drive, 'y'.repeat(40), lock)).toThrow();
+    // The stored token hash is not the credential.
+    const hash = createHash('sha256').update(token).digest('hex');
+    expect(() =>
+      unwrapDriveKey(wrapped, account, drive, secret, { kind: 'token', credential: hash }),
+    ).toThrow();
+  });
+
+  it('binds the kind, the account and the drive', () => {
+    const wrapped = wrapDriveKey(driveKey, account, drive, secret, lock);
+    expect(() =>
+      unwrapDriveKey(wrapped, account, drive, secret, { kind: 'code', credential: token }),
+    ).toThrow();
+    expect(() => unwrapDriveKey(wrapped, other, drive, secret, lock)).toThrow();
+    expect(() => unwrapDriveKey(wrapped, account, other, secret, lock)).toThrow();
+  });
+
+  it('derives a stable recovery code per salt that the stored data cannot produce', () => {
+    const code = recoveryCode(driveKey, account, drive, 'salt-1');
+    expect(code).toMatch(/^adr_[A-Za-z0-9_-]{43}$/u);
+    expect(recoveryCode(driveKey, account, drive, 'salt-1')).toBe(code);
+    expect(recoveryCode(driveKey, account, drive, 'salt-2')).not.toBe(code);
+    expect(recoveryCode(driveKey, account, other, 'salt-1')).not.toBe(code);
+    expect(recoveryCode(randomBytes(32).toString('base64url'), account, drive, 'salt-1')).not.toBe(
+      code,
+    );
   });
 });
 

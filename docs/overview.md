@@ -22,7 +22,7 @@ Do not put secrets in file names, paths, tags or descriptions. Put them inside f
 Two exceptions:
 
 - If you set up the OpenRouter webhook for [trace capture](trace-capture.md), the server receives each trace over TLS and encrypts it to the drive's inbox key. It never holds the drive key.
-- If you connect a drive to a hosted assistant through [remote MCP](remote-mcp.md), the server keeps that drive's key (encrypted with a server secret) and can read that drive's contents. Drives you never connect stay unreadable to the service.
+- If you connect a drive to a hosted assistant through [remote MCP](remote-mcp.md), the server keeps that drive's key encrypted so that only the assistant's access can open it, and handles that drive's contents while the assistant works. Drives you never connect stay unreadable to the service.
 
 If you lose the drive key and have no recovery file, nobody can open the files, including us. See [Back up and recover your drive key](backup-and-recovery.md) and the [Threat model](threat-model.md).
 

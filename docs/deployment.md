@@ -260,8 +260,8 @@ current value.
 unless `AGENT_DRIVE_MCP_SECRET` is set; while it is unset they return 404. The secret must be at
 least 32 random characters. It encrypts the drive keys of drives that owners connect to hosted
 assistants. Never rotate or lose it: there is no rotation format, and a changed secret makes every
-escrowed key unreadable, and `/mcp` and approval fail for every connected drive. Apply migration
-`0034_remote_mcp_oauth` first. See [Remote MCP](remote-mcp.md).
+stored key unreadable, and `/mcp` and approval fail for every connected drive. Apply migrations
+`0034_remote_mcp_oauth` and `0035_token_locked_keys` first. See [Remote MCP](remote-mcp.md).
 
 Set the secret in this order:
 

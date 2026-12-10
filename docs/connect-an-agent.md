@@ -140,4 +140,4 @@ agent-drive check
 | The login code expired                        | Run `agent-drive login` again.                                                   |
 | drive key not backed up                       | Run one of the `credentials export` commands in the [Quickstart](quickstart.md). |
 
-Chat assistants that run in a vendor's cloud and have no shell on your machine connect through remote MCP instead. For a drive connected that way, Agent Drive keeps the drive key and can read its files. See [Remote MCP for hosted assistants](remote-mcp.md).
+Chat assistants that run in a vendor's cloud and have no shell on your machine connect through remote MCP instead. For a drive connected that way, Agent Drive keeps the drive key locked to the assistant's access and handles its files while the assistant works. See [Remote MCP for hosted assistants](remote-mcp.md).

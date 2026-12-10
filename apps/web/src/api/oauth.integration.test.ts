@@ -9,6 +9,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { handleApiRequest, handleConsoleApiRequest } from './handler';
 import { handleOAuthRequest } from './device';
 import { handleMcpRequest, metadataResponse } from './remote-mcp';
+import { unwrapDriveKey, wrapDriveKey, type KeyLock } from './oauth';
+import { cleanupDeviceAuthorizations } from './upload-cleanup';
 
 const pool = new Pool({
   connectionString:
@@ -47,7 +49,13 @@ function oauthPost(path: string, body: Record<string, unknown>, form = false) {
   );
 }
 
-function consoleCall(path: string, method = 'GET', body?: unknown, reverified = false) {
+function consoleCall(
+  path: string,
+  method = 'GET',
+  body?: unknown,
+  reverified = false,
+  user = ownerUser,
+) {
   const headers = new Headers();
   if (method !== 'GET') headers.set('origin', origin);
   if (body !== undefined) headers.set('content-type', 'application/json');
@@ -55,7 +63,7 @@ function consoleCall(path: string, method = 'GET', body?: unknown, reverified = 
   if (body !== undefined) init.body = JSON.stringify(body);
   return handleConsoleApiRequest(
     new Request(`${origin}/api/console${path}`, init),
-    ownerUser,
+    user,
     reverified,
   );
 }
@@ -93,11 +101,15 @@ async function approve(
   clientId: string,
   challenge: string,
   target: { driveId?: string; newDriveName?: string; driveKey?: string },
+  user = ownerUser,
 ) {
-  return consoleCall('/oauth/approve', 'POST', {
-    params: authParams(clientId, challenge),
-    ...target,
-  });
+  return consoleCall(
+    '/oauth/approve',
+    'POST',
+    { params: authParams(clientId, challenge), ...target },
+    false,
+    user,
+  );
 }
 
 const codeOf = (redirectUrl: string) => new URL(redirectUrl).searchParams.get('code')!;
@@ -129,6 +141,7 @@ const mcp = (init: RequestInit = {}) =>
 let clientId = '';
 let driveA = '';
 let keyA = '';
+let driveL = '';
 
 beforeAll(async () => {
   await migrate(db, { migrationsFolder: resolve(process.cwd(), 'apps/web/drizzle') });
@@ -266,11 +279,20 @@ describe('authorization code grant', () => {
     expect(`${redirect.origin}${redirect.pathname}`).toBe(REDIRECT);
     expect(redirect.searchParams.get('state')).toBe('st-123');
     expect(redirect.searchParams.get('iss')).toBe(origin);
-    const escrow = await pool.query('SELECT wrapped FROM mcp_drive_keys WHERE drive_id = $1', [
-      driveA,
-    ]);
-    expect(escrow.rows[0].wrapped).not.toContain(keyA);
+    // No server-openable row: the key waits wrapped under the code.
+    expect(
+      (await pool.query('SELECT 1 FROM mcp_drive_keys WHERE drive_id = $1', [driveA])).rowCount,
+    ).toBe(0);
     const code = codeOf(body.redirectUrl);
+    const pending = await pool.query('SELECT mcp_wrapped FROM oauth_codes WHERE code_hash = $1', [
+      createHash('sha256').update(code).digest('hex'),
+    ]);
+    expect(
+      unwrapDriveKey(pending.rows[0].mcp_wrapped, accountId, driveA, SECRET, {
+        kind: 'code',
+        credential: code,
+      }),
+    ).toBe(keyA);
     const stored = await pool.query('SELECT code_hash FROM oauth_codes WHERE drive_id = $1', [
       driveA,
     ]);
@@ -284,9 +306,23 @@ describe('authorization code grant', () => {
     expect(tokenBody).toMatchObject({ token_type: 'Bearer', scope: 'drive' });
     expect(tokenBody).not.toHaveProperty('refresh_token');
     const key = await pool.query(
-      'SELECT scopes, drive_ids, oauth_client_id, revoked_at FROM api_keys WHERE token_hash = $1',
+      'SELECT scopes, drive_ids, oauth_client_id, revoked_at, mcp_wrapped FROM api_keys WHERE token_hash = $1',
       [createHash('sha256').update(tokenBody.access_token).digest('hex')],
     );
+    // Rewrapped under the token at exchange; the code's wrap is gone.
+    expect(
+      unwrapDriveKey(key.rows[0].mcp_wrapped, accountId, driveA, SECRET, {
+        kind: 'token',
+        credential: tokenBody.access_token,
+      }),
+    ).toBe(keyA);
+    expect(
+      (
+        await pool.query('SELECT mcp_wrapped FROM oauth_codes WHERE code_hash = $1', [
+          createHash('sha256').update(code).digest('hex'),
+        ])
+      ).rows[0].mcp_wrapped,
+    ).toBeNull();
     expect(key.rows[0]).toMatchObject({
       scopes: ['read', 'write', 'delete', 'share'],
       drive_ids: [driveA],
@@ -298,16 +334,19 @@ describe('authorization code grant', () => {
     const replay = await token(clientId, code, verifier);
     expect(replay.status).toBe(400);
     expect((await json(replay)).error).toBe('invalid_grant');
-    const revoked = await pool.query('SELECT revoked_at FROM api_keys WHERE token_hash = $1', [
-      createHash('sha256').update(tokenBody.access_token).digest('hex'),
-    ]);
+    const revoked = await pool.query(
+      'SELECT revoked_at, mcp_wrapped FROM api_keys WHERE token_hash = $1',
+      [createHash('sha256').update(tokenBody.access_token).digest('hex')],
+    );
     expect(revoked.rows[0].revoked_at).not.toBeNull();
+    expect(revoked.rows[0].mcp_wrapped).toBeNull();
   });
 
   it('rejects a PKCE mismatch and burns the code', async () => {
     const { verifier, challenge } = pkce();
     const code = codeOf(
-      (await json(await approve(clientId, challenge, { driveId: driveA }))).redirectUrl,
+      (await json(await approve(clientId, challenge, { driveId: driveA, driveKey: keyA })))
+        .redirectUrl,
     );
     const wrong = await token(clientId, code, pkce().verifier);
     expect((await json(wrong)).error).toBe('invalid_grant');
@@ -321,7 +360,8 @@ describe('authorization code grant', () => {
     ]) {
       const { verifier, challenge } = pkce();
       const code = codeOf(
-        (await json(await approve(clientId, challenge, { driveId: driveA }))).redirectUrl,
+        (await json(await approve(clientId, challenge, { driveId: driveA, driveKey: keyA })))
+          .redirectUrl,
       );
       expect((await json(await token(clientId, code, verifier, extra))).error).toBe(
         'invalid_grant',
@@ -329,7 +369,8 @@ describe('authorization code grant', () => {
     }
     const { verifier, challenge } = pkce();
     const code = codeOf(
-      (await json(await approve(clientId, challenge, { driveId: driveA }))).redirectUrl,
+      (await json(await approve(clientId, challenge, { driveId: driveA, driveKey: keyA })))
+        .redirectUrl,
     );
     const target = await token(clientId, code, verifier, { resource: 'https://evil.example/mcp' });
     expect((await json(target)).error).toBe('invalid_target');
@@ -338,7 +379,8 @@ describe('authorization code grant', () => {
   it('rejects an expired code', async () => {
     const { verifier, challenge } = pkce();
     const code = codeOf(
-      (await json(await approve(clientId, challenge, { driveId: driveA }))).redirectUrl,
+      (await json(await approve(clientId, challenge, { driveId: driveA, driveKey: keyA })))
+        .redirectUrl,
     );
     await pool.query(
       "UPDATE oauth_codes SET expires_at = now() - interval '1 second' WHERE code_hash = $1",
@@ -352,7 +394,8 @@ describe('authorization code grant', () => {
     const issued = await token(
       clientId,
       codeOf(
-        (await json(await approve(clientId, first.challenge, { driveId: driveA }))).redirectUrl,
+        (await json(await approve(clientId, first.challenge, { driveId: driveA, driveKey: keyA })))
+          .redirectUrl,
       ),
       first.verifier,
     );
@@ -363,7 +406,8 @@ describe('authorization code grant', () => {
     ]);
     const { verifier, challenge } = pkce();
     const code = codeOf(
-      (await json(await approve(clientId, challenge, { driveId: driveA }))).redirectUrl,
+      (await json(await approve(clientId, challenge, { driveId: driveA, driveKey: keyA })))
+        .redirectUrl,
     );
     expect((await consoleCall(`/keys/${key.rows[0].id}`, 'DELETE')).status).toBe(200);
     expect((await json(await token(clientId, code, verifier))).error).toBe('invalid_grant');
@@ -372,7 +416,8 @@ describe('authorization code grant', () => {
   it('cancels unredeemed codes when the agent is revoked', async () => {
     const { verifier, challenge } = pkce();
     const code = codeOf(
-      (await json(await approve(clientId, challenge, { driveId: driveA }))).redirectUrl,
+      (await json(await approve(clientId, challenge, { driveId: driveA, driveKey: keyA })))
+        .redirectUrl,
     );
     const agent = await pool.query(
       "SELECT id FROM agents WHERE account_id = $1 AND name = 'Claude'",
@@ -386,18 +431,6 @@ describe('authorization code grant', () => {
       [agentId],
     );
     expect(live.rowCount).toBe(0);
-  });
-
-  it('never replaces an escrowed key with a different one', async () => {
-    const { challenge } = pkce();
-    const response = await approve(clientId, challenge, {
-      driveId: driveA,
-      driveKey: newDriveKey(),
-    });
-    expect(response.status).toBe(409);
-    expect((await approve(clientId, challenge, { driveId: driveA, driveKey: keyA })).status).toBe(
-      200,
-    );
   });
 
   it('keeps the device grant working', async () => {
@@ -436,7 +469,8 @@ describe('/mcp', () => {
   it('runs put, get and list through the real MCP client and stores only ciphertext', async () => {
     const { verifier, challenge } = pkce();
     const code = codeOf(
-      (await json(await approve(clientId, challenge, { driveId: driveA }))).redirectUrl,
+      (await json(await approve(clientId, challenge, { driveId: driveA, driveKey: keyA })))
+        .redirectUrl,
     );
     const accessToken = (await json(await token(clientId, code, verifier))).access_token as string;
     const client = new Client({ name: 'oauth-integration', version: '1.0.0' });
@@ -486,8 +520,7 @@ describe('/mcp', () => {
     expect(stored.toString('latin1')).not.toContain('hello from a remote assistant');
   });
 
-  it('verifies a key for a drive that has files before escrowing it', async () => {
-    await pool.query('DELETE FROM mcp_drive_keys WHERE drive_id = $1', [driveA]);
+  it('verifies a key for a drive that has files before using it', async () => {
     const { challenge } = pkce();
     expect((await approve(clientId, challenge, { driveId: driveA })).status).toBe(400);
     expect(
@@ -504,7 +537,8 @@ describe('account limits over /mcp', () => {
   async function connected() {
     const { verifier, challenge } = pkce();
     const code = codeOf(
-      (await json(await approve(clientId, challenge, { driveId: driveA }))).redirectUrl,
+      (await json(await approve(clientId, challenge, { driveId: driveA, driveKey: keyA })))
+        .redirectUrl,
     );
     const accessToken = (await json(await token(clientId, code, verifier))).access_token as string;
     const client = new Client({ name: 'oauth-account', version: '1.0.0' });
@@ -671,21 +705,359 @@ describe('account limits over /mcp', () => {
   });
 });
 
+describe('key locking', () => {
+  const hashOf = (value: string) => createHash('sha256').update(value).digest('hex');
+  const otherUser = `oauth_other_${suffix}`;
+  let keyL = '';
+  let claudeCode = '';
+  let otherClientId = '';
+
+  type Call = (
+    name: string,
+    args?: Record<string, unknown>,
+  ) => Promise<{
+    isError: boolean;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    body: Record<string, any>;
+  }>;
+  async function session<T>(accessToken: string, run: (call: Call) => Promise<T>) {
+    const client = new Client({ name: 'oauth-keys', version: '1.0.0' });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
+        requestInit: { headers: { authorization: `Bearer ${accessToken}` } },
+        fetch: (input, init) => handleMcpRequest(new Request(input, init)),
+      }),
+    );
+    try {
+      return await run(async (name, args = {}) => {
+        const result = (await client.callTool({ name, arguments: args })) as {
+          isError?: boolean;
+          content: { text: string }[];
+        };
+        return { isError: result.isError === true, body: JSON.parse(result.content[0]!.text) };
+      });
+    } finally {
+      await client.close();
+    }
+  }
+
+  async function connect(
+    target: { driveId?: string; newDriveName?: string; driveKey?: string },
+    client = clientId,
+    user = ownerUser,
+  ) {
+    const { verifier, challenge } = pkce();
+    const approved = await approve(client, challenge, target, user);
+    expect(approved.status).toBe(200);
+    const issued = await token(client, codeOf((await json(approved)).redirectUrl), verifier);
+    expect(issued.status).toBe(200);
+    return (await json(issued)).access_token as string;
+  }
+
+  const newToken = () =>
+    `adk_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+
+  // An access token issued before key locking: no wrap of its own.
+  async function legacyToken(driveId: string) {
+    const agent = await pool.query(
+      "SELECT id FROM agents WHERE account_id = $1 AND name = 'Claude'",
+      [accountId],
+    );
+    const value = newToken();
+    await pool.query(
+      `INSERT INTO api_keys (account_id, agent_id, label, token_hash, drive_ids, scopes, oauth_client_id)
+       VALUES ($1, $2, 'Claude (remote MCP)', $3, ARRAY[$4]::uuid[], ARRAY['read','write','delete','share'], $5)`,
+      [accountId, agent.rows[0].id, hashOf(value), driveId, clientId],
+    );
+    return value;
+  }
+
+  const legacyRows = async (driveId: string) =>
+    (await pool.query('SELECT 1 FROM mcp_drive_keys WHERE drive_id = $1', [driveId])).rowCount;
+  const wrapOf = async (accessToken: string) =>
+    (
+      await pool.query('SELECT mcp_wrapped FROM api_keys WHERE token_hash = $1', [
+        hashOf(accessToken),
+      ])
+    ).rows[0].mcp_wrapped as string | null;
+
+  beforeAll(async () => {
+    // Room for the extra drives these tests make.
+    await pool.query(
+      "UPDATE billing_accounts SET plan = 'developer', subscription_status = 'active' WHERE account_id = $1",
+      [accountId],
+    );
+    otherClientId = (await json(await register([REDIRECT], 'oauth-test-chatgpt'))).client_id;
+    keyL = newDriveKey();
+    driveL = (
+      await pool.query('INSERT INTO drives (account_id, name) VALUES ($1, $2) RETURNING id', [
+        accountId,
+        'Legacy',
+      ])
+    ).rows[0].id;
+    await pool.query(
+      'INSERT INTO mcp_drive_keys (drive_id, account_id, wrapped) VALUES ($1, $2, $3)',
+      [driveL, accountId, wrapDriveKey(keyL, accountId, driveL, SECRET)],
+    );
+  });
+
+  it('migrates legacy connections to their own wraps, then deletes the legacy row', async () => {
+    // A different key for a legacy drive is still refused.
+    expect(
+      (await approve(clientId, pkce().challenge, { driveId: driveL, driveKey: newDriveKey() }))
+        .status,
+    ).toBe(409);
+    const first = await legacyToken(driveL);
+    const second = await legacyToken(driveL);
+    // A code approved before key locking, not yet exchanged.
+    const old = pkce();
+    const oldCode = randomBytes(32).toString('base64url');
+    await pool.query(
+      `INSERT INTO oauth_codes
+         (code_hash, client_id, account_id, agent_id, drive_id, redirect_uri, code_challenge, expires_at)
+       SELECT $1, $2, $3, id, $4, $5, $6, now() + interval '10 minutes'
+         FROM agents WHERE account_id = $3 AND name = 'Claude'`,
+      [hashOf(oldCode), clientId, accountId, driveL, REDIRECT, old.challenge],
+    );
+
+    // A revoked legacy token never blocks the cleanup.
+    const revoked = await legacyToken(driveL);
+    await pool.query('UPDATE api_keys SET revoked_at = now() WHERE token_hash = $1', [
+      hashOf(revoked),
+    ]);
+
+    // Both legacy tokens call at once.
+    const results = await Promise.all(
+      [first, second].map((value, index) =>
+        session(value, (call) =>
+          call('put', { path: `/legacy-${index}.txt`, text: `legacy ${index}` }),
+        ),
+      ),
+    );
+    expect(results.map((result) => result.isError)).toEqual([false, false]);
+    for (const value of [first, second])
+      expect(
+        unwrapDriveKey((await wrapOf(value))!, accountId, driveL, SECRET, {
+          kind: 'token',
+          credential: value,
+        }),
+      ).toBe(keyL);
+    // The pending pre-locking code still needs the legacy row.
+    expect(await legacyRows(driveL)).toBe(1);
+    expect(await cleanupDeviceAuthorizations()).toBeGreaterThanOrEqual(0);
+    expect(await legacyRows(driveL)).toBe(1);
+
+    const third = await json(await token(clientId, oldCode, old.verifier));
+    expect(third.access_token).toEqual(expect.any(String));
+    expect(await wrapOf(third.access_token)).toEqual(expect.any(String));
+    await cleanupDeviceAuthorizations();
+    expect(await legacyRows(driveL)).toBe(0);
+
+    // Every connection still works, and the first one saves a recovery code.
+    for (const value of [first, second, third.access_token]) {
+      const got = await session(value, (call) => call('get', { path: '/legacy-0.txt' }));
+      expect(got.body.data.text).toBe('legacy 0');
+    }
+    claudeCode = await session(first, async (call) => {
+      const issued = await call('recovery_code');
+      expect(issued.isError).toBe(false);
+      return issued.body.recoveryCode as string;
+    });
+    expect(claudeCode).toMatch(/^adr_/u);
+  });
+
+  it('cannot open a migrated drive from the database rows and the server secret', async () => {
+    const tokens = await pool.query(
+      `SELECT token_hash, mcp_wrapped FROM api_keys WHERE $1 = ANY(drive_ids) AND mcp_wrapped IS NOT NULL`,
+      [driveL],
+    );
+    const recovery = await pool.query(
+      'SELECT salt, wrapped FROM mcp_recovery_keys WHERE drive_id = $1',
+      [driveL],
+    );
+    const codes = await pool.query(
+      'SELECT code_hash, mcp_wrapped FROM oauth_codes WHERE drive_id = $1 AND mcp_wrapped IS NOT NULL',
+      [driveL],
+    );
+    const wraps = [
+      ...tokens.rows.map((row) => row.mcp_wrapped as string),
+      ...recovery.rows.map((row) => row.wrapped as string),
+      ...codes.rows.map((row) => row.mcp_wrapped as string),
+    ];
+    expect(wraps.length).toBeGreaterThanOrEqual(4);
+    expect(await legacyRows(driveL)).toBe(0);
+    // Every value stored beside the wraps, tried as every kind of credential, and the secret alone.
+    const stored = [
+      ...tokens.rows.map((row) => row.token_hash as string),
+      ...recovery.rows.map((row) => row.salt as string),
+      ...codes.rows.map((row) => row.code_hash as string),
+      accountId,
+      driveL,
+    ];
+    const locks: (KeyLock | undefined)[] = [undefined];
+    for (const credential of stored)
+      for (const kind of ['token', 'code', 'recovery'] as const) locks.push({ kind, credential });
+    for (const wrapped of wraps)
+      for (const lock of locks)
+        expect(() => unwrapDriveKey(wrapped, accountId, driveL, SECRET, lock)).toThrow();
+  });
+
+  it('starts a reconnection locked, and unlocks it only with a valid recovery code', async () => {
+    const request = await json(
+      await consoleCall(
+        `/oauth/request?${new URLSearchParams(authParams(clientId, pkce().challenge))}`,
+      ),
+    );
+    expect(request.drives).toContainEqual({ id: driveL, name: 'Legacy', enabled: true });
+    const locked = await connect({ driveId: driveL });
+    expect(await wrapOf(locked)).toBeNull();
+    await session(locked, async (call) => {
+      // Metadata still works; anything that needs the key says what to do.
+      expect((await call('list', { prefix: '/' })).isError).toBe(false);
+      const got = await call('get', { path: '/legacy-0.txt' });
+      expect(got.isError).toBe(true);
+      expect(got.body.error.code).toBe('missing_drive_key');
+      expect(got.body.error.message).toMatch(/locked.*unlock/u);
+      expect((await call('recovery_code')).isError).toBe(true);
+      const wrong = await call('unlock', { code: `adr_${randomBytes(32).toString('base64url')}` });
+      expect(wrong.isError).toBe(true);
+      expect((await call('unlock', { code: 'not a code' })).isError).toBe(true);
+      expect((await call('unlock', { code: claudeCode })).body).toEqual({ unlocked: true });
+    });
+    expect(await wrapOf(locked)).toEqual(expect.any(String));
+    const got = await session(locked, (call) => call('get', { path: '/legacy-1.txt' }));
+    expect(got.body.data.text).toBe('legacy 1');
+  });
+
+  it('refuses a code from another drive or another account', async () => {
+    const codeA = await session(
+      await connect({ driveId: driveA, driveKey: keyA }),
+      async (call) => (await call('recovery_code')).body.recoveryCode as string,
+    );
+    // driveA's code on a locked driveL connection.
+    const lockedL = await connect({ driveId: driveL });
+    await session(lockedL, async (call) =>
+      expect((await call('unlock', { code: codeA })).isError).toBe(true),
+    );
+
+    accountIds.push(
+      (await json(await consoleCall('/session', 'GET', undefined, false, otherUser))).account.id,
+    );
+    const keyO = newDriveKey();
+    const open = await connect({ newDriveName: 'Other', driveKey: keyO }, clientId, otherUser);
+    const driveO = (
+      await pool.query('SELECT drive_ids FROM api_keys WHERE token_hash = $1', [hashOf(open)])
+    ).rows[0].drive_ids[0];
+    const codeO = await session(
+      open,
+      async (call) => (await call('recovery_code')).body.recoveryCode as string,
+    );
+    const lockedO = await connect({ driveId: driveO }, clientId, otherUser);
+    await session(lockedO, async (call) => {
+      expect((await call('unlock', { code: claudeCode })).isError).toBe(true);
+      expect((await call('unlock', { code: codeA })).isError).toBe(true);
+      expect((await call('unlock', { code: codeO })).isError).toBe(false);
+    });
+    // And the other account's code does nothing for this account's drive.
+    await session(lockedL, async (call) =>
+      expect((await call('unlock', { code: codeO })).isError).toBe(true),
+    );
+  });
+
+  it('never replaces a saved code: repeat calls and other connections get the same one', async () => {
+    const again = await connect({ driveId: driveL, driveKey: keyL });
+    const codes = await session(again, async (call) => [
+      (await call('recovery_code')).body.recoveryCode,
+      (await call('recovery_code')).body.recoveryCode,
+    ]);
+    expect(codes).toEqual([claudeCode, claudeCode]);
+    // Another assistant gets its own code; Claude's still works.
+    const chat = await connect({ driveId: driveL }, otherClientId);
+    const chatCode = await session(chat, async (call) => {
+      expect((await call('unlock', { code: claudeCode })).isError).toBe(false);
+      return (await call('recovery_code')).body.recoveryCode as string;
+    });
+    expect(chatCode).not.toBe(claudeCode);
+    for (const code of [claudeCode, chatCode]) {
+      const fresh = await connect({ driveId: driveL });
+      await session(fresh, async (call) =>
+        expect((await call('unlock', { code })).isError).toBe(false),
+      );
+    }
+  });
+
+  it('removes wraps when a key or an agent is revoked', async () => {
+    const value = await connect({ driveId: driveL, driveKey: keyL });
+    const key = await pool.query('SELECT id FROM api_keys WHERE token_hash = $1', [hashOf(value)]);
+    expect((await consoleCall(`/keys/${key.rows[0].id}`, 'DELETE')).status).toBe(200);
+    expect(await wrapOf(value)).toBeNull();
+
+    const chatAgent = await pool.query(
+      "SELECT id FROM agents WHERE account_id = $1 AND name = 'oauth-test-chatgpt'",
+      [accountId],
+    );
+    const chatAgentId = chatAgent.rows[0].id as string;
+    expect((await consoleCall(`/agents/${chatAgentId}/revoke`, 'POST')).status).toBe(200);
+    const left = await pool.query(
+      `SELECT count(*)::int AS n FROM api_keys WHERE agent_id = $1 AND mcp_wrapped IS NOT NULL`,
+      [chatAgentId],
+    );
+    expect(left.rows[0].n).toBe(0);
+    const recovery = await pool.query(
+      'SELECT agent_id FROM mcp_recovery_keys WHERE drive_id = $1',
+      [driveL],
+    );
+    expect(recovery.rows.map((row) => row.agent_id)).not.toContain(chatAgentId);
+    expect(recovery.rowCount).toBe(1);
+  });
+
+  it('lets one of two racing exchanges win, then revokes its key and wrap as a replay', async () => {
+    const { verifier, challenge } = pkce();
+    const code = codeOf(
+      (await json(await approve(clientId, challenge, { driveId: driveL, driveKey: keyL })))
+        .redirectUrl,
+    );
+    const results = await Promise.all([
+      token(clientId, code, verifier),
+      token(clientId, code, verifier),
+    ]);
+    expect(results.map((result) => result.status).sort()).toEqual([200, 400]);
+    const winner = await json(results.find((result) => result.status === 200)!);
+    const row = await pool.query(
+      'SELECT revoked_at, mcp_wrapped FROM api_keys WHERE token_hash = $1',
+      [hashOf(winner.access_token)],
+    );
+    expect(row.rows[0].revoked_at).not.toBeNull();
+    expect(row.rows[0].mcp_wrapped).toBeNull();
+    const pending = await pool.query('SELECT mcp_wrapped FROM oauth_codes WHERE code_hash = $1', [
+      hashOf(code),
+    ]);
+    expect(pending.rows[0].mcp_wrapped).toBeNull();
+  });
+});
+
 // Last: these delete the drive and the account the tests above use.
 describe('deletion', () => {
-  const escrowed = async () =>
+  const wraps = async () =>
     (
-      await pool.query('SELECT drive_id FROM mcp_drive_keys WHERE account_id = $1', [accountId])
+      await pool.query(
+        `SELECT drive_ids[1] AS drive_id FROM api_keys
+          WHERE account_id = $1 AND mcp_wrapped IS NOT NULL
+         UNION SELECT drive_id FROM mcp_recovery_keys WHERE account_id = $1
+         UNION SELECT drive_id FROM oauth_codes WHERE account_id = $1 AND mcp_wrapped IS NOT NULL`,
+        [accountId],
+      )
     ).rows.map((row) => row.drive_id as string);
 
-  it('deletes the escrowed key when the drive or the account is deleted', async () => {
+  it('deletes the stored key wraps when the drive or the account is deleted', async () => {
     const second = await json(
       await approve(clientId, pkce().challenge, {
         newDriveName: 'Second',
         driveKey: newDriveKey(),
       }),
     );
-    expect((await escrowed()).sort()).toEqual([driveA, second.driveId].sort());
+    // The new drive's unexchanged code holds a wrap too.
+    expect(await wraps()).toEqual(expect.arrayContaining([driveA, driveL, second.driveId]));
 
     const drive = await consoleCall(
       `/drives/${driveA}`,
@@ -694,7 +1066,8 @@ describe('deletion', () => {
       true,
     );
     expect(drive.status).toBe(202);
-    expect(await escrowed()).toEqual([second.driveId]);
+    expect(await wraps()).not.toContain(driveA);
+    expect(await wraps()).toContain(driveL);
 
     const account = await consoleCall(
       '/account',
@@ -703,6 +1076,6 @@ describe('deletion', () => {
       true,
     );
     expect(account.status).toBe(202);
-    expect(await escrowed()).toEqual([]);
+    expect(await wraps()).toEqual([]);
   });
 });

@@ -2,7 +2,7 @@
 
 Hosted assistants such as Claude, ChatGPT, OpenAI dots and Grok Bot cannot run the `agent-drive` command or keep a drive key on a machine of their own. For them, Agent Drive runs an MCP server at `https://agentdrive.xyz/mcp`. You add that address to the assistant, sign in to Agent Drive once, pick a drive, and the assistant can read and write that drive.
 
-Read [What the service can read](#what-the-service-can-read) before you connect a drive. Signing in is all an assistant needs, so the service keeps the drive's key for it.
+Read [What the service can read](#what-the-service-can-read) before you connect a drive. Signing in is all an assistant needs, so the server keeps the drive's key for it, locked to that assistant's access.
 
 ## Add the server
 
@@ -12,7 +12,7 @@ Every assistant uses the same address and the same sign-in:
 2. The assistant opens an Agent Drive page in your browser. Sign in if asked.
 3. The page names the assistant and where it will send you back. Pick a drive:
    - **A new drive.** Your browser creates its key. The page then shows a recovery kit. Download or print it before you continue.
-   - **An existing drive.** If the drive is not connected yet, give its key or its recovery file. The page checks the key against the drive's files, and the server checks it again.
+   - **An existing drive.** If the drive is not connected yet, give its key or its recovery file. The page checks the key against the drive's files, and the server checks it again. If the drive is already connected, the key is optional: without it, the assistant unlocks the drive with its saved recovery code (see [Recovery code](#recovery-code)).
 4. Approve. The browser returns to the assistant, which finishes signing in.
 
 Where to add the URL:
@@ -31,33 +31,43 @@ The assistant gets one drive with the `read`, `write`, `delete` and `share` scop
 - There is no `download` tool, and `put` takes `text` only (up to 3 MiB), not `localPath`. The hosted server has no disk of yours to read or write.
 - `get` returns printable UTF-8 text up to 64 KiB. Use the CLI or the console for larger or binary files.
 - `driveId` is optional everywhere and defaults to the connected drive.
+- Two tools exist only here: `recovery_code` and `unlock` (see [Recovery code](#recovery-code)).
 - The `account` tool shows the plan, subscription status, each allowance with current usage, and links to the billing page. Upgrades and payment happen only on the website; the assistant sends you to the billing page and cannot change the plan or take payment. When a write is refused for a plan limit, the error names the limit and gives the same link.
 
 Requests count against your plan's operations, storage and rate limits like any other agent's, and appear under the assistant's name in the console's activity log.
 
+## Recovery code
+
+Each connection holds its own lock on the drive key. A connection approved without the key starts locked, and tools that need the key say so.
+
+- **`recovery_code`** returns the assistant's recovery code for the drive, while the drive is unlocked. The server's instructions tell the assistant to save it once, with the drive ID, in its own memory. Calling again, from any connection of the same assistant, returns the same code, so a second connection or a malicious file cannot replace a saved code.
+- **`unlock`** takes that code and unlocks the current connection. A code works only together with a valid sign-in for the same account and drive.
+- If the assistant has lost its code, reconnect and enter the drive key or recovery file on the approval page. To make a new code, revoke the assistant (console, Agents), reconnect with the key, and let it call `recovery_code` again.
+
 ## What the service can read
 
-For a drive you connect this way, **Agent Drive can read the file contents**:
+For a drive you connect this way, **the server handles the file contents while the assistant works**:
 
-- The approval page sends the drive key to the server. The server stores it encrypted with a server secret, bound to your account and that drive ([format](crypto.md#remote-mcp-key-escrow-v1)).
-- On each request from the assistant, the server opens the key in memory and encrypts or decrypts files for it. Keys, codes and tokens are never logged.
-- Anyone with the assistant's access token can use that drive through `/mcp` until you revoke the token. Someone who gets both the service database and the server secret could read connected drives.
+- Each stored copy of the drive key is encrypted with a server secret together with a credential only the assistant holds (its access token or its recovery code). The server keeps only hashes of tokens, so its stored data and its secret cannot open the key ([format](crypto.md#remote-mcp-key-escrow)).
+- On each request from the assistant, the server opens the key in memory and encrypts or decrypts files for it. Keys, codes, tokens and file contents are never logged.
+- A malicious or compromised server could still capture the key and files during a request. Anyone with the assistant's access token can use that drive through `/mcp` until you revoke the token.
+- Drives connected before this locking had one copy encrypted with the server secret alone. It is replaced the next time each old connection calls, and deleted once every connection has its own copy.
 
-Drives you never connect keep the usual guarantee: the service stores only ciphertext and cannot read them. If a drive holds something no hosted service should read, do not connect it; create a separate drive for the assistant instead. The full analysis is in [Threat model](threat-model.md#drives-connected-through-remote-mcp).
+Drives you never connect keep the usual guarantee: the service stores only ciphertext and never receives their key. If a drive holds something no hosted service should handle, do not connect it; create a separate drive for the assistant instead. The full analysis is in [Threat model](threat-model.md#drives-connected-through-remote-mcp).
 
 ## Revoke access
 
-The assistant's access token does not expire. To stop an assistant, open the console, go to API keys, and revoke its key (labelled with the assistant's name and "remote MCP"). Revoking an agent revokes all of its keys.
+The assistant's access token does not expire. To stop an assistant, open the console, go to API keys, and revoke its key (labelled with the assistant's name and "remote MCP"). That deletes the key's stored copy of the drive key. Revoking an agent revokes all of its keys and deletes its recovery codes.
 
-Revoking does not delete the key the server stores for the drive, so a later approval for that drive does not ask for the key again. The stored key is deleted as soon as you delete the drive or your account.
+Revoking one key keeps the assistant's recovery code, if it has one, so a later approval for that drive does not need the key. Every stored copy is deleted as soon as you delete the drive or your account.
 
 ## Recovery kit
 
-The server's copy of the key is not a backup. Agent Drive cannot give it back to you, and if the server secret is ever lost, the assistant loses access. Keep the recovery kit the approval page shows for a new drive. With it you can open the drive in the console or with the CLI, connect other agents, and reconnect the assistant. See [Back up and recover your drive key](backup-and-recovery.md).
+The server's copies of the key are not a backup. Agent Drive cannot open them without the assistant, and if the server secret is ever lost, the assistant loses access. Keep the recovery kit the approval page shows for a new drive. With it you can open the drive in the console or with the CLI, connect other agents, and reconnect the assistant. See [Back up and recover your drive key](backup-and-recovery.md).
 
 ## For self-hosters
 
-Remote MCP is off until `AGENT_DRIVE_MCP_SECRET` is set (at least 32 random characters). While it is unset, `/mcp`, the OAuth metadata, registration and the authorization code grant all return 404. Keep the secret in your secret manager, never change it, and never lose it: escrowed keys cannot be opened without it.
+Remote MCP is off until `AGENT_DRIVE_MCP_SECRET` is set (at least 32 random characters). While it is unset, `/mcp`, the OAuth metadata, registration and the authorization code grant all return 404. Keep the secret in your secret manager, never change it, and never lose it: stored keys cannot be opened without it.
 
 The server implements:
 

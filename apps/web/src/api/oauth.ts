@@ -2,6 +2,7 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
+  createHmac,
   hkdfSync,
   randomBytes,
   randomUUID,
@@ -66,16 +67,29 @@ function requireSecret() {
 
 export const mcpResource = (origin: string) => `${origin}/mcp`;
 
-// ---- Drive key escrow (docs/crypto.md, "Remote MCP key escrow v1") ----
+// ---- Drive key escrow (docs/crypto.md, "Remote MCP key escrow") ----
+// v1 (legacy, read-only): wrapped under the server secret alone, one row per drive in
+// mcp_drive_keys. v2: wrapped under the server secret AND a credential only the client holds
+// (its access token, its authorization code, or its recovery code), so the stored rows and the
+// secret alone cannot open it.
 
-function escrowKey(secret: string) {
+export type KeyLock = { kind: 'token' | 'code' | 'recovery'; credential: string };
+
+function escrowKey(secret: string, lock?: KeyLock) {
   return Buffer.from(
-    hkdfSync('sha256', secret, 'agent-drive-mcp-escrow', 'agent-drive:mcp-escrow-kek:v1', 32),
+    lock
+      ? hkdfSync('sha256', lock.credential, secret, `agent-drive:mcp-${lock.kind}-kek:v2`, 32)
+      : hkdfSync('sha256', secret, 'agent-drive-mcp-escrow', 'agent-drive:mcp-escrow-kek:v1', 32),
   );
 }
 
-const escrowAad = (accountId: string, driveId: string) =>
-  Buffer.from(`agent-drive:mcp-drive-key:v1:${accountId}:${driveId}`, 'utf8');
+const escrowAad = (accountId: string, driveId: string, lock?: KeyLock) =>
+  Buffer.from(
+    lock
+      ? `agent-drive:mcp-drive-key:v2:${lock.kind}:${accountId}:${driveId}`
+      : `agent-drive:mcp-drive-key:v1:${accountId}:${driveId}`,
+    'utf8',
+  );
 
 function driveKeyBytes(driveKey: string) {
   const bytes = Buffer.from(driveKey, 'base64url');
@@ -88,13 +102,21 @@ function driveKeyBytes(driveKey: string) {
   return bytes;
 }
 
-/** base64url(0x01 || iv(12) || ciphertext(32) || tag(16)), 61 bytes. */
-export function wrapDriveKey(driveKey: string, accountId: string, driveId: string, secret: string) {
+/** base64url(version || iv(12) || ciphertext(32) || tag(16)), 61 bytes; version 2 when locked. */
+export function wrapDriveKey(
+  driveKey: string,
+  accountId: string,
+  driveId: string,
+  secret: string,
+  lock?: KeyLock,
+) {
   const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', escrowKey(secret), iv);
-  cipher.setAAD(escrowAad(accountId, driveId));
+  const cipher = createCipheriv('aes-256-gcm', escrowKey(secret, lock), iv);
+  cipher.setAAD(escrowAad(accountId, driveId, lock));
   const body = Buffer.concat([cipher.update(driveKeyBytes(driveKey)), cipher.final()]);
-  return Buffer.concat([Buffer.from([1]), iv, body, cipher.getAuthTag()]).toString('base64url');
+  return Buffer.concat([Buffer.from([lock ? 2 : 1]), iv, body, cipher.getAuthTag()]).toString(
+    'base64url',
+  );
 }
 
 export function unwrapDriveKey(
@@ -102,15 +124,50 @@ export function unwrapDriveKey(
   accountId: string,
   driveId: string,
   secret: string,
+  lock?: KeyLock,
 ) {
   const bytes = Buffer.from(wrapped, 'base64url');
-  if (bytes.length !== 61 || bytes[0] !== 1) throw new Error('Invalid escrow record.');
-  const decipher = createDecipheriv('aes-256-gcm', escrowKey(secret), bytes.subarray(1, 13));
-  decipher.setAAD(escrowAad(accountId, driveId));
+  if (bytes.length !== 61 || bytes[0] !== (lock ? 2 : 1)) throw new Error('Invalid escrow record.');
+  const decipher = createDecipheriv('aes-256-gcm', escrowKey(secret, lock), bytes.subarray(1, 13));
+  decipher.setAAD(escrowAad(accountId, driveId, lock));
   decipher.setAuthTag(bytes.subarray(45));
   return Buffer.concat([decipher.update(bytes.subarray(13, 45)), decipher.final()]).toString(
     'base64url',
   );
+}
+
+/**
+ * The agent's recovery code for a drive: derived from the drive key and a stored random salt, so
+ * an open connection can show the same code again but the stored rows and secret cannot make it.
+ */
+export function recoveryCode(driveKey: string, accountId: string, driveId: string, salt: string) {
+  const mac = createHmac('sha256', driveKeyBytes(driveKey))
+    .update(`agent-drive:mcp-recovery-code:v1:${accountId}:${driveId}:${salt}`)
+    .digest('base64url');
+  return `adr_${mac}`;
+}
+
+/**
+ * Deletes legacy v1 rows (openable with the secret alone) once nothing still needs them: no live
+ * OAuth key for the drive without its own wrap, and no pending authorization code without one.
+ * One statement, so a concurrent token exchange is seen either as its pending code or as its new
+ * key, never as neither.
+ */
+export async function deleteSpentLegacyKeys(driveId?: string) {
+  const result = await getPool().query(
+    `DELETE FROM mcp_drive_keys k
+      WHERE ($1::uuid IS NULL OR k.drive_id = $1)
+        AND NOT EXISTS (
+          SELECT 1 FROM api_keys a
+           WHERE a.account_id = k.account_id AND k.drive_id = ANY(a.drive_ids)
+             AND a.oauth_client_id IS NOT NULL AND a.revoked_at IS NULL AND a.mcp_wrapped IS NULL)
+        AND NOT EXISTS (
+          SELECT 1 FROM oauth_codes c
+           WHERE c.drive_id = k.drive_id AND c.consumed_at IS NULL
+             AND c.expires_at > now() AND c.mcp_wrapped IS NULL)`,
+    [driveId ?? null],
+  );
+  return result.rowCount ?? 0;
 }
 
 // ---- Metadata (RFC 9728, RFC 8414) ----
@@ -344,10 +401,10 @@ async function approve(
 ) {
   await lockBillingAccount(client, accountId);
   let drive: { id: string; name: string };
+  // The key this connection gets, or undefined: it starts locked and the assistant unlocks it.
+  let driveKey = input.driveKey;
   if (input.newDriveName !== undefined) {
-    if (!input.driveKey)
-      throw new ApiError('validation_error', 'driveKey is required for a new drive.');
-    driveKeyBytes(input.driveKey);
+    if (!driveKey) throw new ApiError('validation_error', 'driveKey is required for a new drive.');
     const exists = await client.query('SELECT 1 FROM drives WHERE account_id = $1 AND name = $2', [
       accountId,
       input.newDriveName,
@@ -360,13 +417,16 @@ async function approve(
         [accountId, input.newDriveName],
       )
     ).rows[0]!;
-    await client.query(
-      'INSERT INTO mcp_drive_keys (drive_id, account_id, wrapped) VALUES ($1, $2, $3)',
-      [drive.id, accountId, wrapDriveKey(input.driveKey, accountId, drive.id, secret)],
-    );
   } else {
-    const found = await client.query<{ id: string; name: string; wrapped: string | null }>(
-      `SELECT d.id, d.name, k.wrapped FROM drives d
+    const found = await client.query<{
+      id: string;
+      name: string;
+      wrapped: string | null;
+      recoverable: boolean;
+    }>(
+      `SELECT d.id, d.name, k.wrapped,
+              EXISTS (SELECT 1 FROM mcp_recovery_keys r WHERE r.drive_id = d.id) AS recoverable
+         FROM drives d
          LEFT JOIN mcp_drive_keys k ON k.drive_id = d.id AND k.account_id = d.account_id
         WHERE d.id = $1 AND d.account_id = $2 AND d.deleting_at IS NULL AND NOT d.agent_only
         FOR UPDATE OF d`,
@@ -375,23 +435,15 @@ async function approve(
     const row = found.rows[0];
     if (!row) throw new ApiError('not_found', 'Drive not found.');
     drive = { id: row.id, name: row.name };
-    if (row.wrapped) {
-      // Never overwrite an escrowed key; a different one is a mistake the person should see.
-      if (
-        input.driveKey !== undefined &&
-        input.driveKey !== unwrapDriveKey(row.wrapped, accountId, row.id, secret)
-      )
+    const legacy = row.wrapped ? unwrapDriveKey(row.wrapped, accountId, row.id, secret) : null;
+    if (driveKey !== undefined) {
+      // A different key is a mistake the person should see, not a second key for one drive.
+      if (legacy !== null && driveKey !== legacy)
         throw new ApiError('conflict', 'This drive is already connected with a different key.');
-    } else {
-      if (!input.driveKey)
-        throw new ApiError('validation_error', 'driveKey is required to connect this drive.');
-      driveKeyBytes(input.driveKey);
-      await assertKeyOpensDrive(client, row.id, input.driveKey);
-      await client.query(
-        'INSERT INTO mcp_drive_keys (drive_id, account_id, wrapped) VALUES ($1, $2, $3)',
-        [row.id, accountId, wrapDriveKey(input.driveKey, accountId, row.id, secret)],
-      );
-    }
+      await assertKeyOpensDrive(client, row.id, driveKey);
+    } else if (legacy !== null) driveKey = legacy;
+    else if (!row.recoverable)
+      throw new ApiError('validation_error', 'driveKey is required to connect this drive.');
   }
   const agentId = (
     await client.query<{ id: string }>(
@@ -403,8 +455,9 @@ async function approve(
   const code = randomBytes(32).toString('base64url');
   await client.query(
     `INSERT INTO oauth_codes
-       (code_hash, client_id, account_id, agent_id, drive_id, redirect_uri, code_challenge, expires_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8))`,
+       (code_hash, client_id, account_id, agent_id, drive_id, redirect_uri, code_challenge,
+        expires_at, mcp_wrapped)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8), $9)`,
     [
       sha256(code),
       request.clientId,
@@ -414,6 +467,9 @@ async function approve(
       request.redirectUri,
       request.codeChallenge,
       CODE_TTL_SECONDS,
+      driveKey
+        ? wrapDriveKey(driveKey, accountId, drive.id, secret, { kind: 'code', credential: code })
+        : null,
     ],
   );
   return {
@@ -457,8 +513,10 @@ export async function consoleOAuthEndpoint(
   if (parts.length === 2 && parts[1] === 'request' && request.method === 'GET') {
     const authz = await authorizationRequest(queryParams(url), origin);
     const drives = await getPool().query<{ id: string; name: string; enabled: boolean }>(
-      `SELECT d.id, d.name, (k.drive_id IS NOT NULL) AS enabled FROM drives d
-         LEFT JOIN mcp_drive_keys k ON k.drive_id = d.id AND k.account_id = d.account_id
+      `SELECT d.id, d.name,
+              (EXISTS (SELECT 1 FROM mcp_drive_keys k WHERE k.drive_id = d.id)
+                OR EXISTS (SELECT 1 FROM mcp_recovery_keys r WHERE r.drive_id = d.id)) AS enabled
+         FROM drives d
         WHERE d.account_id = $1 AND d.deleting_at IS NULL AND NOT d.agent_only
         ORDER BY d.name, d.id`,
       [accountId],
@@ -499,6 +557,7 @@ function tokenField(body: Record<string, unknown>, name: string, max: number) {
 }
 
 export async function exchangeAuthorizationCode(body: Record<string, unknown>, origin: string) {
+  const secret = requireSecret();
   const code = tokenField(body, 'code', 256);
   const clientId = tokenField(body, 'client_id', 64).toLowerCase();
   const redirectUri = tokenField(body, 'redirect_uri', MAX_REDIRECT_URI_LENGTH);
@@ -547,10 +606,11 @@ export async function exchangeAuthorizationCode(body: Record<string, unknown>, o
         );
       return new OAuthError('invalid_grant');
     }
-    // One attempt per code: any failure below still burns it.
-    await client.query('UPDATE oauth_codes SET consumed_at = now() WHERE code_hash = $1', [
-      codeHash,
-    ]);
+    // One attempt per code: any failure below still burns it, and its key wrap goes with it.
+    await client.query(
+      'UPDATE oauth_codes SET consumed_at = now(), mcp_wrapped = NULL WHERE code_hash = $1',
+      [codeHash],
+    );
     const challenge = createHash('sha256').update(verifier).digest('base64url');
     if (
       row.is_expired ||
@@ -559,19 +619,30 @@ export async function exchangeAuthorizationCode(body: Record<string, unknown>, o
       row.code_challenge !== challenge
     )
       return new OAuthError('invalid_grant');
-    const live = await client.query(
-      `SELECT 1 FROM drives d
-         JOIN mcp_drive_keys k ON k.drive_id = d.id AND k.account_id = d.account_id
+    const live = await client.query<{ legacy: string | null }>(
+      `SELECT k.wrapped AS legacy FROM drives d
          JOIN agents g ON g.id = $3 AND g.account_id = d.account_id
+         LEFT JOIN mcp_drive_keys k ON k.drive_id = d.id AND k.account_id = d.account_id
         WHERE d.id = $1 AND d.account_id = $2 AND d.deleting_at IS NULL`,
       [row.drive_id, accountId, row.agent_id],
     );
     if (!live.rowCount) return new OAuthError('invalid_grant');
+    // Rewrap the code's key under the token. A code approved before key locking has no wrap and
+    // uses the legacy row; with neither, the connection starts locked.
+    const legacy = live.rows[0]!.legacy;
+    const driveKey = row.mcp_wrapped
+      ? unwrapDriveKey(row.mcp_wrapped, accountId, row.drive_id, secret, {
+          kind: 'code',
+          credential: code,
+        })
+      : legacy
+        ? unwrapDriveKey(legacy, accountId, row.drive_id, secret)
+        : undefined;
     const token = `adk_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
     const key = await client.query<{ id: string }>(
       `INSERT INTO api_keys
-         (account_id, agent_id, label, token_hash, drive_ids, scopes, oauth_client_id)
-       VALUES ($1, $2, $3, $4, ARRAY[$5]::uuid[], $6::text[], $7) RETURNING id`,
+         (account_id, agent_id, label, token_hash, drive_ids, scopes, oauth_client_id, mcp_wrapped)
+       VALUES ($1, $2, $3, $4, ARRAY[$5]::uuid[], $6::text[], $7, $8) RETURNING id`,
       [
         accountId,
         row.agent_id,
@@ -580,6 +651,12 @@ export async function exchangeAuthorizationCode(body: Record<string, unknown>, o
         row.drive_id,
         TOKEN_SCOPES,
         row.client_id,
+        driveKey
+          ? wrapDriveKey(driveKey, accountId, row.drive_id, secret, {
+              kind: 'token',
+              credential: token,
+            })
+          : null,
       ],
     );
     await client.query('UPDATE oauth_codes SET api_key_id = $2 WHERE code_hash = $1', [
@@ -597,11 +674,15 @@ export async function exchangeAuthorizationCode(body: Record<string, unknown>, o
   return outcome;
 }
 
-// ---- /mcp bearer authentication ----
+// ---- /mcp bearer authentication and key unlocking ----
 
 export type McpCaller = {
   token: string;
+  keyId: string;
+  accountId: string;
+  agentId: string;
   driveId: string;
+  /** Undefined while the connection is locked. */
   driveKey: string | undefined;
 };
 
@@ -612,8 +693,14 @@ export async function authenticateMcp(request: Request): Promise<McpCaller | nul
   if (!secret || !header?.startsWith('Bearer ') || header.length <= 7 || header.length > 512)
     return null;
   const token = header.slice(7);
-  const found = await getPool().query<{ account_id: string; drive_ids: string[] }>(
-    `SELECT k.account_id, k.drive_ids FROM api_keys k
+  const found = await getPool().query<{
+    id: string;
+    account_id: string;
+    agent_id: string;
+    drive_ids: string[];
+    mcp_wrapped: string | null;
+  }>(
+    `SELECT k.id, k.account_id, k.agent_id, k.drive_ids, k.mcp_wrapped FROM api_keys k
        JOIN accounts a ON a.id = k.account_id AND a.deleting_at IS NULL
       WHERE k.token_hash = $1 AND k.revoked_at IS NULL AND k.oauth_client_id IS NOT NULL`,
     [sha256(token)],
@@ -621,14 +708,109 @@ export async function authenticateMcp(request: Request): Promise<McpCaller | nul
   const row = found.rows[0];
   const driveId = row?.drive_ids[0];
   if (!row || !driveId) return null;
-  const escrow = await getPool().query<{ wrapped: string }>(
+  const caller = {
+    token,
+    keyId: row.id,
+    accountId: row.account_id,
+    agentId: row.agent_id,
+    driveId,
+  };
+  if (row.mcp_wrapped)
+    return {
+      ...caller,
+      driveKey: unwrapDriveKey(row.mcp_wrapped, row.account_id, driveId, secret, {
+        kind: 'token',
+        credential: token,
+      }),
+    };
+  // A connection made before key locking: lock the legacy key to this token, then drop the
+  // legacy row if no other connection still needs it.
+  const legacy = await getPool().query<{ wrapped: string }>(
     'SELECT wrapped FROM mcp_drive_keys WHERE drive_id = $1 AND account_id = $2',
     [driveId, row.account_id],
   );
-  const wrapped = escrow.rows[0]?.wrapped;
-  return {
-    token,
-    driveId,
-    driveKey: wrapped ? unwrapDriveKey(wrapped, row.account_id, driveId, secret) : undefined,
-  };
+  const wrapped = legacy.rows[0]?.wrapped;
+  if (!wrapped) return { ...caller, driveKey: undefined };
+  const driveKey = unwrapDriveKey(wrapped, row.account_id, driveId, secret);
+  await lockToToken(caller, driveKey, secret);
+  await deleteSpentLegacyKeys(driveId);
+  return { ...caller, driveKey };
+}
+
+async function lockToToken(caller: Omit<McpCaller, 'driveKey'>, driveKey: string, secret: string) {
+  await getPool().query(
+    `UPDATE api_keys SET mcp_wrapped = $2
+      WHERE id = $1 AND revoked_at IS NULL AND mcp_wrapped IS NULL`,
+    [
+      caller.keyId,
+      wrapDriveKey(driveKey, caller.accountId, caller.driveId, secret, {
+        kind: 'token',
+        credential: caller.token,
+      }),
+    ],
+  );
+}
+
+/** Opens a locked connection with a recovery code issued for the same account and drive. */
+export async function unlockWithRecoveryCode(caller: McpCaller, code: string) {
+  const secret = requireSecret();
+  if (caller.driveKey) return true;
+  if (!/^adr_[A-Za-z0-9_-]{43}$/u.test(code)) return false;
+  const rows = await getPool().query<{ wrapped: string }>(
+    `SELECT wrapped FROM mcp_recovery_keys
+      WHERE drive_id = $1 AND account_id = $2 ORDER BY created_at DESC LIMIT 50`,
+    [caller.driveId, caller.accountId],
+  );
+  for (const { wrapped } of rows.rows) {
+    let driveKey: string;
+    try {
+      driveKey = unwrapDriveKey(wrapped, caller.accountId, caller.driveId, secret, {
+        kind: 'recovery',
+        credential: code,
+      });
+    } catch {
+      continue;
+    }
+    await lockToToken(caller, driveKey, secret);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * This agent's recovery code for the open drive. The first call stores a wrap under it; later
+ * calls return the same code, so nothing (a second connection, an injected prompt) can replace
+ * or invalidate a code the assistant already saved. Revoking the agent deletes it.
+ */
+export async function issueRecoveryCode(caller: McpCaller) {
+  const secret = requireSecret();
+  const driveKey = caller.driveKey;
+  if (!driveKey) return null;
+  const salt = randomBytes(16).toString('base64url');
+  const code = recoveryCode(driveKey, caller.accountId, caller.driveId, salt);
+  await getPool().query(
+    // Share locks wait out a concurrent drive deletion or key revoke, which then removes the row.
+    `INSERT INTO mcp_recovery_keys (drive_id, account_id, agent_id, salt, wrapped)
+     SELECT $1, $2, $3, $4, $5 FROM drives d
+       JOIN api_keys k ON k.id = $6 AND k.revoked_at IS NULL
+      WHERE d.id = $1 AND d.account_id = $2 AND d.deleting_at IS NULL FOR SHARE
+     ON CONFLICT (drive_id, agent_id) DO NOTHING`,
+    [
+      caller.driveId,
+      caller.accountId,
+      caller.agentId,
+      salt,
+      wrapDriveKey(driveKey, caller.accountId, caller.driveId, secret, {
+        kind: 'recovery',
+        credential: code,
+      }),
+      caller.keyId,
+    ],
+  );
+  const stored = await getPool().query<{ salt: string }>(
+    'SELECT salt FROM mcp_recovery_keys WHERE drive_id = $1 AND agent_id = $2',
+    [caller.driveId, caller.agentId],
+  );
+  const kept = stored.rows[0]?.salt;
+  return kept ? recoveryCode(driveKey, caller.accountId, caller.driveId, kept) : null;
 }
