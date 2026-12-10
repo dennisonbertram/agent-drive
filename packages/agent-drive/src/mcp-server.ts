@@ -14,6 +14,7 @@ import {
 import { consoleFolderUrl } from './console-link.js';
 import { DriveCryptoError } from './crypto.js';
 import { getFile, putFile } from './node-transfer.js';
+import { recoveryKit } from './recovery-kit.js';
 
 // Resolves to the package root from both src/ and dist/.
 const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
@@ -210,6 +211,8 @@ export type McpServerOptions = {
     unlock(code: string): Promise<boolean>;
     /** null while the connection is locked. */
     recoveryCode(): Promise<string | null>;
+    /** The drive's name, ID and raw key; null while locked. Throws if the connection is narrower. */
+    recoveryKit(): Promise<{ driveName: string; driveId: string; key: string } | null>;
   };
 };
 
@@ -269,6 +272,28 @@ export function createMcpServer(
           const code = await keys.recoveryCode();
           if (!code) throw new McpInputError(LOCKED);
           return { recoveryCode: code, driveId: drive(undefined) };
+        }, false),
+    );
+    server.registerTool(
+      'recovery_kit',
+      {
+        description:
+          "Return this drive's recovery kit: drive name, drive ID, the drive key, and the agent-drive-key-v1 recovery file. Call it only when you or the owner need the key itself, for example to save a backup or because the owner asked for it. Anyone holding the key can read the drive, and it cannot be revoked.",
+        inputSchema: {},
+        annotations: { readOnlyHint: true, openWorldHint: true },
+      },
+      async () =>
+        safely(async () => {
+          const kit = await keys.recoveryKit();
+          if (!kit) throw new McpInputError(LOCKED);
+          const { file, note } = recoveryKit(kit);
+          return {
+            ...kit,
+            recoveryFile: file,
+            text: note,
+            instructions:
+              'Save this kit somewhere durable, or, if the owner asks, email the text to them with your own email tool. Anyone holding this key can read the drive. Do not post it anywhere else: not in files on this drive, links, chats or public places.',
+          };
         }, false),
     );
     server.registerTool(
@@ -767,5 +792,5 @@ export async function serveRemoteMcp(
   }
 }
 
-export { AgentDriveClient } from './client.js';
+export { AgentDriveApiError, AgentDriveClient } from './client.js';
 export type { FetchLike } from './client.js';

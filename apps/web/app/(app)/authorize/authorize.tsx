@@ -5,6 +5,7 @@ import '../../styles/authorize.css';
 
 import { useEffect, useState } from 'react';
 import { generateDriveKey } from '../../../../../packages/agent-drive/src/crypto.ts';
+import { recoveryKit } from '../../../../../packages/agent-drive/src/recovery-kit.ts';
 import { driveKeyFromPastedText, driveKeyFromRecoveryText } from '@/src/console/recovery-file';
 import { verifyDriveKey } from '@/src/device/verify-key';
 
@@ -151,19 +152,8 @@ export default function Authorize({ query, email }: { query: string; email: stri
     );
 
   if (kit) {
-    const file = JSON.stringify(
-      { format: 'agent-drive-key-v1', driveId: kit.driveId, key: kit.key },
-      null,
-      2,
-    );
-    const note = [
-      'Agent Drive recovery kit',
-      `Drive: ${kit.driveName}`,
-      `Drive ID: ${kit.driveId}`,
-      `Key: ${kit.key}`,
-      '',
-      'Anyone with this key and access to your account can open the drive. Keep it private.',
-    ].join('\n');
+    const { file: recoveryFile, note } = recoveryKit(kit);
+    const file = JSON.stringify(recoveryFile, null, 2);
     return (
       <section className="panel connect-card">
         <span className="connect-tag">

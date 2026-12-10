@@ -801,6 +801,31 @@ export async function unlockWithRecoveryCode(caller: McpCaller, code: string) {
 }
 
 /**
+ * The raw drive key, for the hosted recovery_kit tool. null while locked; 'denied' unless the
+ * key still has every scope an OAuth connection gets, no write-path limit, and only this drive.
+ * Records that a kit was exported, never the key.
+ */
+export async function recoveryKitFor(caller: McpCaller) {
+  const key = caller.driveKey;
+  if (!key) return null;
+  const found = await getPool().query<{ name: string }>(
+    `SELECT d.name FROM api_keys k
+       JOIN drives d ON d.id = $2 AND d.account_id = k.account_id AND d.deleting_at IS NULL
+      WHERE k.id = $1 AND k.revoked_at IS NULL AND k.drive_ids = ARRAY[$2]::uuid[]
+        AND k.scopes @> $3::text[] AND cardinality(k.write_paths) = 0`,
+    [caller.keyId, caller.driveId, TOKEN_SCOPES],
+  );
+  const driveName = found.rows[0]?.name;
+  if (driveName === undefined) return 'denied' as const;
+  await getPool().query(
+    `INSERT INTO audit_events (api_key_id, account_id, agent_id, action, outcome, http_status)
+     VALUES ($1, $2, $3, 'mcp.recovery_kit', 'success', 200)`,
+    [caller.keyId, caller.accountId, caller.agentId],
+  );
+  return { driveName, driveId: caller.driveId, key };
+}
+
+/**
  * This agent's recovery code for the open drive. The first call stores a wrap under it; later
  * calls return the same code, so nothing (a second connection, an injected prompt) can replace
  * or invalidate a code the assistant already saved. Revoking the agent deletes it.
