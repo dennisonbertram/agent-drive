@@ -13,11 +13,9 @@ test-results/
 .vercel/
 .DS_Store
 apps/web/public/cli/
+apps/web/src/content/docs.generated.json
 packages/agent-drive/native/linux-*/
 native/mount/target/
-# Setup UX review evidence lives in Agent Drive (/assets/agent-drive/ux-review-setup-nov27/)
-docs/ux-walker/setup-nov27/**/screenshots/
-docs/ux-walker/setup-nov27/**/videos/
-docs/ux-visual/setup-nov27/**/shots/
-docs/ux-visual/setup-nov27/**/audit.json
-docs/ux-visual/setup-nov27/**/audit.ndjson
+# UX review and design screenshot dumps belong outside git (e.g. CI artifacts or Agent Drive)
+docs/design/shots/
+docs/ux-*/

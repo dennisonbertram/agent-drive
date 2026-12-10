@@ -1138,14 +1138,14 @@ test.describe('agent device login', () => {
     await expect(page.locator('.connect-details .connect-facts')).toContainText(granter);
     await expect(page.locator('.connect-details .connect-facts')).toContainText('/inbox/b');
     await expect(page.getByRole('button', { name: /Use one of my drives instead/ })).toHaveCount(0);
-    await mkdir('docs/design/shots/spec-connect-share', { recursive: true });
+    await mkdir('test-results/spec-connect-share', { recursive: true });
     for (const [width, height] of [
       [1440, 900],
       [390, 844],
     ] as const) {
       await page.setViewportSize({ width, height });
       await page.screenshot({
-        path: `docs/design/shots/spec-connect-share/offer-${width}.png`,
+        path: `test-results/spec-connect-share/offer-${width}.png`,
         fullPage: true,
       });
     }

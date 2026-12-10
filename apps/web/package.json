@@ -3,9 +3,9 @@
   "private": true,
   "version": "0.0.0",
   "scripts": {
-    "dev": "next dev",
+    "dev": "node scripts/gen-docs.mjs && next dev",
     "build": "node scripts/gen-docs.mjs && next build",
-    "typecheck": "next typegen && tsc --noEmit",
+    "typecheck": "node scripts/gen-docs.mjs && next typegen && tsc --noEmit",
     "db:generate": "drizzle-kit generate --config drizzle.config.ts",
     "db:migrate": "drizzle-kit migrate --config drizzle.config.ts",
     "billing:run": "tsx src/billing/maintenance-cli.ts",

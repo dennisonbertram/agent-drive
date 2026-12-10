@@ -1,5 +1,5 @@
-// Embeds the allowlisted docs/*.md files in src/content/docs.generated.json at build time, so the
-// running app never reads the docs/ folder. Run by `pnpm build`; a unit test checks it is current.
+// Embeds the allowlisted docs/*.md files in src/content/docs.generated.json (gitignored), so the
+// running app never reads the docs/ folder. Run automatically by prepare, dev, typecheck, test:unit, and build.
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

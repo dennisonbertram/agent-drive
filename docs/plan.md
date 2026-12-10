@@ -1,4 +1,6 @@
-# Agent Drive — Build Plan (v1)
+# Agent Drive — Build Plan (v1, historical)
+
+> **Historical document (Oct 2026):** This was the original v1 build plan. For the current multi-runtime repo layout (`apps/web`, `packages/agent-drive`, `native/mount`, `native/macos`), commands, and operating invariants, see [AGENTS.md](../AGENTS.md).
 
 Scope: the v1 stories in [user-stories.md](user-stories.md). Story IDs below
 (S1.1 etc.) refer to that file. This plan is written for the agent that builds

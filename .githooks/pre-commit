@@ -1,0 +1,27 @@
+#!/usr/bin/env sh
+set -eu
+
+staged=$(git diff --cached --name-only --diff-filter=ACM)
+if [ -z "$staged" ]; then
+  exit 0
+fi
+
+# Reject stray root screenshots or UX dump folders before commit.
+bad=$(printf '%s\n' "$staged" | grep -E '^[^/]+\.(png|jpg|jpeg|webp|mp4|mov)$|^docs/ux-|^docs/design/shots/' || true)
+if [ -n "$bad" ]; then
+  echo "pre-commit: refusing to commit stray media or UX dump artifacts:" >&2
+  printf '%s\n' "$bad" >&2
+  exit 1
+fi
+
+# Format-check staged regular files (skip symlinks) using the repo's pinned Prettier version.
+files=""
+for f in $staged; do
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    files="$files $f"
+  fi
+done
+if [ -n "$files" ]; then
+  # shellcheck disable=SC2086
+  pnpm exec prettier --ignore-unknown --check $files
+fi

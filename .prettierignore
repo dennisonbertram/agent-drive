@@ -8,5 +8,7 @@ pnpm-lock.yaml
 docs/plan.md
 docs/user-stories.md
 apps/web/next-env.d.ts
+apps/web/src/content/docs.generated.json
+CLAUDE.md
 docs/design/*.html
 apps/web/drizzle/meta/
