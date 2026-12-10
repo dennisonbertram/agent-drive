@@ -69,7 +69,7 @@ export function publicPaths(): string[] {
 export function llmsIndex(origin: string): string {
   return `# Agent Drive
 
-> Encrypted file storage for agents. Files are encrypted on the agent's machine before upload, so they survive sandboxes, machines and platform switches. A human approves each agent once.
+> Encrypted file storage for agents, so files survive sandboxes, machines and platform switches. A human approves each agent once.
 
 To set up: if you can add a remote MCP server, add ${origin}/mcp (preferred). If you have a shell and cannot add one, use the CLI. Full steps follow the lists below.
 
