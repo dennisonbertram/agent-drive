@@ -34,15 +34,15 @@ jobs:
             exit 0
           fi
           base_sha="${{ github.event.pull_request.base.sha }}"
-          files=$(git diff --name-only "$base_sha...HEAD")
-          echo "Changed files:"
-          echo "$files"
-          if echo "$files" | grep -qE '^(apps/|packages/|tests/|scripts/|docker/|docker-compose\.yml|package\.json|pnpm-lock\.yaml|vitest\.|playwright\.config\.ts|\.github/workflows/ci\.yml|tsconfig)'; then
+          git diff --name-only "$base_sha...HEAD" > /tmp/changed-files.txt
+          echo "Changed files ($(wc -l < /tmp/changed-files.txt)):"
+          head -n 50 /tmp/changed-files.txt
+          if grep -qE '^(apps/|packages/|tests/|scripts/|docker/|docker-compose\.yml|package\.json|pnpm-lock\.yaml|vitest\.|playwright\.config\.ts|\.github/workflows/ci\.yml|tsconfig)' /tmp/changed-files.txt; then
             echo "integration=true" >> "$GITHUB_OUTPUT"
           else
             echo "integration=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "$files" | grep -qE '^(native/mount/|packages/agent-drive/|scripts/build-linux-mount\.sh|scripts/mount-smoke\.mjs|package\.json|pnpm-lock\.yaml|\.github/workflows/ci\.yml)'; then
+          if grep -qE '^(native/mount/|packages/agent-drive/|scripts/build-linux-mount\.sh|scripts/mount-smoke\.mjs|package\.json|pnpm-lock\.yaml|\.github/workflows/ci\.yml)' /tmp/changed-files.txt; then
             echo "mount=true" >> "$GITHUB_OUTPUT"
           else
             echo "mount=false" >> "$GITHUB_OUTPUT"
