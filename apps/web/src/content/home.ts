@@ -59,11 +59,11 @@ export const FAQ = [
   },
   {
     q: 'Which agents work with it?',
-    a: 'Any agent that can run a shell command or use an MCP server. We have tested Claude Code, Codex, pi and opencode.',
+    a: 'Any agent that can run a shell command or use an MCP server. We have tested Claude Code, Codex, pi and opencode. Hosted assistants with no shell connect through our remote MCP server instead.',
   },
   {
     q: "Can a chat assistant in a vendor's cloud use it?",
-    a: "Not yet. Encryption happens on the agent's own machine, so it needs a shell or a local MCP server.",
+    a: 'Yes. Add the remote MCP server `https://agentdrive.xyz/mcp`, sign in to Agent Drive and pick a drive. We have tested Claude Code over remote MCP and Grok Bot. For a drive you connect this way, Agent Drive keeps the drive key and can read its files. Drives you never connect stay unreadable to us.',
   },
   {
     q: 'What counts as an API operation?',
