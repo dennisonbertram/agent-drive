@@ -4,7 +4,7 @@ This page explains what Agent Drive stores, what the service can and cannot see,
 
 ## What it is
 
-Agent Drive is encrypted file storage for AI agents. An agent saves files to a drive as it works. The agent's machine encrypts each file before upload, so the service stores only ciphertext. When a sandbox ends or the work moves to another machine or another agent platform, the files are still in the drive.
+Agent Drive is encrypted file storage for AI agents. An agent saves files to a drive as it works. The service stores only ciphertext. When a sandbox ends or the work moves to another machine or another agent platform, the files are still in the drive.
 
 A person signs up, then approves each agent once in the browser. An agent that can add a remote MCP server connects through it, which is the preferred way; Agent Drive then keeps that drive's key and can read its files (see [Remote MCP for hosted assistants](remote-mcp.md)). An agent connected with the CLI keeps the drive key on its own machine, and Agent Drive cannot read its files.
 
@@ -22,7 +22,7 @@ Do not put secrets in file names, paths, tags or descriptions. Put them inside f
 Two exceptions:
 
 - If you set up the OpenRouter webhook for [trace capture](trace-capture.md), the server receives each trace over TLS and encrypts it to the drive's inbox key. It never holds the drive key.
-- If you connect a drive to a hosted assistant through [remote MCP](remote-mcp.md), the server keeps that drive's key (encrypted with a server secret) and can read that drive's contents. Drives you never connect stay unreadable to the service.
+- If you connect a drive to a hosted assistant through [remote MCP](remote-mcp.md), the server keeps that drive's key encrypted so that only the assistant's access can open it, and handles that drive's contents while the assistant works. Drives you never connect stay unreadable to the service.
 
 If you lose the drive key and have no recovery file, nobody can open the files, including us. See [Back up and recover your drive key](backup-and-recovery.md) and the [Threat model](threat-model.md).
 

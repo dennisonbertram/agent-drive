@@ -1,5 +1,6 @@
 import { getPool, withTransaction } from '../db/client';
 import { deleteObject } from './storage';
+import { deleteSpentLegacyKeys } from './oauth';
 
 type ExpiredIntent = { id: string; staging_key: string };
 
@@ -88,5 +89,7 @@ export async function cleanupDeviceAuthorizations() {
   const codes = await getPool().query(
     "DELETE FROM oauth_codes WHERE created_at < now() - interval '24 hours'",
   );
-  return (removed.rowCount ?? 0) + (codes.rowCount ?? 0);
+  // Legacy server-openable drive keys that no connection needs any more (docs/crypto.md).
+  const legacy = await deleteSpentLegacyKeys();
+  return (removed.rowCount ?? 0) + (codes.rowCount ?? 0) + legacy;
 }

@@ -254,10 +254,29 @@ export const vaultLockPeers = {
     }
   },
   subscribe(onLock: () => void) {
-    const active = lockChannel();
-    if (!active) return;
-    active.addEventListener('message', (event: MessageEvent) => {
+    // Best-effort like notify: no channel (or a throwing one) means no cross-tab lock, never
+    // an error — the local lock path does not depend on this.
+    let active: BroadcastChannel | undefined;
+    try {
+      active = lockChannel();
+    } catch {
+      return () => undefined;
+    }
+    if (!active) return () => undefined;
+    const listener = (event: MessageEvent) => {
       if (event.data === 'lock') onLock();
-    });
+    };
+    try {
+      active.addEventListener('message', listener);
+    } catch {
+      return () => undefined;
+    }
+    return () => {
+      try {
+        active.removeEventListener('message', listener);
+      } catch {
+        // Detach is best-effort like attach.
+      }
+    };
   },
 };

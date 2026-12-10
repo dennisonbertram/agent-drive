@@ -287,6 +287,9 @@ export const apiKeys = pgTable(
     oauthClientId: uuid('oauth_client_id').references((): AnyPgColumn => oauthClients.id, {
       onDelete: 'set null',
     }),
+    // Remote MCP: the drive key wrapped under the server secret and this key's own token (docs/
+    // crypto.md). A trigger (migration 0035) clears it when the key is revoked or loses its drive.
+    mcpWrapped: text('mcp_wrapped'),
     driveIds: uuid('drive_ids')
       .array()
       .notNull()
@@ -1112,6 +1115,8 @@ export const oauthCodes = pgTable(
     expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }).notNull(),
     consumedAt: timestamp('consumed_at', { withTimezone: true, mode: 'date' }),
     apiKeyId: uuid('api_key_id').references(() => apiKeys.id, { onDelete: 'set null' }),
+    // The drive key wrapped under the server secret and this code, until the code is used.
+    mcpWrapped: text('mcp_wrapped'),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (table) => [
@@ -1123,8 +1128,8 @@ export const oauthCodes = pgTable(
   ],
 );
 
-// Server-side escrow of a drive key, only for drives the owner connected to a remote assistant.
-// `wrapped` is AES-256-GCM under a key derived from AGENT_DRIVE_MCP_SECRET (docs/crypto.md).
+// Legacy (v1) remote MCP escrow: wrapped under AGENT_DRIVE_MCP_SECRET alone (docs/crypto.md). No
+// longer written; each row is deleted once every connection to its drive has its own wrap.
 export const mcpDriveKeys = pgTable(
   'mcp_drive_keys',
   {
@@ -1136,6 +1141,31 @@ export const mcpDriveKeys = pgTable(
   (table) => [
     foreignKey({
       name: 'mcp_drive_keys_drive_account_fk',
+      columns: [table.driveId, table.accountId],
+      foreignColumns: [drives.id, drives.accountId],
+    }).onDelete('cascade'),
+  ],
+);
+
+// Remote MCP recovery codes: per drive and agent, the drive key wrapped under the server secret and
+// a code only the assistant holds (docs/crypto.md). `salt` lets an open connection show the same
+// code again. Deleted with the drive, the account, or when the agent is revoked.
+export const mcpRecoveryKeys = pgTable(
+  'mcp_recovery_keys',
+  {
+    driveId: uuid('drive_id').notNull(),
+    accountId: uuid('account_id').notNull(),
+    agentId: uuid('agent_id')
+      .notNull()
+      .references(() => agents.id, { onDelete: 'cascade' }),
+    salt: text('salt').notNull(),
+    wrapped: text('wrapped').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.driveId, table.agentId] }),
+    foreignKey({
+      name: 'mcp_recovery_keys_drive_account_fk',
       columns: [table.driveId, table.accountId],
       foreignColumns: [drives.id, drives.accountId],
     }).onDelete('cascade'),

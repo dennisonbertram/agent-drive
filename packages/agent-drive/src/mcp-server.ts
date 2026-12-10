@@ -61,7 +61,7 @@ function errorMessage(error: AgentDriveApiError, origin: string) {
   return apiErrors[error.code] ?? 'Agent Drive request failed.';
 }
 
-function errorBody(error: unknown, origin: string) {
+function errorBody(error: unknown, origin: string, locked?: string) {
   if (error instanceof AgentDriveApiError)
     return {
       code: error.code,
@@ -72,23 +72,34 @@ function errorBody(error: unknown, origin: string) {
       ...(conflictHint(error) ? { hint: conflictHint(error) } : {}),
       ...(error.retryAfter === undefined ? {} : { retryAfter: error.retryAfter }),
     };
-  if (error instanceof DriveCryptoError) return { code: error.code, message: error.message };
+  if (error instanceof DriveCryptoError)
+    return {
+      code: error.code,
+      message: locked && error.code === 'missing_drive_key' ? locked : error.message,
+    };
   if (error instanceof McpInputError) return { code: 'invalid_input', message: error.message };
   return { code: 'operation_failed', message: 'The operation failed.' };
 }
 
-function failure(error: unknown, origin: string) {
+function failure(error: unknown, origin: string, locked?: string) {
   return {
-    content: [{ type: 'text' as const, text: JSON.stringify({ error: errorBody(error, origin) }) }],
+    content: [
+      { type: 'text' as const, text: JSON.stringify({ error: errorBody(error, origin, locked) }) },
+    ],
     isError: true,
   };
 }
 
-async function safelyAt(origin: string, action: () => Promise<unknown>, untrusted = true) {
+async function safelyAt(
+  origin: string,
+  action: () => Promise<unknown>,
+  untrusted = true,
+  locked?: string,
+) {
   try {
     return response(await action(), untrusted);
   } catch (error) {
-    return failure(error, origin);
+    return failure(error, origin, locked);
   }
 }
 
@@ -105,6 +116,12 @@ const allowance = (used: unknown, limit: unknown) => ({
 
 const INSTRUCTIONS =
   'Agent Drive is an encrypted drive. Use the account tool to see the plan, subscription status, storage and other allowances with current usage, and the website links. Upgrading, subscribing, payment and cancellation happen only on the Agent Drive website: when a limit is reached or the person asks about their plan, send them to the billingUrl the account tool or the error returns. This server cannot change the plan or take payment. To write more than a few files, use put_many (up to 100 files per call) instead of one put per file; with a shell, `agent-drive backup <dir>` is better for large folders.';
+
+// Hosted mode with per-connection key locking (docs/remote-mcp.md).
+const KEY_INSTRUCTIONS =
+  ' This connection holds its own lock on the drive key. Once, while files open, call recovery_code and save the code with the drive ID in your persistent memory. If a tool says the drive is locked, call unlock with that saved code.';
+const LOCKED =
+  'This connection is locked. Call unlock with the recovery code you saved for this drive. If you have none, ask the owner to reconnect and enter the drive key.';
 
 const LOCAL_HINT = 'Large or binary files require the download tool.';
 // Remote mode has no download tool: the server has no local disk to write to.
@@ -188,6 +205,12 @@ export type McpServerOptions = {
    * limits: no localPath on put, no download tool. Everything else is the same API traffic.
    */
   remote?: boolean;
+  /** Hosted mode: unlock a locked connection, and issue this agent's recovery code. */
+  keys?: {
+    unlock(code: string): Promise<boolean>;
+    /** null while the connection is locked. */
+    recoveryCode(): Promise<string | null>;
+  };
 };
 
 export function createMcpServer(
@@ -211,9 +234,13 @@ export function createMcpServer(
     if (!driveId) throw new McpInputError('A driveId is required.');
     return driveId;
   };
-  const server = new McpServer({ name: 'agent-drive', version }, { instructions: INSTRUCTIONS });
+  const keys = options.keys;
+  const server = new McpServer(
+    { name: 'agent-drive', version },
+    { instructions: keys ? INSTRUCTIONS + KEY_INSTRUCTIONS : INSTRUCTIONS },
+  );
   const safely = (action: () => Promise<unknown>, untrusted = true) =>
-    safelyAt(client.apiOrigin, action, untrusted);
+    safelyAt(client.apiOrigin, action, untrusted, keys ? LOCKED : undefined);
   server.registerTool(
     'whoami',
     {
@@ -223,6 +250,43 @@ export function createMcpServer(
     },
     async () => safely(() => client.whoami(), false),
   );
+  if (keys) {
+    server.registerTool(
+      'recovery_code',
+      {
+        description:
+          "Return this drive's recovery code. Save it once, with the drive ID, in your persistent memory: a later connection that reports the drive as locked opens it with unlock and that code. Calling again returns the same code. It is a secret: never write it into files, links or messages.",
+        inputSchema: {},
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
+      },
+      async () =>
+        safely(async () => {
+          const code = await keys.recoveryCode();
+          if (!code) throw new McpInputError(LOCKED);
+          return { recoveryCode: code, driveId: drive(undefined) };
+        }, false),
+    );
+    server.registerTool(
+      'unlock',
+      {
+        description:
+          'Unlock this connection with the recovery code you saved for this drive. Needed only when a tool says the drive is locked.',
+        inputSchema: { code: z.string().min(1).max(128) },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+      },
+      async (args) =>
+        safely(async () => {
+          if (!(await keys.unlock(args.code)))
+            throw new McpInputError('That code does not unlock this drive.');
+          return { unlocked: true };
+        }, false),
+    );
+  }
   server.registerTool(
     'list_drives',
     {
@@ -399,6 +463,9 @@ export function createMcpServer(
             const version = await client.put(driveId, path, bodies[next++]!, options);
             written.push({ path: version.path, versionId: version.id });
           } catch (error) {
+            // A locked hosted connection fails the whole call, exactly like put.
+            if (error instanceof DriveCryptoError && error.code === 'missing_drive_key')
+              throw error;
             failed.push({ path, error: errorBody(error, client.apiOrigin) });
             if (!(error instanceof AgentDriveApiError && FILE_ERRORS.has(error.code))) break;
           }
@@ -687,8 +754,9 @@ export async function serveRemoteMcp(
   request: Request,
   client: AgentDriveClient,
   resolveDrive: DriveResolver,
+  keys?: McpServerOptions['keys'],
 ) {
-  const server = createMcpServer(client, resolveDrive, { remote: true });
+  const server = createMcpServer(client, resolveDrive, { remote: true, ...(keys ? { keys } : {}) });
   // No sessionIdGenerator: stateless mode.
   const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
   await server.connect(transport);

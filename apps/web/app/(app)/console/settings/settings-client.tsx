@@ -154,6 +154,9 @@ export default function SettingsClient({ clerkEnabled }: { clerkEnabled: boolean
   const auditTable = useRef<HTMLDivElement>(null);
   const receipt = useRef<HTMLParagraphElement>(null);
   const [audit, setAudit] = useState<Page<Audit>>({ items: [], nextCursor: null });
+  // Retires in-flight "Load older" answers: a fresh first page — from a "Show my page views"
+  // toggle, a Refresh, or unmount — makes their merge and busy-flag cleanup stale.
+  const auditEpoch = useRef(0);
   const [selectedId, setSelectedId] = useState('');
   const [driveConfirmation, setDriveConfirmation] = useState('');
   const [accountConfirmation, setAccountConfirmation] = useState('');
@@ -167,6 +170,8 @@ export default function SettingsClient({ clerkEnabled }: { clerkEnabled: boolean
   const selected = drives.find((drive) => drive.id === selectedId);
 
   const reload = useCallback(async () => {
+    auditEpoch.current += 1;
+    const epoch = auditEpoch.current;
     const deletions = await api<Page<Deletion>>('deletions?limit=25');
     setJobs(deletions.items);
     setJobsCursor(deletions.nextCursor);
@@ -177,9 +182,20 @@ export default function SettingsClient({ clerkEnabled }: { clerkEnabled: boolean
     setSelectedId((current) =>
       nextDrives.some((drive) => drive.id === current) ? current : (nextDrives[0]?.id ?? ''),
     );
-    setAudit(await api<Page<Audit>>(`audit?limit=25${showViews ? '' : '&consoleReads=0'}`));
+    const auditPage = await api<Page<Audit>>(`audit?limit=25${showViews ? '' : '&consoleReads=0'}`);
+    // A newer reload — filter toggle, Refresh, or unmount — owns the table now; an obsolete
+    // first page must not overwrite it.
+    if (epoch !== auditEpoch.current) return;
+    setAudit(auditPage);
     auditTable.current?.scrollTo({ top: 0 });
   }, [showViews]);
+
+  useEffect(
+    () => () => {
+      auditEpoch.current += 1;
+    },
+    [],
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -210,20 +226,24 @@ export default function SettingsClient({ clerkEnabled }: { clerkEnabled: boolean
 
   async function moreAudit() {
     if (!audit.nextCursor) return;
+    const epoch = auditEpoch.current;
     setBusy('audit');
     setLoadError('');
     try {
       const next = await api<Page<Audit>>(
         `audit?${new URLSearchParams({ limit: '25', cursor: audit.nextCursor })}${showViews ? '' : '&consoleReads=0'}`,
       );
+      if (epoch !== auditEpoch.current) return;
       setAudit((current) => ({
         items: [...current.items, ...next.items],
         nextCursor: next.nextCursor,
       }));
     } catch (error) {
+      if (epoch !== auditEpoch.current) return;
       setLoadError(message(error));
     } finally {
-      setBusy(null);
+      // A stale request must not clear the spinner a newer load owns.
+      if (epoch === auditEpoch.current) setBusy(null);
     }
   }
 

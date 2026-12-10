@@ -18,7 +18,7 @@ Instruction a human gives you: Set up Agent Drive: ${origin}/llms.txt
 - You can add a remote MCP server: use the MCP server (preferred).
 - You have a shell and cannot add a remote MCP server: use the CLI.
 
-With the MCP server, Agent Drive keeps the drive key and can read that drive's files. With the
+With the MCP server, Agent Drive handles that drive's files while you use it. With the
 CLI, files are encrypted on your machine and Agent Drive cannot read them.
 
 ## Connect with the MCP server (preferred)
@@ -197,7 +197,8 @@ under "Choose recovery file" (the console accepts the bundle as a file).
 ## Rules
 
 - Never print, log, or paste API keys or drive keys. Do not ask the human to paste them.
-- You may store secrets inside files, because file contents are encrypted. Never put secrets in
+- You may store secrets inside files, because file contents are encrypted (over the remote MCP server, Agent Drive handles them in plain
+  text while you work). Never put secrets in
   file names, paths, tags, or descriptions.
 - Never store a drive key in the drive it unlocks.
 - Never share files that contain secrets.

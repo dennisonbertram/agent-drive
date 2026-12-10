@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { looksBinary, previewKind, previewMime, svgDataUrl } from './preview';
+import { looksBinary, PreviewPlaintext, previewKind, previewMime, svgDataUrl } from './preview';
 
 describe('preview', () => {
   it('classifies by extension', () => {
@@ -42,5 +42,26 @@ describe('preview', () => {
     const late = new Uint8Array(9000).fill(65);
     late[8500] = 0;
     expect(looksBinary(late)).toBe(false);
+  });
+});
+
+describe('PreviewPlaintext', () => {
+  it('zeroes replaced and released bytes, and only once each', () => {
+    const owner = new PreviewPlaintext();
+    const first = new Uint8Array([1, 2, 3]);
+    const second = new Uint8Array([4, 5, 6]);
+    owner.hold(first);
+    // A non-ready view replaces the display: the old plaintext is erased, nothing held.
+    owner.hold(null);
+    expect([...first]).toEqual([0, 0, 0]);
+    owner.hold(second);
+    owner.release();
+    expect([...second]).toEqual([0, 0, 0]);
+    // Releasing twice or holding nothing is a no-op, never a second wipe of live bytes.
+    owner.release();
+    const third = new Uint8Array([7, 8, 9]);
+    owner.hold(third);
+    owner.release();
+    expect([...third]).toEqual([0, 0, 0]);
   });
 });

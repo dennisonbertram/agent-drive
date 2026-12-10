@@ -195,18 +195,14 @@ const wrapAad = (r: Pick<AccountKeyRecord, 'accountId' | 'id' | 'wrapGeneration'
     `agent-drive:account-key:v1:${r.accountId}:${r.id}:${r.wrapGeneration}:${r.publicKey}`,
   );
 
-async function wrapPrivateKey(
+async function sealPrivateKey(
   privateKey: CryptoKey,
-  passphrase: string,
-  iterations: number,
+  kek: CryptoKey,
+  iv: Uint8Array<ArrayBuffer>,
   meta: Pick<AccountKeyRecord, 'accountId' | 'id' | 'wrapGeneration' | 'publicKey'>,
 ) {
-  const subtle = globalThis.crypto.subtle;
-  const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
-  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
-  const kek = await deriveKek(passphrase, salt, iterations);
   const wrapped = new Uint8Array(
-    await subtle.wrapKey('pkcs8', privateKey, kek, {
+    await globalThis.crypto.subtle.wrapKey('pkcs8', privateKey, kek, {
       name: 'AES-GCM',
       iv,
       additionalData: wrapAad(meta),
@@ -216,6 +212,19 @@ async function wrapPrivateKey(
   out[0] = 1;
   out.set(iv, 1);
   out.set(wrapped, 13);
+  return out;
+}
+
+async function wrapPrivateKey(
+  privateKey: CryptoKey,
+  passphrase: string,
+  iterations: number,
+  meta: Pick<AccountKeyRecord, 'accountId' | 'id' | 'wrapGeneration' | 'publicKey'>,
+) {
+  const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const kek = await deriveKek(passphrase, salt, iterations);
+  const out = await sealPrivateKey(privateKey, kek, iv, meta);
   return {
     wrappedPrivateKey: b64u(out),
     kdf: { name: KDF_NAME, iterations, salt: b64u(salt) } as AccountKeyRecord['kdf'],
@@ -260,15 +269,29 @@ export async function createAccountKey(
   const pair = await subtle.generateKey(EC, true, ['deriveBits']);
   const publicKey = b64u(new Uint8Array(await subtle.exportKey('raw', pair.publicKey)));
   const meta = { accountId, id: globalThis.crypto.randomUUID(), wrapGeneration: 1, publicKey };
-  const { wrappedPrivateKey, kdf } = await wrapPrivateKey(
-    pair.privateKey,
-    passphrase,
-    iterations,
-    meta,
+  // One PBKDF2 run pays for both the wrap and the immediate unlock below.
+  const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const kek = await deriveKek(passphrase, salt, iterations);
+  const sealed = await sealPrivateKey(pair.privateKey, kek, iv, meta);
+  const record: AccountKeyRecord = {
+    ...meta,
+    format: 1,
+    wrappedPrivateKey: b64u(sealed),
+    kdf: { name: KDF_NAME, iterations, salt: b64u(salt) },
+  };
+  // Hand back the same non-extractable key that unlock would produce, unwrapped with the KEK
+  // already derived rather than paying for PBKDF2 a second time.
+  const privateKey = await subtle.unwrapKey(
+    'pkcs8',
+    sealed.slice(13),
+    kek,
+    { name: 'AES-GCM', iv, additionalData: wrapAad(record) },
+    EC,
+    false,
+    ['deriveBits'],
   );
-  const record: AccountKeyRecord = { ...meta, format: 1, wrappedPrivateKey, kdf };
-  // Hand back the same non-extractable key that unlock would produce.
-  return { record, privateKey: await unwrapPrivateKey(record, passphrase, false) };
+  return { record, privateKey };
 }
 
 /** Validates `raw`, then unwraps the private key. Throws "That passphrase is not correct." */

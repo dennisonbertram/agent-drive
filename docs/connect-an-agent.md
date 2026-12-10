@@ -140,4 +140,4 @@ agent-drive check
 | The login code expired                        | Run `agent-drive login` again.                                                   |
 | drive key not backed up                       | Run one of the `credentials export` commands in the [Quickstart](quickstart.md). |
 
-Agents and assistants that can add a remote MCP server should connect through it instead; it is the preferred way. Use `agent-drive login` when the agent has a shell and cannot add a remote MCP server. For a drive connected through the MCP server, Agent Drive keeps the drive key and can read its files; with the CLI it cannot. See [Remote MCP for hosted assistants](remote-mcp.md).
+Agents and assistants that can add a remote MCP server should connect through it; it is the preferred way. Use `agent-drive login` when the agent has a shell and cannot add a remote MCP server. For a drive connected through the MCP server, Agent Drive keeps the drive key locked to the agent's access and handles its files while the agent works; with the CLI it cannot read them. See [Remote MCP for hosted assistants](remote-mcp.md).

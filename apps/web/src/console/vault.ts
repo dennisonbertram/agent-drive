@@ -44,9 +44,15 @@ export type VaultDeps = {
   persisted?: PersistedStore | undefined;
   /**
    * Cross-tab lock channel: notified when this tab locks the browser key so every other tab
-   * drops its in-memory key; subscribe locks this vault when another tab posts one.
+   * drops its in-memory key; subscribe locks this vault when another tab posts one and returns
+   * the unsubscribe the owning effect calls on cleanup.
    */
-  peers?: { notify: () => void; subscribe: (onLock: () => void) => void } | undefined;
+  peers?:
+    | {
+        notify: () => void;
+        subscribe: (onLock: () => void) => () => void;
+      }
+    | undefined;
   /** The currently signed-in user id; persisted keys written under another user are ignored. */
   owner?: (() => string | null) | undefined;
   onLocked?: ((reason: LockReason) => void) | undefined;
@@ -123,10 +129,7 @@ export class Vault {
   /** Live passkey ceremonies — every epoch/seq bump aborts them with the work they serve. */
   private ceremonies = new Set<AbortController>();
 
-  constructor(private deps: VaultDeps) {
-    // A "Lock this browser" in any other tab drops this tab's in-memory key immediately.
-    this.deps.peers?.subscribe(() => this.lock('manual'));
-  }
+  constructor(private deps: VaultDeps) {}
 
   get slotCount() {
     return this.slots.size;
@@ -691,11 +694,15 @@ export class Vault {
     const sealed = await sealToAccount(record.publicKey, record.id, driveId, key);
     if (!alive()) return 'stale';
     try {
-      const result = (await this.deps.request(`drives/${driveId}/account-key`, 'POST', {
-        keyId: record.id,
-        expectedRevision: existing?.revision ?? this.slotRevisions.get(driveId) ?? null,
-        sealed,
-      })) as { revision: number };
+      const result = (await this.deps.request(
+        `drives/${encodeURIComponent(driveId)}/account-key`,
+        'POST',
+        {
+          keyId: record.id,
+          expectedRevision: existing?.revision ?? this.slotRevisions.get(driveId) ?? null,
+          sealed,
+        },
+      )) as { revision: number };
       if (epoch === this.epoch) {
         this.slots.set(driveId, {
           driveId,
@@ -867,6 +874,16 @@ export class Vault {
     this.status = this.record ? 'locked' : 'none';
     this.emit();
     this.deps.onLocked?.(reason);
+  }
+
+  /**
+   * Subscribes this vault to the cross-tab lock channel: a "Lock this browser" in any other
+   * tab drops this tab's in-memory key immediately. Call only from a committed effect — the
+   * constructor runs during React render, where a Strict Mode-discarded instance would leak
+   * the listener. The returned function detaches; call it on unmount.
+   */
+  subscribePeers(): () => void {
+    return this.deps.peers?.subscribe(() => this.lock('manual')) ?? (() => undefined);
   }
 
   private notifyPeers() {

@@ -61,7 +61,7 @@ describe('GET /llms.txt', () => {
     expect(cli).toBeGreaterThan(mcp);
     expect(body).toContain('You have a shell and cannot add a remote MCP server: use the CLI.');
     expect(body).toContain(
-      "With the MCP server, Agent Drive keeps the drive key and can read that drive's files. With the\nCLI, files are encrypted on your machine and Agent Drive cannot read them.",
+      "With the MCP server, Agent Drive handles that drive's files while you use it. With the\nCLI, files are encrypted on your machine and Agent Drive cannot read them.",
     );
     expect(body).not.toContain('prefer the local setup');
     expect(body.indexOf('add https://example.test/mcp (preferred)')).toBeLessThan(
