@@ -61,61 +61,25 @@ function errorMessage(error: AgentDriveApiError, origin: string) {
   return apiErrors[error.code] ?? 'Agent Drive request failed.';
 }
 
+function errorBody(error: unknown, origin: string) {
+  if (error instanceof AgentDriveApiError)
+    return {
+      code: error.code,
+      message: errorMessage(error, origin),
+      ...(error.upgradeUrl ? { upgradeUrl: error.upgradeUrl } : {}),
+      ...(error.state ? { state: error.state } : {}),
+      ...(error.currentVersionId === undefined ? {} : { currentVersionId: error.currentVersionId }),
+      ...(conflictHint(error) ? { hint: conflictHint(error) } : {}),
+      ...(error.retryAfter === undefined ? {} : { retryAfter: error.retryAfter }),
+    };
+  if (error instanceof DriveCryptoError) return { code: error.code, message: error.message };
+  if (error instanceof McpInputError) return { code: 'invalid_input', message: error.message };
+  return { code: 'operation_failed', message: 'The operation failed.' };
+}
+
 function failure(error: unknown, origin: string) {
-  if (error instanceof AgentDriveApiError) {
-    return {
-      content: [
-        {
-          type: 'text' as const,
-          text: JSON.stringify({
-            error: {
-              code: error.code,
-              message: errorMessage(error, origin),
-              ...(error.upgradeUrl ? { upgradeUrl: error.upgradeUrl } : {}),
-              ...(error.state ? { state: error.state } : {}),
-              ...(error.currentVersionId === undefined
-                ? {}
-                : { currentVersionId: error.currentVersionId }),
-              ...(conflictHint(error) ? { hint: conflictHint(error) } : {}),
-              ...(error.retryAfter === undefined ? {} : { retryAfter: error.retryAfter }),
-            },
-          }),
-        },
-      ],
-      isError: true,
-    };
-  }
-  if (error instanceof DriveCryptoError) {
-    return {
-      content: [
-        {
-          type: 'text' as const,
-          text: JSON.stringify({ error: { code: error.code, message: error.message } }),
-        },
-      ],
-      isError: true,
-    };
-  }
-  if (error instanceof McpInputError) {
-    return {
-      content: [
-        {
-          type: 'text' as const,
-          text: JSON.stringify({ error: { code: 'invalid_input', message: error.message } }),
-        },
-      ],
-      isError: true,
-    };
-  }
   return {
-    content: [
-      {
-        type: 'text' as const,
-        text: JSON.stringify({
-          error: { code: 'operation_failed', message: 'The operation failed.' },
-        }),
-      },
-    ],
+    content: [{ type: 'text' as const, text: JSON.stringify({ error: errorBody(error, origin) }) }],
     isError: true,
   };
 }
@@ -140,7 +104,7 @@ const allowance = (used: unknown, limit: unknown) => ({
 });
 
 const INSTRUCTIONS =
-  'Agent Drive is an encrypted drive. Use the account tool to see the plan, subscription status, storage and other allowances with current usage, and the website links. Upgrading, subscribing, payment and cancellation happen only on the Agent Drive website: when a limit is reached or the person asks about their plan, send them to the billingUrl the account tool or the error returns. This server cannot change the plan or take payment.';
+  'Agent Drive is an encrypted drive. Use the account tool to see the plan, subscription status, storage and other allowances with current usage, and the website links. Upgrading, subscribing, payment and cancellation happen only on the Agent Drive website: when a limit is reached or the person asks about their plan, send them to the billingUrl the account tool or the error returns. This server cannot change the plan or take payment. To write more than a few files, use put_many (up to 100 files per call) instead of one put per file; with a shell, `agent-drive backup <dir>` is better for large folders.';
 
 const LOCAL_HINT = 'Large or binary files require the download tool.';
 // Remote mode has no download tool: the server has no local disk to write to.
@@ -205,6 +169,18 @@ type DriveResolver = (driveId: string | undefined) => string;
 
 // Remote text writes travel in one HTTP body (the transport caps it at 4 MiB).
 const REMOTE_TEXT_LIMIT = 3 * 1024 * 1024;
+
+// put_many caps, sized for the hosted /mcp route (docs/mcp-tools.md):
+// - text totals at most REMOTE_TEXT_LIMIT, so the request fits Vercel's 4.5 MB body limit;
+// - 100 files: each put is 2 API requests (upload intent + commit), counted against the key's
+//   per-minute rate limit (600 by default) even in-process, so one call uses at most 200;
+// - files are written one at a time (one database connection), and none starts after 40 s so
+//   the call answers inside /mcp's 60 s maxDuration; the rest come back as notAttempted.
+const PUT_MANY_FILES = 100;
+const PUT_MANY_BUDGET_MS = 40_000;
+// Errors about one file. Anything else (plan, quota, rate limit, scope, key, storage) would
+// repeat for every file, so the batch stops there.
+const FILE_ERRORS = new Set(['conflict', 'validation_error']);
 
 export type McpServerOptions = {
   /**
@@ -382,6 +358,52 @@ export function createMcpServer(
             : await putFile(client, driveId, localPath!, args.path, options);
         const folderUrl = consoleFolderUrl(client.apiOrigin, driveId, version.path);
         return folderUrl ? { ...version, folderUrl } : version;
+      }),
+  );
+  server.registerTool(
+    'put_many',
+    {
+      description: `Encrypt and upload up to ${PUT_MANY_FILES} text files in one call (3 MiB of text in total). Use it instead of repeated put calls when writing more than a few files. Each file is written exactly like put: create-only unless overwrite is true. Returns written, failed (with each file's error) and notAttempted paths. Conflict and validation errors skip that file; any other error (plan, quota, rate limit, permission) stops the batch. To retry, send the failed and notAttempted files again; files already written fail with conflict unless overwrite is set. With a shell, \`agent-drive backup <dir>\` uploads a large folder faster.`,
+      inputSchema: {
+        driveId: id.optional(),
+        files: z
+          .array(z.object({ path, text: z.string().max(REMOTE_TEXT_LIMIT) }))
+          .min(1)
+          .max(PUT_MANY_FILES),
+        overwrite: z.boolean().optional(),
+        tags: z.array(z.string()).optional(),
+        userId: z.string().optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    },
+    async (args) =>
+      safely(async () => {
+        const bodies = args.files.map((file) => new TextEncoder().encode(file.text));
+        if (bodies.reduce((total, body) => total + body.byteLength, 0) > REMOTE_TEXT_LIMIT)
+          throw new McpInputError(
+            'The files total more than 3 MiB of text. Split them into smaller put_many calls.',
+          );
+        const driveId = drive(args.driveId);
+        const options = {
+          ...(args.overwrite ? { mode: 'overwrite' as const } : {}),
+          ...(args.tags ? { tags: args.tags } : {}),
+          ...(args.userId ? { userId: args.userId } : {}),
+        };
+        const written: Array<{ path: string; versionId: string }> = [];
+        const failed: Array<{ path: string; error: ReturnType<typeof errorBody> }> = [];
+        const deadline = Date.now() + PUT_MANY_BUDGET_MS;
+        let next = 0;
+        while (next < args.files.length && Date.now() < deadline) {
+          const path = args.files[next]!.path;
+          try {
+            const version = await client.put(driveId, path, bodies[next++]!, options);
+            written.push({ path: version.path, versionId: version.id });
+          } catch (error) {
+            failed.push({ path, error: errorBody(error, client.apiOrigin) });
+            if (!(error instanceof AgentDriveApiError && FILE_ERRORS.has(error.code))) break;
+          }
+        }
+        return { written, failed, notAttempted: args.files.slice(next).map((file) => file.path) };
       }),
   );
   server.registerTool(

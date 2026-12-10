@@ -318,6 +318,7 @@ describe('MCP product tools over stdio', () => {
         'list_drives',
         'move',
         'put',
+        'put_many',
         'recent',
         'restore',
         'search',
@@ -363,6 +364,45 @@ describe('MCP product tools over stdio', () => {
           hint: expect.stringContaining('--if-version'),
         },
       });
+      // put_many writes each file like put: a create-only conflict fails that file only.
+      const batch = [
+        { path: '/mcp/bulk/a.txt', text: 'bulk A' },
+        { path: '/mcp/marker.txt', text: 'create-only conflict' },
+        { path: '/mcp/bulk/b.txt', text: 'bulk B' },
+      ];
+      const many = await call(mcp.client, 'put_many', { driveId, files: batch });
+      expect(many.result.isError).not.toBe(true);
+      expect(many.value.data).toEqual({
+        written: [
+          { path: '/mcp/bulk/a.txt', versionId: expect.any(String) },
+          { path: '/mcp/bulk/b.txt', versionId: expect.any(String) },
+        ],
+        failed: [
+          {
+            path: '/mcp/marker.txt',
+            error: expect.objectContaining({ code: 'conflict', currentVersionId: firstVersion }),
+          },
+        ],
+        notAttempted: [],
+      });
+      const bulkRead = await call(mcp.client, 'get', { driveId, path: '/mcp/bulk/b.txt' });
+      expect((bulkRead.value.data as { text: string }).text).toBe('bulk B');
+      // Retrying the whole batch writes nothing twice.
+      const retried = await call(mcp.client, 'put_many', { driveId, files: batch });
+      expect((retried.value.data as { written: unknown[] }).written).toEqual([]);
+      expect(
+        (retried.value.data as { failed: Array<{ error: { code: string } }> }).failed.map(
+          (item) => item.error.code,
+        ),
+      ).toEqual(['conflict', 'conflict', 'conflict']);
+      const tooBig = await call(mcp.client, 'put_many', {
+        driveId,
+        files: [
+          { path: '/mcp/big-1.txt', text: 'x'.repeat(2 * 1024 * 1024) },
+          { path: '/mcp/big-2.txt', text: 'x'.repeat(2 * 1024 * 1024) },
+        ],
+      });
+      expect(tooBig.value).toMatchObject({ error: { code: 'invalid_input' } });
       const fetched = await call(mcp.client, 'get', { driveId, path: '/mcp/marker.txt' });
       expect((fetched.value.data as { text: string }).text).toBe(marker);
       expect(fetched.value.untrusted).toBe(true);
@@ -618,6 +658,28 @@ describe('MCP product tools over stdio', () => {
         },
       });
       expect(JSON.stringify(result.value)).not.toContain('configured spend cap');
+      // A plan refusal stops the batch and keeps the upgrade link.
+      const bulk = await call(paymentRequired.client, 'put_many', {
+        driveId,
+        files: [
+          { path: '/billing-cap-1.txt', text: 'one' },
+          { path: '/billing-cap-2.txt', text: 'two' },
+        ],
+      });
+      expect(bulk.value.data).toEqual({
+        written: [],
+        failed: [
+          {
+            path: '/billing-cap-1.txt',
+            error: expect.objectContaining({
+              code: 'payment_required',
+              message: expect.stringContaining('spend cap has been reached'),
+              upgradeUrl: expect.any(String),
+            }),
+          },
+        ],
+        notAttempted: ['/billing-cap-2.txt'],
+      });
     } finally {
       await paymentRequired.client.close();
     }
