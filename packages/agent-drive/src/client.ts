@@ -318,6 +318,18 @@ export class AgentDriveApiError extends Error {
   }
 }
 
+/** What a conflict loser should do next; shared by the CLI and the MCP `hint`. */
+export function conflictHint(error: AgentDriveApiError) {
+  if (error.code !== 'conflict') return undefined;
+  if (error.state === 'trashed')
+    return 'The file is in the trash: restore it with "restore <path>" or write with --overwrite.';
+  if (error.state === 'absent')
+    return 'There is no file at this path now; write it without --if-version.';
+  if ((error.state === 'exists' || error.state === 'changed') && error.currentVersionId)
+    return `Current version: ${error.currentVersionId}. Read the file again, merge your change, then retry with --if-version ${error.currentVersionId}.`;
+  return undefined;
+}
+
 export class StreamSizeLimitError extends Error {
   readonly code = 'size_limit_exceeded';
 

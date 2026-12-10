@@ -44,7 +44,7 @@ export const COMPARISONS: Comparison[] = [
       [
         'Encryption',
         'Providers encrypt data on the server side. Encrypting on the client, so the provider never holds the key, is something you add yourself.',
-        'Files are encrypted on the agent’s machine with AES-256-GCM. The service stores ciphertext and never receives drive keys. Paths, sizes and tags are visible to the service.',
+        'Files are encrypted on the agent’s machine with AES-256-GCM. The service stores ciphertext and never receives drive keys, except for a drive the owner connects to a hosted assistant through remote MCP. Paths, sizes and tags are visible to the service.',
       ],
       [
         'Per-agent limits',
@@ -108,7 +108,7 @@ export const COMPARISONS: Comparison[] = [
       [
         'Who can read the contents',
         'Git does not encrypt files. The hosting service can read repository contents.',
-        'Contents are encrypted on the agent’s machine. The service stores ciphertext and never receives drive keys. Paths, sizes and tags are visible to the service.',
+        'Contents are encrypted on the agent’s machine. The service stores ciphertext and never receives drive keys, except for a drive the owner connects to a hosted assistant through remote MCP. Paths, sizes and tags are visible to the service.',
       ],
       [
         'Agent access',
@@ -152,7 +152,7 @@ export const COMPARISONS: Comparison[] = [
       [
         'Encryption',
         'By default the provider manages the keys, so the service can read file contents. Some business plans offer optional client-side encryption.',
-        'Files are encrypted on the agent’s machine with AES-256-GCM. The service stores ciphertext and never receives drive keys. Paths, sizes and tags are visible to the service.',
+        'Files are encrypted on the agent’s machine with AES-256-GCM. The service stores ciphertext and never receives drive keys, except for a drive the owner connects to a hosted assistant through remote MCP. Paths, sizes and tags are visible to the service.',
       ],
       [
         'Collaboration',
@@ -167,7 +167,7 @@ export const COMPARISONS: Comparison[] = [
       [
         'Search',
         'Includes search over file names and, for many formats, content.',
-        'Searches names, paths, tags and attribution metadata. It cannot search inside file contents, because the service cannot read them.',
+        'Searches names, paths, tags and attribution metadata. It cannot search inside file contents, because the service does not index them.',
       ],
     ],
     chooseOther: [

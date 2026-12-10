@@ -77,6 +77,13 @@
     "section": "Reference"
   },
   {
+    "slug": "remote-mcp",
+    "file": "remote-mcp.md",
+    "title": "Remote MCP for hosted assistants",
+    "summary": "Connect Claude, ChatGPT, OpenAI dots or Grok Bot to a drive by URL and sign-in, and what the service can then read.",
+    "section": "Reference"
+  },
+  {
     "slug": "skills",
     "file": "skills.md",
     "title": "Agent skills",

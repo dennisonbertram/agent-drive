@@ -254,6 +254,39 @@ set it with SQL, for example 100 GiB:
 paid account only at the start of a billing period: past statements are recomputed with the
 current value.
 
+## Remote MCP
+
+`/mcp`, its OAuth metadata, `POST /api/oauth/register` and the authorization code grant are off
+unless `AGENT_DRIVE_MCP_SECRET` is set; while it is unset they return 404. The secret must be at
+least 32 random characters. It encrypts the drive keys of drives that owners connect to hosted
+assistants. Never rotate or lose it: there is no rotation format, and a changed secret makes every
+escrowed key unreadable, and `/mcp` and approval fail for every connected drive. Apply migration
+`0034_remote_mcp_oauth` first. See [Remote MCP](remote-mcp.md).
+
+Set the secret in this order:
+
+1. Generate it and store it in a password manager or keychain first. That stored copy is the copy
+   of record: Vercel does not show a sensitive variable's value again once it is saved. For
+   example, with the macOS keychain (the command refuses to replace an existing item):
+
+   ```sh
+   security add-generic-password -s agent-drive-mcp-secret -a agent-drive -w "$(openssl rand -base64 48)"
+   ```
+
+2. Check that the stored copy reads back, then pipe it from there into the Vercel Production
+   environment. Do not type or paste the value, and do not generate it inside the pipe, because
+   then Vercel would hold the only copy:
+
+   ```sh
+   security find-generic-password -s agent-drive-mcp-secret -a agent-drive -w | tr -d '\n' \
+     | vercel env add AGENT_DRIVE_MCP_SECRET production --sensitive
+   ```
+
+3. Never overwrite it. Do not pass `--force` to `vercel env add`, do not run `vercel env update` or
+   `vercel env rm` on it, and do not edit it in the dashboard. If the variable already exists, stop
+   and keep the existing value. If it is ever removed, restore the same value from the password
+   manager or keychain with the command in step 2.
+
 ## Partner provisioning
 
 `POST /api/partner/accounts` lets a trusted partner server (today only FreePi) give each of its

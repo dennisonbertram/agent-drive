@@ -2,6 +2,8 @@
 
 This page helps you connect an MCP client to Agent Drive and look up every tool the server offers, with its arguments, results and approval settings. The server is the `agent-drive mcp` command from the CLI, and it exposes 18 tools (`whoami`, `list_drives`, `stat`, `put`, `get`, `download`, `list`, `move`, `copy`, `delete`, `versions`, `restore`, `trash`, `search`, `recent`, `share`, `share_list`, `share_revoke`).
 
+Hosted assistants that cannot run a command (Claude, ChatGPT, OpenAI dots, Grok Bot) connect to `https://agentdrive.xyz/mcp` instead; see [Remote MCP for hosted assistants](remote-mcp.md).
+
 ## Set up
 
 Log in first (see [Quickstart](quickstart.md)). The MCP server uses the same saved credentials and environment variables as the CLI (`AGENT_DRIVE_CONFIG`, `AGENT_DRIVE_CREDENTIALS`, `AGENT_DRIVE_API_URL`, `AGENT_DRIVE_API_KEY`, `AGENT_DRIVE_KEY`, `AGENT_DRIVE_KEY_<DRIVE_ID>`, `AGENT_DRIVE_MACHINE`, `AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT` — see [CLI reference](cli.md) and [sandboxes](sandboxes.md)).

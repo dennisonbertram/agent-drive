@@ -40,6 +40,8 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # apps/web imports the package's built dist (remote /mcp), so build it before typechecking.
+      - run: pnpm --filter @dennisonbertram/agent-drive build
       - run: pnpm typecheck
       - run: pnpm build
 
