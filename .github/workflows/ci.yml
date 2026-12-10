@@ -9,7 +9,45 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      integration: ${{ steps.detect.outputs.integration }}
+      mount: ${{ steps.detect.outputs.mount }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - id: detect
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            echo "integration=true" >> "$GITHUB_OUTPUT"
+            echo "mount=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base_sha="${{ github.event.pull_request.base.sha }}"
+          git diff --name-only "$base_sha...HEAD" > /tmp/changed-files.txt
+          echo "Changed files ($(wc -l < /tmp/changed-files.txt)):"
+          head -n 50 /tmp/changed-files.txt
+          if grep -qE '^(apps/|packages/|tests/|scripts/|docker/|docker-compose\.yml|package\.json|pnpm-lock\.yaml|vitest\.|playwright\.config\.ts|\.github/workflows/ci\.yml|tsconfig)' /tmp/changed-files.txt; then
+            echo "integration=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "integration=false" >> "$GITHUB_OUTPUT"
+          fi
+          if grep -qE '^(native/mount/|packages/agent-drive/|scripts/build-linux-mount\.sh|scripts/mount-smoke\.mjs|package\.json|pnpm-lock\.yaml|\.github/workflows/ci\.yml)' /tmp/changed-files.txt; then
+            echo "mount=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "mount=false" >> "$GITHUB_OUTPUT"
+          fi
+
   lint:
     name: lint
     runs-on: ubuntu-latest
@@ -63,6 +101,8 @@ jobs:
 
   integration:
     name: integration
+    needs: changes
+    if: needs.changes.outputs.integration == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -83,6 +123,8 @@ jobs:
 
   mcp-integration:
     name: mcp-integration
+    needs: changes
+    if: needs.changes.outputs.integration == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -102,6 +144,8 @@ jobs:
 
   playwright:
     name: playwright
+    needs: changes
+    if: needs.changes.outputs.integration == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -122,6 +166,8 @@ jobs:
 
   mount-helper:
     name: mount-helper (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.mount == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false

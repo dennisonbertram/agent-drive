@@ -7,11 +7,16 @@
     "node": ">=24.0.0 <25"
   },
   "scripts": {
+    "prepare": "node apps/web/scripts/gen-docs.mjs",
+    "format": "prettier --write .",
     "lint": "eslint . && prettier --check .",
     "typecheck": "tsc --noEmit --project tsconfig.tools.json && pnpm --recursive --workspace-concurrency=1 typecheck",
+    "check:fast": "pnpm lint && pnpm typecheck && pnpm test:unit",
+    "preflight": "node scripts/preflight.mjs",
+    "hooks:install": "git config core.hooksPath .githooks",
     "services:up": "node scripts/services-up.mjs",
     "verify": "pnpm lint && pnpm typecheck && pnpm test:unit && pnpm test:integration && pnpm test:mcp && pnpm test:e2e && pnpm build",
-    "test:unit": "vitest run --config vitest.unit.config.ts",
+    "test:unit": "node apps/web/scripts/gen-docs.mjs && vitest run --config vitest.unit.config.ts",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "test:mcp": "vitest run --config vitest.mcp.config.ts",
     "test:e2e": "playwright test",

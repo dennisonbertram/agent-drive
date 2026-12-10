@@ -1,0 +1,57 @@
+# AGENTS.md
+
+Operational guide for coding agents working in `agent-drive`. Keep this file short and current when architecture, commands, or invariants change.
+
+## Repo map
+
+This is a pnpm monorepo (Node 24 via `.nvmrc`, `pnpm@11.24.0`) with four runtimes:
+
+| Path                   | Owns                                                                                                                                                            | Fast check                                                                |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `apps/web`             | Next.js 16 web console, HTTP API, Drizzle/Postgres schema, Clerk auth, Stripe billing, partner APIs. **Read `apps/web/AGENTS.md` before editing Next.js code.** | `pnpm --filter @agent-drive/web typecheck` + `pnpm test:unit`             |
+| `packages/agent-drive` | `@dennisonbertram/agent-drive` CLI, encrypted client SDK, stdio MCP server, mount/workspace drivers.                                                            | `pnpm --filter @dennisonbertram/agent-drive typecheck` + `pnpm test:unit` |
+| `native/mount`         | Rust Linux FUSE mount helper (pinned toolchain `1.87.0`).                                                                                                       | `cargo +1.87.0 test --locked --manifest-path native/mount/Cargo.toml`     |
+| `native/macos`         | Swift macOS Finder File Provider app & extension (`xcodegen` + SwiftPM).                                                                                        | `swift test --package-path native/macos`                                  |
+| `docs/`                | Public product docs (embedded via `apps/web/src/content/docs.allowlist.json`) + operator runbooks (`docs/deployment.md`).                                       | `pnpm test:unit` (`docs.unit.test.ts`)                                    |
+| `skills/`              | Agent skills (`agent-drive`, `agent-drive-trace-archive`). `packages/agent-drive` build copies `skills/agent-drive/SKILL.md` into `dist/`.                      | `pnpm --filter @dennisonbertram/agent-drive build`                        |
+| `infra/`               | CloudFormation storage template (`infra/storage.cfn.json`).                                                                                                     | —                                                                         |
+
+## Commands (always use repo-local tools)
+
+Never invoke a global `prettier`, `eslint`, `tsc`, or `vitest` — always go through `pnpm` / `pnpm exec` so versions match CI.
+
+- `pnpm format` — format the repo with the pinned Prettier version.
+- `pnpm check:fast` — `pnpm lint && pnpm typecheck && pnpm test:unit` (fast local gate, no Docker).
+- `pnpm preflight` — runs `pnpm format`, checks for stray untracked screenshots/UX dumps, and runs `pnpm check:fast`. Run this before opening or updating any PR.
+- `pnpm hooks:install` — configures `core.hooksPath = .githooks` (checks Prettier on staged files before commit).
+- `pnpm services:up` — starts local Postgres + MinIO via Docker Compose (required for `test:integration`, `test:mcp`, `test:e2e`).
+- `pnpm test:integration` / `pnpm test:mcp` / `pnpm test:e2e` — integration, MCP, and Playwright suites. Prefer running a single targeted test file during iteration (`pnpm exec vitest run --config vitest.unit.config.ts <path>`).
+- `pnpm build` — builds all workspace packages sequentially (`--workspace-concurrency=1`).
+
+## Generated & tool-managed files
+
+- `apps/web/src/content/docs.generated.json` is **gitignored** and generated automatically from `docs/*.md` + `apps/web/src/content/docs.allowlist.json` by `apps/web/scripts/gen-docs.mjs` during `pnpm install` (`prepare`), `typecheck`, `test:unit`, and `build`. Never commit it.
+- Do not remove the auto-generated Next.js header in `apps/web/AGENTS.md` or edit `apps/web/next-env.d.ts`.
+- Drizzle migrations live in `apps/web/drizzle/` (`pnpm --filter @agent-drive/web db:generate` / `db:migrate`). Builds do **not** run migrations.
+
+## Security & correctness invariants (pre-PR checklist)
+
+Check these before pushing — they represent the most common review findings in this repo:
+
+1. **No secret leakage to child processes**: When spawning clipboard helpers, mount helpers, or external binaries, construct an explicit minimal environment object that strips `AGENT_DRIVE_*` and other secrets.
+2. **Fail closed**: Key verification, pin storage, origin checks, OAuth/device scopes, and merge/claim guards must fail closed on missing or invalid state. Never fall back to open/unauthenticated defaults.
+3. **Clear sensitive browser/clipboard state**: Clear pasted keys after load, mark key inputs so password managers do not save them, and clear keys on sign-out.
+4. **Lock-safe migrations**: DDL on hot tables (e.g. `file_events`) must set a short `lock_timeout` and be safe to retry; never break zero-downtime deploys.
+5. **No test-auth or local storage leaks**: Never enable `AGENT_DRIVE_TEST_AUTH` or local MinIO endpoints in hosted/production configurations.
+6. **Public docs boundary**: Never add internal docs (`plan.md`, `deployment.md`, `simulation.md`, `user-stories.md`, `agent-login.md`) to `docs.allowlist.json`.
+
+## Releases & deployment
+
+- **Web production**: Vercel deploys **only** the `prod` branch (`apps/web/vercel.json` has `deploymentEnabled: { "**": false, "prod": true }`). Ship by merging a green PR to `main`, then fast-forwarding and pushing `prod` to `origin/prod` (or running `pnpm release --production-url https://agentdrive.xyz` for gated promote + smoke).
+- **CLI npm release**: Bump `packages/agent-drive/package.json` + `CHANGELOG.md`, merge to `main`, and push a `cli-vX.Y.Z` tag. `.github/workflows/release-cli.yml` builds both Linux `musl` FUSE binaries and publishes with npm OIDC provenance.
+- **Database migrations**: Run `pnpm --filter @agent-drive/web db:migrate` manually against production from a trusted operator environment before or alongside rollout (see `docs/deployment.md`).
+
+## Worktree & artifact hygiene
+
+- Remove feature/review worktrees (`git worktree remove <path>`) as soon as their branch merges. Do not leave stale worktrees accumulating in the parent directory.
+- Never commit screenshots, screen recordings, Playwright reports, or UX-walker/visual-review dumps (`docs/ux-*/`, `docs/design/shots/`, root `*.png`). Store review evidence outside git (e.g. CI artifacts or Agent Drive).
