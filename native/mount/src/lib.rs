@@ -619,9 +619,80 @@ struct Node {
     uid: u32,
     gid: u32,
 }
+/// Version id prefix the mount bridge mints for staged (not yet committed)
+/// files; a staged version is newer than any committed listing version.
+const STAGED_VERSION_PREFIX: &str = "staged:";
+/// Bound on listing pages one directory scan or handle may fetch, so a
+/// misbehaving bridge cannot loop forever on opaque cursors.
+const MAX_LIST_PAGES: u32 = 100_000;
+/// Best-effort decode of the mount bridge's child-listing cursor:
+/// `base64url({"k": sortKey, "b": bind})`, plus `"t"` for the modified
+/// sort. The server guarantees each page's key advances strictly in
+/// COLLATE "C" order — byte order for UTF-8, the same order `str`
+/// compares in. Cursors that do not match this shape are opaque and get
+/// identity checks only.
+struct ListingCursorKey {
+    key: String,
+    time: Option<String>,
+    bind: String,
+}
+fn decode_listing_cursor(cursor: &str) -> Option<ListingCursorKey> {
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cursor)
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let object = value.as_object()?;
+    let timed = object.contains_key("t");
+    if object.len() != if timed { 3 } else { 2 } {
+        return None;
+    }
+    let key = object.get("k")?.as_str()?;
+    let bind = object.get("b")?.as_str()?;
+    let time = if timed {
+        Some(object.get("t")?.as_str()?.to_owned())
+    } else {
+        None
+    };
+    if !key.starts_with('/')
+        || key.len() > 1025
+        || key.contains('\0')
+        || bind.len() != 16
+        || !bind
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return None;
+    }
+    Some(ListingCursorKey {
+        key: key.to_owned(),
+        time,
+        bind: bind.to_owned(),
+    })
+}
+/// Contract cursors must move strictly forward within one listing: same
+/// bind and a greater sort key (or an earlier timestamp with a greater key
+/// for the modified sort). Undecodable cursors carry no ordering
+/// guarantee, so they pass and rely on the identity checks alone.
+fn listing_cursor_progresses(request: Option<&str>, next: &str) -> bool {
+    let (Some(request), Some(next_cursor)) = (
+        request.and_then(decode_listing_cursor),
+        decode_listing_cursor(next),
+    ) else {
+        return true;
+    };
+    if request.bind != next_cursor.bind {
+        return false;
+    }
+    match (request.time.as_deref(), next_cursor.time.as_deref()) {
+        (None, None) => next_cursor.key > request.key,
+        (Some(then), Some(now)) => now < then || (now == then && next_cursor.key > request.key),
+        _ => false,
+    }
+}
 struct DirCache {
     cursor: Option<String>,
-    seen_cursors: HashSet<String>,
+    prev_cursor: Option<String>,
+    pages: u32,
     exhausted: bool,
     started_at: Instant,
     fetched_at: Instant,
@@ -639,8 +710,8 @@ struct DirectoryHandleState {
     page_start: usize,
     page: Vec<DirectoryItem>,
     next_cursor: Option<String>,
-    seen_cursors: HashSet<String>,
-    used_cursors: HashSet<String>,
+    prev_cursor: Option<String>,
+    pages: u32,
     exhausted: bool,
     started: bool,
 }
@@ -823,7 +894,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     path.to_owned(),
                     DirCache {
                         cursor: None,
-                        seen_cursors: HashSet::new(),
+                        prev_cursor: None,
+                        pages: 0,
                         exhausted: false,
                         started_at: now,
                         fetched_at: now,
@@ -835,10 +907,13 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         }
         // A file match is provisional until every listing page has been
         // scanned: a legacy duplicate directory entry on a later page must
-        // still win, matching the deterministic within-page ordering.
+        // still win, matching the deterministic within-page ordering. The
+        // node's own observation must also be fresh: scan progress
+        // (fetched_at) says nothing about whether an earlier page's entry
+        // still exists.
         let mut file_fallback: Option<Node> = None;
         loop {
-            let (cached, cursor, exhausted, seen) = {
+            let (cached, cursor, prev_cursor, pages, exhausted) = {
                 let state = self.state.read().unwrap();
                 let cache = state.dirs.get(path).expect("directory cache initialized");
                 (
@@ -846,11 +921,15 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         .paths
                         .get(&full_path)
                         .and_then(|ino| state.nodes.get(ino))
-                        .filter(|node| node.observed_at >= cache.started_at)
+                        .filter(|node| {
+                            node.observed_at >= cache.started_at
+                                && node.observed_at.elapsed() < TTL
+                        })
                         .cloned(),
                     cache.cursor.clone(),
+                    cache.prev_cursor.clone(),
+                    cache.pages,
                     cache.exhausted,
-                    cache.seen_cursors.clone(),
                 )
             };
             match cached {
@@ -872,7 +951,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     path.to_owned(),
                     DirCache {
                         cursor: None,
-                        seen_cursors: HashSet::new(),
+                        prev_cursor: None,
+                        pages: 0,
                         exhausted: false,
                         started_at: now,
                         fetched_at: now,
@@ -882,6 +962,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 fresh_scan = true;
                 continue;
             }
+            if pages >= MAX_LIST_PAGES {
+                return Err(libc::EIO);
+            }
             let page = self
                 .bridge
                 .lock()
@@ -889,7 +972,10 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 .list(path, cursor.as_deref())
                 .map_err(Self::errno)?;
             if let Some(next) = page.next_cursor.as_ref() {
-                if cursor.as_ref() == Some(next) || seen.contains(next) {
+                if cursor.as_deref() == Some(next.as_str())
+                    || prev_cursor.as_deref() == Some(next.as_str())
+                    || !listing_cursor_progresses(cursor.as_deref(), next)
+                {
                     return Err(libc::EIO);
                 }
             }
@@ -900,17 +986,17 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 .into_iter()
                 .filter(|entry| entry.name == name)
                 .collect();
-            let nodes = self.intern_entries(path, matching);
+            let (nodes, _) =
+                self.intern_entries(path, matching, cursor.as_deref(), true);
             let found = nodes.into_iter().find(|node| node.name == name);
             let mut state = self.state.write().unwrap();
             let cache = state
                 .dirs
                 .get_mut(path)
                 .expect("directory cache initialized");
+            cache.prev_cursor = cursor.clone();
             cache.cursor = page.next_cursor.clone();
-            if let Some(next) = page.next_cursor.as_ref() {
-                cache.seen_cursors.insert(next.clone());
-            }
+            cache.pages = cache.pages.saturating_add(1);
             cache.exhausted = page.next_cursor.is_none();
             cache.fetched_at = Instant::now();
             match found {
@@ -938,7 +1024,59 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             state.dirs.remove(&key);
         }
     }
-    fn intern_entries(&self, path: &str, mut entries: Vec<Entry>) -> Vec<Node> {
+    /// Allocate a detached inode for a divergent listing entry: visible in
+    /// the requesting handle's page but never registered in `paths`, so it
+    /// cannot become authoritative for lookups or satisfy ensure_child.
+    fn shadow_node(
+        &self,
+        state: &mut State,
+        child_path: &str,
+        entry: &Entry,
+        kind: FileType,
+        now: Instant,
+    ) -> Node {
+        let ino = state.next_ino;
+        state.next_ino = state.next_ino.saturating_add(1);
+        let node = Node {
+            ino,
+            path: child_path.to_owned(),
+            name: entry.name.clone(),
+            kind,
+            size: if kind == FileType::RegularFile {
+                entry.size
+            } else {
+                0
+            },
+            mtime_ms: entry.mtime_ms,
+            version_id: if kind == FileType::RegularFile {
+                entry.version_id.clone()
+            } else {
+                None
+            },
+            read_only: entry.read_only,
+            observed_at: now,
+            mode: self.entry_mode(child_path, kind, entry.read_only),
+            uid: self.uid,
+            gid: self.gid,
+        };
+        state.nodes.insert(ino, node.clone());
+        node
+    }
+    /// Intern one listing page's entries. Returns the child nodes and
+    /// whether the page may advance the shared scan: only a fetch whose
+    /// request cursor is the scan's next page on a fresh, unfinished
+    /// listing is compatible, unless `authoritative` forces it (a lookup
+    /// scan owns its continuation). A divergent page still produces
+    /// per-handle items, but must not mutate authoritative mappings —
+    /// existing same-kind nodes are returned untouched and opposite-kind
+    /// conflicts become detached shadow inodes that never claim the path.
+    fn intern_entries(
+        &self,
+        path: &str,
+        mut entries: Vec<Entry>,
+        request_cursor: Option<&str>,
+        authoritative: bool,
+    ) -> (Vec<Node>, bool) {
         entries.sort_by(|a, b| {
             a.name
                 .cmp(&b.name)
@@ -955,10 +1093,17 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             .entry(path.to_owned())
             .or_insert_with(|| DirCache {
                 cursor: None,
-                seen_cursors: HashSet::new(),
+                prev_cursor: None,
+                pages: 0,
                 exhausted: false,
                 started_at: cache_now,
                 fetched_at: cache_now,
+            });
+        let compatible = authoritative
+            || state.dirs.get(path).is_some_and(|cache| {
+                !cache.exhausted
+                    && cache.fetched_at.elapsed() < TTL
+                    && cache.cursor.as_deref() == request_cursor
             });
         let mut children = Vec::new();
         let mut child_ids = HashSet::new();
@@ -995,22 +1140,51 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 match existing_kind {
                     None => continue,
                     Some(old_kind) if old_kind == kind => {
-                        let existing = state.nodes.get_mut(&existing_ino).expect("node checked");
-                        existing.size = if kind == FileType::RegularFile {
-                            entry.size
+                        if !compatible {
+                            // A divergent snapshot must not refresh the
+                            // authoritative node; hand the handle the
+                            // existing inode unchanged.
+                            state.nodes.get(&existing_ino).expect("node checked").clone()
                         } else {
-                            0
-                        };
-                        existing.mtime_ms = entry.mtime_ms;
-                        existing.version_id = if kind == FileType::RegularFile {
-                            entry.version_id
-                        } else {
-                            None
-                        };
-                        existing.read_only = entry.read_only;
-                        existing.mode = self.entry_mode(&child_path, kind, existing.read_only);
-                        existing.observed_at = now;
-                        existing.clone()
+                            let existing =
+                                state.nodes.get_mut(&existing_ino).expect("node checked");
+                            // A staged versionId is the mount's local write
+                            // overlay and is newer than any committed
+                            // version a duplicate listing page can report;
+                            // never downgrade it.
+                            let staged = |version: &Option<String>| {
+                                version
+                                    .as_deref()
+                                    .is_some_and(|id| id.starts_with(STAGED_VERSION_PREFIX))
+                            };
+                            if !(kind == FileType::RegularFile
+                                && staged(&existing.version_id)
+                                && !staged(&entry.version_id))
+                            {
+                                existing.size = if kind == FileType::RegularFile {
+                                    entry.size
+                                } else {
+                                    0
+                                };
+                                existing.mtime_ms = entry.mtime_ms;
+                                existing.version_id = if kind == FileType::RegularFile {
+                                    entry.version_id
+                                } else {
+                                    None
+                                };
+                                existing.read_only = entry.read_only;
+                                existing.mode =
+                                    self.entry_mode(&child_path, kind, existing.read_only);
+                            }
+                            existing.observed_at = now;
+                            existing.clone()
+                        }
+                    }
+                    Some(_) if !compatible => {
+                        // A divergent page must not replace the
+                        // authoritative kind mapping; give the handle a
+                        // detached shadow inode that never claims the path.
+                        self.shadow_node(&mut state, &child_path, &entry, kind, now)
                     }
                     Some(_) => {
                         // A file/directory kind replacement must not mutate the
@@ -1047,7 +1221,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         node
                     }
                 }
-            } else {
+            } else if compatible {
                 let ino = state.next_ino;
                 state.next_ino = state.next_ino.saturating_add(1);
                 let node = Node {
@@ -1075,6 +1249,12 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 state.paths.insert(child_path, ino);
                 state.nodes.insert(ino, node.clone());
                 node
+            } else {
+                // A divergent page may list names the authoritative scan
+                // never saw; give the handle a detached shadow inode but
+                // never register the path, or a stale observation could be
+                // accepted as authoritative by a later lookup.
+                self.shadow_node(&mut state, &child_path, &entry, kind, now)
             };
             if child_ids.insert(ino.ino) {
                 children.push(ino);
@@ -1085,7 +1265,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         Self::bound_dir_cache(&mut state, path);
         drop(state);
         self.prune_nodes(replaced);
-        children
+        (children, compatible)
     }
     fn load_directory_page(
         &self,
@@ -1116,8 +1296,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 handle.page_start = 0;
                 handle.page.clear();
                 handle.next_cursor = None;
-                handle.seen_cursors.clear();
-                handle.used_cursors.clear();
+                handle.prev_cursor = None;
+                handle.pages = 0;
                 handle.exhausted = false;
                 handle.started = false;
                 drop(state);
@@ -1132,10 +1312,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 .cloned()
                 .ok_or(libc::EBADF)?;
             let cursor = current.next_cursor.clone();
-            if let Some(cursor) = cursor.as_ref() {
-                if current.used_cursors.contains(cursor) {
-                    return Err(libc::EIO);
-                }
+            if current.pages >= MAX_LIST_PAGES {
+                return Err(libc::EIO);
             }
             let page = self
                 .bridge
@@ -1144,11 +1322,15 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 .list(&current.path, cursor.as_deref())
                 .map_err(Self::errno)?;
             if let Some(next) = page.next_cursor.as_ref() {
-                if cursor.as_ref() == Some(next) || current.seen_cursors.contains(next) {
+                if cursor.as_deref() == Some(next.as_str())
+                    || current.prev_cursor.as_deref() == Some(next.as_str())
+                    || !listing_cursor_progresses(cursor.as_deref(), next)
+                {
                     return Err(libc::EIO);
                 }
             }
-            let nodes = self.intern_entries(&current.path, page.entries);
+            let (nodes, compatible) =
+                self.intern_entries(&current.path, page.entries, cursor.as_deref(), false);
             let items: Vec<DirectoryItem> = nodes
                 .into_iter()
                 .map(|node| DirectoryItem {
@@ -1158,38 +1340,41 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 })
                 .collect();
             let mut state = self.state.write().unwrap();
-            // Advance the shared scan cache only when this fetch is the scan's
-            // next page: the same request cursor on a fresh, unfinished scan.
-            // Compatible readdir pages then extend one coherent scan — cursor,
-            // visited cursors, start time, and exhaustion always belong to a
-            // single sequence — while restarted or diverged handles leave it
-            // untouched. intern_entries already interned this page, so its
-            // names resolve from the node cache whether or not the scan moves.
+            // Advance the shared scan cache only when intern_entries
+            // confirmed this fetch continues it: the same request cursor on
+            // a fresh, unfinished scan. Compatible readdir pages then extend
+            // one coherent scan — cursor chain, start time, and exhaustion
+            // always belong to a single sequence — while restarted or
+            // diverged handles leave it untouched. intern_entries already
+            // interned this page under its own compatibility rules, so its
+            // names resolve from the node cache whether or not the scan
+            // moves.
             let next_cursor = page.next_cursor.clone();
-            if let Some(cache) = state.dirs.get_mut(&current.path) {
-                let compatible = !cache.exhausted
-                    && cache.fetched_at.elapsed() < TTL
-                    && cache.cursor == cursor;
-                if compatible {
-                    if let Some(next) = next_cursor.as_ref() {
-                        if cursor.as_ref() == Some(next) || cache.seen_cursors.contains(next) {
-                            drop(state);
-                            return Err(libc::EIO);
-                        }
+            if compatible {
+                if let Some(cache) = state.dirs.get_mut(&current.path) {
+                    // The handle's own prev_cursor can differ from the
+                    // shared scan's when this fetch joined mid-chain, so
+                    // repeat the two-back check against the scan's cursor
+                    // history as well.
+                    if cache.pages >= MAX_LIST_PAGES
+                        || next_cursor.as_deref().is_some_and(|next| {
+                            cache.prev_cursor.as_deref() == Some(next)
+                        })
+                    {
+                        drop(state);
+                        return Err(libc::EIO);
                     }
+                    cache.prev_cursor = cursor.clone();
                     cache.cursor = next_cursor.clone();
-                    if let Some(next) = next_cursor.as_ref() {
-                        cache.seen_cursors.insert(next.clone());
-                    }
+                    cache.pages = cache.pages.saturating_add(1);
                     cache.exhausted = next_cursor.is_none();
                     cache.fetched_at = Instant::now();
                 }
             }
             let handle = state.directory_handles.get_mut(&fh.0).ok_or(libc::EBADF)?;
             let evicted: Vec<u64> = handle.page.iter().map(|item| item.ino).collect();
-            if let Some(cursor) = cursor.as_ref() {
-                handle.used_cursors.insert(cursor.clone());
-            }
+            handle.prev_cursor = cursor.clone();
+            handle.pages = handle.pages.saturating_add(1);
             handle.page_start = if handle.started {
                 handle.page_start.saturating_add(handle.page.len())
             } else {
@@ -1197,9 +1382,6 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             };
             handle.page = items;
             handle.next_cursor = page.next_cursor.clone();
-            if let Some(next) = page.next_cursor.as_ref() {
-                handle.seen_cursors.insert(next.clone());
-            }
             handle.exhausted = page.next_cursor.is_none();
             handle.started = true;
             let end = handle.page_start.saturating_add(handle.page.len());
@@ -2073,8 +2255,8 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
                 page_start: 0,
                 page: Vec::new(),
                 next_cursor: None,
-                seen_cursors: HashSet::new(),
-                used_cursors: HashSet::new(),
+                prev_cursor: None,
+                pages: 0,
                 exhausted: false,
                 started: false,
             },
@@ -3054,8 +3236,8 @@ mod tests {
                     page_start: 0,
                     page: Vec::new(),
                     next_cursor: None,
-                    seen_cursors: HashSet::new(),
-                    used_cursors: HashSet::new(),
+                    prev_cursor: None,
+                    pages: 0,
                     exhausted: false,
                     started: false,
                 },
@@ -3259,8 +3441,8 @@ mod tests {
                 page_start: 0,
                 page: Vec::new(),
                 next_cursor: None,
-                seen_cursors: HashSet::new(),
-                used_cursors: HashSet::new(),
+                prev_cursor: None,
+                pages: 0,
                 exhausted: false,
                 started: false,
             },
@@ -3298,7 +3480,8 @@ mod tests {
             libc::getegid()
         });
         let node = fs
-            .intern_entries("/", vec![serde_json::from_value(entry).unwrap()])
+            .intern_entries("/", vec![serde_json::from_value(entry).unwrap()], None, true)
+            .0
             .remove(0);
         fs.state.write().unwrap().directory_handles.insert(
             7,
@@ -3312,8 +3495,8 @@ mod tests {
                     kind: node.kind,
                 }],
                 next_cursor: None,
-                seen_cursors: HashSet::new(),
-                used_cursors: HashSet::new(),
+                prev_cursor: None,
+                pages: 0,
                 exhausted: true,
                 started: true,
             },
@@ -3347,7 +3530,10 @@ mod tests {
                     }))
                     .unwrap(),
                 ],
+                None,
+                true,
             )
+            .0
             .remove(0);
         fs.state.write().unwrap().directory_handles.insert(
             8,
@@ -3357,8 +3543,8 @@ mod tests {
                 page_start: 0,
                 page: Vec::new(),
                 next_cursor: None,
-                seen_cursors: HashSet::new(),
-                used_cursors: HashSet::new(),
+                prev_cursor: None,
+                pages: 0,
                 exhausted: false,
                 started: false,
             },
@@ -3402,8 +3588,8 @@ mod tests {
                     page_start: 0,
                     page: Vec::new(),
                     next_cursor: None,
-                    seen_cursors: HashSet::new(),
-                    used_cursors: HashSet::new(),
+                    prev_cursor: None,
+                    pages: 0,
                     exhausted: false,
                     started: false,
                 },
@@ -3453,8 +3639,8 @@ mod tests {
                 page_start: 0,
                 page: Vec::new(),
                 next_cursor: None,
-                seen_cursors: HashSet::new(),
-                used_cursors: HashSet::new(),
+                prev_cursor: None,
+                pages: 0,
                 exhausted: false,
                 started: false,
             },
@@ -3515,8 +3701,8 @@ mod tests {
                 page_start: 0,
                 page: Vec::new(),
                 next_cursor: None,
-                seen_cursors: HashSet::new(),
-                used_cursors: HashSet::new(),
+                prev_cursor: None,
+                pages: 0,
                 exhausted: false,
                 started: false,
             },
@@ -3596,8 +3782,8 @@ mod tests {
                 page_start: 0,
                 page: Vec::new(),
                 next_cursor: None,
-                seen_cursors: HashSet::new(),
-                used_cursors: HashSet::new(),
+                prev_cursor: None,
+                pages: 0,
                 exhausted: false,
                 started: false,
             },
@@ -3680,8 +3866,8 @@ mod tests {
                     page_start: 0,
                     page: Vec::new(),
                     next_cursor: None,
-                    seen_cursors: HashSet::new(),
-                    used_cursors: HashSet::new(),
+                    prev_cursor: None,
+                    pages: 0,
                     exhausted: false,
                     started: false,
                 },
@@ -3751,6 +3937,8 @@ mod tests {
                 }))
                 .unwrap(),
             ],
+            None,
+            true,
         );
         {
             let mut state = fs.state.write().unwrap();
@@ -3767,8 +3955,8 @@ mod tests {
                 page_start: 0,
                 page: Vec::new(),
                 next_cursor: None,
-                seen_cursors: HashSet::new(),
-                used_cursors: HashSet::new(),
+                prev_cursor: None,
+                pages: 0,
                 exhausted: false,
                 started: false,
             },
@@ -3781,6 +3969,509 @@ mod tests {
         let requests = sent_requests(&fs);
         assert_eq!(requests.len(), 2);
         assert!(requests[1].get("cursor").is_none());
+    }
+    #[test]
+    fn staged_metadata_survives_a_duplicate_committed_listing_page() {
+        use serde_json::json;
+        // The bridge's staged-listing overlay is one-shot per cursor: the
+        // first consumer of a cursor sees staged versionIds, a second
+        // consumer of the same cursor sees committed ones. The committed
+        // response must not overwrite the staged file metadata the first
+        // interned, or a later lookup would open the old committed version
+        // instead of the staged bytes.
+        let page1 = || {
+            json!({
+                "ok": true,
+                "entries": [
+                    {"name": "a.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-a"}
+                ],
+                "nextCursor": "c2"
+            })
+        };
+        let staged_page = json!({
+            "ok": true,
+            "entries": [
+                {"name": "doc.txt", "kind": "file", "size": 777, "mtimeMs": 9, "versionId": "staged:h1"}
+            ],
+            "nextCursor": null
+        });
+        let committed_page = json!({
+            "ok": true,
+            "entries": [
+                {"name": "doc.txt", "kind": "file", "size": 555, "mtimeMs": 3, "versionId": "v-committed"}
+            ],
+            "nextCursor": null
+        });
+        // Request order: handle A page 1, A page 2 (staged), B page 1, B
+        // page 2 (committed).
+        let responses = [page1(), staged_page, page1(), committed_page]
+            .iter()
+            .enumerate()
+            .map(|(index, page)| {
+                let mut value = page.clone();
+                value["id"] = json!(index + 1);
+                value.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(responses.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        for fh in [8u64, 9] {
+            fs.state.write().unwrap().directory_handles.insert(
+                fh,
+                DirectoryHandleState {
+                    ino: ROOT_INO,
+                    path: "/".into(),
+                    page_start: 0,
+                    page: Vec::new(),
+                    next_cursor: None,
+                    prev_cursor: None,
+                    pages: 0,
+                    exhausted: false,
+                    started: false,
+                },
+            );
+        }
+        fs.load_directory_page(FileHandle(8), 0).unwrap();
+        fs.load_directory_page(FileHandle(8), 1).unwrap();
+        fs.load_directory_page(FileHandle(9), 0).unwrap();
+        fs.load_directory_page(FileHandle(9), 1).unwrap();
+        let ino = fs.state.read().unwrap().paths["/doc.txt"];
+        let node = fs.node(ino).unwrap();
+        assert_eq!(
+            node.version_id.as_deref(),
+            Some("staged:h1"),
+            "the committed duplicate page must not replace the staged version"
+        );
+        assert_eq!(node.size, 777, "staged metadata must survive the committed page");
+        let found = fs.ensure_child("/", "doc.txt").unwrap().unwrap();
+        assert_eq!(found.version_id.as_deref(), Some("staged:h1"));
+        assert_eq!(sent_requests(&fs).len(), 4);
+    }
+    #[test]
+    fn lookup_scan_does_not_downgrade_a_staged_version_to_committed() {
+        use serde_json::json;
+        // A staged file's versionId is the mount's local write overlay and
+        // is newer than the committed version a listing page can still
+        // report. A compatible lookup scan that interns the committed entry
+        // must preserve the staged version and size.
+        let responses = [
+            json!({
+                "id": 1, "ok": true,
+                "entries": [
+                    {"name": "doc.txt", "kind": "file", "size": 777, "mtimeMs": 9, "versionId": "staged:h1"}
+                ],
+                "nextCursor": "c2"
+            }),
+            json!({
+                "id": 2, "ok": true,
+                "entries": [
+                    {"name": "doc.txt", "kind": "file", "size": 555, "mtimeMs": 3, "versionId": "v-committed"}
+                ],
+                "nextCursor": null
+            }),
+        ]
+        .iter()
+        .map(|page| page.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(responses.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        fs.state.write().unwrap().directory_handles.insert(
+            8,
+            DirectoryHandleState {
+                ino: ROOT_INO,
+                path: "/".into(),
+                page_start: 0,
+                page: Vec::new(),
+                next_cursor: None,
+                prev_cursor: None,
+                pages: 0,
+                exhausted: false,
+                started: false,
+            },
+        );
+        fs.load_directory_page(FileHandle(8), 0).unwrap();
+        let found = fs.ensure_child("/", "doc.txt").unwrap().unwrap();
+        assert_eq!(
+            found.version_id.as_deref(),
+            Some("staged:h1"),
+            "the lookup scan must not downgrade the staged version to committed"
+        );
+        assert_eq!(found.size, 777);
+        let ino = fs.state.read().unwrap().paths["/doc.txt"];
+        assert_eq!(fs.node(ino).unwrap().version_id.as_deref(), Some("staged:h1"));
+        assert_eq!(sent_requests(&fs).len(), 2);
+    }
+    #[test]
+    fn incompatible_restarted_readdir_cannot_replace_a_directory_mapping() {
+        use serde_json::json;
+        // The shared "/" scan exhausts with x as a directory and "/x" exhausts
+        // with child. A restarted handle refetching "/" reports x as a file:
+        // an incompatible page must not replace the authoritative directory
+        // mapping, while the handle still lists its own snapshot's entry.
+        let responses = [
+            json!({
+                "id": 1, "ok": true,
+                "entries": [
+                    {"name": "x", "kind": "directory", "size": 0, "mtimeMs": 1}
+                ],
+                "nextCursor": null
+            }),
+            json!({
+                "id": 2, "ok": true,
+                "entries": [
+                    {"name": "child", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-child"}
+                ],
+                "nextCursor": null
+            }),
+            json!({
+                "id": 3, "ok": true,
+                "entries": [
+                    {"name": "x", "kind": "file", "size": 9, "mtimeMs": 2, "versionId": "v-xfile"}
+                ],
+                "nextCursor": null
+            }),
+        ]
+        .iter()
+        .map(|page| page.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(responses.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        assert_eq!(
+            fs.ensure_child("/", "x").unwrap().unwrap().kind,
+            FileType::Directory
+        );
+        assert_eq!(
+            fs.ensure_child("/x", "child").unwrap().unwrap().kind,
+            FileType::RegularFile
+        );
+        fs.state.write().unwrap().directory_handles.insert(
+            8,
+            DirectoryHandleState {
+                ino: ROOT_INO,
+                path: "/".into(),
+                page_start: 0,
+                page: Vec::new(),
+                next_cursor: None,
+                prev_cursor: None,
+                pages: 0,
+                exhausted: false,
+                started: false,
+            },
+        );
+        let listing = fs.load_directory_page(FileHandle(8), 0).unwrap();
+        assert_eq!(listing.page.len(), 1);
+        assert_eq!(listing.page[0].name, "x");
+        assert_eq!(
+            listing.page[0].kind,
+            FileType::RegularFile,
+            "the handle lists the file entry from its own snapshot"
+        );
+        let authoritative = fs.state.read().unwrap().paths["/x"];
+        assert_ne!(
+            listing.page[0].ino, authoritative,
+            "the divergent entry must not claim the authoritative inode"
+        );
+        assert_eq!(
+            fs.node(authoritative).unwrap().kind,
+            FileType::Directory,
+            "/x must remain a directory for /x/child to stay reachable"
+        );
+        let child = fs.ensure_child("/x", "child").unwrap().unwrap();
+        assert_eq!(child.version_id.as_deref(), Some("v-child"));
+        assert_eq!(
+            sent_requests(&fs).len(),
+            3,
+            "the cached /x/child lookup must not need another listing"
+        );
+    }
+    #[test]
+    fn incompatible_readdir_cannot_introduce_a_new_path_into_an_exhausted_scan() {
+        use serde_json::json;
+        // The authoritative "/" scan exhausts without ghost.txt. A
+        // restarted handle then lists ghost.txt: its page is incompatible
+        // with the exhausted scan, so the entry may appear in that handle's
+        // page as a detached shadow but must never claim "/ghost.txt" in
+        // the shared path map — otherwise ensure_child would accept the
+        // divergent observation as authoritative without a fresh listing.
+        let responses = [
+            json!({
+                "id": 1, "ok": true,
+                "entries": [
+                    {"name": "real.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-real"}
+                ],
+                "nextCursor": null
+            })
+            .to_string(),
+            json!({
+                "id": 2, "ok": true,
+                "entries": [
+                    {"name": "ghost.txt", "kind": "file", "size": 9, "mtimeMs": 2, "versionId": "v-ghost"}
+                ],
+                "nextCursor": null
+            })
+            .to_string(),
+            json!({"id": 3, "ok": true, "entries": [], "nextCursor": null}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(responses.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        assert!(
+            fs.ensure_child("/", "real.txt").unwrap().is_some(),
+            "the authoritative scan lists real.txt"
+        );
+        assert!(fs.state.read().unwrap().dirs["/"].exhausted);
+        fs.state.write().unwrap().directory_handles.insert(
+            8,
+            DirectoryHandleState {
+                ino: ROOT_INO,
+                path: "/".into(),
+                page_start: 0,
+                page: Vec::new(),
+                next_cursor: None,
+                prev_cursor: None,
+                pages: 0,
+                exhausted: false,
+                started: false,
+            },
+        );
+        let listing = fs.load_directory_page(FileHandle(8), 0).unwrap();
+        assert_eq!(listing.page.len(), 1);
+        assert_eq!(listing.page[0].name, "ghost.txt");
+        assert_eq!(listing.page[0].kind, FileType::RegularFile);
+        assert!(
+            fs.node(listing.page[0].ino).is_some(),
+            "the handle still sees its own snapshot's detached entry"
+        );
+        assert!(
+            !fs.state.read().unwrap().paths.contains_key("/ghost.txt"),
+            "a divergent page must not register a new authoritative path"
+        );
+        assert!(
+            fs.ensure_child("/", "ghost.txt").unwrap().is_none(),
+            "the exhausted scan must not return the divergent entry; the \
+             verification rescan proves the authoritative listing omits it"
+        );
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].get("cursor").is_none());
+    }
+    #[test]
+    fn lookup_refreshes_a_node_older_than_the_scan_progress_ttl() {
+        use serde_json::json;
+        // Scan progress freshness (fetched_at) is separate from per-node
+        // observation freshness: a compatible later page advances the scan
+        // but omits child.txt, and once the child's own observation ages
+        // past TTL a lookup must rescan instead of trusting the exhausted
+        // scan's stale snapshot.
+        let child_page = |id: u64| {
+            json!({
+                "id": id, "ok": true,
+                "entries": [
+                    {"name": "child.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-child"}
+                ],
+                "nextCursor": "c2"
+            })
+        };
+        let other_page = |id: u64| {
+            json!({
+                "id": id, "ok": true,
+                "entries": [
+                    {"name": "other.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-other"}
+                ],
+                "nextCursor": null
+            })
+        };
+        // Request order: readdir page 1, readdir page 2, lookup rescan
+        // page 1, lookup rescan page 2.
+        let responses = [child_page(1), other_page(2), child_page(3), other_page(4)]
+            .iter()
+            .map(|page| page.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(responses.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        fs.state.write().unwrap().directory_handles.insert(
+            8,
+            DirectoryHandleState {
+                ino: ROOT_INO,
+                path: "/".into(),
+                page_start: 0,
+                page: Vec::new(),
+                next_cursor: None,
+                prev_cursor: None,
+                pages: 0,
+                exhausted: false,
+                started: false,
+            },
+        );
+        let first = fs.load_directory_page(FileHandle(8), 0).unwrap();
+        assert_eq!(first.page.len(), 1);
+        let ino = first.page[0].ino;
+        // Pin the interned node the way a kernel lookup reference would:
+        // loading page 2 evicts page 1's entries from the handle, and an
+        // unreferenced node would be pruned before it can be aged.
+        fs.note_lookup(ino);
+        fs.load_directory_page(FileHandle(8), 1).unwrap();
+        {
+            let mut state = fs.state.write().unwrap();
+            state.nodes.get_mut(&ino).unwrap().observed_at = Instant::now()
+                .checked_sub(TTL + TTL)
+                .unwrap_or_else(Instant::now);
+        }
+        let found = fs.ensure_child("/", "child.txt").unwrap().unwrap();
+        assert_eq!(found.version_id.as_deref(), Some("v-child"));
+        assert!(
+            found.observed_at.elapsed() < TTL,
+            "the lookup must return a freshly observed node, not the aged one"
+        );
+        let requests = sent_requests(&fs);
+        assert_eq!(
+            requests.len(),
+            4,
+            "the stale observation must force a verification rescan"
+        );
+        assert!(requests[2].get("cursor").is_none());
+        assert_eq!(requests[3]["cursor"], "c2");
+    }
+    #[test]
+    fn long_listing_scan_keeps_cursor_state_bounded() {
+        use serde_json::json;
+        // A long paged listing must not grow per-scan cursor state without
+        // bound: the scan validates only the expected next cursor against
+        // the contract's strict forward progress.
+        let mut wire = String::new();
+        for page in 0..40u64 {
+            let name = format!("f{page:02}");
+            let next = if page == 39 {
+                serde_json::Value::Null
+            } else {
+                json!(contract_listing_cursor(&format!("/{name}")))
+            };
+            let response = json!({
+                "id": page + 1,
+                "ok": true,
+                "entries": [
+                    {"name": name, "kind": "file", "size": 1, "mtimeMs": 1, "versionId": format!("v{page}")}
+                ],
+                "nextCursor": next
+            });
+            wire.push_str(&response.to_string());
+            wire.push('\n');
+        }
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(wire.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        let found = fs.ensure_child("/", "f39").unwrap().unwrap();
+        assert_eq!(found.version_id.as_deref(), Some("v39"));
+        assert_eq!(sent_requests(&fs).len(), 40);
+        let state = fs.state.read().unwrap();
+        let cache = &state.dirs["/"];
+        assert!(cache.exhausted);
+        assert_eq!(cache.pages, 40, "every fetched page is counted once");
+        assert_eq!(
+            cache.prev_cursor.as_deref(),
+            Some(contract_listing_cursor("/f38").as_str()),
+            "only the previous and current cursor are retained"
+        );
+        assert!(cache.cursor.is_none(), "the final page ends the scan");
+    }
+    #[test]
+    fn regressing_listing_cursor_is_rejected() {
+        use serde_json::json;
+        // Contract cursors advance strictly in sort-key order: a next
+        // cursor whose key does not move forward violates the listing
+        // contract and must fail the scan instead of risking a loop.
+        let responses = [
+            json!({
+                "id": 1, "ok": true, "entries": [],
+                "nextCursor": contract_listing_cursor("/m.txt")
+            }),
+            json!({
+                "id": 2, "ok": true, "entries": [],
+                "nextCursor": contract_listing_cursor("/a.txt")
+            }),
+            json!({
+                "id": 3, "ok": true, "entries": [], "nextCursor": null
+            }),
+        ]
+        .iter()
+        .map(|page| page.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(responses.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        assert!(
+            matches!(fs.ensure_child("/", "absent.txt"), Err(libc::EIO)),
+            "a regressing listing cursor must be rejected"
+        );
+        assert_eq!(sent_requests(&fs).len(), 2);
+    }
+    #[test]
+    fn immediate_listing_cursor_repeat_is_rejected() {
+        use serde_json::json;
+        // Even for opaque cursors a next cursor identical to the request
+        // cursor is an immediate loop and must fail the scan.
+        let responses = [
+            json!({"id": 1, "ok": true, "entries": [], "nextCursor": "c1"}),
+            json!({"id": 2, "ok": true, "entries": [], "nextCursor": "c1"}),
+        ]
+        .iter()
+        .map(|page| page.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(responses.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        assert!(matches!(fs.ensure_child("/", "absent.txt"), Err(libc::EIO)));
+        assert_eq!(sent_requests(&fs).len(), 2);
     }
     #[test]
     fn bridge_lists_pages_and_reads_version_pinned_bounded_bytes() {
@@ -4062,6 +4753,15 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+    /// A cursor in the mount bridge's contract shape: base64url JSON
+    /// `{"k": sortKey, "b": bind}` as produced by `encodeCursor` for the
+    /// path-sorted children listing.
+    fn contract_listing_cursor(key: &str) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::json!({"k": key, "b": "0123456789abcdef"}).to_string(),
+        )
     }
 
     #[test]
@@ -4442,7 +5142,10 @@ mod tests {
                     }))
                     .unwrap(),
                 ],
+                None,
+                true,
             )
+            .0
             .remove(0);
         fs.note_lookup(file.ino);
         let directory = fs
@@ -4454,7 +5157,10 @@ mod tests {
                     }))
                     .unwrap(),
                 ],
+                None,
+                true,
             )
+            .0
             .remove(0);
         assert_ne!(directory.ino, file.ino);
         assert_eq!(directory.kind, FileType::Directory);
@@ -4482,7 +5188,10 @@ mod tests {
                     }))
                     .unwrap(),
                 ],
+                None,
+                true,
             )
+            .0
             .remove(0);
         assert_ne!(replacement.ino, directory.ino);
         assert_eq!(replacement.kind, FileType::RegularFile);
@@ -4512,7 +5221,9 @@ mod tests {
         let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
             libc::getegid()
         });
-        let children = fs.intern_entries("/", vec![file_entry(), dir_entry()]);
+        let children = fs
+            .intern_entries("/", vec![file_entry(), dir_entry()], None, true)
+            .0;
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].kind, FileType::Directory);
         let paths = fs.state.read().unwrap().paths.clone();
@@ -4579,7 +5290,7 @@ mod tests {
             libc::getegid()
         });
         for index in 0..MAX_DIR_CACHE_ENTRIES + 64 {
-            fs.intern_entries(&format!("/dir-{index}"), Vec::new());
+            fs.intern_entries(&format!("/dir-{index}"), Vec::new(), None, true);
         }
         let dirs = fs.state.read().unwrap().dirs.len();
         assert!(dirs <= MAX_DIR_CACHE_ENTRIES, "dirs cache grew to {dirs}");
