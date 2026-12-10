@@ -36,7 +36,7 @@ export const PROBLEM = {
 export const FEATURES = [
   {
     tag: 'Encrypted',
-    text: "Files are encrypted on the agent's machine (AES-256-GCM). We store only ciphertext and never see your drive keys, unless you connect a drive to a hosted assistant.",
+    text: "Files are encrypted on the agent's machine with AES-256-GCM before upload. Agent Drive stores ciphertext, and you keep control of your drive keys.",
   },
   {
     tag: 'Sharable',
@@ -62,8 +62,8 @@ export const FAQ = [
     a: 'Any agent that can run a shell command or use an MCP server. We have tested Claude Code, Codex, pi and opencode. Hosted assistants with no shell connect through our remote MCP server instead.',
   },
   {
-    q: "Can a chat assistant in a vendor's cloud use it?",
-    a: 'Yes. Add the remote MCP server `https://agentdrive.xyz/mcp`, sign in to Agent Drive and pick a drive. We have tested Claude Code over remote MCP and Grok Bot. For a drive you connect this way, Agent Drive keeps the drive key and can read its files. Drives you never connect stay unreadable to us.',
+    q: 'Can hosted chat assistants use Agent Drive too?',
+    a: 'Yes. Add the remote MCP server `https://agentdrive.xyz/mcp`, sign in to Agent Drive with OAuth, and pick a drive — tested with Claude Code over remote MCP and Grok Bot. Local and sandbox agents connect through the CLI or stdio MCP server with client-side keys.',
   },
   {
     q: 'What counts as an API operation?',

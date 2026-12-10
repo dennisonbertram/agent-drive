@@ -1,0 +1,108 @@
+name: Release web to production
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_migrations:
+        description: 'Run Drizzle migrations against production DATABASE_URL before deploying'
+        type: boolean
+        default: false
+      require_auth_canary:
+        description: 'Fail closed if AGENT_DRIVE_CANARY_CREDENTIALS is not configured'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-web-production
+  cancel-in-progress: false
+
+jobs:
+  deploy-and-verify:
+    name: candidate deploy, canary, and promote
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.24.0
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check:migrations
+      - run: pnpm --filter @dennisonbertram/agent-drive build
+
+      - name: Verify required deployment secrets
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          for name in VERCEL_TOKEN VERCEL_ORG_ID VERCEL_PROJECT_ID; do
+            if [ -z "${!name}" ]; then
+              echo "Missing required repository secret: ${name}" >&2
+              exit 1
+            fi
+          done
+          if [ "${{ inputs.run_migrations }}" = "true" ] && [ -z "$DATABASE_URL" ]; then
+            echo "run_migrations=true requires DATABASE_URL secret" >&2
+            exit 1
+          fi
+
+      - name: Run production database migrations
+        if: inputs.run_migrations == true
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: pnpm --filter @agent-drive/web db:migrate
+
+      - name: Deploy unpromoted production candidate
+        id: candidate
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          url=$(npx --yes vercel@latest deploy --prod --skip-domain --yes --token="$VERCEL_TOKEN" | tail -n 1 | tr -d '[:space:]')
+          echo "Candidate URL: $url"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Canary test candidate before promotion
+        env:
+          AGENT_DRIVE_CANARY_CREDENTIALS: ${{ secrets.AGENT_DRIVE_CANARY_CREDENTIALS }}
+        run: |
+          args=(--url "${{ steps.candidate.outputs.url }}")
+          if [ "${{ inputs.require_auth_canary }}" = "true" ]; then
+            args+=(--require-auth)
+          fi
+          node scripts/canary-smoke.mjs "${args[@]}"
+
+      - name: Promote candidate to production
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: npx --yes vercel@latest promote "${{ steps.candidate.outputs.url }}" --yes --token="$VERCEL_TOKEN"
+
+      - name: Verify live production and auto-rollback on failure
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          AGENT_DRIVE_CANARY_CREDENTIALS: ${{ secrets.AGENT_DRIVE_CANARY_CREDENTIALS }}
+        run: |
+          args=(--url "https://agentdrive.xyz")
+          if [ "${{ inputs.require_auth_canary }}" = "true" ]; then
+            args+=(--require-auth)
+          fi
+          if ! node scripts/canary-smoke.mjs "${args[@]}"; then
+            echo "Post-promotion canary failed; rolling back production deployment..." >&2
+            npx --yes vercel@latest rollback --yes --token="$VERCEL_TOKEN"
+            exit 1
+          fi
