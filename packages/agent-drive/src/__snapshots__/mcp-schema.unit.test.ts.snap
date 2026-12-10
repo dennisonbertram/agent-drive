@@ -1,5 +1,31 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
+exports[`MCP tool contract > keeps the hosted tool list stable, with key locking and no download 1`] = `
+[
+  "account",
+  "copy",
+  "delete",
+  "get",
+  "list",
+  "list_drives",
+  "move",
+  "put",
+  "put_many",
+  "recent",
+  "recovery_code",
+  "restore",
+  "search",
+  "share",
+  "share_list",
+  "share_revoke",
+  "stat",
+  "trash",
+  "unlock",
+  "versions",
+  "whoami",
+]
+`;
+
 exports[`MCP tool contract > keeps the sorted tool names, descriptions, schemas, and annotations stable 1`] = `
 [
   {

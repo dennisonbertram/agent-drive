@@ -8,7 +8,9 @@ import { billingOrigin } from '../billing/policy';
 import { handleApiRequest } from './handler';
 import {
   authenticateMcp,
+  issueRecoveryCode,
   mcpSecret,
+  unlockWithRecoveryCode,
   protectedResourceMetadata,
   authorizationServerMetadata,
 } from './oauth';
@@ -90,6 +92,9 @@ export async function handleMcpRequest(request: Request): Promise<Response> {
     driveKey: (driveId) => (driveId === caller.driveId ? caller.driveKey : undefined),
     fetch: fetcher,
   });
-  const response = await serveRemoteMcp(request, client, (driveId) => driveId ?? caller.driveId);
+  const response = await serveRemoteMcp(request, client, (driveId) => driveId ?? caller.driveId, {
+    unlock: (code) => unlockWithRecoveryCode(caller, code),
+    recoveryCode: () => issueRecoveryCode(caller),
+  });
   return withHeaders(response, { ...MCP_CORS, 'Cache-Control': 'no-store' });
 }

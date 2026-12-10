@@ -76,6 +76,9 @@ describe('remote MCP server', () => {
     try {
       const { tools } = await client.listTools();
       expect(tools.map((tool) => tool.name)).toContain('download');
+      // Key locking exists only on the hosted server.
+      expect(tools.map((tool) => tool.name)).not.toContain('unlock');
+      expect(tools.map((tool) => tool.name)).not.toContain('recovery_code');
       const put = tools.find((tool) => tool.name === 'put')!;
       expect(Object.keys(put.inputSchema.properties ?? {})).toContain('localPath');
     } finally {

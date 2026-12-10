@@ -260,8 +260,16 @@ current value.
 unless `AGENT_DRIVE_MCP_SECRET` is set; while it is unset they return 404. The secret must be at
 least 32 random characters. It encrypts the drive keys of drives that owners connect to hosted
 assistants. Never rotate or lose it: there is no rotation format, and a changed secret makes every
-escrowed key unreadable, and `/mcp` and approval fail for every connected drive. Apply migration
-`0034_remote_mcp_oauth` first. See [Remote MCP](remote-mcp.md).
+stored key unreadable, and `/mcp` and approval fail for every connected drive. Apply migrations
+`0034_remote_mcp_oauth` and `0035_token_locked_keys` first. See [Remote MCP](remote-mcp.md).
+
+The release that adds `0035_token_locked_keys` (drive keys locked to each connection) is
+**fix-forward only**. Run the migration before the deploy; the old app keeps working on the
+migrated schema. After the new app has run, do not roll the app back: it deletes each upgraded
+drive's legacy key row, and the old app needs that row, so those drives' assistants are locked
+under the old app until the owner reconnects each drive with its key or recovery file. Tokens
+issued by the new app stay locked under the old app, and recovery codes do nothing there. Fix
+problems with a new release instead.
 
 Set the secret in this order:
 

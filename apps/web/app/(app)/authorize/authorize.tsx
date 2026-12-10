@@ -8,7 +8,8 @@ import { generateDriveKey } from '../../../../../packages/agent-drive/src/crypto
 import { driveKeyFromPastedText, driveKeyFromRecoveryText } from '@/src/console/recovery-file';
 import { verifyDriveKey } from '@/src/device/verify-key';
 
-type Drive = { id: string; name: string; enabled: boolean };
+// legacy: the drive still has a key copy from before key locking, which the server can open.
+type Drive = { id: string; name: string; enabled: boolean; legacy: boolean };
 type Request = { clientName: string; redirectTarget: string; denyUrl: string; drives: Drive[] };
 type Approved = { redirectUrl: string; driveId: string; driveName: string };
 
@@ -60,6 +61,7 @@ export default function Authorize({ query, email }: { query: string; email: stri
   }, [query]);
 
   const drive = request?.drives.find((candidate) => candidate.id === choice);
+  // A connected drive's key is optional: without it the assistant unlocks with its saved code.
   const needsKey = !!drive && !drive.enabled;
 
   function finish(url: string) {
@@ -72,9 +74,9 @@ export default function Authorize({ query, email }: { query: string; email: stri
     setBusy(true);
     try {
       let driveKey: string | undefined;
+      const text = keyText.trim();
       if (!drive) driveKey = generateDriveKey();
-      else if (needsKey) {
-        const text = keyText.trim();
+      else if (text) {
         driveKey = text.startsWith('{')
           ? driveKeyFromRecoveryText(text, drive.id)
           : driveKeyFromPastedText(text, drive.id);
@@ -299,14 +301,14 @@ export default function Authorize({ query, email }: { query: string; email: stri
             />
           </label>
         )}
-        {needsKey && (
+        {drive && (
           <>
             <label>
               Drive key
               <input
                 type="password"
                 value={keyText}
-                required
+                required={needsKey}
                 autoComplete="off"
                 disabled={busy}
                 aria-describedby="authorize-key-hint"
@@ -314,14 +316,28 @@ export default function Authorize({ query, email }: { query: string; email: stri
               />
             </label>
             <p className="connect-hint" id="authorize-key-hint">
-              Paste the drive key, or the contents of the drive’s recovery file.
+              {needsKey ? (
+                'Paste the drive key, or the contents of the drive’s recovery file.'
+              ) : (
+                <>
+                  Optional if <bdi>{request.clientName}</bdi> saved its recovery code.
+                </>
+              )}
             </p>
           </>
         )}
         <p className="banner">
-          <strong>Agent Drive can read the files in this drive.</strong> To let{' '}
-          <bdi>{request.clientName}</bdi> open it, Agent Drive keeps the drive’s key on its servers,
-          encrypted. Drives you do not connect stay unreadable to Agent Drive.
+          <strong>
+            {drive?.legacy ? (
+              'Agent Drive can still open this drive’s older stored key.'
+            ) : (
+              <>
+                The stored key opens only with <bdi>{request.clientName}</bdi>’s access.
+              </>
+            )}
+          </strong>{' '}
+          While <bdi>{request.clientName}</bdi> uses the drive, our server handles its files
+          unencrypted.
         </p>
         {alert}
         <div className="connect-actions">

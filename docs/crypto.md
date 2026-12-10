@@ -2,7 +2,7 @@
 
 This page gives the byte-level formats Agent Drive uses to encrypt files and keys. Use it to write a compatible client, to audit the design, or to check what the service stores. For what each key is for and what losing it means, see [Keys and recovery](keys-and-recovery.md). For what the service can and cannot see, see [Threat model](threat-model.md).
 
-All encryption happens on the client (the CLI, the MCP server or the browser). The service receives ciphertext and opaque key records only. It never receives a drive key, a passphrase or plaintext, with two exceptions: the [Trace inbox](#trace-inbox-v1-and-envelope-v2) webhook, and drives the owner connects to a hosted assistant ([Remote MCP key escrow](#remote-mcp-key-escrow-v1)).
+All encryption happens on the client (the CLI, the MCP server or the browser). The service receives ciphertext and opaque key records only. It never receives a drive key, a passphrase or plaintext, with two exceptions: the [Trace inbox](#trace-inbox-v1-and-envelope-v2) webhook, and drives the owner connects to a hosted assistant ([Remote MCP key escrow](#remote-mcp-key-escrow)).
 
 ## Overview
 
@@ -100,17 +100,39 @@ Envelope v1 and the `ADRV v1` body format are unchanged. A trace sealed to the i
 
 The webhook is the one place where the service handles plaintext. `POST /api/webhooks/openrouter/:driveId` reads the OpenRouter trace once, in memory, seals it with a random file key, wraps that key as envelope v2 to the inbox public key, and stores the result. It logs nothing from the body or the token. After the request, the service cannot read the stored file, because it holds the inbox public key but not the drive key.
 
-## Remote MCP key escrow v1
+## Remote MCP key escrow
 
-When the owner connects a drive to a hosted assistant ([Remote MCP](remote-mcp.md)), the consent page sends that drive's 43-character key to the server over TLS, and the server stores it in `mcp_drive_keys.wrapped`. This is the one place the service holds a drive key. Drives that are never connected have no row.
+When the owner connects a drive to a hosted assistant ([Remote MCP](remote-mcp.md)), the server needs that drive's key while the assistant works. Each stored copy of the key is wrapped under the `AGENT_DRIVE_MCP_SECRET` environment variable **and** a credential that only the client holds. The server never stores an access token, authorization code or recovery code: it keeps SHA-256 hashes of tokens and codes, and for a recovery code only a random salt and the wrap made under it. The stored rows and the server secret together therefore cannot open any v2 copy. Drives that are never connected have no stored copy.
 
-- **Key-encryption key.** HKDF-SHA-256 with input key material the UTF-8 bytes of the `AGENT_DRIVE_MCP_SECRET` environment variable (at least 32 characters), salt the UTF-8 text `agent-drive-mcp-escrow`, info the UTF-8 text `agent-drive:mcp-escrow-kek:v1`, 32 bytes of output.
-- **Wrap.** AES-256-GCM over the 32 raw drive key bytes with a random 12-byte IV. The AAD is the UTF-8 text `agent-drive:mcp-drive-key:v1:{accountId}:{driveId}`, so a row copied to another drive or account does not open.
-- **Stored value.** `base64url(0x01 || iv(12) || ciphertext(32) || tag(16))`, 61 bytes or 82 characters. The leading `1` is the format version.
-- **Checks.** Before storing a key for a drive that already has files, the server unwraps the newest version-1 wrapped file key with it and refuses a key that fails. An existing escrow row is never overwritten; a different key is refused.
-- **Rotation.** There is no rotation format. Changing or losing `AGENT_DRIVE_MCP_SECRET` makes every escrowed key unreadable to the server (the files themselves are still readable with the owner's recovery file).
+The running server still receives the key and handles plaintext during a request (see [Threat model](threat-model.md#drives-connected-through-remote-mcp)).
 
-The implementation and its tests are `apps/web/src/api/oauth.ts` and `apps/web/src/api/oauth.unit.test.ts`.
+### Wrap v2 (current)
+
+- **Key-encryption key.** HKDF-SHA-256 with input key material the UTF-8 credential, salt the UTF-8 bytes of `AGENT_DRIVE_MCP_SECRET` (at least 32 characters), info the UTF-8 text `agent-drive:mcp-{kind}-kek:v2`, 32 bytes of output. `kind` is `token` (the access token), `code` (the authorization code) or `recovery` (a recovery code).
+- **Wrap.** AES-256-GCM over the 32 raw drive key bytes with a random 12-byte IV. The AAD is the UTF-8 text `agent-drive:mcp-drive-key:v2:{kind}:{accountId}:{driveId}`.
+- **Stored value.** `base64url(0x02 || iv(12) || ciphertext(32) || tag(16))`, 61 bytes or 82 characters.
+- **Where.** `oauth_codes.mcp_wrapped` (under the code, from approval until the code is used; an unused code keeps its wrap until unused codes are deleted, 24 hours after creation), `api_keys.mcp_wrapped` (under the access token), and `mcp_recovery_keys.wrapped` (under a recovery code, one row per drive and agent).
+
+### Lifecycle
+
+1. **Approve.** The consent page sends the key over TLS, or, for a drive that is already connected, sends none. The server wraps the key under the new authorization code. For a drive that has files, it first checks that the key unwraps the newest version-1 wrapped file key and refuses a key that fails. For an empty drive it cannot check the key.
+2. **Token exchange.** The server unwraps the key with the code, wraps it under the new access token, and clears the code's wrap in the same transaction.
+3. **Request.** `/mcp` unwraps the key with the bearer token for that request only. A connection approved without a key has no wrap and starts **locked**: tools that need the key return `missing_drive_key` with a message telling the assistant to call `unlock`.
+4. **Recovery code.** The `recovery_code` tool, on an unlocked connection, returns `adr_` followed by `base64url(HMAC-SHA-256(drive key, "agent-drive:mcp-recovery-code:v1:{accountId}:{driveId}:{salt}"))`. The first call stores a random 16-byte `salt` and a wrap of the drive key under the code for that drive and agent. Later calls, from any connection of the same agent, return the same code, so a second connection or an injected prompt cannot replace or invalidate a saved code. The stored salt cannot produce the code without the drive key.
+5. **Unlock.** The `unlock` tool tries the code against the recovery wraps of the caller's own account and drive. On success it wraps the key under the caller's access token. Through the service, a code does nothing without a valid access token for the same account and drive. Offline, a recovery code together with the database rows and the server secret does open the drive, so the code is a secret.
+6. **Removal.** A database trigger clears `api_keys.mcp_wrapped` whenever a key is revoked or loses its drive, whichever code path does it. Revoking an agent deletes its recovery wraps (a new recovery code is issued on the next `recovery_code` call). Deleting a drive or the account deletes its recovery wraps and clears unused codes' wraps.
+
+### Legacy wrap v1
+
+Before key locking, the server stored one copy per drive in `mcp_drive_keys.wrapped`, wrapped under the secret alone: HKDF-SHA-256 with input key material the secret, salt `agent-drive-mcp-escrow`, info `agent-drive:mcp-escrow-kek:v1`; AAD `agent-drive:mcp-drive-key:v1:{accountId}:{driveId}`; stored value `base64url(0x01 || iv || ciphertext || tag)`. That copy could be opened with the stored data and the secret.
+
+New code never writes v1. When an access token issued before key locking next calls `/mcp`, the server wraps the v1 key under that token. A v1 row is deleted once the drive's connections have upgraded: at least one unrevoked remote MCP key for the drive has its own wrap, no unrevoked one lacks it, and no unexpired, unused authorization code for the drive lacks one. The check runs after each such migration and in the maintenance job (every 5 minutes on the hosted service). A drive whose old connection never calls again keeps its v1 row until that connection is revoked; a drive whose connections are all revoked keeps it until the assistant is connected again or the drive is deleted. Database backups keep a deleted copy until those backups expire.
+
+### Rotation
+
+There is no rotation format. Changing or losing `AGENT_DRIVE_MCP_SECRET` makes every stored copy unreadable to the server. The files themselves are still readable with the owner's recovery file, and each assistant can be reconnected with the drive key.
+
+The implementation and its tests are `apps/web/src/api/oauth.ts`, `apps/web/src/api/oauth.unit.test.ts` and `apps/web/src/api/oauth.integration.test.ts`.
 
 ## Test vectors
 
