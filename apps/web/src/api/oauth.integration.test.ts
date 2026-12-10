@@ -214,6 +214,11 @@ describe('registration', () => {
   it('rejects a reserved client name', async () => {
     expect((await register([REDIRECT], '__console__')).status).toBe(400);
   });
+
+  it('rejects bidi and other format characters in the client name', async () => {
+    expect((await register([REDIRECT], 'Claude\u202Eedoc')).status).toBe(400);
+    expect((await register([REDIRECT], 'Cla\u200Bude')).status).toBe(400);
+  });
 });
 
 describe('consent request', () => {
@@ -339,6 +344,28 @@ describe('authorization code grant', () => {
       "UPDATE oauth_codes SET expires_at = now() - interval '1 second' WHERE code_hash = $1",
       [createHash('sha256').update(code).digest('hex')],
     );
+    expect((await json(await token(clientId, code, verifier))).error).toBe('invalid_grant');
+  });
+
+  it('cancels unredeemed codes for that app when its key is revoked', async () => {
+    const first = pkce();
+    const issued = await token(
+      clientId,
+      codeOf(
+        (await json(await approve(clientId, first.challenge, { driveId: driveA }))).redirectUrl,
+      ),
+      first.verifier,
+    );
+    const key = await pool.query('SELECT id FROM api_keys WHERE token_hash = $1', [
+      createHash('sha256')
+        .update((await json(issued)).access_token)
+        .digest('hex'),
+    ]);
+    const { verifier, challenge } = pkce();
+    const code = codeOf(
+      (await json(await approve(clientId, challenge, { driveId: driveA }))).redirectUrl,
+    );
+    expect((await consoleCall(`/keys/${key.rows[0].id}`, 'DELETE')).status).toBe(200);
     expect((await json(await token(clientId, code, verifier))).error).toBe('invalid_grant');
   });
 
