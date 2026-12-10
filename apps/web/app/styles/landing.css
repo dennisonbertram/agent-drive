@@ -161,45 +161,6 @@
   flex: none;
   color: #fff;
 }
-.l-cli {
-  margin-top: 16px;
-  font: 400 var(--t-s) var(--mono2);
-  color: var(--m);
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  column-gap: 8px;
-  row-gap: 8px;
-  max-width: 560px;
-}
-.l-cmd {
-  display: flex;
-  flex: 1 1 auto;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-}
-.l-cli b {
-  flex: 0 1 auto;
-  min-width: 0;
-  font-weight: 400;
-  color: var(--i);
-  overflow-wrap: anywhere;
-}
-.l-copy {
-  font: 500 var(--t-xs) var(--mono2);
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  border: 1px solid var(--hair);
-  border-radius: 6px;
-  background: transparent;
-  color: var(--i2);
-  min-height: 44px;
-  padding: 0 12px;
-  flex: none;
-  white-space: nowrap;
-  cursor: pointer;
-}
 
 /* problem */
 .l-three {
@@ -581,13 +542,6 @@
   }
 }
 @media (max-width: 760px) {
-  .l-cmd {
-    align-items: center;
-  }
-  .l-copy {
-    min-width: 44px;
-    min-height: 44px;
-  }
   .l-wrap {
     padding: 0 20px;
   }

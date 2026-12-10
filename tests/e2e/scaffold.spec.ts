@@ -25,23 +25,6 @@ test.describe('public landing page', () => {
     ).toBeVisible();
     await expect(page.getByText('Claude Code').first()).toBeVisible();
   });
-
-  test('shows the whole CLI command on a phone', async ({ page }) => {
-    await page.setViewportSize({ width: 375, height: 812 });
-    await page.goto('/');
-    const fits = await page.locator('.l-cli b').evaluate((el) => {
-      const box = el.getBoundingClientRect();
-      const page = document.scrollingElement ?? document.documentElement;
-      return (
-        el.scrollWidth <= el.clientWidth &&
-        box.left >= 0 &&
-        box.right <= window.innerWidth &&
-        page.scrollWidth <= window.innerWidth
-      );
-    });
-    expect(fits).toBe(true);
-    await expect(page.getByRole('button', { name: 'Copy command', exact: true })).toBeVisible();
-  });
 });
 
 test.describe('account pages', () => {

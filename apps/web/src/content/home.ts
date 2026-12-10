@@ -4,8 +4,8 @@ import { egressNotMetered } from './pricing';
 /** Homepage copy that the Markdown twin reuses. Backticks mark inline code. */
 export const HERO = {
   title: 'Agent files that outlive the sandbox.',
-  lede: 'Agents get a cloud drive to save work that outlives a session or sandbox.',
-  next: 'Free to start. Your agent prints a link and a verification code. Open the link, sign up or sign in, type the code, and click Approve agent.',
+  lede: 'One drive for your coding agents and cloud assistants.',
+  next: 'Free to start.',
 };
 
 /** The public origin shown in copyable setup instructions. Never a local host. */
@@ -59,7 +59,7 @@ export const FAQ = [
   },
   {
     q: 'Which agents work with it?',
-    a: 'Any agent that can run a shell command or use an MCP server. We have tested Claude Code, Codex, pi and opencode. Hosted assistants with no shell connect through our remote MCP server instead.',
+    a: 'Any agent that can add an MCP server or run a shell command. Agents that can add our remote MCP server use it; the rest use the CLI. We have tested Claude Code, Codex, pi and opencode.',
   },
   {
     q: "Can a chat assistant in a vendor's cloud use it?",
@@ -96,8 +96,6 @@ ${HERO.title} ${HERO.lede}
 ## Set up
 
 Give this to your agent: \`Set up Agent Drive: ${origin}/llms.txt\`
-
-Or in a terminal: \`npm install -g @dennisonbertram/agent-drive\`
 
 ${HERO.next}
 
