@@ -412,12 +412,12 @@ test('settings audit ignores an obsolete first page after a newer reload', async
   await browser.getByLabel('Show my page views').click();
   await expect(browser.getByText('Listed files', { exact: true })).toBeVisible();
   // The obsolete response lands last and must not overwrite the newer first page.
-  const staleResponse = browser.waitForResponse(
+  const staleResponsePromise = browser.waitForResponse(
     (response) =>
       response.url().includes('/api/console/audit') && !response.url().includes('consoleReads'),
   );
   releaseSecondAudit();
-  await staleResponse;
+  const staleResponse = await staleResponsePromise;
   await staleResponse.finished();
   // Let the page run the guarded continuation before asserting the table kept reload three.
   await browser.evaluate(() => Promise.resolve());
