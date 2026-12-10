@@ -511,20 +511,24 @@ export async function exchangeAuthorizationCode(body: Record<string, unknown>, o
   )
     throw new OAuthError('invalid_target');
   const codeHash = sha256(code);
-  const owner = await getPool().query<{ account_id: string }>(
-    'SELECT account_id FROM oauth_codes WHERE code_hash = $1',
+  // A code's account and agent never change, so this unlocked read is safe to lock by.
+  const owner = await getPool().query<{ account_id: string; agent_id: string }>(
+    'SELECT account_id, agent_id FROM oauth_codes WHERE code_hash = $1',
     [codeHash],
   );
   const accountId = owner.rows[0]?.account_id;
   if (!accountId) throw new OAuthError('invalid_grant');
   const outcome = await withTransaction(async (client) => {
-    // Lock order: account, then code row (approve takes the account lock first as well).
+    // Lock order is account, agent, then code row, as in device.ts. agents.revoke takes the agent
+    // lock before it cancels codes, so a revoke either lands first (the code is refused below) or
+    // waits until this key exists and revokes it. approve locks the account, then the agent.
     try {
       await lockBillingAccount(client, accountId);
     } catch (error) {
       if (error instanceof ApiError) return new OAuthError('invalid_grant');
       throw error;
     }
+    await client.query('SELECT 1 FROM agents WHERE id = $1 FOR UPDATE', [owner.rows[0]!.agent_id]);
     const found = await client.query(
       `SELECT c.*, c.expires_at <= now() AS is_expired, oc.client_name
          FROM oauth_codes c JOIN oauth_clients oc ON oc.id = c.client_id

@@ -46,9 +46,9 @@ Drives you never connect keep the usual guarantee: the service stores only ciphe
 
 ## Revoke access
 
-The assistant's access token does not expire. To stop an assistant, open the console, go to Keys, and revoke its key (labelled with the assistant's name and "remote MCP"). Revoking an agent revokes all of its keys.
+The assistant's access token does not expire. To stop an assistant, open the console, go to API keys, and revoke its key (labelled with the assistant's name and "remote MCP"). Revoking an agent revokes all of its keys.
 
-Revoking does not delete the key the server stores for the drive, so a later approval for that drive does not ask for the key again. The stored key is deleted when the drive is deleted.
+Revoking does not delete the key the server stores for the drive, so a later approval for that drive does not ask for the key again. The stored key is deleted as soon as you delete the drive or your account.
 
 ## Recovery kit
 

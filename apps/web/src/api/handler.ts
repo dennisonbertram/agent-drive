@@ -1961,6 +1961,7 @@ async function consoleEndpoint(
           [driveId],
         );
         await client.query('DELETE FROM account_key_slots WHERE drive_id = $1', [driveId]);
+        await client.query('DELETE FROM mcp_drive_keys WHERE drive_id = $1', [driveId]);
         await client.query(
           'UPDATE shares SET revoked_at = COALESCE(revoked_at, now()) WHERE drive_id = $1',
           [driveId],
@@ -2003,6 +2004,7 @@ async function consoleEndpoint(
           [auth.accountId],
         );
         await client.query('DELETE FROM account_keys WHERE account_id = $1', [auth.accountId]);
+        await client.query('DELETE FROM mcp_drive_keys WHERE account_id = $1', [auth.accountId]);
         await client.query(
           'UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) WHERE account_id = $1',
           [auth.accountId],
@@ -2134,6 +2136,12 @@ async function consoleEndpoint(
       await client.query(
         `UPDATE device_authorizations SET status = 'denied'
           WHERE agent_id = $1 AND account_id = $2 AND status = 'approved'`,
+        [agentId, auth.accountId],
+      );
+      // The same for remote MCP authorization codes: a consumed code with no key is refused.
+      await client.query(
+        `UPDATE oauth_codes SET consumed_at = now()
+          WHERE agent_id = $1 AND account_id = $2 AND consumed_at IS NULL`,
         [agentId, auth.accountId],
       );
       return revoked.rowCount ?? 0;

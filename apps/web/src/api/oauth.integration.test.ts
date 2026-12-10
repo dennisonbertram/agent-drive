@@ -47,13 +47,17 @@ function oauthPost(path: string, body: Record<string, unknown>, form = false) {
   );
 }
 
-function consoleCall(path: string, method = 'GET', body?: unknown) {
+function consoleCall(path: string, method = 'GET', body?: unknown, reverified = false) {
   const headers = new Headers();
   if (method !== 'GET') headers.set('origin', origin);
   if (body !== undefined) headers.set('content-type', 'application/json');
   const init: RequestInit = { method, headers };
   if (body !== undefined) init.body = JSON.stringify(body);
-  return handleConsoleApiRequest(new Request(`${origin}/api/console${path}`, init), ownerUser);
+  return handleConsoleApiRequest(
+    new Request(`${origin}/api/console${path}`, init),
+    ownerUser,
+    reverified,
+  );
 }
 
 const clientIds: string[] = [];
@@ -134,6 +138,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await pool.query('DELETE FROM deletion_jobs WHERE account_id = ANY($1::uuid[])', [accountIds]);
   // Drives first: versions reference agents without a cascade.
   await pool.query(
     'DELETE FROM file_events WHERE drive_id IN (SELECT id FROM drives WHERE account_id = ANY($1::uuid[]))',
@@ -337,6 +342,25 @@ describe('authorization code grant', () => {
     expect((await json(await token(clientId, code, verifier))).error).toBe('invalid_grant');
   });
 
+  it('cancels unredeemed codes when the agent is revoked', async () => {
+    const { verifier, challenge } = pkce();
+    const code = codeOf(
+      (await json(await approve(clientId, challenge, { driveId: driveA }))).redirectUrl,
+    );
+    const agent = await pool.query(
+      "SELECT id FROM agents WHERE account_id = $1 AND name = 'Claude'",
+      [accountId],
+    );
+    const agentId = agent.rows[0].id as string;
+    expect((await consoleCall(`/agents/${agentId}/revoke`, 'POST')).status).toBe(200);
+    expect((await json(await token(clientId, code, verifier))).error).toBe('invalid_grant');
+    const live = await pool.query(
+      'SELECT 1 FROM api_keys WHERE agent_id = $1 AND revoked_at IS NULL',
+      [agentId],
+    );
+    expect(live.rowCount).toBe(0);
+  });
+
   it('never replaces an escrowed key with a different one', async () => {
     const { challenge } = pkce();
     const response = await approve(clientId, challenge, {
@@ -445,5 +469,41 @@ describe('/mcp', () => {
     expect((await approve(clientId, challenge, { driveId: driveA, driveKey: keyA })).status).toBe(
       200,
     );
+  });
+});
+
+// Last: these delete the drive and the account the tests above use.
+describe('deletion', () => {
+  const escrowed = async () =>
+    (
+      await pool.query('SELECT drive_id FROM mcp_drive_keys WHERE account_id = $1', [accountId])
+    ).rows.map((row) => row.drive_id as string);
+
+  it('deletes the escrowed key when the drive or the account is deleted', async () => {
+    const second = await json(
+      await approve(clientId, pkce().challenge, {
+        newDriveName: 'Second',
+        driveKey: newDriveKey(),
+      }),
+    );
+    expect((await escrowed()).sort()).toEqual([driveA, second.driveId].sort());
+
+    const drive = await consoleCall(
+      `/drives/${driveA}`,
+      'DELETE',
+      { confirmation: 'Assistant' },
+      true,
+    );
+    expect(drive.status).toBe(202);
+    expect(await escrowed()).toEqual([second.driveId]);
+
+    const account = await consoleCall(
+      '/account',
+      'DELETE',
+      { confirmation: 'DELETE MY ACCOUNT' },
+      true,
+    );
+    expect(account.status).toBe(202);
+    expect(await escrowed()).toEqual([]);
   });
 });
