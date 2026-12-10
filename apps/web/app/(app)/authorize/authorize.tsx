@@ -54,7 +54,6 @@ export default function Authorize({ query, email }: { query: string; email: stri
       (found) => {
         setRequest(found);
         setName(freeName(found.drives));
-        setChoice(found.drives.find((drive) => drive.enabled)?.id ?? NEW);
       },
       (failure) => setError(message(failure)),
     );
@@ -104,24 +103,46 @@ export default function Authorize({ query, email }: { query: string; email: stri
     </p>
   );
 
+  if (!request)
+    return (
+      <section className="panel connect-card">
+        <span className="connect-tag">
+          <span className={`connect-led ${error ? 'dim' : 'on'}`} aria-hidden="true" />
+          {error ? 'Request refused' : 'Checking'}
+        </span>
+        <h1>Connect an assistant</h1>
+        {alert}
+        {error ? (
+          <p>Nothing was connected. Go back to your assistant and start again.</p>
+        ) : (
+          <p role="status">Checking the request…</p>
+        )}
+      </section>
+    );
+
+  // A host for a website, host:port for a program on this computer, or "scheme://" for an app.
+  const target = request.redirectTarget;
+  const targetKind = target.endsWith('://')
+    ? 'This link opens an app on your device, not a website. '
+    : /^(localhost|127\.0\.0\.1|\[::1\])(:|$)/u.test(target)
+      ? 'This address is a program on this computer, not a website. '
+      : '';
+
   if (done)
     return (
-      <section className="panel connect-card" role="status">
-        <h1>Connected</h1>
+      <section className="panel connect-card approved" role="status">
+        <span className="connect-tag">
+          <span className="connect-led on" aria-hidden="true" />
+          Approval saved
+        </span>
+        <h1>Access approved for {request.clientName}</h1>
         <p>
-          Return to {request?.clientName}. If nothing happened, <a href={done}>open it again</a>.
+          Your browser is going back to <code className="connect-cmd">{target}</code> to finish. If
+          nothing happens, <a href={done}>open that link again</a>.
         </p>
         <a className="button secondary" href="/console">
           Open console
         </a>
-      </section>
-    );
-
-  if (!request)
-    return (
-      <section className="panel connect-card">
-        <h1>Connect an assistant</h1>
-        {alert || <p role="status">Checking the request…</p>}
       </section>
     );
 
@@ -141,10 +162,14 @@ export default function Authorize({ query, email }: { query: string; email: stri
     ].join('\n');
     return (
       <section className="panel connect-card">
+        <span className="connect-tag">
+          <span className="connect-led on" aria-hidden="true" />
+          New drive created
+        </span>
         <h1>Save your recovery kit</h1>
         <p>
-          Signing in is enough to use this drive. Keep this copy in case you ever lose access to
-          your sign-in, or want to open the drive yourself.
+          This is the key to your new drive. Save it now: Agent Drive cannot show it again after
+          this page. {request.clientName} does not need it. You need it to open the drive yourself.
         </p>
         <dl className="connect-facts recovery-kit">
           <div className="connect-fact">
@@ -163,11 +188,11 @@ export default function Authorize({ query, email }: { query: string; email: stri
               <code>{kit.key}</code>
             </dd>
           </div>
-          <div className="connect-fact">
-            <dt>To use it</dt>
-            <dd>Open the drive in the Agent Drive console and paste this key.</dd>
-          </div>
         </dl>
+        <p className="connect-explain">
+          To use it, open the drive in the Agent Drive console and paste this key. Keep it private:
+          anyone with this key and access to your account can open the drive.
+        </p>
         <div className="connect-actions recovery-actions">
           <button type="button" className="button secondary" onClick={() => window.print()}>
             Print
@@ -188,9 +213,9 @@ export default function Authorize({ query, email }: { query: string; email: stri
             Email it to myself
           </a>
         </div>
-        <label className="connect-check authorize-saved">
-          <input type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} />I
-          saved or printed my recovery kit
+        <label className="authorize-saved">
+          <input type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} />
+          <span>I saved or printed my recovery kit</span>
         </label>
         <button
           type="button"
@@ -211,11 +236,24 @@ export default function Authorize({ query, email }: { query: string; email: stri
 
   return (
     <section className="panel connect-card">
+      <span className="connect-tag">
+        <span className="connect-led on" aria-hidden="true" />
+        Connection request
+      </span>
       <h1>Connect {request.clientName}?</h1>
       {email && <p className="connect-account">Signed in as {email}</p>}
-      <p>
-        It will be able to read, write, delete and share files in one drive. It returns to{' '}
-        <code>{request.redirectTarget}</code>; approve only if you started this.
+      <p className="connect-summary">
+        It will be able to read, write, delete and share files in one drive.
+      </p>
+      <dl className="connect-facts authorize-target">
+        <div className="connect-fact">
+          <dt>Approving sends you to</dt>
+          <dd>{target}</dd>
+        </div>
+      </dl>
+      <p className="connect-explain">
+        {targetKind}Agent Drive does not verify the name “{request.clientName}”; any app can use it.
+        Approve only if you started this and you expect to go to this address.
       </p>
       <form
         className="connect-existing authorize-form"
@@ -239,7 +277,7 @@ export default function Authorize({ query, email }: { query: string; email: stri
             {request.drives.map((d) => (
               <option key={d.id} value={d.id}>
                 {d.name}
-                {d.enabled ? '' : ' (needs its key)'}
+                {d.enabled ? ' (connected)' : ' (needs its key)'}
               </option>
             ))}
           </select>
@@ -257,33 +295,40 @@ export default function Authorize({ query, email }: { query: string; email: stri
           </label>
         )}
         {needsKey && (
-          <label>
-            Drive key, or the contents of its recovery file
-            <input
-              type="password"
-              value={keyText}
-              required
-              autoComplete="off"
-              disabled={busy}
-              onChange={(event) => setKeyText(event.target.value)}
-            />
-          </label>
+          <>
+            <label>
+              Drive key
+              <input
+                type="password"
+                value={keyText}
+                required
+                autoComplete="off"
+                disabled={busy}
+                aria-describedby="authorize-key-hint"
+                onChange={(event) => setKeyText(event.target.value)}
+              />
+            </label>
+            <p className="connect-hint" id="authorize-key-hint">
+              Paste the drive key, or the contents of the drive’s recovery file.
+            </p>
+          </>
         )}
-        <p className="connect-note">
-          So that signing in is enough to open this drive, Agent Drive stores its key, encrypted, on
-          our servers. We can technically read files in connected drives. Your other drives stay
-          unreadable to us.
+        <p className="banner">
+          <strong>Agent Drive can read the files in this drive.</strong> To let {request.clientName}{' '}
+          open it, Agent Drive keeps the drive’s key on its servers, encrypted. Drives you do not
+          connect stay unreadable to Agent Drive.
         </p>
         {alert}
         <div className="connect-actions">
           <button className="button primary connect-approve" disabled={busy}>
             {busy ? 'Connecting…' : 'Approve'}
           </button>
-          <a className="button secondary" href={request.denyUrl}>
-            Cancel
+          <a className="connect-deny" href={request.denyUrl}>
+            Deny
           </a>
         </div>
       </form>
+      <p className="connect-note">You can revoke access any time in Console, API keys.</p>
     </section>
   );
 }
