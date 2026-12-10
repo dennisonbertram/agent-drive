@@ -228,7 +228,7 @@ describe('P0/P1/P2 CLI surface area', () => {
             name: 'hello.txt',
             ciphertextSize: enc.ciphertext.byteLength,
             expiresAt: '2099-01-01T00:00:00Z',
-            downloadUrl: 'https://storage.test/blob',
+            downloadUrl: 'https://storage.public-cdn.io/blob',
           };
         }
         return new Response(enc.ciphertext, { status: 200 });
@@ -247,7 +247,7 @@ describe('P0/P1/P2 CLI surface area', () => {
             name: 'hello.txt',
             ciphertextSize: enc.ciphertext.byteLength,
             expiresAt: '2099-01-01T00:00:00Z',
-            downloadUrl: 'https://storage.test/blob',
+            downloadUrl: 'https://storage.public-cdn.io/blob',
           };
         }
         return new Response(enc.ciphertext, { status: 200 });
