@@ -40,6 +40,16 @@ const nextConfig: NextConfig = {
           { key: 'X-Robots-Tag', value: 'noindex' },
         ],
       },
+      // One click on this page can give an assistant a readable drive: never let another site frame it.
+      {
+        source: '/authorize',
+        headers: [
+          { key: 'X-Frame-Options', value: 'DENY' },
+          { key: 'Content-Security-Policy', value: "frame-ancestors 'none'" },
+          { key: 'Cache-Control', value: 'no-store' },
+          { key: 'X-Robots-Tag', value: 'noindex' },
+        ],
+      },
       {
         source: '/api/shares/:path*',
         headers: [{ key: 'Strict-Transport-Security', value: 'max-age=31536000' }],
