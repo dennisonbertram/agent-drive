@@ -201,9 +201,28 @@ async function ensureWindowsPrivateDirectory(
   const sid = await currentUserSid(run, env);
   const system32 = system32Directory(env);
   if (repair) {
+    // Strip inherited ACEs AND any explicit default-token ACEs (SYSTEM, Administrators,
+    // Authenticated Users, Everyone, Users) before granting FullControl exclusively to
+    // the current user's SID. Placing /remove:g before /grant:r ensures the current user's
+    // grant always survives even if the process runs as SYSTEM or an Administrator.
     await run(
       join(system32, 'icacls.exe'),
-      [path, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`],
+      [
+        path,
+        '/inheritance:r',
+        '/remove:g',
+        '*S-1-5-18',
+        '/remove:g',
+        '*S-1-5-32-544',
+        '/remove:g',
+        '*S-1-5-11',
+        '/remove:g',
+        '*S-1-1-0',
+        '/remove:g',
+        '*S-1-5-32-545',
+        '/grant:r',
+        `*${sid}:(OI)(CI)F`,
+      ],
       env,
     );
   }
