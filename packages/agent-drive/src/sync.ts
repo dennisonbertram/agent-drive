@@ -4,6 +4,7 @@ import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm } from 'nod
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { configPath, withSqliteFileLock } from './config.js';
 import type { AgentDriveClient } from './client.js';
+import { ensurePrivateDirectory, type EnsurePrivateDirectoryOptions } from './private-directory.js';
 
 type ManifestEntry = { hash: string; versionId: string };
 type Manifest = { files: Record<string, ManifestEntry> };
@@ -338,12 +339,28 @@ async function loadManifest(path: string): Promise<Manifest> {
   return { files: safeFiles };
 }
 
-export async function ensurePrivateStateDirectory(path: string) {
-  await mkdir(path, { recursive: true, mode: 0o700 });
-  const directory = await lstat(path);
-  if (!directory.isDirectory() || directory.isSymbolicLink() || (directory.mode & 0o077) !== 0) {
+export async function ensurePrivateStateDirectory(
+  path: string,
+  options: EnsurePrivateDirectoryOptions = {},
+) {
+  // The shared helper creates and verifies a single directory level; missing
+  // ancestors (e.g. the configuration directory on first run) are created
+  // first, exactly as the previous recursive mkdir allowed.
+  try {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  } catch (error) {
+    if (!isCode(error, 'EEXIST')) throw error;
+  }
+  try {
+    // Never silently repair an already-existing insecure state directory: another
+    // local user could have planted tampered state (e.g. account-seal pin files)
+    // before permissions were tightened. Freshly created directories are secured
+    // normally; existing directories are verified read-only and fail closed.
+    await ensurePrivateDirectory(path, { ...options, repair: false });
+  } catch (error) {
     throw new Error(
       `Sync state directory ${path} must be a real directory accessible only to the current user.`,
+      { cause: error },
     );
   }
 }

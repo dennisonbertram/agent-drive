@@ -25,7 +25,7 @@ import {
   importCredentials,
   issueCredentials,
   loadConfig,
-  reportEnvBackups,
+  reportEnvBackupsInBackground,
   reportKeyBackup,
 } from './credentials.js';
 import { installSkill, packagedSkillPath } from './skill.js';
@@ -238,7 +238,7 @@ async function connect(
   options: { requireDriveKey?: boolean } = {},
 ) {
   const connection = await resolveConnection(args.values.api);
-  await reportEnvBackups(connection.apiUrl, connection.apiKey);
+  reportEnvBackupsInBackground(connection.apiUrl, connection.apiKey);
   // Kept apart from args.values.drive: `check` has its own selection when --drive is omitted.
   try {
     defaultDrive = resolveDriveId(undefined, connection.config, connection.apiUrl);
@@ -781,7 +781,7 @@ async function run(command: string, raw: string[]) {
       throw new Error('backup requires LOCAL_DIRECTORY.');
     if (args.values.prefix !== undefined) validateRemotePath(args.values.prefix, '--prefix must');
     const connection = await resolveConnection(args.values.api);
-    await reportEnvBackups(connection.apiUrl, connection.apiKey);
+    reportEnvBackupsInBackground(connection.apiUrl, connection.apiKey);
     const driveId = resolveDriveId(args.values.drive?.[0], connection.config, connection.apiUrl);
     const key = await resolveDriveKey(
       driveId,

@@ -1762,4 +1762,115 @@ describe('mount writeback journal protocol', () => {
     expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('abWXYZghij');
     await restarted.close();
   });
+
+  it('reports a corrupt journal without blocking listing or recovery of valid journals', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const valid = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'base-version',
+        state: 'dirty',
+        size: 8,
+        generation: 1,
+        committedGeneration: 0,
+        producerComplete: true,
+      },
+      'complete',
+    );
+    const corruptId = randomUUID();
+    await writeFile(join(valid.scopePath, `${corruptId}.data`), 'orphan', { mode: 0o600 });
+    await writeFile(join(valid.scopePath, `${corruptId}.json`), '{broken', { mode: 0o600 });
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+
+    // The corrupt entry cannot be mapped to a folder, so it is skipped; the
+    // valid staged entry is still listed.
+    await expect(journal.listStaged('/')).resolves.toEqual([
+      expect.objectContaining({ path: '/doc.txt' }),
+    ]);
+
+    const results = await journal.recover();
+    expect(results).toHaveLength(2);
+    expect(results).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          path: '/doc.txt',
+          state: 'committed',
+          recoveryPath: valid.recoveryPath,
+        }),
+        expect.objectContaining({ state: 'pending', errorCode: 'EIO' }),
+      ]),
+    );
+    // Neither corrupt nor committed-away recovery data is deleted as cleanup.
+    await expect(readFile(join(valid.scopePath, `${corruptId}.json`), 'utf8')).resolves.toBe(
+      '{broken',
+    );
+    await expect(readFile(join(valid.scopePath, `${corruptId}.data`), 'utf8')).resolves.toBe(
+      'orphan',
+    );
+    await journal.close();
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'closes the staged data descriptor when recovery fails after opening it',
+    async () => {
+      const root = await fixture();
+      const fake = fakeClient();
+      const journalId = randomUUID();
+      const persisted = await crashFixture(
+        root,
+        fake.client,
+        {
+          id: journalId,
+          path: '/doc.txt',
+          baseVersionId: 'base-version',
+          state: 'dirty',
+          size: 5,
+          generation: 1,
+          committedGeneration: 0,
+          pendingMutation: {
+            kind: 'write',
+            offset: 0,
+            data: Buffer.from('patch').toString('base64'),
+          },
+        },
+        'base!',
+      );
+      const journal = await createMountWriteback({
+        client: fake.client,
+        driveId: 'drive-a',
+        journalRoot: root,
+      });
+      try {
+        // Read-only journal directory: the data descriptor opens, then
+        // persistRecord fails — the opened descriptor must still be closed.
+        await chmod(persisted.scopePath, 0o500);
+        const countFds = async () => (await readdir('/dev/fd')).length;
+        const before = await countFds();
+        const results = await journal.recover();
+        expect(results).toEqual([
+          expect.objectContaining({
+            path: '/doc.txt',
+            state: 'pending',
+            recoveryPath: persisted.recoveryPath,
+          }),
+        ]);
+        expect(await countFds()).toBeLessThanOrEqual(before);
+        // The pending mutation is preserved for the next recovery attempt.
+        const persistedRecord = JSON.parse(
+          await readFile(join(persisted.scopePath, `${journalId}.json`), 'utf8'),
+        ) as { pendingMutation?: { kind: string } };
+        expect(persistedRecord.pendingMutation?.kind).toBe('write');
+      } finally {
+        await chmod(persisted.scopePath, 0o700);
+        await journal.close().catch(() => undefined);
+      }
+    },
+  );
 });

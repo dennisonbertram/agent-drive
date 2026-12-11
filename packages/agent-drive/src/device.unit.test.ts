@@ -867,12 +867,15 @@ describe('deviceLogin', () => {
   it('rejects a token response that resolves after the deadline', async () => {
     await setup();
     let clock = 1_000_000;
-    let pollStarted = false;
+    let markPollStarted!: () => void;
+    const pollStarted = new Promise<void>((resolve) => {
+      markPollStarted = resolve;
+    });
     let resolveToken!: (response: Response) => void;
     const fetcher = async (url: RequestInfo | URL) => {
       if (String(url).endsWith('/oauth/device_authorization'))
         return json(200, { ...start, expires_in: 10, interval: 5 });
-      pollStarted = true;
+      markPollStarted();
       return new Promise<Response>((resolve) => {
         resolveToken = resolve;
       });
@@ -889,9 +892,7 @@ describe('deviceLogin', () => {
       log: () => undefined,
       openBrowser: false,
     });
-    for (let i = 0; i < 100 && !pollStarted; i++)
-      await new Promise((resolve) => setImmediate(resolve));
-    expect(pollStarted).toBe(true);
+    await pollStarted;
     // The grant expires while the token request is still in flight; its late success must not
     // reach the config write.
     clock += 60_000;

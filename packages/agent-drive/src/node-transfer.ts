@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
-import { lstat, open, link, rename, rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { lstat, open, link, realpath, rename, rm } from 'node:fs/promises';
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   AgentDriveApiError,
@@ -64,6 +64,15 @@ export type GetFileOptions = GetOptions & {
   /** Extra complete download attempts after the first failure. Defaults to one. */
   retries?: number;
   signal?: AbortSignal;
+  /**
+   * Canonical destination root the output must remain beneath, snapshotted once
+   * by the caller (see `snapshotConfinedRoot`). When set, the root's stable
+   * identity and the output directory's real path are re-verified before the
+   * temporary file is created and again immediately before atomic publication,
+   * so a root or directory swapped for a symlink/replacement mid-download
+   * cannot publish outside the intended root.
+   */
+  confineRoot?: ConfinedRoot;
 };
 
 function abortError(signal: AbortSignal) {
@@ -87,6 +96,118 @@ export async function destinationStat(outputPath: string) {
   }
 }
 
+export type ConfinedRoot = {
+  /**
+   * Canonical destination path captured once at validation time (it may not
+   * exist yet). Checks compare against this snapshot — they never
+   * recompute-and-adopt a replacement swapped in at the same path.
+   */
+  path: string;
+  /** Deepest component that existed at snapshot time — the identity anchor. */
+  anchorPath: string;
+  anchorDev: number;
+  /** `anchorIno` is 0 where the filesystem provides no stable file index. */
+  anchorIno: number;
+};
+
+/**
+ * Snapshot the canonical destination root once, before remote pagination or
+ * file streaming begins. The destination itself may not exist yet, so the
+ * stable identity is anchored to the deepest existing ancestor; components
+ * below it are re-verified as real directories (or still missing) on every
+ * check.
+ */
+export async function snapshotConfinedRoot(root: string): Promise<ConfinedRoot> {
+  const requested = resolve(root);
+  const { root: fsRoot } = parse(requested);
+  const segments = requested.slice(fsRoot.length).split(sep).filter(Boolean);
+  let anchorPath = fsRoot;
+  let anchorInfo = await lstat(fsRoot);
+  for (const segment of segments) {
+    const next = join(anchorPath, segment);
+    const info = await lstat(next).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (!info) break;
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw destinationChangedError(
+        'Refusing to confine downloads below a symlink or non-directory.',
+      );
+    }
+    anchorPath = next;
+    anchorInfo = info;
+  }
+  return {
+    path: requested,
+    anchorPath,
+    anchorDev: anchorInfo.dev,
+    anchorIno: anchorInfo.ino,
+  };
+}
+
+function destinationReplacedError() {
+  return destinationChangedError('The destination root was replaced during download.');
+}
+
+/**
+ * Verify the snapshotted destination is unchanged. The anchor must still be
+ * the same directory — `lstat` does not follow a final-component symlink, and
+ * dev/ino prove directory identity, so a renamed-away original with a symlink
+ * or a different real directory planted at the same path is always rejected.
+ * Where file indices are unavailable (`ino === 0`, some Windows volumes), the
+ * strongest supported check is that the canonical anchor path still resolves
+ * to itself; inconsistent index evidence fails closed. Every component between
+ * anchor and target must remain a real directory or still be missing.
+ */
+export async function assertConfinedRoot(root: ConfinedRoot) {
+  const anchor = await lstat(root.anchorPath).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw destinationReplacedError();
+    throw error;
+  });
+  if (anchor.isSymbolicLink() || !anchor.isDirectory() || anchor.dev !== root.anchorDev) {
+    throw destinationReplacedError();
+  }
+  if (root.anchorIno === 0 || anchor.ino === 0) {
+    if (root.anchorIno !== anchor.ino || (await realpath(root.anchorPath)) !== root.anchorPath) {
+      throw destinationReplacedError();
+    }
+  } else if (anchor.ino !== root.anchorIno) {
+    throw destinationReplacedError();
+  }
+  const tail = relative(root.anchorPath, root.path);
+  if (!tail || tail === '.') return;
+  let current = root.anchorPath;
+  for (const segment of tail.split(sep)) {
+    current = join(current, segment);
+    const info = await lstat(current).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (!info) return;
+    if (info.isSymbolicLink() || !info.isDirectory()) throw destinationReplacedError();
+  }
+}
+
+/**
+ * Confine check for downloads into a managed destination tree: the snapshotted
+ * root must still be the same directory, and the output's parent directory must
+ * still resolve inside the canonical root path captured at validation time.
+ * Both sides go through `realpath`, so case normalization and prior symlink
+ * resolution cannot produce a false mismatch; any swapped-in symlink does.
+ */
+export async function assertConfinedToRoot(root: ConfinedRoot, outputPath: string) {
+  await assertConfinedRoot(root);
+  const canonicalParent = await realpath(dirname(outputPath)).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+      throw destinationChangedError('Refusing to publish outside the destination root.');
+    throw error;
+  });
+  const rel = relative(root.path, canonicalParent);
+  if (rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) return;
+  throw destinationChangedError('Refusing to publish outside the destination root.');
+}
+
 export async function assertDestinationUnchanged(
   outputPath: string,
   expected: DestinationSnapshot | undefined,
@@ -106,6 +227,32 @@ export async function assertDestinationUnchanged(
   }
 }
 
+/**
+ * Remove only the exact file this attempt created. The staged path is re-lstat'd
+ * and compared against the identity captured at open time; when file indices are
+ * unavailable the containing directory's canonical path must still match. Any
+ * ambiguity — a swapped directory, a replaced file, a vanished path — refuses
+ * the delete so cleanup can never remove an unrelated file.
+ */
+async function removeStagedFile(
+  temporaryPath: string,
+  staged: { dev: number; ino: number; dir: string } | undefined,
+): Promise<boolean> {
+  if (!staged) return false;
+  try {
+    const current = await lstat(temporaryPath);
+    if (!current.isFile() || current.isSymbolicLink()) return false;
+    if (staged.ino !== 0 && (current.dev !== staged.dev || current.ino !== staged.ino))
+      return false;
+    if (staged.ino === 0 && current.dev !== staged.dev) return false;
+    if ((await realpath(dirname(temporaryPath))) !== staged.dir) return false;
+    await rm(temporaryPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Download to a private temporary file, then atomically publish only a fully verified result. */
 export async function getFile(
   client: GetClient,
@@ -119,6 +266,7 @@ export async function getFile(
     throw new TypeError('retries must be a non-negative integer.');
   const overwrite = options.overwrite ?? false;
   const outputDirectory = dirname(outputPath);
+  const confineRoot = options.confineRoot;
   let versionId = options.versionId;
   const initialDestinationStat = await destinationStat(outputPath);
   if (initialDestinationStat?.isSymbolicLink())
@@ -145,6 +293,7 @@ export async function getFile(
     const temporaryPath = join(outputDirectory, `.${randomUUID()}.tmp`);
     let handle: Awaited<ReturnType<typeof open>> | undefined;
     let created = false;
+    let stagedIdentity: { dev: number; ino: number; dir: string } | undefined;
     let stream: Awaited<ReturnType<GetClient['getStream']>> | undefined;
     let abortListener: (() => void) | undefined;
     try {
@@ -166,12 +315,19 @@ export async function getFile(
           throw abortError(options.signal);
         }
       }
+      if (confineRoot) await assertConfinedToRoot(confineRoot, outputPath);
       handle = await open(
         temporaryPath,
         constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
         0o600,
       );
       created = true;
+      const stagedStat = await handle.stat();
+      stagedIdentity = {
+        dev: stagedStat.dev,
+        ino: stagedStat.ino,
+        dir: await realpath(outputDirectory),
+      };
       let written = 0;
       for await (const chunk of stream.plaintext) {
         if (options.signal?.aborted) throw abortError(options.signal);
@@ -201,6 +357,10 @@ export async function getFile(
       handle = undefined;
       if (options.signal?.aborted) throw abortError(options.signal);
 
+      // Re-verify confinement immediately before the atomic publication: a
+      // directory swapped for a symlink during the stream must not publish
+      // (or leave its temporary file) outside the intended root.
+      if (confineRoot) await assertConfinedToRoot(confineRoot, outputPath);
       if (overwrite && existingDestination) {
         // Recheck immediately before the atomic replacement.
         await assertDestinationUnchanged(outputPath, existingDestination);
@@ -215,7 +375,17 @@ export async function getFile(
     } catch (error) {
       if (stream) await stream.cancel(error).catch(() => undefined);
       if (handle) await handle.close().catch(() => undefined);
-      if (created) await rm(temporaryPath, { force: true }).catch(() => undefined);
+      // Cleanup targets only the file this attempt opened: identity must verify
+      // before the staged path is removed, and unverifiable cleanup is terminal —
+      // ambiguous filesystem state must not be retried into.
+      if (created && !(await removeStagedFile(temporaryPath, stagedIdentity))) {
+        const note = `Could not verify cleanup of staged file ${temporaryPath}; it may remain on disk.`;
+        if (error instanceof Error) {
+          error.message = `${error.message} ${note}`;
+          throw error;
+        }
+        throw new Error(`${String(error)} ${note}`);
+      }
       const code = (error as NodeJS.ErrnoException)?.code;
       const terminalApiFailure =
         error instanceof AgentDriveApiError && error.status >= 400 && error.status < 500;

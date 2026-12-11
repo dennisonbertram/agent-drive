@@ -1,18 +1,23 @@
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Drainer, Spool, SpoolFullError, type UploadClient } from './capture-spool.js';
 import { AgentDriveApiError } from './client.js';
+import { configPath } from './config.js';
+import { ensurePrivateStateDirectory } from './sync.js';
 
 const dirs: string[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
 async function tempDir() {
-  const dir = await mkdtemp(join(tmpdir(), 'spool-test-'));
-  dirs.push(dir);
+  const parent = await mkdtemp(join(tmpdir(), 'spool-test-'));
+  dirs.push(parent);
+  const dir = join(parent, 'spool');
+  await ensurePrivateStateDirectory(dir);
   return dir;
 }
 const meta = (path: string) => ({ path, wrappedKey: 'w', ciphertextSize: 3, tags: ['trace'] });
@@ -317,6 +322,22 @@ describe('spool', () => {
 
     expect(calls).toBe(0);
     expect((await names(spool.dir)).filter((name) => name.endsWith('.json'))).toEqual(['1.json']);
+  });
+
+  it('secures the shared parent state directory when opening a nested capture spool', async () => {
+    const root = await tempDir();
+    vi.stubEnv('AGENT_DRIVE_CONFIG', join(root, 'config.json'));
+    const stateRoot = `${configPath()}.state`;
+    const nestedSpool = join(stateRoot, 'capture', 'drive-1');
+    await Spool.open(nestedSpool);
+    // Sync, backup, and account-seal share `stateRoot` with verify-only semantics;
+    // it must already be private after Spool.open creates the nested spool.
+    await expect(ensurePrivateStateDirectory(stateRoot)).resolves.toBeUndefined();
+    if (process.platform !== 'win32') {
+      expect((await stat(stateRoot)).mode & 0o777).toBe(0o700);
+      expect((await stat(join(stateRoot, 'capture'))).mode & 0o777).toBe(0o700);
+      expect((await stat(nestedSpool)).mode & 0o777).toBe(0o700);
+    }
   });
 
   it('passes the abort signal to the upload', async () => {

@@ -19,7 +19,12 @@ export async function writeFileSafely(
   const temporary = join(dirname(path), `.${basename(path)}.${process.pid}.${randomUUID()}.tmp`);
   const handle = await open(
     temporary,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    constants.O_WRONLY |
+      constants.O_CREAT |
+      constants.O_EXCL |
+      // Filesystems without O_NOFOLLOW still get atomic publication: the temp
+      // name is unguessable, and rename/link only ever exposes complete files.
+      (constants.O_NOFOLLOW ?? 0),
     options.mode,
   );
   try {

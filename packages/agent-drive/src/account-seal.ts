@@ -9,7 +9,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, rename, rm, rmdir } from 'node:fs/promises';
+import { lstat, open, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AgentDriveApiError, AgentDriveClient } from './client.js';
 import {
@@ -18,6 +18,7 @@ import {
   driveKeyEnvironmentName,
   driveRecordEntry,
   keysForOrigin,
+  withSqliteFileLock,
   type AgentDriveConfig,
 } from './config.js';
 import { sealDriveKey } from './seal.js';
@@ -160,12 +161,13 @@ type SealStateRead =
  * the file 'unreadable' so callers fail closed instead of resetting pin protection.
  */
 async function readSealStateFile(): Promise<SealStateRead> {
+  const path = accountSealStatePath();
   let serialized: string;
   try {
-    const handle = await open(
-      accountSealStatePath(),
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
-    );
+    // Windows lacks O_NOFOLLOW; check lstat before open so symlinks fail closed on all platforms.
+    const meta = await lstat(path);
+    if (meta.isSymbolicLink() || !meta.isFile()) return { kind: 'unreadable' };
+    const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
       serialized = await handle.readFile('utf8');
     } finally {
@@ -267,47 +269,32 @@ async function withSealState(
 ): Promise<void> {
   const directory = `${configPath()}.state`;
   await ensurePrivateStateDirectory(directory);
-  const lockPath = join(directory, 'account-seal.lock');
+  // Same mixed-version protocol as the config writer: a SQLite transaction plus a
+  // hard-link marker at the legacy lock path, so old clients holding (or creating)
+  // the directory lock can never share the critical section with a new writer.
+  const lockDbPath = join(directory, 'account-seal.lock.sqlite');
+  const legacyLockPath = join(directory, 'account-seal.lock');
   const timeoutAt = opts.timeoutAt ?? Date.now() + 10_000;
-  for (;;) {
-    try {
-      await mkdir(lockPath, { mode: 0o700 });
-      break;
-    } catch (error) {
-      if (!isCode(error, 'EEXIST')) {
-        throw new Error(`Unable to acquire the account-seal state lock at ${lockPath}.`);
+  await withSqliteFileLock(
+    lockDbPath,
+    async () => {
+      const read = await readSealStateFile();
+      let state: SealState;
+      if (read.kind === 'unreadable') {
+        if (!opts.replaceIfUnreadable) throw new AccountSealStateUnreadable();
+        state = emptyState();
+        opts.onReset?.();
+      } else {
+        state = read.kind === 'ok' ? read.state : emptyState();
       }
-      if (Date.now() >= timeoutAt) {
-        throw new Error(
-          `Timed out waiting for the account-seal state lock at ${lockPath}. If no Agent Drive command is running, remove the stale lock directory manually.`,
-        );
-      }
-      await new Promise((resolveDelay) => {
-        const timer = setTimeout(resolveDelay, 50);
-        timer.unref();
-      });
-    }
-  }
-  try {
-    const read = await readSealStateFile();
-    let state: SealState;
-    if (read.kind === 'unreadable') {
-      if (!opts.replaceIfUnreadable) throw new AccountSealStateUnreadable();
-      state = emptyState();
-      opts.onReset?.();
-    } else {
-      state = read.kind === 'ok' ? read.state : emptyState();
-    }
-    if ((await update(state)).changed) await writeSealState(state);
-  } finally {
-    try {
-      await rmdir(lockPath);
-    } catch (error) {
-      if (!isCode(error, 'ENOENT')) {
-        throw new Error(`Unable to release the account-seal state lock at ${lockPath}.`);
-      }
-    }
-  }
+      if ((await update(state)).changed) await writeSealState(state);
+    },
+    {
+      owner: 'account-seal state',
+      timeoutMs: Math.max(0, timeoutAt - Date.now()),
+      legacyLockPath,
+    },
+  );
 }
 
 /** Remembers a drive as agent-only locally, so later seals skip it regardless of the listing. */

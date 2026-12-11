@@ -16,6 +16,7 @@ import {
   resolveDriveKey,
   resolveLoginApiUrl,
   resolveDriveId,
+  withSqliteFileLock,
   writeConfig,
 } from './config.js';
 
@@ -44,8 +45,10 @@ describe('private CLI configuration', () => {
     vi.stubEnv('AGENT_DRIVE_CONFIG', join(nestedDirectory, 'config.json'));
     await writeConfig({ apiUrl: 'http://127.0.0.1:3000', apiKey: 'token' });
     expect(configPath()).toBe(join(nestedDirectory, 'config.json'));
-    expect((await stat(nestedDirectory)).mode & 0o777).toBe(0o700);
-    expect((await stat(configPath())).mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') {
+      expect((await stat(nestedDirectory)).mode & 0o777).toBe(0o700);
+      expect((await stat(configPath())).mode & 0o777).toBe(0o600);
+    }
   });
 
   it('refuses to discard malformed configuration', async () => {
@@ -580,8 +583,49 @@ describe('private CLI configuration', () => {
     await expect(readConfig()).resolves.toMatchObject({ apiKey: 'after-windows-mode-check' });
   });
 
-  it('recovers a config lock left by a process killed with SIGKILL', async () => {
+  it.skipIf(process.platform === 'win32')(
+    'recovers a config lock left by a process killed with SIGKILL',
+    async () => {
+      await isolatedConfig();
+      const childScript = [
+        "import { DatabaseSync } from 'node:sqlite';",
+        "import { link, open } from 'node:fs/promises';",
+        'const path = process.env.AGENT_DRIVE_CONFIG;',
+        'const dbPath = `${path}.lock.sqlite`;',
+        "const lockFile = await open(dbPath, 'wx', 0o600);",
+        'await lockFile.close();',
+        'const db = new DatabaseSync(dbPath);',
+        "db.exec('BEGIN IMMEDIATE');",
+        'await link(`${path}.lock.sqlite`, `${path}.lock`);',
+        "process.stdout.write('ready\\n');",
+        'setInterval(() => {}, 1000);',
+      ].join('\n');
+      const child = spawn(process.execPath, ['--input-type=module', '-e', childScript], {
+        env: { ...process.env, AGENT_DRIVE_CONFIG: configPath() },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let output = '';
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => {
+        output += chunk;
+      });
+      await vi.waitFor(() => expect(output).toContain('ready'), { timeout: 10_000 });
+      child.kill('SIGKILL');
+      const [code, signal] = (await once(child, 'exit')) as [number | null, NodeJS.Signals | null];
+      expect(code).toBeNull();
+      expect(signal).toBe('SIGKILL');
+
+      await expect(writeConfig({ apiKey: 'after-crash' })).resolves.toEqual({
+        backupsCleared: false,
+      });
+      await expect(readConfig()).resolves.toMatchObject({ apiKey: 'after-crash' });
+    },
+    20_000,
+  );
+
+  it('blocks the legacy mkdir lock while a new-style writer holds the marker', async () => {
     await isolatedConfig();
+    const legacyLock = `${configPath()}.lock`;
     const childScript = [
       "import { DatabaseSync } from 'node:sqlite';",
       "import { link, open } from 'node:fs/promises';",
@@ -604,17 +648,41 @@ describe('private CLI configuration', () => {
     child.stdout.on('data', (chunk: string) => {
       output += chunk;
     });
-    await vi.waitFor(() => expect(output).toContain('ready'), { timeout: 10_000 });
-    child.kill('SIGKILL');
-    const [code, signal] = (await once(child, 'exit')) as [number | null, NodeJS.Signals | null];
-    expect(code).toBeNull();
-    expect(signal).toBe('SIGKILL');
-
-    await expect(writeConfig({ apiKey: 'after-crash' })).resolves.toEqual({
+    try {
+      await vi.waitFor(() => expect(output).toContain('ready'), { timeout: 10_000 });
+      // The marker file occupies the legacy lock path, so an old client's
+      // mkdir-based lock fails instead of entering the section concurrently.
+      await expect(mkdir(legacyLock)).rejects.toMatchObject({ code: 'EEXIST' });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = once(child, 'exit');
+        child.kill('SIGKILL');
+        await exited;
+      }
+    }
+    // The dead holder's own marker is retired by identity, never by age: the
+    // next writer acquires both locks and commits without manual cleanup.
+    await expect(writeConfig({ apiKey: 'after-marker-release' })).resolves.toEqual({
       backupsCleared: false,
     });
-    await expect(readConfig()).resolves.toMatchObject({ apiKey: 'after-crash' });
+    await expect(readConfig()).resolves.toMatchObject({ apiKey: 'after-marker-release' });
+    await expect(stat(legacyLock)).rejects.toMatchObject({ code: 'ENOENT' });
   }, 20_000);
+
+  it('fails closed on unrelated files at the lock paths', async () => {
+    await isolatedConfig();
+    const markerPath = `${configPath()}.lock`;
+    await writeFile(markerPath, 'not a lock', { mode: 0o600 });
+    await expect(writeConfig({ apiKey: 'blocked' })).rejects.toThrow(/unrelated file/u);
+    // The unrelated file is never mistaken for an owned lock or deleted.
+    await expect(readFile(markerPath, 'utf8')).resolves.toBe('not a lock');
+    await rm(markerPath);
+
+    await rm(`${configPath()}.lock.sqlite`, { force: true });
+    await mkdir(`${configPath()}.lock.sqlite`, { mode: 0o700 });
+    await expect(writeConfig({ apiKey: 'blocked' })).rejects.toThrow(/regular file/u);
+    await expect(readConfig()).resolves.toEqual({});
+  });
 
   it('waits for an older CLI lock directory to be released', async () => {
     await isolatedConfig();
@@ -629,12 +697,38 @@ describe('private CLI configuration', () => {
     await expect(readConfig()).resolves.toMatchObject({ apiKey: 'after-legacy-writer' });
   });
 
+  it('releases both SQLite and legacy marker locks when work throws', async () => {
+    const directory = await isolatedConfig();
+    const lockDb = join(directory, 'custom.lock.sqlite');
+    const legacyLock = join(directory, 'custom.lock');
+    await expect(
+      withSqliteFileLock(
+        lockDb,
+        async () => {
+          expect((await stat(legacyLock)).isFile()).toBe(true);
+          throw new Error('boom inside lock');
+        },
+        { owner: 'custom', legacyLockPath: legacyLock },
+      ),
+    ).rejects.toThrow('boom inside lock');
+    await expect(stat(legacyLock)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(
+      withSqliteFileLock(lockDb, async () => 'acquired', {
+        owner: 'custom',
+        legacyLockPath: legacyLock,
+      }),
+    ).resolves.toBe('acquired');
+    await expect(stat(legacyLock)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('preserves an existing config parent mode while keeping the file private', async () => {
     const directory = await isolatedConfig();
     await chmod(directory, 0o755);
     await writeConfig({ apiKey: 'token' });
-    expect((await stat(directory)).mode & 0o777).toBe(0o755);
-    expect((await stat(configPath())).mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') {
+      expect((await stat(directory)).mode & 0o777).toBe(0o755);
+      expect((await stat(configPath())).mode & 0o777).toBe(0o600);
+    }
   });
 
   it('resolves the login URL as flag, env, saved config, then default', async () => {

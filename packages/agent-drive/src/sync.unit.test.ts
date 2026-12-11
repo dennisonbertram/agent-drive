@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { configPath } from './config.js';
 import type { AgentDriveClient } from './client.js';
-import { putStreamAfterPriming, syncDirectory } from './sync.js';
+import { ensurePrivateStateDirectory, putStreamAfterPriming, syncDirectory } from './sync.js';
 
 const temporaryDirectories: string[] = [];
 
@@ -142,7 +142,7 @@ describe('upload-only sync safety', () => {
     ]);
   });
 
-  it.skipIf(process.getuid?.() === 0)(
+  it.skipIf(process.getuid?.() === 0 || process.platform === 'win32')(
     'rejects unreadable new files before requesting a put',
     async () => {
       const { directory } = await fixture();
@@ -229,27 +229,84 @@ describe('upload-only sync safety', () => {
     await syncDirectory(client, 'drive', root);
 
     const stateDirectory = `${configPath()}.state`;
-    expect((await stat(configurationDirectory)).mode & 0o777).toBe(0o755);
-    expect((await stat(stateDirectory)).mode & 0o777).toBe(0o700);
-    expect((await stat(await syncManifestFile(stateDirectory))).mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') {
+      expect((await stat(configurationDirectory)).mode & 0o777).toBe(0o755);
+      expect((await stat(stateDirectory)).mode & 0o777).toBe(0o700);
+      expect((await stat(await syncManifestFile(stateDirectory))).mode & 0o777).toBe(0o600);
+    }
   });
 
-  it('does not change permissions on an existing unsafe state directory', async () => {
-    const { configurationDirectory, root } = await fixture();
-    const stateDirectory = `${configPath()}.state`;
-    await mkdir(stateDirectory);
-    await chmod(stateDirectory, 0o755);
-    await writeFile(join(root, 'file.txt'), 'safe');
-    const { client } = mockClient();
+  it.skipIf(process.platform === 'win32')(
+    'does not repair or trust an existing unsafe state directory',
+    async () => {
+      const { configurationDirectory, root } = await fixture();
+      const stateDirectory = `${configPath()}.state`;
+      await mkdir(stateDirectory);
+      await chmod(stateDirectory, 0o755);
+      await writeFile(join(root, 'file.txt'), 'safe');
+      const { client } = mockClient();
 
-    await expect(syncDirectory(client, 'drive', root)).rejects.toThrow(
-      'must be a real directory accessible only to the current user',
-    );
-    expect((await stat(stateDirectory)).mode & 0o777).toBe(0o755);
-    expect((await stat(configurationDirectory)).mode & 0o777).toBe(0o755);
-    await expect(readFile(join(stateDirectory, 'unused'))).rejects.toMatchObject({
-      code: 'ENOENT',
-    });
+      await expect(syncDirectory(client, 'drive', root)).rejects.toThrow(
+        'must be a real directory accessible only to the current user',
+      );
+      expect((await stat(stateDirectory)).mode & 0o777).toBe(0o755);
+      expect((await stat(configurationDirectory)).mode & 0o777).toBe(0o755);
+      await expect(readFile(join(stateDirectory, 'unused'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    },
+  );
+
+  it('fails closed on Windows without repairing an existing unsafe state directory', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'agent-drive-state-'));
+    temporaryDirectories.push(directory);
+    const originalPlatform = process.platform;
+    try {
+      Object.defineProperty(process, 'platform', { configurable: true, value: 'win32' });
+      const stateDir = join(directory, 'state');
+      await mkdir(stateDir, { mode: 0o777 });
+      // Existing state directories are verified read-only: icacls.exe must NOT be
+      // called to silently tighten permissions on a directory that may already hold
+      // untrusted state files, and an unverifiable or overly permissive DACL fails closed.
+      const commands: string[] = [];
+      const run = async (command: string) => {
+        const exe = command.split(/[\\/]/u).pop() ?? command;
+        commands.push(exe);
+        if (exe === 'whoami.exe') {
+          return {
+            stdout: '"HOST\\user","S-1-5-21-1004336348-1177238915-682003330-1001"\r\n',
+            stderr: '',
+          };
+        }
+        return {
+          stdout: 'S-1-5-32-544|Allow|True|FullControl\r\n',
+          stderr: '',
+        };
+      };
+      await expect(ensurePrivateStateDirectory(stateDir, { run })).rejects.toThrow(
+        /real directory accessible only to the current user/u,
+      );
+      expect(commands).toContain('whoami.exe');
+      expect(commands).toContain('powershell.exe');
+      expect(commands).not.toContain('icacls.exe');
+
+      // Symlinks and non-directories are still refused before any ACL work.
+      const link = join(directory, 'state-link');
+      await symlink(stateDir, link, 'dir');
+      await expect(ensurePrivateStateDirectory(link, { run })).rejects.toThrow(
+        /real directory accessible only to the current user/u,
+      );
+      const file = join(directory, 'plain-file');
+      await writeFile(file, 'x');
+      await expect(ensurePrivateStateDirectory(file, { run })).rejects.toThrow(
+        /real directory accessible only to the current user/u,
+      );
+    } finally {
+      Object.defineProperty(process, 'platform', {
+        configurable: true,
+        value: originalPlatform,
+      });
+    }
   });
 
   it('requires explicit guarded adoption of an unknown remote path', async () => {

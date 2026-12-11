@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { chmod, lstat, mkdir, stat } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import { userInfo } from 'node:os';
@@ -23,9 +23,17 @@ export type PrivateDirectoryCommandRunner = (
 export type EnsurePrivateDirectoryOptions = {
   platform?: NodeJS.Platform;
   run?: PrivateDirectoryCommandRunner;
+  /**
+   * Whether to tighten permissions on an already-existing directory. Defaults to
+   * `true` (for fresh/scratch staging directories). Set to `false` for state
+   * directories that may hold security-sensitive files (like account-seal pins)
+   * so an existing world/group-writable directory fails closed instead of being
+   * silently repaired and trusted.
+   */
+  repair?: boolean;
 };
 
-const ACL_COMMAND_TIMEOUT_MS = 15_000;
+const ACL_COMMAND_TIMEOUT_MS = 30_000;
 const ACL_COMMAND_MAX_BUFFER = 256 * 1024;
 
 // The child environment is an explicit whitelist: OS plumbing only. AGENT_DRIVE_* variables,
@@ -56,32 +64,73 @@ function minimalAclEnvironment(): NodeJS.ProcessEnv {
 
 const defaultRunner: PrivateDirectoryCommandRunner = (command, args, env, options) =>
   new Promise((resolvePromise, rejectPromise) => {
-    execFile(
-      command,
-      [...args],
-      {
-        env,
-        timeout: ACL_COMMAND_TIMEOUT_MS,
-        maxBuffer: ACL_COMMAND_MAX_BUFFER,
-        windowsHide: true,
-        encoding: 'utf8',
-        ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          const detail = String(stderr || stdout || error.message)
-            .replace(/[\u0000-\u001f\u007f]/gu, ' ')
-            .slice(0, 400);
-          rejectPromise(
-            new Error(
-              `Private directory ACL command failed (${command} ${args[0] ?? ''}): ${detail}`,
-            ),
-          );
-          return;
-        }
-        resolvePromise({ stdout: String(stdout), stderr: String(stderr) });
-      },
-    );
+    // Use spawn with stdio[0] = 'ignore' (NUL on Windows) rather than execFile:
+    // Windows PowerShell 5.1 blocks waiting for stdin EOF when stdin is a pipe,
+    // even if closed immediately, which otherwise hangs until timeout.
+    const child = spawn(command, [...args], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const fail = (raw: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const detail = raw.replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 400);
+      rejectPromise(
+        new Error(`Private directory ACL command failed (${command} ${args[0] ?? ''}): ${detail}`),
+      );
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      const extra = (stderr || stdout).trim();
+      fail(
+        `timed out after ${ACL_COMMAND_TIMEOUT_MS}ms${extra ? ` (${extra.slice(0, 200)})` : ''}`,
+      );
+    }, ACL_COMMAND_TIMEOUT_MS);
+    timer.unref();
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      stdout += chunk;
+      if (Buffer.byteLength(stdout) > ACL_COMMAND_MAX_BUFFER) {
+        child.kill();
+        fail('stdout exceeded buffer limit');
+      }
+    });
+    child.stderr?.on('data', (chunk: string) => {
+      stderr += chunk;
+      if (Buffer.byteLength(stderr) > ACL_COMMAND_MAX_BUFFER) {
+        child.kill();
+        fail('stderr exceeded buffer limit');
+      }
+    });
+    child.once('error', (error) => {
+      fail(error.message);
+    });
+    child.once('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        const detail = String(
+          stderr || stdout || `exited with code ${code ?? 'null'} (signal ${signal ?? 'none'})`,
+        )
+          .replace(/[\u0000-\u001f\u007f]/gu, ' ')
+          .slice(0, 400);
+        rejectPromise(
+          new Error(
+            `Private directory ACL command failed (${command} ${args[0] ?? ''}): ${detail}`,
+          ),
+        );
+        return;
+      }
+      resolvePromise({ stdout, stderr });
+    });
   });
 
 function isEnoent(error: unknown) {
@@ -107,7 +156,9 @@ function system32Directory(env: NodeJS.ProcessEnv) {
   return join(root, 'System32');
 }
 
-async function currentUserSid(run: PrivateDirectoryCommandRunner, env: NodeJS.ProcessEnv) {
+let cachedDefaultUserSid: Promise<string> | undefined;
+
+async function fetchUserSid(run: PrivateDirectoryCommandRunner, env: NodeJS.ProcessEnv) {
   const result = await run(
     join(system32Directory(env), 'whoami.exe'),
     ['/user', '/fo', 'csv', '/nh'],
@@ -119,6 +170,15 @@ async function currentUserSid(run: PrivateDirectoryCommandRunner, env: NodeJS.Pr
   return match[1];
 }
 
+async function currentUserSid(run: PrivateDirectoryCommandRunner, env: NodeJS.ProcessEnv) {
+  if (run !== defaultRunner) return await fetchUserSid(run, env);
+  cachedDefaultUserSid ??= fetchUserSid(run, env).catch((error: unknown) => {
+    cachedDefaultUserSid = undefined;
+    throw error;
+  });
+  return await cachedDefaultUserSid;
+}
+
 // Carries the target path to the PowerShell -Command scripts through the environment, never
 // as an interpolated argument: a pathname is data, not code, and $args parsing after -Command
 // has edge cases (leading dashes, quoting) that an environment variable does not.
@@ -128,31 +188,57 @@ function aclEnvironment(path: string) {
   return { ...minimalAclEnvironment(), [ACL_TARGET_ENV]: path };
 }
 
-// Grants exactly one ACE — full control for the current user — with inheritance removed, then
-// reads the DACL back and requires every ACE to be that user's non-inherited Allow/FullControl.
-// No SYSTEM, Administrators, or TrustedInstaller principal is added: the staging directory is
-// private scratch space for one download and needs no service access.
-async function ensureWindowsPrivateDirectory(path: string, run: PrivateDirectoryCommandRunner) {
+// Grants exactly one ACE — full control for the current user — with inheritance removed
+// (when `repair` is true), then reads the DACL back and requires every ACE to be that user's
+// non-inherited Allow/FullControl. No SYSTEM, Administrators, or TrustedInstaller principal
+// is added: the directory needs no access beyond the current user.
+async function ensureWindowsPrivateDirectory(
+  path: string,
+  run: PrivateDirectoryCommandRunner,
+  repair: boolean,
+) {
   const env = aclEnvironment(path);
   const sid = await currentUserSid(run, env);
   const system32 = system32Directory(env);
-  await run(
-    join(system32, 'icacls.exe'),
-    [path, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`],
-    env,
-  );
+  if (repair) {
+    // Strip inherited ACEs AND any explicit default-token ACEs (SYSTEM, Administrators,
+    // Authenticated Users, Everyone, Users) before granting FullControl exclusively to
+    // the current user's SID. Placing /remove:g before /grant:r ensures the current user's
+    // grant always survives even if the process runs as SYSTEM or an Administrator.
+    await run(
+      join(system32, 'icacls.exe'),
+      [
+        path,
+        '/inheritance:r',
+        '/remove:g',
+        '*S-1-5-18',
+        '/remove:g',
+        '*S-1-5-32-544',
+        '/remove:g',
+        '*S-1-5-11',
+        '/remove:g',
+        '*S-1-1-0',
+        '/remove:g',
+        '*S-1-5-32-545',
+        '/grant:r',
+        `*${sid}:(OI)(CI)F`,
+      ],
+      env,
+    );
+  }
+  // Use .NET's built-in [System.IO.Directory]::GetAccessControl rather than Get-Acl so
+  // PowerShell does not need to autoload Microsoft.PowerShell.Security (which fails under
+  // stripped environments or when PSModulePath points at PowerShell 7 modules).
   const script = [
-    '$p = $env:AGENT_DRIVE_ACL_TARGET',
-    '$acl = Get-Acl -LiteralPath $p',
-    'foreach ($ace in $acl.Access) {',
-    '  $id = $ace.IdentityReference.Value',
-    '  try { $id = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}',
-    "  '{0}|{1}|{2}|{3}' -f $id, $ace.AccessControlType, $ace.IsInherited, $ace.FileSystemRights",
+    '$p = $env:AGENT_DRIVE_ACL_TARGET;',
+    '$acl = [System.IO.Directory]::GetAccessControl($p);',
+    'foreach ($ace in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {',
+    "  '{0}|{1}|{2}|{3}' -f $ace.IdentityReference.Value, $ace.AccessControlType, $ace.IsInherited, $ace.FileSystemRights",
     '}',
-  ].join('; ');
+  ].join(' ');
   const listing = await run(
     join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    ['-NoProfile', '-NonInteractive', '-Command', script],
+    ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-Command', script],
     env,
   );
   const aceLines = listing.stdout
@@ -180,8 +266,10 @@ export async function ensurePrivateDirectory(
   path: string,
   options: EnsurePrivateDirectoryOptions = {},
 ): Promise<Stats> {
+  let created = false;
   try {
     await mkdir(path, { mode: 0o700 });
+    created = true;
   } catch (error) {
     if (!isEexist(error)) throw error;
     // Lost a create race or the path already exists: the lstat below decides whether it is
@@ -196,14 +284,17 @@ export async function ensurePrivateDirectory(
     throw new Error(`Private directory path is not a real directory: ${path}`);
   const platform = options.platform ?? process.platform;
   const run = options.run ?? defaultRunner;
+  const shouldRepair = created || options.repair !== false;
   if (platform === 'win32') {
-    await ensureWindowsPrivateDirectory(path, run);
+    await ensureWindowsPrivateDirectory(path, run, shouldRepair);
   } else if (platform === 'darwin') {
-    // Mode bits alone do not remove inherited ACLs on macOS: `chmod -N` strips every ACE,
-    // then the mode is set explicitly. The read-back below requires zero remaining ACEs.
-    await run('/bin/chmod', ['-N', path], minimalAclEnvironment());
-    await chmod(path, 0o700);
-  } else {
+    if (shouldRepair) {
+      // Mode bits alone do not remove inherited ACLs on macOS: `chmod -N` strips every ACE,
+      // then the mode is set explicitly. The read-back below requires zero remaining ACEs.
+      await run('/bin/chmod', ['-N', path], minimalAclEnvironment());
+      await chmod(path, 0o700);
+    }
+  } else if (shouldRepair) {
     await chmod(path, 0o700);
   }
   // Re-verify after securing: permissions must hold AND the path must still resolve to the
@@ -286,25 +377,23 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
   const env = aclEnvironment(path);
   const sid = await currentUserSid(run, env);
   const script = [
-    '$p = $env:AGENT_DRIVE_ACL_TARGET',
+    '$p = $env:AGENT_DRIVE_ACL_TARGET;',
     'while ($p) {',
-    '  $acl = Get-Acl -LiteralPath $p',
-    "  $owner = ''",
-    '  try { $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch {}',
-    "  'DIR|{0}|{1}|{2}' -f $p, $owner, $acl.AreAccessRulesProtected",
-    '  foreach ($ace in $acl.Access) {',
-    '    $id = $ace.IdentityReference.Value',
-    '    try { $id = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}',
-    "    'ACE|{0}|{1}|{2}|{3}|{4}|{5}' -f $p, $id, $ace.AccessControlType, [int]$ace.FileSystemRights, [int]$ace.InheritanceFlags, [int]$ace.PropagationFlags",
-    '  }',
-    '  $parent = Split-Path $p -Parent',
-    '  if (-not $parent -or $parent -eq $p) { break }',
+    '  $acl = [System.IO.Directory]::GetAccessControl($p);',
+    "  $owner = '';",
+    '  try { $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch {};',
+    "  'DIR|{0}|{1}|{2}' -f $p, $owner, $acl.AreAccessRulesProtected;",
+    '  foreach ($ace in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {',
+    "    'ACE|{0}|{1}|{2}|{3}|{4}|{5}' -f $p, $ace.IdentityReference.Value, $ace.AccessControlType, [int]$ace.FileSystemRights, [int]$ace.InheritanceFlags, [int]$ace.PropagationFlags",
+    '  };',
+    '  $parent = [System.IO.Path]::GetDirectoryName($p);',
+    '  if (-not $parent -or $parent -eq $p) { break };',
     '  $p = $parent',
     '}',
-  ].join('; ');
+  ].join(' ');
   const listing = await run(
     join(system32Directory(env), 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    ['-NoProfile', '-NonInteractive', '-Command', script],
+    ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-Command', script],
     env,
   );
   const lines = listing.stdout

@@ -99,6 +99,33 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test:unit
 
+  unit-windows:
+    name: unit-windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.24.0
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Real-Windows coverage for private-state/lock policy, the win32 path
+      # matrix, and pagination — the cases a mocked process.platform cannot prove.
+      - name: Focused agent-drive unit tests
+        run: >-
+          pnpm exec vitest run --config vitest.unit.config.ts --no-file-parallelism --testTimeout=60000
+          packages/agent-drive/src/config.unit.test.ts
+          packages/agent-drive/src/account-seal.unit.test.ts
+          packages/agent-drive/src/sync.unit.test.ts
+          packages/agent-drive/src/cli-workflows.unit.test.ts
+          packages/agent-drive/src/capture-spool.unit.test.ts
+          packages/agent-drive/src/mcp-drive.unit.test.ts
+          packages/agent-drive/src/safe-write.unit.test.ts
+
   integration:
     name: integration
     needs: changes

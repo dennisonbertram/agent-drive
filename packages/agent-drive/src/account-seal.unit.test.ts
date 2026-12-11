@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import {
   access,
   mkdir,
@@ -16,6 +18,7 @@ import { AgentDriveApiError, type AgentDriveClient } from './client.js';
 import { generateDriveKey } from './crypto.js';
 import { buildBundle } from './credentials.js';
 import { readConfig, writeConfig } from './config.js';
+import { ensurePrivateStateDirectory } from './sync.js';
 import { unsealDriveKey, type SealedDriveKey } from './seal.js';
 import {
   accountKeyFingerprint,
@@ -45,7 +48,11 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.resetModules();
   process.exitCode = undefined;
-  await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
+  await Promise.all(
+    dirs
+      .splice(0)
+      .map((d) => rm(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })),
+  );
 });
 
 async function dir() {
@@ -115,7 +122,7 @@ const scoped = (id: string, origin = 'https://x.test') => `${origin}\n${id}`;
 
 async function writeSealStateFile(d: string, contents: string) {
   const dirName = join(d, 'config.json.state');
-  await mkdir(dirName, { recursive: true, mode: 0o700 });
+  await ensurePrivateStateDirectory(dirName);
   await writeFile(join(dirName, 'account-seal.json'), contents);
 }
 
@@ -345,7 +352,7 @@ describe('sealDrivesToAccount', () => {
       accountKeyFingerprint(account.publicKey),
     );
     const stat = await import('node:fs/promises').then((fs) => fs.stat(accountSealStatePath()));
-    expect(stat.mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') expect(stat.mode & 0o777).toBe(0o600);
 
     const other = await accountKeyPair();
     const swapped = mockClient({ publicKey: other.publicKey });
@@ -1579,8 +1586,9 @@ describe('seal state file hardening', () => {
 
   it('bounds state-lock waits by the shared deadline', async () => {
     const d = await dir();
-    await mkdir(join(d, 'config.json.state', 'account-seal.lock'), {
-      recursive: true,
+    const stateDir = join(d, 'config.json.state');
+    await ensurePrivateStateDirectory(stateDir);
+    await mkdir(join(stateDir, 'account-seal.lock'), {
       mode: 0o700,
     });
     const account = await accountKeyPair();
@@ -1595,9 +1603,73 @@ describe('seal state file hardening', () => {
         expectedFingerprint: accountKeyFingerprint(account.publicKey),
         stateDeadlineAt: started + 300,
       }),
-    ).rejects.toThrow('Timed out waiting for the account-seal state lock');
+    ).rejects.toThrow('Timed out waiting for account-seal state lock');
     expect(Date.now() - started).toBeLessThan(5_000);
   }, 10_000);
+
+  it('serializes with a held new-style lock and recovers the marker after the holder dies', async () => {
+    const d = await dir();
+    const stateDir = join(d, 'config.json.state');
+    await ensurePrivateStateDirectory(stateDir);
+    const lockDbPath = join(stateDir, 'account-seal.lock.sqlite');
+    const legacyLockPath = join(stateDir, 'account-seal.lock');
+    const holderScript = [
+      "import { DatabaseSync } from 'node:sqlite';",
+      "import { link, open } from 'node:fs/promises';",
+      'const dir = process.env.SEAL_STATE_DIR;',
+      'const dbPath = `${dir}/account-seal.lock.sqlite`;',
+      "const handle = await open(dbPath, 'wx', 0o600);",
+      'await handle.close();',
+      'const db = new DatabaseSync(dbPath);',
+      "db.exec('BEGIN IMMEDIATE');",
+      'await link(dbPath, `${dir}/account-seal.lock`);',
+      "process.stdout.write('ready\\n');",
+      'setInterval(() => {}, 1000);',
+    ].join('\n');
+    const holder = spawn(process.execPath, ['--input-type=module', '-e', holderScript], {
+      env: { ...process.env, SEAL_STATE_DIR: stateDir },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let output = '';
+    holder.stdout.setEncoding('utf8');
+    holder.stdout.on('data', (chunk: string) => {
+      output += chunk;
+    });
+    try {
+      await vi.waitFor(() => expect(output).toContain('ready'), { timeout: 10_000 });
+      // The new-style marker occupies the legacy lock path: an old client's
+      // mkdir-based lock cannot enter the protected section concurrently.
+      await expect(mkdir(legacyLockPath)).rejects.toMatchObject({ code: 'EEXIST' });
+      // And the new protocol waits on the held SQLite transaction.
+      const account = await accountKeyPair();
+      const { client } = mockClient({ publicKey: account.publicKey });
+      const started = Date.now();
+      await expect(
+        sealDrivesToAccount({
+          client,
+          config: baseConfig,
+          targets: [target()],
+          force: true,
+          expectedFingerprint: accountKeyFingerprint(account.publicKey),
+          stateDeadlineAt: started + 400,
+        }),
+      ).rejects.toThrow('account-seal state lock');
+      expect(Date.now() - started).toBeLessThan(5_000);
+    } finally {
+      if (holder.exitCode === null && holder.signalCode === null) {
+        const exited = once(holder, 'exit');
+        holder.kill('SIGKILL');
+        await exited;
+      }
+    }
+    // After the holder dies, only its own marker may be retired: the next
+    // writer acquires both locks and commits state without manual cleanup.
+    await recordAgentOnlyDrive('d1', 'https://x.test');
+    const state = JSON.parse(await readFile(accountSealStatePath(), 'utf8')) as {
+      agentOnly?: string[];
+    };
+    expect(state.agentOnly).toContain('https://x.test\nd1');
+  }, 20_000);
 });
 
 describe('heldSealTargets caller resolution', () => {

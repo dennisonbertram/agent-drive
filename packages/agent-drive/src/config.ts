@@ -538,11 +538,22 @@ async function withConfigWriteLock<T>(
   }
 }
 
-/** Hold an owner-private SQLite transaction while performing work for one local target. */
+/**
+ * Hold an owner-private SQLite transaction while performing work for one local target.
+ * With `legacyLockPath`, the same compatibility marker protocol as the config writer is
+ * applied: after BEGIN IMMEDIATE a hard link to the database is placed at the legacy path,
+ * so pre-SQLite clients using a directory lock there cannot enter the section concurrently,
+ * and a stale marker is retired only when it is provably a link to this database.
+ */
 export async function withSqliteFileLock<T>(
   path: string,
   work: () => Promise<T>,
-  options: { signal?: AbortSignal; owner?: string; timeoutMs?: number } = {},
+  options: {
+    signal?: AbortSignal;
+    owner?: string;
+    timeoutMs?: number;
+    legacyLockPath?: string;
+  } = {},
 ): Promise<T> {
   const owner = options.owner ?? 'configuration';
   const lockPath = resolve(path);
@@ -550,20 +561,36 @@ export async function withSqliteFileLock<T>(
     lockPath,
     async () => {
       const database = await openConfigLockDatabase(lockPath, owner);
+      let lockOwned = false;
+      let databaseInfo: Awaited<ReturnType<typeof lstat>> | undefined;
       try {
-        await acquireConfigLockDatabase(
-          database,
-          Date.now() + (options.timeoutMs ?? 10_000),
-          lockPath,
-          owner,
-          options.signal,
-        );
+        const deadline = Date.now() + (options.timeoutMs ?? 10_000);
+        await acquireConfigLockDatabase(database, deadline, lockPath, owner, options.signal);
+        if (options.legacyLockPath !== undefined) {
+          databaseInfo = await lstat(lockPath);
+          if (!databaseInfo.isFile()) {
+            throw new Error(`Configuration lock database must be a regular file: ${lockPath}`);
+          }
+          await acquireConfigFileLock(
+            options.legacyLockPath,
+            lockPath,
+            databaseInfo,
+            deadline,
+            owner,
+          );
+          lockOwned = true;
+        }
         return await work();
       } finally {
         try {
-          if (database.isTransaction) database.exec('ROLLBACK');
+          if (lockOwned && databaseInfo)
+            await releaseConfigFileLock(options.legacyLockPath!, databaseInfo, owner);
         } finally {
-          database.close();
+          try {
+            if (database.isTransaction) database.exec('ROLLBACK');
+          } finally {
+            database.close();
+          }
         }
       }
     },
@@ -682,6 +709,7 @@ async function acquireConfigFileLock(
   lockDbPath: string,
   databaseInfo: Awaited<ReturnType<typeof lstat>>,
   timeoutAt: number,
+  owner = 'configuration',
 ) {
   while (true) {
     try {
@@ -689,12 +717,12 @@ async function acquireConfigFileLock(
       return;
     } catch (error) {
       if (!isCode(error, 'EEXIST'))
-        throw new Error(`Unable to acquire configuration lock at ${lockPath}.`, { cause: error });
+        throw new Error(`Unable to acquire ${owner} lock at ${lockPath}.`, { cause: error });
     }
 
     const info = await lstat(lockPath).catch((error: unknown) => {
       if (isCode(error, 'ENOENT')) return undefined;
-      throw new Error(`Unable to inspect configuration lock at ${lockPath}.`, { cause: error });
+      throw new Error(`Unable to inspect ${owner} lock at ${lockPath}.`, { cause: error });
     });
     if (info?.isFile()) {
       if (info.dev === databaseInfo.dev && info.ino === databaseInfo.ino) {
@@ -705,17 +733,15 @@ async function acquireConfigFileLock(
         });
         continue;
       }
-      throw new Error(`Configuration lock path is occupied by an unrelated file: ${lockPath}`);
+      throw new Error(`${owner} lock path is occupied by an unrelated file: ${lockPath}`);
     }
     if (info && !info.isDirectory())
-      throw new Error(
-        `Configuration lock path is not a regular file or legacy directory: ${lockPath}`,
-      );
+      throw new Error(`${owner} lock path is not a regular file or legacy directory: ${lockPath}`);
     if (Date.now() >= timeoutAt) {
       const legacy = info?.isDirectory()
         ? ` The lock is a legacy directory; confirm no Agent Drive command is running, then remove ${lockPath} manually.`
         : '';
-      throw new Error(`Timed out waiting for configuration lock at ${lockPath}.${legacy}`);
+      throw new Error(`Timed out waiting for ${owner} lock at ${lockPath}.${legacy}`);
     }
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
   }
@@ -724,6 +750,7 @@ async function acquireConfigFileLock(
 async function releaseConfigFileLock(
   lockPath: string,
   databaseInfo: Awaited<ReturnType<typeof lstat>>,
+  owner = 'configuration',
 ) {
   const info = await lstat(lockPath).catch((error: unknown) => {
     if (isCode(error, 'ENOENT')) return undefined;
@@ -733,7 +760,7 @@ async function releaseConfigFileLock(
     return;
   await unlink(lockPath).catch((error: unknown) => {
     if (!isCode(error, 'ENOENT'))
-      throw new Error(`Unable to release configuration lock at ${lockPath}.`, { cause: error });
+      throw new Error(`Unable to release ${owner} lock at ${lockPath}.`, { cause: error });
   });
 }
 

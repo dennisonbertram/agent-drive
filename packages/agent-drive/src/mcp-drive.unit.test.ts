@@ -45,8 +45,9 @@ async function callTool(
   clientValue: AgentDriveClient,
   name: string,
   args: Record<string, unknown>,
+  options?: Parameters<typeof createMcpServer>[2],
 ) {
-  const server = createMcpServer(clientValue);
+  const server = createMcpServer(clientValue, undefined, options);
   const client = new Client({ name: 'stream-test', version: '1.0.0' });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(b);
@@ -270,6 +271,55 @@ describe('MCP streaming file tools', () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+
+  it('maps an existing download target to invalid_input', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'agent-drive-mcp-eexist-'));
+    try {
+      const outputPath = join(directory, 'out.bin');
+      await writeFile(outputPath, 'occupied');
+      const stub = {
+        getStream: async () => ({
+          version: fileVersion,
+          plaintextBytes: 3,
+          plaintext: chunks(new TextEncoder().encode('abc')),
+          cancel: async () => {},
+        }),
+      } as unknown as AgentDriveClient;
+      const result = await callTool(stub, 'download', {
+        driveId: 'd',
+        path: '/file',
+        outputPath,
+      });
+      expect(result.isError).toBe(true);
+      const body = JSON.parse(result.content[0]!.text) as {
+        error: { code: string; message: string };
+      };
+      expect(body.error.code).toBe('invalid_input');
+      expect(body.error.message).toContain('already exists');
+      // The pre-existing file is untouched.
+      expect(await readFile(outputPath, 'utf8')).toBe('occupied');
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('does not expose local-filesystem EEXIST details to hosted MCP callers', async () => {
+    const stub = {
+      list: async () => {
+        throw Object.assign(new Error("EEXIST: file already exists, open '/srv/secret/file'"), {
+          code: 'EEXIST',
+        });
+      },
+    } as unknown as AgentDriveClient;
+    const result = await callTool(stub, 'list', { driveId: 'd' }, { remote: true });
+    expect(result.isError).toBe(true);
+    const body = JSON.parse(result.content[0]!.text) as {
+      error: { code: string; message: string };
+    };
+    expect(body.error.code).toBe('operation_failed');
+    expect(body.error.message).toBe('The operation failed.');
+    expect(body.error.message).not.toContain('/srv/secret');
   });
 });
 

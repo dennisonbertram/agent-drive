@@ -3,7 +3,7 @@ import { access, lstat, readlink, stat, symlink, unlink } from 'node:fs/promises
 import { constants } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { isAbsolute, resolve } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 
 const DEFAULT_HELPER = '/Applications/Agent Drive.app/Contents/MacOS/AgentDriveFinder';
 const MAX_METADATA_BODY_BYTES = 64 * 1024;
@@ -368,7 +368,8 @@ async function removeOwnedAlias(ownership: AliasOwnership | undefined): Promise<
     const current = await lstat(ownership.path);
     if (!current.isSymbolicLink() || current.dev !== ownership.dev || current.ino !== ownership.ino)
       return;
-    if (resolve(ownership.path, await readlink(ownership.path)) !== ownership.target) return;
+    if (resolve(dirname(ownership.path), await readlink(ownership.path)) !== ownership.target)
+      return;
     const confirmed = await lstat(ownership.path);
     if (
       !confirmed.isSymbolicLink() ||
@@ -396,7 +397,7 @@ async function prepareAlias(
     const current = await lstat(requestedPath);
     if (
       !current.isSymbolicLink() ||
-      resolve(requestedPath, await readlink(requestedPath)) !== actualPath
+      resolve(dirname(requestedPath), await readlink(requestedPath)) !== actualPath
     ) {
       throw new Error('Requested mountpoint is already occupied');
     }
@@ -422,9 +423,43 @@ async function readHelperPath(): Promise<string> {
   return normalized;
 }
 
+/**
+ * Owner-controlled helper teardown. stdin EOF is the helper's graceful
+ * shutdown, so the pipe is ended first and given a bounded window before
+ * signals escalate; stdin is never closed anywhere else.
+ */
+async function stopHelper(child: ChildProcess): Promise<void> {
+  const stdin = child.stdin;
+  if (stdin && !stdin.destroyed) {
+    try {
+      stdin.end();
+    } catch {
+      // The pipe is already closing; signal teardown below still applies.
+    }
+  }
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    await waitForChild(child, HELPER_STOP_TIMEOUT_MS);
+    return;
+  } catch {
+    // EOF did not stop the helper in time; escalate to signals.
+  }
+  if (child.exitCode === null && child.signalCode === null) {
+    child.kill('SIGTERM');
+    try {
+      await waitForChild(child, HELPER_STOP_TIMEOUT_MS);
+      return;
+    } catch {
+      child.kill('SIGKILL');
+      await waitForChild(child, HELPER_STOP_TIMEOUT_MS).catch(() => undefined);
+    }
+  }
+}
+
 async function receiveHelperPath(
   child: ChildProcess,
   startupDiagnostic: HelperStartupDiagnosticCapture,
+  stdinError: () => Error | undefined,
 ): Promise<string> {
   const stdout = child.stdout;
   if (!stdout) {
@@ -447,14 +482,18 @@ async function receiveHelperPath(
       else resolvePath(path!);
     };
     const onError = (error: Error) => finish(error);
+    const pipeNote = () => {
+      const failure = stdinError();
+      return failure ? ` (helper stdin failed: ${failure.message})` : '';
+    };
     const exitedBeforeReady = (code: number | null) => {
-      const message = `Finder helper exited before reporting its mount path (code ${code ?? 'unknown'})`;
+      const message = `Finder helper exited before reporting its mount path (code ${code ?? 'unknown'})${pipeNote()}`;
       const diagnostic = startupDiagnostic.read();
       return new Error(diagnostic ? `${message}: ${diagnostic}` : message);
     };
     const onClose = (code: number | null) => finish(exitedBeforeReady(code));
     const timer = setTimeout(
-      () => finish(new Error('Finder helper startup timed out')),
+      () => finish(new Error(`Finder helper startup timed out${pipeNote()}`)),
       HELPER_START_TIMEOUT_MS,
     );
     timer.unref();
@@ -712,7 +751,7 @@ export async function startMacMount(options: StartMacMountOptions): Promise<MacM
         jsonResponse(response, status, { error: 'Request too large' });
       } else if (status !== undefined) jsonResponse(response, status, { error: 'Request failed' });
       else {
-        if (rpcId) {
+        if (rpcId !== undefined) {
           const errno = isRecord(error) && typeof error.code === 'string' ? error.code : 'EIO';
           jsonResponse(response, 200, {
             id: rpcId,
@@ -760,23 +799,24 @@ export async function startMacMount(options: StartMacMountOptions): Promise<MacM
       resolveExit(childExit);
     });
   });
+  // The helper treats stdin EOF as its shutdown signal, so an early EPIPE or a
+  // closed pipe must land in startup diagnostics — never as an unhandled error.
+  let helperStdinError: Error | undefined;
+  child.stdin?.on('error', (error) => {
+    helperStdinError = error;
+  });
   const startup = JSON.stringify({ driveId: options.driveId, port: address.port, token }) + '\n';
   child.stdin?.write(startup);
 
   let actualPath: string;
   let alias: AliasOwnership | undefined;
   try {
-    actualPath = await receiveHelperPath(child, safeStartupDiagnostic);
+    actualPath = await receiveHelperPath(child, safeStartupDiagnostic, () => helperStdinError);
     const actualMetadata = await stat(actualPath);
     if (!actualMetadata.isDirectory()) throw new Error('Finder helper path is not a directory');
     alias = await prepareAlias(requestedPath, actualPath);
   } catch (error) {
-    child.kill('SIGTERM');
-    try {
-      await waitForChild(child, HELPER_STOP_TIMEOUT_MS);
-    } catch {
-      child.kill('SIGKILL');
-    }
+    await stopHelper(child);
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     throw error;
   }
@@ -788,15 +828,7 @@ export async function startMacMount(options: StartMacMountOptions): Promise<MacM
     waitForExit: async () => childExit ?? (await exitPromise),
     close: async () => {
       closePromise ??= (async () => {
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill('SIGTERM');
-          try {
-            await waitForChild(child, HELPER_STOP_TIMEOUT_MS);
-          } catch {
-            child.kill('SIGKILL');
-            await waitForChild(child, HELPER_STOP_TIMEOUT_MS).catch(() => undefined);
-          }
-        }
+        await stopHelper(child);
         await new Promise<void>((resolveClose) => {
           server.close(() => resolveClose());
           server.closeAllConnections();
