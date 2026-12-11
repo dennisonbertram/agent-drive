@@ -242,29 +242,37 @@ async function exchangeDeviceCode(deviceCode: string, origin: string): Promise<I
         // Sealed keys are returned only for the live drive_ids actually issued; a
         // drive that started deleting after approval must not leak its sealed key —
         // the CLI requires sealed_drive_keys to be a strict subset of drive_ids.
-        // Stored map keys may use any UUID casing (rows approved before key
-        // canonicalization or hand-edited), so lookup is case-insensitive while
-        // emission stays canonical. Each emitted value is revalidated: rows
-        // persisted before the strict validator may hold malformed entries, and
-        // bad stored state must fail closed rather than issue an unusable token.
+        // The stored map key is the exact AAD identity the agent sealed under, so
+        // only an exact match to the canonical drive id may be re-emitted: a
+        // case variant binds the ciphertext to a different AAD and can never
+        // unseal under the canonical id. Rows persisted before key
+        // canonicalization or hand-edited may hold such entries; each emitted
+        // value is also revalidated, and bad stored state must fail closed
+        // rather than issue an unusable token.
         const approvedSealed = (row.sealed_drive_keys ?? {}) as Record<string, unknown>;
-        const sealedByCanonical = new Map(
-          Object.entries(approvedSealed).map(([key, value]) => [key.toLowerCase(), value]),
+        const storedKeyVariants = new Set(
+          Object.keys(approvedSealed).map((key) => key.toLowerCase()),
         );
+        const denyStoredSeal = async () => {
+          await client.query("UPDATE device_authorizations SET status = 'denied' WHERE id = $1", [
+            row.id,
+          ]);
+          return new OAuthError(
+            'access_denied',
+            'The stored sealed key is invalid; run agent-drive login again.',
+          );
+        };
         const liveSealedKeys: Record<string, unknown> = {};
         for (const id of driveIds) {
-          const stored = sealedByCanonical.get(id.toLowerCase());
-          if (stored === undefined) continue;
+          const stored = approvedSealed[id];
+          if (stored === undefined) {
+            if (storedKeyVariants.has(id)) return denyStoredSeal();
+            continue;
+          }
           try {
             liveSealedKeys[id] = sealedSlotField(stored);
           } catch {
-            await client.query("UPDATE device_authorizations SET status = 'denied' WHERE id = $1", [
-              row.id,
-            ]);
-            return new OAuthError(
-              'access_denied',
-              'The stored sealed key is invalid; run agent-drive login again.',
-            );
+            return denyStoredSeal();
           }
         }
         const label = row.machine ? `${row.client_name} on ${row.machine}` : row.client_name;

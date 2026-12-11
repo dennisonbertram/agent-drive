@@ -63,6 +63,63 @@ longer than the 10-minute job lease TTL, confirm no `deletion_jobs` row still ha
 `lease_until`, then apply the migration and deploy the new code together. Do not rewrite
 or backfill existing rows; NULL means the job predates the checkpoint.
 
+The lease check alone is not sufficient: a worker on the previous release can remove an
+account or drive row and then crash before its final completion transaction commits,
+leaving an incomplete job whose target no longer exists. The new code fails closed on
+that state, so detect it before migrating. Run this read-only query against the database
+and expect **zero rows**:
+
+```sql
+SELECT j.id, j.kind, j.target_id, j.account_id, j.requested_at, j.last_error
+  FROM deletion_jobs j
+ WHERE j.completed_at IS NULL
+   AND (
+     (j.kind = 'account'
+      AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = j.target_id))
+     OR (j.kind = 'drive'
+         AND NOT EXISTS (SELECT 1 FROM drives d WHERE d.id = j.target_id)
+         AND NOT EXISTS (
+           SELECT 1 FROM deletion_jobs done
+             LEFT JOIN accounts gone ON gone.id = done.target_id
+            WHERE done.kind = 'account' AND done.target_id = j.account_id
+              AND done.account_id = j.account_id
+              AND done.completed_at IS NOT NULL AND gone.id IS NULL))
+   )
+ ORDER BY j.requested_at;
+```
+
+It flags only unexplained cases: an account job whose account row is already gone (the
+final transaction writes `completed_at` atomically with the removal, so this should be
+impossible), and a drive job whose drive row vanished without the owning account purge's
+completed evidence — the only cascade the new code accepts as an explanation. Drive rows
+cascaded away by a completed account purge are expected and are not flagged, and neither
+are incomplete jobs whose target rows still exist: those retry normally after deploy.
+
+If the query returns **any** rows, the `0036` migration stays blocked — do not apply it
+and do not deploy the new deletion workers until the result is zero. Do not mark the
+jobs complete automatically either: the missing target means the database side of the
+deletion is unverified, and an automatic update would assert a deletion that may never
+have happened. For each row, reconcile by hand:
+
+1. Confirm which prefixes should be empty in the storage bucket
+   (`objects/<account_id>/` and `staging/<account_id>/` for account jobs,
+   `objects/<account_id>/<drive_id>/` and `staging/<account_id>/<drive_id>/` for drive
+   jobs, plus any former-owner prefixes recorded on the drive's versions before they
+   were removed). List the bucket versions for those prefixes; delete any leftovers
+   through the normal object-deletion path rather than editing rows.
+2. Check `deletion_billing_receipts`, `billing_meter_reports`, and
+   `billing_notifications` for the account to confirm billing was finalized or is
+   still owed; resolve pending deliveries through the billing runbook first.
+3. Only after steps 1 and 2 are independently verified clean for that specific job,
+   an operator may retire it with an explicit per-row update, for example
+   `UPDATE deletion_jobs SET completed_at = now(), lease_until = NULL, last_error = NULL
+WHERE id = '<job id>' AND completed_at IS NULL;`. This is a manual, one-job-at-a-time
+   reconciliation step — never a batch update, script, or migration step, and never a
+   substitute for the storage and billing checks. Re-run the readiness query after each
+   retirement; the migration gate reopens only at zero rows. If verification shows the
+   target was not actually deleted (for example the row vanished through an unrelated
+   bug), stop and investigate before touching `deletion_jobs`.
+
 Add dedicated Clerk publishable/secret keys, storage configuration, and `AGENT_DRIVE_PUBLIC_URL`
 as a trusted HTTPS origin to the Vercel environment. Configure Clerk redirect/origin/provider
 settings for each domain being tested. Never set `AGENT_DRIVE_TEST_AUTH` in a hosted deployment.

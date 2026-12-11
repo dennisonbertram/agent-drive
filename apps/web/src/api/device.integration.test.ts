@@ -1645,28 +1645,45 @@ describe('sealed drive key validation', () => {
     }
   });
 
-  it('emits canonical lowercase sealed keys for uppercase stored entries', async () => {
+  it('denies a stored sealed key whose casing differs from the canonical drive id', async () => {
     await reopenConsoleBudget();
-    const started = await start({ client_name: `sealed-case-${suffix}` });
-    const upper = driveId.toUpperCase();
+    const pair = await generateDeviceKeyPair();
+    const driveKey = randomBytes(32).toString('base64url');
+    const started = await start({
+      client_name: `sealed-case-${suffix}`,
+      public_key: pair.publicKey,
+    });
     const approve = await consoleCall(ownerUser, `/device/${started.user_code}/approve`, 'POST', {
       driveIds: [driveId],
       scopes: ['read'],
+      deviceVerification: verify(pair.publicKey),
       sealedDriveKeys: sealedFor(driveId),
     });
     expect(approve.status).toBe(200);
-    // Simulate a row persisted before key canonicalization: the stored map key
-    // is uppercase while the live drive id is canonical lowercase.
+    // A row persisted before key canonicalization can hold a seal made under a
+    // noncanonical AAD: the drive id is the AES-GCM additional data, so the
+    // ciphertext can never unseal under the canonical lowercase id the token
+    // would emit. Exchange must refuse rather than rebind it.
+    const upper = driveId.toUpperCase();
+    const upperSealed = await sealDriveKey(pair.publicKey, upper, driveKey);
+    await expect(unsealDriveKey(pair.privateKey, driveId, upperSealed)).rejects.toThrow();
     await pool.query(
       `UPDATE device_authorizations SET sealed_drive_keys = $2::jsonb WHERE user_code = $1`,
-      [started.user_code, JSON.stringify({ [upper]: SLOT_VECTOR.sealed })],
+      [started.user_code, JSON.stringify({ [upper]: upperSealed })],
     );
     await allowPoll(started.device_code);
     const issued = await poll(started.device_code);
-    expect(issued.status).toBe(200);
-    const token = await json(issued);
-    expect(token.drive_ids).toEqual([driveId]);
-    expect(token.sealed_drive_keys).toEqual(sealedFor(driveId));
+    expect(issued.status).toBe(400);
+    expect((await json(issued)).error).toBe('access_denied');
+    const auth = await pool.query<{ status: string; agent_id: string }>(
+      'SELECT status, agent_id FROM device_authorizations WHERE user_code = $1',
+      [started.user_code],
+    );
+    expect(auth.rows[0]!.status).toBe('denied');
+    expect(
+      (await pool.query('SELECT 1 FROM api_keys WHERE agent_id = $1', [auth.rows[0]!.agent_id]))
+        .rowCount,
+    ).toBe(0);
   });
 
   it('fails closed on a noncanonical sealed-key id and unseals a canonical one end to end', async () => {

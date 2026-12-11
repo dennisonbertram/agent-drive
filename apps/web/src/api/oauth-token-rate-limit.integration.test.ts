@@ -324,4 +324,81 @@ describe('oauth token endpoint rate limit', () => {
       await pool.query('DELETE FROM partner_rate_limits WHERE partner = $1', [partner]);
     }
   });
+
+  it('stops at the per-invocation batch cap and resumes on the next run', async () => {
+    const prefix = `oauth-token:cap-${suffix}`;
+    try {
+      // Drain any stale buckets other suites left behind so the removed
+      // counts below measure only this test's rows.
+      await cleanupAllPartnerRateLimits();
+      await pool.query(
+        `INSERT INTO partner_rate_limits (partner, window_start, requests)
+         SELECT $1 || '-' || g, now() - interval '2 hours', 1
+           FROM generate_series(1, 5) AS g`,
+        [prefix],
+      );
+      // batchSize 2 with a 2-batch cap removes at most 4 rows per invocation;
+      // the fifth is left for the next maintenance run.
+      expect(await cleanupAllPartnerRateLimits(2, 2)).toBe(4);
+      expect(
+        (
+          await pool.query<{ n: number }>(
+            'SELECT count(*)::int AS n FROM partner_rate_limits WHERE partner LIKE $1',
+            [`${prefix}-%`],
+          )
+        ).rows[0]!.n,
+      ).toBe(1);
+      // The next invocation resumes and drains the remainder.
+      expect(await cleanupAllPartnerRateLimits(2, 2)).toBe(1);
+      expect(
+        (
+          await pool.query<{ n: number }>(
+            'SELECT count(*)::int AS n FROM partner_rate_limits WHERE partner LIKE $1',
+            [`${prefix}-%`],
+          )
+        ).rows[0]!.n,
+      ).toBe(0);
+      // An empty backlog is a single no-progress pass, not an error.
+      expect(await cleanupAllPartnerRateLimits(2, 2)).toBe(0);
+    } finally {
+      await pool.query('DELETE FROM partner_rate_limits WHERE partner LIKE $1', [`${prefix}-%`]);
+    }
+  });
+
+  it('stops without progress when every stale candidate is locked', async () => {
+    const partner = `oauth-token:locked-${suffix}`;
+    try {
+      await cleanupAllPartnerRateLimits();
+      await pool.query(
+        `INSERT INTO partner_rate_limits (partner, window_start, requests)
+         VALUES ($1, now() - interval '2 hours', 1)`,
+        [partner],
+      );
+      // A renewal holds the row lock: SKIP LOCKED yields an empty candidate
+      // set, so the wrapper must end the pass instead of spinning.
+      const renewer = await pool.connect();
+      try {
+        await renewer.query('BEGIN');
+        await renewer.query(
+          'SELECT partner FROM partner_rate_limits WHERE partner = $1 FOR UPDATE',
+          [partner],
+        );
+        expect(await cleanupAllPartnerRateLimits(10, 10)).toBe(0);
+        await renewer.query('COMMIT');
+      } finally {
+        await renewer.query('ROLLBACK').catch(() => undefined);
+        renewer.release();
+      }
+      expect(
+        (
+          await pool.query<{ n: number }>(
+            'SELECT count(*)::int AS n FROM partner_rate_limits WHERE partner = $1',
+            [partner],
+          )
+        ).rows[0]!.n,
+      ).toBe(1);
+    } finally {
+      await pool.query('DELETE FROM partner_rate_limits WHERE partner = $1', [partner]);
+    }
+  });
 });

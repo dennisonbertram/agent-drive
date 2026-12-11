@@ -128,11 +128,22 @@ export async function cleanupPartnerRateLimits(limit = 100) {
   return result.rows[0]!.removed;
 }
 
-export async function cleanupAllPartnerRateLimits(batchSize = 100) {
+// Bound the work one maintenance invocation can do: batchSize caps rows per
+// statement and this caps batches per call, so a large backlog is drained over
+// successive cron runs instead of holding the worker indefinitely. The
+// SKIP LOCKED candidate scan means a locked or renewed row simply ends the
+// pass early — the next invocation resumes where this one stopped.
+const PARTNER_RATE_LIMIT_MAX_BATCHES = 10;
+
+export async function cleanupAllPartnerRateLimits(
+  batchSize = 100,
+  maxBatches = PARTNER_RATE_LIMIT_MAX_BATCHES,
+) {
   let total = 0;
-  while (true) {
+  for (let batch = 0; batch < maxBatches; batch += 1) {
     const cleaned = await cleanupPartnerRateLimits(batchSize);
     total += cleaned;
     if (cleaned < batchSize) return total;
   }
+  return total;
 }

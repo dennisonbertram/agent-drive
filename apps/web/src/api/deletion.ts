@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import {
   DeleteObjectsCommand,
   ListObjectsV2Command,
@@ -200,8 +201,15 @@ async function assertDrivePurgeActive(job: DeletionJob) {
 // canonical order (account -> job). From this commit on, cancellation must fail
 // closed: the marker is never cleared and deleting_at is never restored by the
 // purge. The marker is retained across retries so a resumed run continues the
-// same phase.
-async function markAccountIrreversible(job: DeletionJob, targetId: string) {
+// same phase. `beforeMarker` runs inside the same transaction after the locks
+// are held and before the marker is written, so work that must become visible
+// atomically with the marker — like queued billing deliveries — can never be
+// observed by a concurrent worker while the job still appears reversible.
+async function markAccountIrreversible(
+  job: DeletionJob,
+  targetId: string,
+  beforeMarker?: (client: PoolClient) => Promise<void>,
+) {
   await withTransaction(async (client) => {
     const account = await client.query<{ deleting_at: Date | null }>(
       'SELECT deleting_at FROM accounts WHERE id=$1 FOR UPDATE',
@@ -216,6 +224,7 @@ async function markAccountIrreversible(job: DeletionJob, targetId: string) {
       [job.id, job.lease_until],
     );
     if (!claim.rowCount) throw new Error('Deletion claim expired.');
+    await beforeMarker?.(client);
     await client.query(
       `UPDATE deletion_jobs SET irreversible_started_at=COALESCE(irreversible_started_at, now())
         WHERE id=$1`,
@@ -468,25 +477,25 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
     'SELECT period_start FROM billing_periods WHERE account_id=$1 ORDER BY period_start',
     [targetId],
   );
-  await withTransaction(async (client) => {
+  await renewClaim(job);
+  // Commit the irreversible-phase marker and the queued billing deliveries in
+  // one short transaction before the first external irreversible action —
+  // drainOutboxes submits Stripe meter reports and Resend email, then the
+  // Stripe close, Clerk identity, and S3 batches. Queueing the deliveries in
+  // an earlier transaction would let a concurrent billing worker dispatch
+  // them while this job still appears reversible; committing them with the
+  // marker means they become visible only once cancellation already fails
+  // closed. The drain itself is global — drainOutboxes has no per-account
+  // scope — but the pending check below still gates this account's own
+  // deliveries before the purge continues. No provider call runs inside the
+  // transaction and no transaction is held across drainOutboxes.
+  await markAccountIrreversible(job, targetId, async (client) => {
     const periodStarts = [undefined, ...periods.rows.map((row) => row.period_start)];
     for (const periodStart of periodStarts) {
       const state = await billingState(client, targetId, periodStart, { allowDeleting: true });
       await queueBillingDeliveries(client, state, { notify: false });
     }
   });
-  await renewClaim(job);
-  // Commit the irreversible-phase marker before the first external
-  // irreversible action — drainOutboxes submits Stripe meter reports and
-  // Resend email, then the Stripe close, Clerk identity, and S3 batches.
-  // Cancellation is only possible while this is NULL; afterwards it must fail
-  // closed and never clear deleting_at, so no cancellable state is ever
-  // exposed after an external submission. The marker transaction commits
-  // before the provider calls: no database transaction is ever held across
-  // Clerk, Stripe, Resend, or S3. The drain itself is global — drainOutboxes
-  // has no per-account scope — but the pending check below still gates this
-  // account's own deliveries before the purge continues.
-  await markAccountIrreversible(job, targetId);
   await (adapters.drainBilling ?? drainOutboxes)();
   const pending = await getPool().query(
     'SELECT 1 FROM billing_meter_reports WHERE account_id = $1 AND reported_at IS NULL LIMIT 1',
@@ -723,14 +732,17 @@ async function processJob(job: DeletionJob, adapters: Adapters) {
 
 export async function runDeletionMaintenance(adapters: Adapters = {}) {
   // Sweep eligibility: the 24-hour window is the confirmation tail for
-  // late-arriving objects. An account job whose sweep last came back non-empty
-  // or errored (last_error = 'Deletion cleanup is retryable.') — or that was
-  // never swept at all — stays eligible indefinitely: its account row is gone,
-  // so it can never re-enter the active purge and this sweep is the only path
-  // that reclaims leftovers. A clean sweep clears last_error and stamps
-  // last_swept_at, the durable terminal checkpoint; the job then finishes its
-  // 24-hour tail and stops being selected. Drive jobs need no such clause — a
-  // non-empty sweep reschedules them into the unbounded active queue.
+  // late-arriving objects. A completed job whose sweep last came back
+  // non-empty or errored (last_error = 'Deletion cleanup is retryable.') —
+  // or that was never swept at all — stays eligible indefinitely: its
+  // target row is gone, so it can never re-enter the active purge and this
+  // sweep is the only path that reclaims leftovers. This matters most for
+  // drive jobs completed before the irreversible checkpoint: they carry no
+  // marker and no account-purge evidence for their missing row, so an
+  // active-purge retry would fail closed forever while objects leak. A
+  // clean sweep clears last_error and stamps last_swept_at, the durable
+  // terminal checkpoint; the job then finishes its 24-hour tail and stops
+  // being selected.
   const jobs = await getPool().query<DeletionJob>(
     `WITH active_jobs AS (
        SELECT id FROM deletion_jobs
@@ -746,7 +758,7 @@ export async function runDeletionMaintenance(adapters: Adapters = {}) {
           AND (last_swept_at IS NULL OR last_swept_at < now()-interval '1 minute')
           AND (lease_until IS NULL OR lease_until < clock_timestamp())
           AND (completed_at > now() - interval '24 hours'
-               OR (kind = 'account'
+               OR (kind IN ('account', 'drive')
                    AND (last_swept_at IS NULL
                         OR last_error = 'Deletion cleanup is retryable.')))
         ORDER BY last_attempt_at NULLS FIRST, requested_at, id
@@ -798,12 +810,16 @@ export async function runDeletionMaintenance(adapters: Adapters = {}) {
             [job.id, job.lease_until],
           );
           if (!swept.rowCount) throw new Error('Deletion claim expired.');
-        } else if (job.kind === 'account') {
-          // Account completion is durable: the account row is already gone and
-          // only this job's atomic final transaction could have removed it, so
-          // completed_at must never be cleared — an absent account cannot
-          // re-enter the active purge and would strand the job forever. The
-          // sweep stays eligible and retries on the next maintenance pass.
+        } else {
+          // Completion is durable for both kinds: completed_at is only ever
+          // written after the target row is gone (atomically with the account
+          // removal for account jobs, right after the drive's final
+          // transaction for drive jobs), so clearing it would strand the job
+          // in an active purge that can never re-verify — a drive job
+          // completed before the irreversible checkpoint has no marker and
+          // no account-purge evidence for its missing row, so the active
+          // retry fails closed forever while objects leak. The sweep stays
+          // eligible and retries on the next maintenance pass.
           const reswept = await getPool().query(
             `UPDATE deletion_jobs SET last_swept_at=now(),lease_until=NULL,
                 last_error='Deletion cleanup is retryable.'
@@ -813,39 +829,26 @@ export async function runDeletionMaintenance(adapters: Adapters = {}) {
             [job.id, job.lease_until],
           );
           if (!reswept.rowCount) throw new Error('Deletion claim expired.');
-        } else {
-          // Drive jobs may resurrect into the active purge: purgeDrive
-          // re-verifies the deletion marks and sweeps every prefix again
-          // before it can complete a second time.
-          const rescheduled = await getPool().query(
-            `UPDATE deletion_jobs SET completed_at=NULL,lease_until=NULL,
-                last_attempt_at=now(),not_before=GREATEST(not_before,now()+interval '30 seconds'),
-                last_error='Deletion cleanup is retryable.'
-              WHERE id=$1 AND lease_until=$2::timestamptz AND completed_at IS NOT NULL
-                AND lease_until > clock_timestamp()
-              RETURNING id`,
-            [job.id, job.lease_until],
-          );
-          if (!rescheduled.rowCount) throw new Error('Deletion claim expired.');
         }
       } else {
         await processJob(job, adapters);
       }
     } catch (error) {
-      // A completed account job keeps its completion: the account row is gone
-      // and only this job's final transaction could remove it, so clearing
-      // completed_at would strand it in a purge that can never run. Drive
-      // jobs still resurrect into the active purge, and last_swept_at keeps an
-      // errored sweep on the same one-minute throttle as a non-empty one.
+      // A completed job keeps its completion: only the purge's own commit
+      // could remove the target row, so clearing completed_at would strand
+      // it in a purge that can never re-verify the missing row — for a drive
+      // job completed before the irreversible checkpoint that retry fails
+      // closed forever. last_swept_at keeps an errored sweep on the same
+      // one-minute throttle as a non-empty one, and the dirty-sweep clause
+      // keeps it eligible until a sweep comes back clean.
       await getPool().query(
         `UPDATE deletion_jobs SET
-            completed_at=CASE WHEN $4::text='drive' AND completed_at IS NOT NULL THEN NULL ELSE completed_at END,
             lease_until=NULL,last_attempt_at=now(),
             not_before=GREATEST(not_before,now()+interval '30 seconds'),
             last_swept_at=CASE WHEN completed_at IS NOT NULL THEN now() ELSE last_swept_at END,
             last_error=$3
           WHERE id=$1 AND lease_until=$2::timestamptz AND lease_until > clock_timestamp()`,
-        [job.id, job.lease_until, safeError(error), job.kind],
+        [job.id, job.lease_until, safeError(error)],
       );
     }
   }
