@@ -1248,6 +1248,48 @@ describe('pinned cipher transport', () => {
     expect(constructions).toBe(2);
     expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
   });
+
+  it('destroys a request whose end() throws before falling back to the next answer', async () => {
+    const fake = fakeRequest();
+    let constructions = 0;
+    let destroyed = 0;
+    const request = ((url: unknown, options: unknown, callback?: unknown) => {
+      constructions += 1;
+      if (constructions === 1) {
+        // end() throwing AFTER the request was allocated must not leak the socket or let
+        // a late response through: the attempt-failure path destroys this attempt's
+        // request before the next validated answer is tried.
+        const req = new EventEmitter() as EventEmitter & {
+          end: () => void;
+          destroy: (error?: unknown) => void;
+        };
+        req.end = () => {
+          throw new Error('end failed');
+        };
+        req.destroy = () => {
+          destroyed += 1;
+        };
+        return req;
+      }
+      return fake.request(url as never, options as never, callback as never);
+    }) as NonNullable<CipherTransportDeps['request']>;
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf(
+        { address: '93.184.216.34', family: 4 },
+        { address: '93.184.216.35', family: 4 },
+      ),
+      request,
+    });
+    const controller = new AbortController();
+    const pending = transport(cipherUrl, controller.signal);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    expect(constructions).toBe(2);
+    expect(destroyed).toBe(1);
+    expect(pinnedOf(fake.calls[0]!.options)).toEqual([[null, '93.184.216.35', 4]]);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(1);
+    fake.respond(fakeResponse(200, new Uint8Array([7])));
+    await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
+  });
 });
 
 describe('downloadShareToFile publication', () => {

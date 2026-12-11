@@ -10,8 +10,14 @@ export type AgentDriveConfig = {
   apiUrl?: string;
   apiKey?: string;
   driveKeys?: Record<string, string>;
-  /** Origin each drive key was saved for; keys with none are assigned the saved apiUrl's origin when read. */
+  /** Origin each drive key was saved for; keys with none are assigned the saved apiUrl's origin when read, unless driveKeyOriginsComplete marks the record authoritative. */
   driveKeyOrigins?: Record<string, string>;
+  /**
+   * Written by writeConfig alongside driveKeyOrigins: the origins map accounts for every
+   * drive key, so a missing entry is a deliberate "unbound" state — never back-filled by
+   * the readConfig migration. Absent in files written before origins covered every key.
+   */
+  driveKeyOriginsComplete?: boolean;
   /** Where each stored drive key came from; absent in configs written before sources were tracked. */
   driveKeySources?: Record<string, DriveKeySource>;
   /** Where each drive key was last backed up (§9). */
@@ -90,6 +96,8 @@ export async function readConfig(): Promise<AgentDriveConfig> {
         typeof record.driveKeyOrigins !== 'object' ||
         Array.isArray(record.driveKeyOrigins) ||
         Object.values(record.driveKeyOrigins).some((origin) => typeof origin !== 'string'))) ||
+    (record.driveKeyOriginsComplete !== undefined &&
+      typeof record.driveKeyOriginsComplete !== 'boolean') ||
     (record.driveKeySources !== undefined &&
       (!record.driveKeySources ||
         typeof record.driveKeySources !== 'object' ||
@@ -113,15 +121,16 @@ export async function readConfig(): Promise<AgentDriveConfig> {
   }
   // One-time migration: a key saved before origins were recorded belongs to the saved apiUrl's
   // origin. It is persisted by the next writeConfig, which merges what readConfig returns.
-  // The migration applies ONLY to a file written before origins were tracked at all — when
-  // the driveKeyOrigins field is absent entirely. Once the field exists (even empty), a
-  // missing entry is an explicit "unbound" state: a later apiUrl — e.g. one an imported
-  // credentials bundle just saved — must never back-fill an origin the key was never proven
-  // to belong to.
+  // The migration applies only while the origins record is not authoritative: files written
+  // before origins were tracked at all (field absent) and partial records written before
+  // every key had an entry both bind missing keys to the saved apiUrl — the API the whole
+  // config belongs to. Once writeConfig marks the record complete, a missing entry is an
+  // explicit "unbound" state: a later apiUrl — e.g. one an imported credentials bundle just
+  // saved — must never back-fill an origin the key was never proven to belong to.
   const legacyOrigin = typeof record.apiUrl === 'string' ? originOf(record.apiUrl) : undefined;
   const keys = (record.driveKeys ?? {}) as Record<string, string>;
   const origins = { ...(record.driveKeyOrigins as Record<string, string> | undefined) };
-  if (legacyOrigin && record.driveKeyOrigins === undefined)
+  if (legacyOrigin && record.driveKeyOriginsComplete !== true)
     for (const id of Object.keys(keys)) if (origins[id] === undefined) origins[id] = legacyOrigin;
   return {
     ...(typeof record.apiUrl === 'string' ? { apiUrl: record.apiUrl } : {}),
@@ -132,6 +141,7 @@ export async function readConfig(): Promise<AgentDriveConfig> {
     ...(Object.keys(origins).length || record.driveKeyOrigins !== undefined
       ? { driveKeyOrigins: origins }
       : {}),
+    ...(record.driveKeyOriginsComplete === true ? { driveKeyOriginsComplete: true } : {}),
     ...(record.driveKeySources !== undefined
       ? { driveKeySources: { ...(record.driveKeySources as Record<string, DriveKeySource>) } }
       : {}),
@@ -314,8 +324,11 @@ async function writeConfigUnlocked(
         : {}),
       // The origins field is emitted whenever drive keys are tracked — even when every key
       // is deliberately unbound ({}) — so the file records that origins-aware writes have
-      // run. readConfig's legacy migration only fires when the field is ABSENT; persisting
-      // the marker is what keeps an unbound key unbound across a later apiUrl change.
+      // run. driveKeyOriginsComplete marks the merged map authoritative: readConfig's
+      // legacy migration only fills missing entries while the record is NOT complete, so
+      // persisting the marker is what keeps an unbound key unbound across a later apiUrl
+      // change. (The merge input is already migrated by readConfig, so the persisted map
+      // genuinely accounts for every key.)
       ...(savedRecords.driveKeys ||
       incomingRecords.driveKeys ||
       savedRecords.driveKeyOrigins ||
@@ -333,6 +346,7 @@ async function writeConfigUnlocked(
                 ),
               ),
             },
+            driveKeyOriginsComplete: true,
           }
         : {}),
       ...(savedRecords.driveKeySources || incomingRecords.driveKeySources

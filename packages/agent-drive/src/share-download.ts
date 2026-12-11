@@ -532,8 +532,9 @@ export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTra
         // request() and the listener/end setup can throw synchronously; route that through
         // the same attempt-failure path so the next validated answer is tried and the
         // shared abort listener stays owned by the exchange.
+        let req: ClientRequest | undefined;
         try {
-          const req = request(url, options as RequestOptions, (incoming) => {
+          req = request(url, options as RequestOptions, (incoming) => {
             attemptDone = true;
             res = incoming;
             // Belt for the web-stream adapter: an 'error' with no listener would crash the
@@ -575,6 +576,9 @@ export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTra
           }
           req.end();
         } catch (error) {
+          // end() (or listener setup) threw after the request was allocated: destroy it so
+          // no socket or late response survives into the fallback attempt.
+          req?.destroy();
           failAttempt(error as Error);
         }
       };

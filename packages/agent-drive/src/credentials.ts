@@ -269,6 +269,7 @@ export async function loadConfig(
     driveKeyOrigins,
     driveKeySources,
     keyBackup,
+    ...(saved.driveKeyOriginsComplete === true ? { driveKeyOriginsComplete: true } : {}),
     // Pins were read from config.json by the first version of auto-sealing; keep the legacy
     // read as a fallback. New pins only ever live in `<config>.state/account-seal.json`.
     ...(saved.accountKeyPins ? { accountKeyPins: saved.accountKeyPins } : {}),
@@ -625,26 +626,58 @@ export async function importCredentials(text: string, method: 'file' | 'stdout',
   } catch {
     throw new Error(IMPORT_FORMAT_ERROR);
   }
-  // Every imported key gets an explicit origin binding: its recorded one, or — for bundles
-  // written before origins existed — the bundle's own API origin, the same fallback
+  // Every imported key gets an origin binding: its explicitly recorded one, the saved
+  // binding when the bundle carries the same key bytes the config already verified, or —
+  // for keys new to this machine — the bundle's own API origin, the same fallback
   // loadConfig applies in memory. Persisting the binding means readConfig's legacy
   // migration never has to guess, and a saved key the bundle did not carry stays unbound.
+  // A bundle that omits an origin record must never rebind a saved drive: the bundle's
+  // apiUrl is only a fallback for keys it introduces, never a verdict on a verified one.
   const bundleApiOrigin = new URL(bundle.apiUrl).origin;
-  await writeConfig({
-    apiUrl: bundle.apiUrl,
-    apiKey: bundle.apiKey,
-    driveKeys: bundle.driveKeys,
-    driveKeyOrigins: Object.fromEntries(
-      Object.keys(bundle.driveKeys).map((id) => [
-        id,
-        bundle.driveKeyOrigins[id] ?? bundleApiOrigin,
-      ]),
-    ),
-    driveKeySources: Object.fromEntries(
-      Object.keys(bundle.driveKeys).map((id) => [id, 'bundle' as const]),
-    ),
-    keyBackup: Object.fromEntries(Object.keys(bundle.driveKeys).map((id) => [id, { at, method }])),
-  });
+  const saved = await readConfig();
+  const savedKeys = canonicalizeDriveRecord(saved.driveKeys ?? {});
+  const savedOrigins = canonicalizeDriveRecord(saved.driveKeyOrigins ?? {});
+  const preservedFromSaved = new Set<string>();
+  const driveKeyOrigins: Record<string, string> = {};
+  for (const [id, key] of Object.entries(bundle.driveKeys)) {
+    const explicit = bundle.driveKeyOrigins[id];
+    if (explicit !== undefined) {
+      driveKeyOrigins[id] = explicit;
+    } else if (savedKeys[id] === key && savedOrigins[id] !== undefined) {
+      driveKeyOrigins[id] = savedOrigins[id]!;
+      preservedFromSaved.add(id);
+    } else {
+      driveKeyOrigins[id] = bundleApiOrigin;
+    }
+  }
+  await writeConfig(
+    {
+      apiUrl: bundle.apiUrl,
+      apiKey: bundle.apiKey,
+      driveKeys: bundle.driveKeys,
+      driveKeyOrigins,
+      driveKeySources: Object.fromEntries(
+        Object.keys(bundle.driveKeys).map((id) => [id, 'bundle' as const]),
+      ),
+      keyBackup: Object.fromEntries(
+        Object.keys(bundle.driveKeys).map((id) => [id, { at, method }]),
+      ),
+    },
+    {
+      // The saved bindings above were read before the write lock: if another writer changed
+      // the key or origin they rely on, abort rather than persist a stale binding.
+      guard: (current) => {
+        if (preservedFromSaved.size === 0) return;
+        const currentKeys = canonicalizeDriveRecord(current.driveKeys ?? {});
+        const currentOrigins = canonicalizeDriveRecord(current.driveKeyOrigins ?? {});
+        for (const id of preservedFromSaved)
+          if (currentKeys[id] !== savedKeys[id] || currentOrigins[id] !== savedOrigins[id])
+            throw new Error(
+              'Agent Drive configuration changed while the bundle was being imported; retry the import.',
+            );
+      },
+    },
+  );
   return { kind: 'bundle' as const, driveIds: Object.keys(bundle.driveKeys) };
 }
 

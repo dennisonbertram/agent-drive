@@ -266,6 +266,34 @@ describe('import', () => {
     ).toBeUndefined();
   });
 
+  it("keeps a saved verified origin when the bundle omits that drive's origin", async () => {
+    const { key } = await setup();
+    // The bundle was exported from a different API and carries the SAME key for the saved
+    // drive, but records no origin for it. Falling back to the bundle's apiUrl would
+    // rebind a drive the config already verified for https://x.test: the saved binding
+    // describes the same key bytes and must carry over. Only an explicitly recorded
+    // bundle origin may rebind.
+    const result = await importCredentials(
+      encodeBundle({
+        v: 1,
+        apiUrl: 'https://bundle-b.test/api',
+        apiKey: 'bundle-token',
+        driveKeys: { [D1]: key, [IA]: generateDriveKey() },
+        driveKeyOrigins: {},
+      }),
+      'file',
+    );
+    expect(result).toMatchObject({ kind: 'bundle', driveIds: [D1, IA] });
+    const config = await loadConfig();
+    expect(config.driveKeyOrigins?.[D1]).toBe('https://x.test');
+    expect(await resolveDriveKey(D1, 'https://x.test/api', undefined, config)).toBe(key);
+    expect(
+      await resolveDriveKey(D1, 'https://bundle-b.test/api', undefined, config),
+    ).toBeUndefined();
+    // The unrelated bundle key still takes the bundle's own API origin.
+    expect(config.driveKeyOrigins?.[IA]).toBe('https://bundle-b.test');
+  });
+
   it('imports a console recovery file and records where the key came from', async () => {
     const { dir } = await setup();
     const key = generateDriveKey();

@@ -9,6 +9,7 @@ import { encodeBundle } from './credentials.js';
 import {
   configPath,
   DEFAULT_API_URL,
+  driveKeyEnvironmentName,
   driveRecordEntry,
   readConfig,
   resolveConnection,
@@ -130,6 +131,60 @@ describe('private CLI configuration', () => {
     expect(config.apiUrl).toBe('https://new.test/api');
     expect(config.driveKeys?.[driveId]).toBe(key);
     expect(config.driveKeyOrigins?.[driveId]).toBeUndefined();
+  });
+
+  it('migrates a key missing from a partial origin record to the saved apiUrl', async () => {
+    await isolatedConfig();
+    const bound = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const legacy = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const boundKey = generateDriveKey();
+    const legacyKey = generateDriveKey();
+    // A file written before origins were tracked for EVERY key: the origins map is
+    // partial, not authoritative. A key with no entry still belongs to the saved apiUrl —
+    // this is the contract device login relies on when it records origins only for the
+    // drives it enrolled.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        driveKeys: { [bound]: boundKey, [legacy]: legacyKey },
+        driveKeyOrigins: { [bound]: 'https://x.test' },
+      }),
+    );
+    const config = await readConfig();
+    expect(config.driveKeyOrigins?.[bound]).toBe('https://x.test');
+    expect(config.driveKeyOrigins?.[legacy]).toBe('https://x.test');
+    // The next write persists the completed record, so the binding survives reloads.
+    await writeConfig({ apiKey: 'rotated' });
+    const reloaded = await readConfig();
+    expect(reloaded.driveKeyOrigins?.[legacy]).toBe('https://x.test');
+  });
+
+  it('keeps a key unbound when the file records origins as complete', async () => {
+    await isolatedConfig();
+    vi.stubEnv('AGENT_DRIVE_KEY', '');
+    const bound = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const unbound = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    vi.stubEnv(driveKeyEnvironmentName(unbound), '');
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        driveKeys: { [bound]: generateDriveKey(), [unbound]: generateDriveKey() },
+        driveKeyOrigins: { [bound]: 'https://x.test' },
+        driveKeyOriginsComplete: true,
+      }),
+    );
+    const config = await readConfig();
+    expect(config.driveKeyOrigins?.[bound]).toBe('https://x.test');
+    expect(config.driveKeyOrigins?.[unbound]).toBeUndefined();
+    // Round-trip security: a later apiUrl write must never back-fill the unbound key.
+    await writeConfig({ apiUrl: 'https://other.test/api' });
+    const reloaded = await readConfig();
+    expect(reloaded.driveKeyOrigins?.[unbound]).toBeUndefined();
+    expect(
+      await resolveDriveKey(unbound, 'https://other.test/api', undefined, reloaded),
+    ).toBeUndefined();
   });
 
   it('drops imported drive-key origins that arrive without their key', async () => {
