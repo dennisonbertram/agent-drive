@@ -117,7 +117,7 @@ jobs:
       # matrix, and pagination — the cases a mocked process.platform cannot prove.
       - name: Focused agent-drive unit tests
         run: >-
-          pnpm exec vitest run --config vitest.unit.config.ts
+          pnpm exec vitest run --config vitest.unit.config.ts --testTimeout=30000
           packages/agent-drive/src/config.unit.test.ts
           packages/agent-drive/src/account-seal.unit.test.ts
           packages/agent-drive/src/sync.unit.test.ts

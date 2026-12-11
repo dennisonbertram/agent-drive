@@ -237,20 +237,27 @@ describe('upload-only sync safety', () => {
   });
 
   it.skipIf(process.platform === 'win32')(
-    'secures an existing unsafe state directory to owner-only access',
+    'does not repair or trust an existing unsafe state directory',
     async () => {
-      const directory = await mkdtemp(join(tmpdir(), 'agent-drive-state-'));
-      temporaryDirectories.push(directory);
-      const stateDirectory = join(directory, 'state');
-      await mkdir(stateDirectory, { mode: 0o755 });
-      // The shared private-directory helper repairs POSIX permissions to
-      // owner-only rather than rejecting the directory.
-      await ensurePrivateStateDirectory(stateDirectory);
-      expect((await stat(stateDirectory)).mode & 0o777).toBe(0o700);
+      const { configurationDirectory, root } = await fixture();
+      const stateDirectory = `${configPath()}.state`;
+      await mkdir(stateDirectory);
+      await chmod(stateDirectory, 0o755);
+      await writeFile(join(root, 'file.txt'), 'safe');
+      const { client } = mockClient();
+
+      await expect(syncDirectory(client, 'drive', root)).rejects.toThrow(
+        'must be a real directory accessible only to the current user',
+      );
+      expect((await stat(stateDirectory)).mode & 0o777).toBe(0o755);
+      expect((await stat(configurationDirectory)).mode & 0o777).toBe(0o755);
+      await expect(readFile(join(stateDirectory, 'unused'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
     },
   );
 
-  it('fails closed on Windows when directory privacy cannot be verified', async () => {
+  it('fails closed on Windows without repairing an existing unsafe state directory', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'agent-drive-state-'));
     temporaryDirectories.push(directory);
     const originalPlatform = process.platform;
@@ -258,18 +265,31 @@ describe('upload-only sync safety', () => {
       Object.defineProperty(process, 'platform', { configurable: true, value: 'win32' });
       const stateDir = join(directory, 'state');
       await mkdir(stateDir, { mode: 0o777 });
-      // The shared helper must run its ACL verification on Windows — a
-      // permissive POSIX mode is irrelevant, and an unverifiable DACL fails
-      // closed instead of being assumed private.
-      let aclCalls = 0;
-      const run = async () => {
-        aclCalls += 1;
-        throw new Error('ACL tooling unavailable');
+      // Existing state directories are verified read-only: icacls.exe must NOT be
+      // called to silently tighten permissions on a directory that may already hold
+      // untrusted state files, and an unverifiable or overly permissive DACL fails closed.
+      const commands: string[] = [];
+      const run = async (command: string) => {
+        const exe = command.split(/[\\/]/u).pop() ?? command;
+        commands.push(exe);
+        if (exe === 'whoami.exe') {
+          return {
+            stdout: '"HOST\\user","S-1-5-21-1004336348-1177238915-682003330-1001"\r\n',
+            stderr: '',
+          };
+        }
+        return {
+          stdout: 'S-1-5-32-544|Allow|True|FullControl\r\n',
+          stderr: '',
+        };
       };
       await expect(ensurePrivateStateDirectory(stateDir, { run })).rejects.toThrow(
         /real directory accessible only to the current user/u,
       );
-      expect(aclCalls).toBeGreaterThan(0);
+      expect(commands).toContain('whoami.exe');
+      expect(commands).toContain('powershell.exe');
+      expect(commands).not.toContain('icacls.exe');
+
       // Symlinks and non-directories are still refused before any ACL work.
       const link = join(directory, 'state-link');
       await symlink(stateDir, link, 'dir');

@@ -224,6 +224,14 @@ export async function pullDirectory(
   // a planted symlink at the original location.
   await assertConfinedRoot(rootGuard);
   await mkdir(destinationRoot, { recursive: true });
+  // Once the destination root exists, anchor confinement to the newly created
+  // root itself so replacing it with another directory mid-pull is detected,
+  // then re-verify the original ancestor so no swap happened across mkdir.
+  const transferRootGuard =
+    rootGuard.anchorPath === destinationRoot
+      ? rootGuard
+      : await snapshotConfinedRoot(destinationRoot);
+  await assertConfinedRoot(rootGuard);
   let downloaded = 0;
   let skipped = 0;
   let failed = 0;
@@ -233,11 +241,11 @@ export async function pullDirectory(
       await ensureNoSymlinkAncestors(destinationRoot, item.local);
       // Verify root identity before any local mutation: a replaced root must
       // not gain even an empty directory through the planted path.
-      await assertConfinedRoot(rootGuard);
+      await assertConfinedRoot(transferRootGuard);
       await mkdir(dirname(item.local), { recursive: true });
       await getFile(client, driveId, item.remote, item.local, {
         overwrite: options.overwrite === true,
-        confineRoot: rootGuard,
+        confineRoot: transferRootGuard,
       });
       downloaded += 1;
     } catch (error) {

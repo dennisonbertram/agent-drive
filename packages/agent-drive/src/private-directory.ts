@@ -23,6 +23,14 @@ export type PrivateDirectoryCommandRunner = (
 export type EnsurePrivateDirectoryOptions = {
   platform?: NodeJS.Platform;
   run?: PrivateDirectoryCommandRunner;
+  /**
+   * Whether to tighten permissions on an already-existing directory. Defaults to
+   * `true` (for fresh/scratch staging directories). Set to `false` for state
+   * directories that may hold security-sensitive files (like account-seal pins)
+   * so an existing world/group-writable directory fails closed instead of being
+   * silently repaired and trusted.
+   */
+  repair?: boolean;
 };
 
 const ACL_COMMAND_TIMEOUT_MS = 15_000;
@@ -56,7 +64,7 @@ function minimalAclEnvironment(): NodeJS.ProcessEnv {
 
 const defaultRunner: PrivateDirectoryCommandRunner = (command, args, env, options) =>
   new Promise((resolvePromise, rejectPromise) => {
-    execFile(
+    const child = execFile(
       command,
       [...args],
       {
@@ -82,6 +90,9 @@ const defaultRunner: PrivateDirectoryCommandRunner = (command, args, env, option
         resolvePromise({ stdout: String(stdout), stderr: String(stderr) });
       },
     );
+    // Close stdin immediately: Windows PowerShell 5.1 blocks waiting for stdin
+    // EOF when stdin is an open pipe, which otherwise hangs until timeout.
+    child.stdin?.end();
   });
 
 function isEnoent(error: unknown) {
@@ -107,7 +118,9 @@ function system32Directory(env: NodeJS.ProcessEnv) {
   return join(root, 'System32');
 }
 
-async function currentUserSid(run: PrivateDirectoryCommandRunner, env: NodeJS.ProcessEnv) {
+let cachedDefaultUserSid: Promise<string> | undefined;
+
+async function fetchUserSid(run: PrivateDirectoryCommandRunner, env: NodeJS.ProcessEnv) {
   const result = await run(
     join(system32Directory(env), 'whoami.exe'),
     ['/user', '/fo', 'csv', '/nh'],
@@ -119,6 +132,15 @@ async function currentUserSid(run: PrivateDirectoryCommandRunner, env: NodeJS.Pr
   return match[1];
 }
 
+async function currentUserSid(run: PrivateDirectoryCommandRunner, env: NodeJS.ProcessEnv) {
+  if (run !== defaultRunner) return await fetchUserSid(run, env);
+  cachedDefaultUserSid ??= fetchUserSid(run, env).catch((error: unknown) => {
+    cachedDefaultUserSid = undefined;
+    throw error;
+  });
+  return await cachedDefaultUserSid;
+}
+
 // Carries the target path to the PowerShell -Command scripts through the environment, never
 // as an interpolated argument: a pathname is data, not code, and $args parsing after -Command
 // has edge cases (leading dashes, quoting) that an environment variable does not.
@@ -128,19 +150,25 @@ function aclEnvironment(path: string) {
   return { ...minimalAclEnvironment(), [ACL_TARGET_ENV]: path };
 }
 
-// Grants exactly one ACE — full control for the current user — with inheritance removed, then
-// reads the DACL back and requires every ACE to be that user's non-inherited Allow/FullControl.
-// No SYSTEM, Administrators, or TrustedInstaller principal is added: the staging directory is
-// private scratch space for one download and needs no service access.
-async function ensureWindowsPrivateDirectory(path: string, run: PrivateDirectoryCommandRunner) {
+// Grants exactly one ACE — full control for the current user — with inheritance removed
+// (when `repair` is true), then reads the DACL back and requires every ACE to be that user's
+// non-inherited Allow/FullControl. No SYSTEM, Administrators, or TrustedInstaller principal
+// is added: the directory needs no access beyond the current user.
+async function ensureWindowsPrivateDirectory(
+  path: string,
+  run: PrivateDirectoryCommandRunner,
+  repair: boolean,
+) {
   const env = aclEnvironment(path);
   const sid = await currentUserSid(run, env);
   const system32 = system32Directory(env);
-  await run(
-    join(system32, 'icacls.exe'),
-    [path, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`],
-    env,
-  );
+  if (repair) {
+    await run(
+      join(system32, 'icacls.exe'),
+      [path, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`],
+      env,
+    );
+  }
   const script = [
     '$p = $env:AGENT_DRIVE_ACL_TARGET',
     '$acl = Get-Acl -LiteralPath $p',
@@ -180,8 +208,10 @@ export async function ensurePrivateDirectory(
   path: string,
   options: EnsurePrivateDirectoryOptions = {},
 ): Promise<Stats> {
+  let created = false;
   try {
     await mkdir(path, { mode: 0o700 });
+    created = true;
   } catch (error) {
     if (!isEexist(error)) throw error;
     // Lost a create race or the path already exists: the lstat below decides whether it is
@@ -196,14 +226,17 @@ export async function ensurePrivateDirectory(
     throw new Error(`Private directory path is not a real directory: ${path}`);
   const platform = options.platform ?? process.platform;
   const run = options.run ?? defaultRunner;
+  const shouldRepair = created || options.repair !== false;
   if (platform === 'win32') {
-    await ensureWindowsPrivateDirectory(path, run);
+    await ensureWindowsPrivateDirectory(path, run, shouldRepair);
   } else if (platform === 'darwin') {
-    // Mode bits alone do not remove inherited ACLs on macOS: `chmod -N` strips every ACE,
-    // then the mode is set explicitly. The read-back below requires zero remaining ACEs.
-    await run('/bin/chmod', ['-N', path], minimalAclEnvironment());
-    await chmod(path, 0o700);
-  } else {
+    if (shouldRepair) {
+      // Mode bits alone do not remove inherited ACLs on macOS: `chmod -N` strips every ACE,
+      // then the mode is set explicitly. The read-back below requires zero remaining ACEs.
+      await run('/bin/chmod', ['-N', path], minimalAclEnvironment());
+      await chmod(path, 0o700);
+    }
+  } else if (shouldRepair) {
     await chmod(path, 0o700);
   }
   // Re-verify after securing: permissions must hold AND the path must still resolve to the

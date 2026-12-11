@@ -18,6 +18,7 @@ import { AgentDriveApiError, type AgentDriveClient } from './client.js';
 import { generateDriveKey } from './crypto.js';
 import { buildBundle } from './credentials.js';
 import { readConfig, writeConfig } from './config.js';
+import { ensurePrivateStateDirectory } from './sync.js';
 import { unsealDriveKey, type SealedDriveKey } from './seal.js';
 import {
   accountKeyFingerprint,
@@ -117,7 +118,7 @@ const scoped = (id: string, origin = 'https://x.test') => `${origin}\n${id}`;
 
 async function writeSealStateFile(d: string, contents: string) {
   const dirName = join(d, 'config.json.state');
-  await mkdir(dirName, { recursive: true, mode: 0o700 });
+  await ensurePrivateStateDirectory(dirName);
   await writeFile(join(dirName, 'account-seal.json'), contents);
 }
 
@@ -1581,8 +1582,9 @@ describe('seal state file hardening', () => {
 
   it('bounds state-lock waits by the shared deadline', async () => {
     const d = await dir();
-    await mkdir(join(d, 'config.json.state', 'account-seal.lock'), {
-      recursive: true,
+    const stateDir = join(d, 'config.json.state');
+    await ensurePrivateStateDirectory(stateDir);
+    await mkdir(join(stateDir, 'account-seal.lock'), {
       mode: 0o700,
     });
     const account = await accountKeyPair();
@@ -1604,7 +1606,7 @@ describe('seal state file hardening', () => {
   it('serializes with a held new-style lock and recovers the marker after the holder dies', async () => {
     const d = await dir();
     const stateDir = join(d, 'config.json.state');
-    await mkdir(stateDir, { mode: 0o700 });
+    await ensurePrivateStateDirectory(stateDir);
     const lockDbPath = join(stateDir, 'account-seal.lock.sqlite');
     const legacyLockPath = join(stateDir, 'account-seal.lock');
     const holderScript = [

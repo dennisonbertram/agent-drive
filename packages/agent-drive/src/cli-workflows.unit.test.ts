@@ -288,6 +288,34 @@ describe('pullDirectory destination safety', () => {
     }
   });
 
+  it('fails when an initially missing destination root is replaced by another directory after the first file publishes', async () => {
+    const root = await tempDir();
+    try {
+      const localDir = join(root, 'fresh-backup');
+      const moved = join(root, 'fresh-backup-moved');
+      let swapped = false;
+      const { client } = fakeClient(async () => pageOf(['/docs/a.txt', '/docs/b.txt']), {
+        onGetStream: async (remotePath) => {
+          if (remotePath !== '/docs/b.txt' || swapped) return;
+          swapped = true;
+          await rename(localDir, moved);
+          await mkdir(localDir);
+        },
+      });
+      const result = await pullDirectory(client, 'drive', '/docs', localDir);
+      expect(result).toMatchObject({
+        downloaded: 1,
+        failed: 1,
+        errors: [{ path: '/docs/b.txt' }],
+      });
+      await expect(readFile(join(moved, 'a.txt'), 'utf8')).resolves.toBe('data');
+      await expect(lstat(join(moved, 'b.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await readdir(localDir)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform === 'win32')(
     'fails before creating a missing root when its existing ancestor is replaced during pagination',
     async () => {

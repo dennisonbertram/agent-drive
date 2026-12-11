@@ -352,7 +352,11 @@ export async function ensurePrivateStateDirectory(
     if (!isCode(error, 'EEXIST')) throw error;
   }
   try {
-    await ensurePrivateDirectory(path, options);
+    // Never silently repair an already-existing insecure state directory: another
+    // local user could have planted tampered state (e.g. account-seal pin files)
+    // before permissions were tightened. Freshly created directories are secured
+    // normally; existing directories are verified read-only and fail closed.
+    await ensurePrivateDirectory(path, { ...options, repair: false });
   } catch (error) {
     throw new Error(
       `Sync state directory ${path} must be a real directory accessible only to the current user.`,
