@@ -667,7 +667,7 @@ describe('mount command validation', () => {
         ...sharedWriteOps,
         ...(process.platform === 'darwin'
           ? ['finalizeWrite', 'flushStatus', 'closeWrite']
-          : ['flush', 'release', 'closeWrite']),
+          : ['flush', 'release', 'closeWrite', 'ackWrite']),
       ];
       expect(options).toEqual([
         expect.objectContaining({

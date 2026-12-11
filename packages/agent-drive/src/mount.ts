@@ -18,6 +18,10 @@ const MAX_METADATA_CACHE_ENTRIES = 4096;
 const METADATA_CACHE_TTL_MS = 2000;
 const MAX_ACTIVE_LISTING_STATES = 256;
 const LISTING_STATE_TTL_MS = 5 * 60 * 1000;
+// Bound on listing pages one stat may scan while locating a path or
+// proving a staged file's same-named directory absent; matches the Rust
+// mount's per-scan page cap.
+const MAX_STAT_LIST_PAGES = 4096;
 
 export type MountEntry = {
   name: string;
@@ -143,6 +147,7 @@ type MountWriteback = {
   finalize?(handleId: string): Promise<{ id: string; path: string }>;
   release(handleId: string): Promise<{ recoveryPath?: string }>;
   closeWithoutFlush?(handleId: string): Promise<{ recoveryPath?: string }>;
+  ackWrite?(handleId: string): Promise<void>;
   listStaged(prefix?: string): Promise<MountStagedEntry[]>;
   recover(): Promise<unknown[]>;
   close(): Promise<void>;
@@ -311,6 +316,7 @@ export async function createMountBridge(
       client: client as AgentDriveClient,
       driveId,
       journalRoot: join(dirname(configPath()), 'mount-writeback'),
+      writeAcknowledgement: capabilities.ops.includes('ackWrite'),
     });
   }
   if (writeback) {
@@ -529,7 +535,12 @@ export async function createMountBridge(
     if (staged && staged.handleId) {
       let directoryCursor: string | undefined;
       const directoryCursors = new Set<string>();
+      let directoryPages = 0;
       for (;;) {
+        if (++directoryPages > MAX_STAT_LIST_PAGES)
+          throw Object.assign(new Error('Directory listing exceeded the page limit.'), {
+            code: 'EIO',
+          });
         const page = await client.browse(driveId, {
           folder: parentPath(path),
           ...(directoryCursor ? { cursor: directoryCursor } : {}),
@@ -565,7 +576,12 @@ export async function createMountBridge(
     const parent = parentPath(path);
     let cursor: string | undefined;
     const seen = new Set<string>();
+    let pages = 0;
     for (;;) {
+      if (++pages > MAX_STAT_LIST_PAGES)
+        throw Object.assign(new Error('Directory listing exceeded the page limit.'), {
+          code: 'EIO',
+        });
       const page = await client.browse(driveId, {
         folder: parent,
         ...(cursor ? { cursor } : {}),
@@ -948,6 +964,21 @@ export async function createMountBridge(
             return { id: request.id, ok: false, errno: 'EIO', recoveryPath: result.recoveryPath };
           return { id: request.id, ok: true } as MountResponse;
         }
+        if (request.op === 'ackWrite') {
+          if (typeof request.handleId !== 'string' || request.handleId.length > 128)
+            throw Object.assign(new Error('Invalid write-acknowledgement request.'), {
+              code: 'EINVAL',
+            });
+          // The writeback owns the durable flag; an unknown or already
+          // released handle is a no-op rather than an error the mount
+          // must retry.
+          try {
+            await requireWriteback().ackWrite?.(request.handleId);
+          } catch (error) {
+            if (mountErrno(error) !== 'EBADF') throw error;
+          }
+          return { id: request.id, ok: true } as MountResponse;
+        }
         if (request.op === 'closeWrite') {
           if (typeof request.handleId !== 'string')
             throw Object.assign(new Error('Invalid write-handle close request.'), {
@@ -1216,6 +1247,12 @@ export async function createMountBridge(
           }
         }
       })();
+      // A rejected close must not be memoized forever: the writeback can
+      // retain sessions whose quarantine marker failed to persist, and a
+      // later close() has to be able to retry that teardown.
+      closePromise.catch(() => {
+        closePromise = undefined;
+      });
       return closePromise;
     },
   };

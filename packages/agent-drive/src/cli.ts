@@ -1974,7 +1974,10 @@ async function run(command: string, raw: string[]) {
     const platformWriteOps =
       process.platform === 'darwin'
         ? ['finalizeWrite', 'flushStatus', 'closeWrite']
-        : ['flush', 'release', 'closeWrite'];
+        : // ackWrite is emitted only by the Linux FUSE helper after it
+          // replies to the kernel; the macOS File Provider protocol has
+          // no equivalent, so it is never advertised there.
+          ['flush', 'release', 'closeWrite', 'ackWrite'];
     const mountCapabilities = {
       readOnly: !writeEnabled,
       write: writeEnabled,

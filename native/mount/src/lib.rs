@@ -26,6 +26,11 @@ const FUSE_MIN_WRITE: usize = 4096;
 const FUSE_MAX_WRITE: usize = 16 * 1024 * 1024;
 // Bound on cached per-directory listing cursors in `state.dirs`.
 const MAX_DIR_CACHE_ENTRIES: usize = 1024;
+// Bound on directory names one listing scan epoch remembers for
+// file-vs-directory precedence. Far beyond any realistic directory; past
+// it the scan fails closed for new file claims rather than risk a
+// wrong-kind authoritative mapping.
+const MAX_SCAN_DIR_NAMES: usize = 16_384;
 
 /// Local `write` request validation applied before anything is
 /// transmitted: the payload must fit one bridge write and the end offset
@@ -154,6 +159,16 @@ struct StagedReadResponse {
 pub struct CommittedVersion {
     pub id: String,
     pub path: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatEntry {
+    pub name: String,
+    pub kind: String,
+    pub size: u64,
+    pub mtime_ms: i64,
+    #[serde(default)]
+    pub version_id: Option<String>,
 }
 #[derive(Debug, Deserialize)]
 struct FlushResponse {
@@ -530,6 +545,41 @@ impl<R: BufRead, W: Write> Bridge<R, W> {
         Ok(())
     }
 
+    /// Durable write acknowledgement: tells the writeback journal that the
+    /// mount replied to the kernel for the staged handle's mutations, so
+    /// recovery may publish them again. Best-effort — callers ignore the
+    /// result; a lost acknowledgement only leaves the record conservative.
+    pub fn ack_write(&mut self, handle_id: &str) -> Result<(), MountError> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Args<'a> {
+            handle_id: &'a str,
+        }
+        let _ = self.request("ackWrite", Args { handle_id })?;
+        Ok(())
+    }
+
+    /// Stat a canonical path through the bridge. The mount-side stat
+    /// consults the staged-write overlay before the committed listing, so
+    /// it is the authoritative answer for names an ordered listing scan
+    /// may never have reached. `Ok(None)` means the path does not exist.
+    pub fn stat(&mut self, path: &str) -> Result<Option<StatEntry>, MountError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            path: &'a str,
+        }
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct StatResponse {
+            entry: StatEntry,
+        }
+        match self.request("stat", Args { path }) {
+            Ok(response) => Ok(Some(serde_json::from_value::<StatResponse>(response.body)?.entry)),
+            Err(MountError::Remote { ref errno, .. }) if errno == "ENOENT" => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Close a staged write handle without flushing or publishing its staged
     /// mutation. Returns the remote recovery path when one is reported.
     pub fn close_write(&mut self, handle_id: &str) -> Result<Option<String>, MountError> {
@@ -746,6 +796,27 @@ struct DirCache {
     exhausted: bool,
     started_at: Instant,
     fetched_at: Instant,
+    /// Names interned as directories during the current scan epoch. The
+    /// authoritative directory-first precedence must survive eviction of
+    /// the directory's own inode from the bounded node cache, so it is
+    /// tracked by name for exactly as long as `started_at` marks the
+    /// epoch. `scan_dirs_saturated` records that the name bound was
+    /// exceeded: new file claims then fail closed because precedence can
+    /// no longer be proven for unrecorded names.
+    scan_dirs: HashSet<String>,
+    scan_dirs_saturated: bool,
+}
+impl DirCache {
+    /// Remember a directory name observed during this scan epoch. Past the
+    /// name bound the epoch fails closed for new file claims rather than
+    /// lose the precedence proof for unrecorded names.
+    fn record_scan_dir(&mut self, name: &str) {
+        if self.scan_dirs.len() >= MAX_SCAN_DIR_NAMES && !self.scan_dirs.contains(name) {
+            self.scan_dirs_saturated = true;
+        } else {
+            self.scan_dirs.insert(name.to_owned());
+        }
+    }
 }
 #[derive(Clone)]
 struct DirectoryItem {
@@ -807,6 +878,11 @@ pub struct DriveFs<R: BufRead + Send, W: Write + Send> {
     bridge: Arc<Mutex<Bridge<R, W>>>,
     state: Arc<RwLock<State>>,
     list_lock: Mutex<()>,
+    /// Per-file-handle locks serializing staged writes against their
+    /// durable acknowledgement, so an `ackWrite` can never overtake the
+    /// write it confirms on the bridge wire. Entries are dropped with
+    /// their handle in `remove_handle`.
+    ack_locks: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
     capabilities: MountCapabilities,
     read_write: bool,
     uid: u32,
@@ -865,11 +941,25 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 next_handle: 1,
             })),
             list_lock: Mutex::new(()),
+            ack_locks: Mutex::new(HashMap::new()),
             capabilities,
             read_write,
             uid,
             gid,
         }
+    }
+    /// The acknowledgement lock for a file handle, created on first use.
+    /// `write_data` holds it across every bridge mutation for the handle;
+    /// `acknowledge_stage_write` takes the same lock before sending
+    /// `ackWrite`, which orders the acknowledgement after the write it
+    /// confirms on the single bridge stream.
+    fn ack_lock(&self, fh: u64) -> Arc<Mutex<()>> {
+        self.ack_locks
+            .lock()
+            .unwrap()
+            .entry(fh)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
     fn errno(error: MountError) -> i32 {
         match error {
@@ -949,6 +1039,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         exhausted: false,
                         started_at: now,
                         fetched_at: now,
+                        scan_dirs: HashSet::new(),
+                        scan_dirs_saturated: false,
                     },
                 );
                 Self::bound_dir_cache(&mut state, path);
@@ -963,10 +1055,17 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         // still exists.
         let mut file_fallback: Option<Node> = None;
         // Whether every listing page before the next fetch has been scanned
-        // for this name. A resumed shared scan may have skipped pages
-        // another lookup fetched without interning this name, so only a
-        // contiguous scan from the first page may stop on the sort bound.
+        // for this name. A shared scan's cursor proves coverage only when
+        // its sort key sits below the name's slot; anything else restarts
+        // the scan from the first page so coverage stays coherent.
         let mut prefix_covered = false;
+        // Child sort keys share the "{path}/" prefix, which cancels out of
+        // every comparison against the cursor's decoded key tail.
+        let key_prefix = if path == "/" {
+            "/".to_owned()
+        } else {
+            format!("{path}/")
+        };
         loop {
             let (cached, cursor, cursors, pages, exhausted) = {
                 let state = self.state.read().unwrap();
@@ -998,7 +1097,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             }
             if exhausted {
                 if fresh_scan {
-                    return Ok(file_fallback);
+                    return self.resolve_lookup_result(name, &full_path, file_fallback);
                 }
                 let mut state = self.state.write().unwrap();
                 let now = Instant::now();
@@ -1011,6 +1110,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         exhausted: false,
                         started_at: now,
                         fetched_at: now,
+                        scan_dirs: HashSet::new(),
+                        scan_dirs_saturated: false,
                     },
                 );
                 Self::bound_dir_cache(&mut state, path);
@@ -1020,7 +1121,45 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             if pages >= MAX_LIST_PAGES {
                 return Err(libc::EIO);
             }
-            if cursor.is_none() {
+            if let Some(request_cursor) = cursor.clone() {
+                // The shared scan may have skipped pages another lookup
+                // fetched without interning this name. Its cursor's sort
+                // key bounds what those pages covered: a key below the
+                // name's slot proves the target is not back there, while a
+                // key at or past it — or an opaque cursor — means the only
+                // safe continuation is a fresh scan from page one.
+                let covered = decode_listing_cursor(&request_cursor)
+                    .filter(|decoded| decoded.time.is_none())
+                    .and_then(|decoded| {
+                        decoded
+                            .key
+                            .strip_prefix(key_prefix.as_str())
+                            .map(str::to_owned)
+                    })
+                    .is_some_and(|tail| tail.as_str() < name);
+                if covered {
+                    prefix_covered = true;
+                } else if !fresh_scan {
+                    let mut state = self.state.write().unwrap();
+                    let now = Instant::now();
+                    state.dirs.insert(
+                        path.to_owned(),
+                        DirCache {
+                            cursor: None,
+                            cursors: CursorRing::new(),
+                            pages: 0,
+                            exhausted: false,
+                            started_at: now,
+                            fetched_at: now,
+                            scan_dirs: HashSet::new(),
+                            scan_dirs_saturated: false,
+                        },
+                    );
+                    Self::bound_dir_cache(&mut state, path);
+                    fresh_scan = true;
+                    continue;
+                }
+            } else {
                 // This fetch starts at the first page, so every page before
                 // the next one is covered by this scan.
                 prefix_covered = true;
@@ -1054,6 +1193,16 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             });
             // Intern only entries that can satisfy this lookup; retaining every
             // entry from every scanned page would grow state without bound.
+            // Directory precedence, however, is a property of the whole
+            // page: record every directory name before the entries are
+            // filtered so a same-named file on a later page cannot claim a
+            // path this scan already saw as a directory.
+            let scan_dir_names: Vec<String> = page
+                .entries
+                .iter()
+                .filter(|entry| entry.kind == "directory")
+                .map(|entry| entry.name.clone())
+                .collect();
             let matching: Vec<Entry> = page
                 .entries
                 .into_iter()
@@ -1062,18 +1211,23 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             let (nodes, _) =
                 self.intern_entries(path, matching, cursor.as_deref(), true);
             let found = nodes.into_iter().find(|node| node.name == name);
-            let mut state = self.state.write().unwrap();
-            let cache = state
-                .dirs
-                .get_mut(path)
-                .expect("directory cache initialized");
-            if let Some(next) = page.next_cursor.as_ref() {
-                cache.cursors.insert(next);
+            {
+                let mut state = self.state.write().unwrap();
+                let cache = state
+                    .dirs
+                    .get_mut(path)
+                    .expect("directory cache initialized");
+                for dir_name in &scan_dir_names {
+                    cache.record_scan_dir(dir_name);
+                }
+                if let Some(next) = page.next_cursor.as_ref() {
+                    cache.cursors.insert(next);
+                }
+                cache.cursor = page.next_cursor.clone();
+                cache.pages = cache.pages.saturating_add(1);
+                cache.exhausted = page.next_cursor.is_none();
+                cache.fetched_at = Instant::now();
             }
-            cache.cursor = page.next_cursor.clone();
-            cache.pages = cache.pages.saturating_add(1);
-            cache.exhausted = page.next_cursor.is_none();
-            cache.fetched_at = Instant::now();
             match found {
                 Some(node) if node.kind == FileType::Directory => return Ok(Some(node)),
                 Some(node) => file_fallback = Some(node),
@@ -1083,9 +1237,56 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             // reaches past the directory slot, the file match is proven:
             // no later page can still hold a same-named directory.
             if prefix_covered && past_target {
-                return Ok(file_fallback);
+                return self.resolve_lookup_result(name, &full_path, file_fallback);
             }
         }
+    }
+    /// Settle a lookup whose listing scan found no authoritative child.
+    /// Staged-only files are appended to listings only on the final page,
+    /// so a scan that stopped early — on the sort bound or a proven-safe
+    /// resume — never saw them. On a writable mount the bridge `stat`
+    /// consults the staged overlay (where a same-named directory still
+    /// wins) before answering ENOENT.
+    fn resolve_lookup_result(
+        &self,
+        name: &str,
+        full_path: &str,
+        found: Option<Node>,
+    ) -> Result<Option<Node>, i32> {
+        if found.is_some() || !self.read_write || !self.capabilities.supports("stat") {
+            return Ok(found);
+        }
+        let entry = match self
+            .bridge
+            .lock()
+            .unwrap()
+            .stat(full_path)
+            .map_err(Self::errno)?
+        {
+            Some(entry) => entry,
+            None => return Ok(None),
+        };
+        let kind = match entry.kind.as_str() {
+            "directory" => FileType::Directory,
+            "file" if entry.version_id.is_some() => FileType::RegularFile,
+            _ => return Ok(None),
+        };
+        let read_only = kind == FileType::Directory || !self.can_write_path(full_path);
+        let node = Node {
+            ino: 0,
+            path: full_path.to_owned(),
+            name: name.to_owned(),
+            kind,
+            size: entry.size,
+            mtime_ms: entry.mtime_ms,
+            version_id: entry.version_id,
+            read_only,
+            observed_at: Instant::now(),
+            mode: self.entry_mode(full_path, kind, read_only),
+            uid: self.uid,
+            gid: self.gid,
+        };
+        Ok(Some(self.insert_node(node)))
     }
     /// Bound the per-directory scan cache, evicting the oldest scans but never
     /// the directory currently being scanned or interned.
@@ -1214,6 +1415,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 exhausted: false,
                 started_at: cache_now,
                 fetched_at: cache_now,
+                scan_dirs: HashSet::new(),
+                scan_dirs_saturated: false,
             });
         let compatible = authoritative
             || Self::scan_compatible(state.dirs.get(path), request_cursor);
@@ -1225,6 +1428,11 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         if compatible && request_cursor.is_none() {
             if let Some(cache) = state.dirs.get_mut(path) {
                 cache.started_at = Instant::now();
+                // A new scan epoch re-earns directory precedence from
+                // scratch: names the previous epoch remembered no longer
+                // apply, and this scan records its own as pages arrive.
+                cache.scan_dirs.clear();
+                cache.scan_dirs_saturated = false;
             }
         }
         let scan_started_at = state
@@ -1261,6 +1469,16 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 continue;
             }
             last_name = Some(entry.name.clone());
+            // A compatible scan remembers every directory name it sees:
+            // the bounded node cache can evict the directory's inode
+            // before a same-named file arrives on a later page, and
+            // file-vs-directory precedence must not depend on that
+            // eviction.
+            if compatible && kind == FileType::Directory {
+                if let Some(cache) = state.dirs.get_mut(path) {
+                    cache.record_scan_dir(&entry.name);
+                }
+            }
             let now = Instant::now();
             let ino = if let Some(existing_ino) = state.paths.get(&child_path).copied() {
                 let existing_node = state.nodes.get(&existing_ino);
@@ -1368,6 +1586,20 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     }
                 }
             } else if compatible {
+                // A directory interned earlier in this scan epoch keeps
+                // precedence over a same-named file even after its inode
+                // was evicted from the bounded node cache; the epoch's
+                // name set is the remaining proof. Past the name bound
+                // the scan cannot prove precedence, so new file claims
+                // fail closed.
+                if kind == FileType::RegularFile
+                    && state.dirs.get(path).is_some_and(|cache| {
+                        cache.scan_dirs_saturated
+                            || cache.scan_dirs.contains(entry.name.as_str())
+                    })
+                {
+                    continue;
+                }
                 let ino = state.next_ino;
                 state.next_ino = state.next_ino.saturating_add(1);
                 let node = Node {
@@ -1603,6 +1835,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         readable: bool,
         writable: bool,
         initially_dirty: bool,
+        reserved_fh: Option<u64>,
     ) -> Result<u64, i32> {
         if node.read_only {
             return Err(libc::EROFS);
@@ -1626,8 +1859,14 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         node.observed_at = Instant::now();
         node.mode = self.entry_mode(&node.path, node.kind, node.read_only);
         let mut state = self.state.write().unwrap();
-        let fh = state.next_handle;
-        state.next_handle = state.next_handle.saturating_add(1);
+        let fh = match reserved_fh {
+            Some(fh) => fh,
+            None => {
+                let fh = state.next_handle;
+                state.next_handle = state.next_handle.saturating_add(1);
+                fh
+            }
+        };
         state.handles.insert(
             fh,
             FileHandleState {
@@ -1763,6 +2002,10 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         }
         let chunk = self.write_chunk_size();
         let handle_id = stage.handle_id.clone();
+        // The caller must hold this handle's ack lock across the mutation,
+        // the kernel reply, and the acknowledgement: an ackWrite may never
+        // overtake the reply for the write it confirms, and the next
+        // mutation may not begin until that acknowledgement has been sent.
         let mut written = 0usize;
         let mut position = offset;
         let mut rest = data;
@@ -1830,6 +2073,38 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         }
         Ok(written)
     }
+    /// Tell the writeback journal that the kernel has seen the accepted
+    /// reply for this handle's staged mutations. Callers performing a
+    /// staged mutation must hold the handle's ack lock across the mutation,
+    /// the kernel reply, and this call, so the acknowledgement can never
+    /// overtake — or be overtaken by — another mutation's reply. This
+    /// variant acquires the lock itself for callers without a spanning
+    /// critical section (tests, exclusive fresh handles).
+    #[cfg(test)]
+    fn acknowledge_stage_write(&self, fh: u64) {
+        let serial = self.ack_lock(fh);
+        let _guard = serial.lock().unwrap();
+        self.acknowledge_stage_write_locked(fh);
+    }
+    /// The acknowledgement itself; the caller must hold `ack_lock(fh)`.
+    /// Best-effort: a lost acknowledgement leaves the durable record
+    /// conservative, never publishable early.
+    fn acknowledge_stage_write_locked(&self, fh: u64) {
+        if !self.capabilities.supports("ackWrite") {
+            return;
+        }
+        let stage = self
+            .state
+            .read()
+            .unwrap()
+            .handles
+            .get(&fh)
+            .and_then(|handle| handle.staged.clone());
+        let Some(stage) = stage else {
+            return;
+        };
+        let _ = self.bridge.lock().unwrap().ack_write(&stage.handle_id);
+    }
     fn flush_stage(&self, fh: u64) -> Result<(), i32> {
         let _listing = self.list_lock.lock().unwrap();
         let handle = self
@@ -1892,6 +2167,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         }
     }
     fn remove_handle(&self, fh: u64) -> Option<u64> {
+        self.ack_locks.lock().unwrap().remove(&fh);
         let released = self
             .state
             .write()
@@ -2000,6 +2276,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         if !self.capabilities.supports("truncate") {
             return Err(libc::EROFS);
         }
+        // The caller must hold this handle's ack lock across the mutation,
+        // the kernel reply, and the acknowledgement, exactly as for
+        // write_data.
         let result = self.bridge.lock().unwrap().truncate(&stage.handle_id, size);
         let new_size = match result {
             Ok(new_size) if new_size == size => new_size,
@@ -2230,6 +2509,19 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             flags: 0,
         }
     }
+    /// The staged file handle serving `ino`, if any. `setattr` resolves it
+    /// before calling `setattr_node` so the acknowledgement lock can be
+    /// held across the whole truncate; `setattr_node` repeats the same
+    /// lookup for its own use.
+    fn staged_fh_for_ino(&self, ino: u64) -> Option<u64> {
+        self.state
+            .read()
+            .unwrap()
+            .handles
+            .iter()
+            .find(|(_, handle)| handle.node.ino == ino && handle.staged.is_some())
+            .map(|(fh, _)| *fh)
+    }
     /// Resolve the node a size setattr applies to, performing any staged
     /// truncate. Handles opened here by this call are temporary: they are
     /// always retired, and failed staged mutations are closed without
@@ -2257,15 +2549,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let opened_here = if let Some(fh) = fh {
             Some((fh.0, false))
         } else {
-            let existing_stage = self
-                .state
-                .read()
-                .unwrap()
-                .handles
-                .iter()
-                .find(|(_, handle)| handle.node.ino == ino.0 && handle.staged.is_some())
-                .map(|(fh, _)| *fh);
-            if let Some(fh) = existing_stage {
+            if let Some(fh) = self.staged_fh_for_ino(ino.0) {
                 Some((fh, false))
             } else {
                 let Some(node) = self.node(ino.0) else {
@@ -2274,7 +2558,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 if node.version_id.is_none() {
                     return Err(libc::ESTALE);
                 }
-                match self.open_write_handle(node, true, true, false) {
+                match self.open_write_handle(node, true, true, false, None) {
                     Ok(fh) => Some((fh, true)),
                     Err(error) => return Err(error),
                 }
@@ -2602,6 +2886,7 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
                 flags.acc_mode() != OpenAccMode::O_WRONLY,
                 true,
                 false,
+                None,
             ) {
                 Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO),
                 Err(error) => reply.error(Errno::from_i32(error)),
@@ -2689,11 +2974,25 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             return;
         }
         let readable = flags & libc::O_ACCMODE != libc::O_WRONLY;
+        // Reserve the file handle and hold its acknowledgement lock before
+        // the staged session becomes discoverable through `state.handles`:
+        // the openWrite hydration may already mark the journal
+        // unacknowledged, so no concurrent operation may acknowledge — or
+        // mutate — this handle until the create reply has been sent.
+        let reserved_fh = {
+            let mut state = self.state.write().unwrap();
+            let fh = state.next_handle;
+            state.next_handle = state.next_handle.saturating_add(1);
+            fh
+        };
+        let ack_serial = self.ack_lock(reserved_fh);
+        let _ack_guard = ack_serial.lock().unwrap();
         let fh = match self.open_write_handle(
             node.clone(),
             readable,
             flags & libc::O_ACCMODE != libc::O_RDONLY,
             is_new,
+            Some(reserved_fh),
         ) {
             Ok(fh) => fh,
             Err(error) => {
@@ -2727,6 +3026,9 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             FileHandle(fh),
             FopenFlags::FOPEN_DIRECT_IO,
         );
+        // The create reply carries the open handle's acceptance to the
+        // kernel; only now may the staged creation be acknowledged.
+        self.acknowledge_stage_write_locked(fh);
     }
     fn write(
         &self,
@@ -2751,8 +3053,17 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             reply.written(0);
             return;
         }
+        // The acknowledgement lock spans the staged mutation, the kernel
+        // reply, and the ackWrite itself: no other mutation on this handle
+        // can begin — and no acknowledgement can be sent — until the
+        // kernel has seen this write's accepted count.
+        let ack_serial = self.ack_lock(fh.0);
+        let _ack_guard = ack_serial.lock().unwrap();
         match self.write_data(fh.0, offset, data) {
-            Ok(written) => reply.written(u32::try_from(written).unwrap_or(u32::MAX)),
+            Ok(written) => {
+                reply.written(u32::try_from(written).unwrap_or(u32::MAX));
+                self.acknowledge_stage_write_locked(fh.0);
+            }
             Err(error) => reply.error(Errno::from_i32(error)),
         }
     }
@@ -2805,8 +3116,27 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             reply.error(Errno::EPERM);
             return;
         }
+        // A size setattr mutates the staged copy, so the acknowledgement
+        // lock must span the truncate, the attribute reply, and the
+        // ackWrite — exactly as for write. When no handle was passed the
+        // truncate lands on the staged handle `setattr_node` resolves for
+        // this inode, so resolve it here first; a handle `setattr_node`
+        // opens itself is flushed, released, and committed before it
+        // returns, which needs no acknowledgement.
+        let ack_fh = match (fh, size) {
+            (Some(handle), Some(_)) => Some(handle.0),
+            (None, Some(_)) => self.staged_fh_for_ino(ino.0),
+            _ => None,
+        };
+        let ack_serial = ack_fh.map(|fh| self.ack_lock(fh));
+        let _ack_guard = ack_serial.as_ref().map(|serial| serial.lock().unwrap());
         match self.setattr_node(ino, size, fh) {
-            Ok(node) => reply.attr(&TTL, &self.attr(&node)),
+            Ok(node) => {
+                reply.attr(&TTL, &self.attr(&node));
+                if let Some(fh) = ack_fh {
+                    self.acknowledge_stage_write_locked(fh);
+                }
+            }
             Err(error) => reply.error(Errno::from_i32(error)),
         }
     }
@@ -3863,8 +4193,11 @@ mod tests {
         use serde_json::json;
         // Page 1 lists only a.txt and advertises a cursor; page 2 lists b.txt.
         // A readdir that stops after page 1 must leave the shared scan cache
-        // positioned so a lookup for b.txt continues at "c2" rather than
-        // restarting the listing.
+        // positioned so a lookup for b.txt continues at the page-1 cursor
+        // rather than restarting the listing. The cursor carries the real
+        // contract shape so the lookup can prove the earlier page cannot
+        // hold b.txt: "/a.txt" sorts below "/b.txt".
+        let cursor_c2 = contract_listing_cursor("/a.txt");
         let responses = [
             json!({
                 "id": 1,
@@ -3872,7 +4205,7 @@ mod tests {
                 "entries": [
                     {"name": "a.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-a"}
                 ],
-                "nextCursor": "c2"
+                "nextCursor": cursor_c2.as_str()
             })
             .to_string(),
             json!({
@@ -3917,25 +4250,30 @@ mod tests {
         assert_eq!(requests[0]["op"], "list");
         assert!(requests[0].get("cursor").is_none());
         assert_eq!(requests[1]["op"], "list");
-        assert_eq!(requests[1]["cursor"], "c2");
+        assert_eq!(requests[1]["cursor"], cursor_c2);
         assert!(fs.state.read().unwrap().dirs["/"].exhausted);
     }
     #[test]
     fn restarted_readdir_does_not_corrupt_an_active_lookup_scan() {
         use serde_json::json;
         // The lookup for target-dir returns as soon as the directory entry is
-        // interned on page 2, leaving the shared scan positioned at cursor c3
-        // with c2 and c3 recorded as seen. A restarted readdir then refetches
-        // page 1: it must not regress the scan cursor to c2 or poison the
-        // seen set, or the follow-up lookup would request c2 and reject the
-        // legitimate next cursor c3 as a repeat.
+        // interned on page 2, leaving the shared scan positioned at the
+        // page-2 cursor with both page cursors recorded as seen. A restarted
+        // readdir then refetches page 1: it must not regress the scan cursor
+        // or poison the seen set, or the follow-up lookup would request the
+        // page-1 cursor and reject the legitimate page-2 cursor as a repeat.
+        // The cursors carry the contract shape: "/f1.txt" sorts below
+        // "/target-dir/", which sorts below "/z-late.txt", so the follow-up
+        // lookup can prove the skipped pages cannot hold its name.
+        let cursor_c2 = contract_listing_cursor("/f1.txt");
+        let cursor_c3 = contract_listing_cursor("/target-dir/");
         let responses = [
             json!({
                 "id": 1, "ok": true,
                 "entries": [
                     {"name": "f1.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v1"}
                 ],
-                "nextCursor": "c2"
+                "nextCursor": cursor_c2.as_str()
             })
             .to_string(),
             json!({
@@ -3943,7 +4281,7 @@ mod tests {
                 "entries": [
                     {"name": "target-dir", "kind": "directory", "size": 0, "mtimeMs": 1}
                 ],
-                "nextCursor": "c3"
+                "nextCursor": cursor_c3.as_str()
             })
             .to_string(),
             json!({
@@ -3951,13 +4289,13 @@ mod tests {
                 "entries": [
                     {"name": "f1.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v1"}
                 ],
-                "nextCursor": "c2"
+                "nextCursor": cursor_c2.as_str()
             })
             .to_string(),
             json!({
                 "id": 4, "ok": true,
                 "entries": [
-                    {"name": "late.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-late"}
+                    {"name": "z-late.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-late"}
                 ],
                 "nextCursor": null
             })
@@ -3990,18 +4328,18 @@ mod tests {
             },
         );
         // The restarted handle refetches page 1 only; its pagination is
-        // independent and must leave the lookup scan at cursor c3.
+        // independent and must leave the lookup scan at the page-2 cursor.
         fs.load_directory_page(FileHandle(8), 0).unwrap();
-        let file = fs.ensure_child("/", "late.txt").unwrap().unwrap();
+        let file = fs.ensure_child("/", "z-late.txt").unwrap().unwrap();
         assert_eq!(file.version_id.as_deref(), Some("v-late"));
         let requests = sent_requests(&fs);
         assert_eq!(requests.len(), 4);
         assert!(requests[0].get("cursor").is_none());
-        assert_eq!(requests[1]["cursor"], "c2");
+        assert_eq!(requests[1]["cursor"], cursor_c2);
         assert!(requests[2].get("cursor").is_none());
-        // The lookup continues the scan at c3 — not the regressed c2 a
-        // field-wise mirror would have left behind.
-        assert_eq!(requests[3]["cursor"], "c3");
+        // The lookup continues the scan at the page-2 cursor — not the
+        // regressed page-1 cursor a field-wise mirror would have left behind.
+        assert_eq!(requests[3]["cursor"], cursor_c3);
         assert!(fs.state.read().unwrap().dirs["/"].exhausted);
     }
     #[test]
@@ -5031,7 +5369,7 @@ mod tests {
         assert_eq!(fs.node(ROOT_INO).unwrap().mode, 0o700);
         assert!(fs.can_write_path("/new-sibling.txt"));
         assert_eq!(
-            fs.open_write_handle(locked, true, true, false),
+            fs.open_write_handle(locked, true, true, false, None),
             Err(libc::EROFS)
         );
         assert_eq!(
@@ -5065,7 +5403,7 @@ mod tests {
 
         assert!(!normal.read_only);
         assert_eq!(normal.mode, 0o600);
-        assert!(fs.open_write_handle(normal, true, true, false).is_ok());
+        assert!(fs.open_write_handle(normal, true, true, false, None).is_ok());
         let requests: Vec<serde_json::Value> = String::from_utf8(fs.bridge.lock().unwrap().writer.clone())
             .unwrap()
             .lines()
@@ -5331,6 +5669,21 @@ mod tests {
             1,
             "the poisoned bridge must not transmit another request"
         );
+    }
+
+    #[test]
+    fn bridge_ack_write_reports_the_staged_handle() {
+        let input = "{\"id\":1,\"ok\":true}\n";
+        let mut bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        bridge.ack_write("s1").unwrap();
+        let requests: Vec<serde_json::Value> = String::from_utf8(bridge.writer.clone())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["op"], "ackWrite");
+        assert_eq!(requests[0]["handleId"], "s1");
     }
 
     #[test]
@@ -6223,6 +6576,56 @@ mod tests {
     }
 
     #[test]
+    fn acknowledge_stage_write_reports_ack_write_only_with_the_capability() {
+        // The acknowledgement is what lets the writeback publish staged
+        // bytes: it must reach the bridge only for a staged handle, and
+        // only when the negotiated capabilities include the operation.
+        let input = "{\"id\":1,\"ok\":true}\n{\"id\":2,\"ok\":true}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(4, &["write", "ackWrite"]),
+            true,
+        );
+        insert_staged_handle(&fs, 5, "s1");
+        fs.acknowledge_stage_write(5);
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["op"], "ackWrite");
+        assert_eq!(requests[0]["handleId"], "s1");
+
+        // Without the capability the acknowledgement is skipped: the
+        // durable record stays unacknowledged and recovery remains
+        // conservative rather than publishing unconfirmed bytes.
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(4, &["write"]),
+            true,
+        );
+        insert_staged_handle(&fs, 5, "s1");
+        fs.acknowledge_stage_write(5);
+        assert!(sent_requests(&fs).is_empty());
+
+        // A read handle carries no staged overlay, so there is nothing to
+        // acknowledge even when the capability is present.
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(4, &["write", "ackWrite"]),
+            true,
+        );
+        fs.acknowledge_stage_write(5);
+        assert!(sent_requests(&fs).is_empty());
+    }
+
+    #[test]
     fn read_data_chunks_at_the_negotiated_limit() {
         let input = concat!(
             "{\"id\":1,\"ok\":true,\"data\":\"AQIDBA==\"}\n",
@@ -6435,22 +6838,58 @@ mod tests {
 
     #[test]
     fn lookup_rescans_from_the_start_after_a_partial_shared_scan() {
+        use serde_json::json;
         // "aaa" finds its directory on page 1 and returns, leaving the
-        // shared scan mid-listing. "dup's" file sits on that same first
-        // page but was never interned for this name, so the resumed scan
-        // must not stop at the sort bound until it has covered the earlier
-        // pages: it only resolves after the full rescan.
-        // Request order: "aaa" fetches page 1; "dup" resumes at c1 for
-        // pages 2-3, exhausts, then rescans pages 1-3 from the start.
-        let wire = concat!(
-            "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"aaa\",\"kind\":\"directory\",\"size\":0,\"mtimeMs\":1},{\"name\":\"dup\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n",
-            "{\"id\":2,\"ok\":true,\"entries\":[{\"name\":\"dup.txt\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c2\"}\n",
-            "{\"id\":3,\"ok\":true,\"entries\":[{\"name\":\"dup0\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":null}\n",
-            "{\"id\":4,\"ok\":true,\"entries\":[{\"name\":\"aaa\",\"kind\":\"directory\",\"size\":0,\"mtimeMs\":1},{\"name\":\"dup\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n",
-            "{\"id\":5,\"ok\":true,\"entries\":[{\"name\":\"dup.txt\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c2\"}\n",
-            "{\"id\":6,\"ok\":true,\"entries\":[{\"name\":\"dup0\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":null}\n"
+        // shared scan mid-listing with its cursor at "/dup" — the last sort
+        // key of that page. "dup's" file sits on the same first page but
+        // was never interned for this name, and the cursor cannot prove the
+        // earlier pages lack it (the key is not below "/dup"), so the only
+        // safe continuation is a fresh scan from page one: pages 1-3 are
+        // fetched again before the sort bound can settle the file match.
+        let cursor_c1 = contract_listing_cursor("/dup");
+        let cursor_c2 = contract_listing_cursor("/dup.txt");
+        let page1_entries = || {
+            json!([
+                {"name": "aaa", "kind": "directory", "size": 0, "mtimeMs": 1},
+                {"name": "dup", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v1"}
+            ])
+        };
+        let responses = [
+            json!({
+                "id": 1, "ok": true,
+                "entries": page1_entries(),
+                "nextCursor": cursor_c1.as_str()
+            })
+            .to_string(),
+            json!({
+                "id": 2, "ok": true,
+                "entries": page1_entries(),
+                "nextCursor": cursor_c1.as_str()
+            })
+            .to_string(),
+            json!({
+                "id": 3, "ok": true,
+                "entries": [
+                    {"name": "dup.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v1"}
+                ],
+                "nextCursor": cursor_c2.as_str()
+            })
+            .to_string(),
+            json!({
+                "id": 4, "ok": true,
+                "entries": [
+                    {"name": "dup0", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v1"}
+                ],
+                "nextCursor": null
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(responses.into_bytes())),
+            Vec::new(),
         );
-        let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
         let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
             libc::getegid()
         });
@@ -6463,8 +6902,152 @@ mod tests {
         assert_eq!(node.name, "dup");
         assert_eq!(
             sent_requests(&fs).len(),
-            6,
-            "the resumed scan must cover the skipped pages before it can stop"
+            4,
+            "the unsafe shared cursor must restart the scan from page one"
+        );
+    }
+
+    #[test]
+    fn lookup_consults_the_staged_overlay_before_reporting_enoent() {
+        // The sort-bound exit can stop before the listing's final page,
+        // where the bridge appends staged-only files. On a writable mount
+        // the staged overlay must be consulted before ENOENT: here the
+        // stat answer carries the staged version id.
+        let wire = concat!(
+            "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"zzz\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n",
+            "{\"id\":2,\"ok\":true,\"entry\":{\"name\":\"new.txt\",\"kind\":\"file\",\"size\":3,\"mtimeMs\":1,\"versionId\":\"staged:h1\"}}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(8, &["list", "stat", "write", "ackWrite"]),
+            true,
+        );
+        let node = fs.ensure_child("/", "new.txt").unwrap().unwrap();
+        assert_eq!(node.kind, FileType::RegularFile);
+        assert_eq!(node.version_id.as_deref(), Some("staged:h1"));
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 2, "the overlay check is a single stat");
+        assert_eq!(requests[0]["op"], "list");
+        assert_eq!(requests[1]["op"], "stat");
+        assert_eq!(requests[1]["path"], "/new.txt");
+    }
+
+    #[test]
+    fn lookup_reports_enoent_when_neither_listing_nor_staged_overlay_has_the_name() {
+        let wire = concat!(
+            "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"zzz\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n",
+            "{\"id\":2,\"ok\":false,\"errno\":\"ENOENT\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(8, &["list", "stat", "write", "ackWrite"]),
+            true,
+        );
+        assert!(fs.ensure_child("/", "new.txt").unwrap().is_none());
+        let requests = sent_requests(&fs);
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request["op"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["list", "stat"]
+        );
+    }
+
+    #[test]
+    fn lookup_skips_the_staged_overlay_on_a_read_only_mount() {
+        // A read-only mount can hold no staged write sessions, so the
+        // overlay check is skipped entirely and the listing scan's verdict
+        // stands on its own.
+        let wire = "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"zzz\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n";
+        let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        assert!(fs.ensure_child("/", "new.txt").unwrap().is_none());
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["op"], "list");
+    }
+
+    #[test]
+    fn lookup_restarts_the_shared_scan_when_earlier_pages_could_hold_the_target() {
+        // A shared scan another lookup advanced to just below the page cap
+        // skipped pages this name was never interned from. Its cursor key
+        // "/zzz" sorts past "/aaa", so those pages could still hold the
+        // target: the only safe continuation is a fresh scan from page one.
+        let wire = "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"aaa\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":null}\n";
+        let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        {
+            let now = Instant::now();
+            fs.state.write().unwrap().dirs.insert(
+                "/".into(),
+                DirCache {
+                    cursor: Some(contract_listing_cursor("/zzz")),
+                    cursors: CursorRing::new(),
+                    pages: MAX_LIST_PAGES - 1,
+                    exhausted: false,
+                    started_at: now,
+                    fetched_at: now,
+                    scan_dirs: HashSet::new(),
+                    scan_dirs_saturated: false,
+                },
+            );
+        }
+        let node = fs.ensure_child("/", "aaa").unwrap().unwrap();
+        assert_eq!(node.name, "aaa");
+        assert_eq!(node.kind, FileType::RegularFile);
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 1, "the restarted scan begins at page one");
+        assert!(requests[0].get("cursor").is_none());
+    }
+
+    #[test]
+    fn lookup_resumes_the_shared_scan_when_earlier_pages_cannot_hold_the_target() {
+        // The shared scan's cursor key "/a0" sorts before "/mmm": every
+        // skipped page holds only names below the target, so coverage is
+        // proven and the scan may continue from the shared cursor — and
+        // the sort bound still applies to the resumed scan.
+        let wire = "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"nnn\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n";
+        let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        let cursor = contract_listing_cursor("/a0");
+        {
+            let now = Instant::now();
+            fs.state.write().unwrap().dirs.insert(
+                "/".into(),
+                DirCache {
+                    cursor: Some(cursor.clone()),
+                    cursors: CursorRing::new(),
+                    pages: 1,
+                    exhausted: false,
+                    started_at: now,
+                    fetched_at: now,
+                    scan_dirs: HashSet::new(),
+                    scan_dirs_saturated: false,
+                },
+            );
+        }
+        // "nnn" sorts past the "/mmm/" directory bound, so the proven
+        // coverage lets the scan stop after this single resumed page.
+        assert!(fs.ensure_child("/", "mmm").unwrap().is_none());
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 1, "the safe resume needs no restart");
+        assert_eq!(
+            requests[0]["cursor"].as_str().unwrap(),
+            cursor,
+            "the safe resume continues from the shared cursor"
         );
     }
 
@@ -6550,6 +7133,65 @@ mod tests {
             assert_eq!(state.paths["/dup"], replacement.ino);
             assert_eq!(state.nodes[&directory_ino].kind, FileType::Directory);
         }
+    }
+
+    #[test]
+    fn paged_directory_precedence_survives_inode_eviction() {
+        // Page 1 interns directory "dup"; page 2 rotates the readdir
+        // window, evicting and pruning its inode before page 3's
+        // same-named file arrives. The same-scan precedence must not
+        // depend on the node surviving in `paths`: the file row is
+        // dropped, and a fresh lookup still resolves the directory
+        // authoritatively.
+        let wire = concat!(
+            "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"dup\",\"kind\":\"directory\",\"size\":0,\"mtimeMs\":1}],\"nextCursor\":\"c1\"}\n",
+            "{\"id\":2,\"ok\":true,\"entries\":[{\"name\":\"mid\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c2\"}\n",
+            "{\"id\":3,\"ok\":true,\"entries\":[{\"name\":\"dup\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v2\"}],\"nextCursor\":null}\n",
+            "{\"id\":4,\"ok\":true,\"entries\":[{\"name\":\"dup\",\"kind\":\"directory\",\"size\":0,\"mtimeMs\":1}],\"nextCursor\":\"c1\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        fs.state.write().unwrap().directory_handles.insert(
+            8,
+            DirectoryHandleState {
+                ino: ROOT_INO,
+                path: "/".into(),
+                page_start: 0,
+                page: Vec::new(),
+                next_cursor: None,
+                cursors: CursorRing::new(),
+                pages: 0,
+                exhausted: false,
+                started: false,
+            },
+        );
+        fs.load_directory_page(FileHandle(8), 0).unwrap();
+        // Deliberately no note_lookup: the directory inode is unreferenced,
+        // so page 2's rotation prunes it and retires the "/dup" path
+        // mapping before page 3's same-named file arrives.
+        fs.load_directory_page(FileHandle(8), 1).unwrap();
+        fs.load_directory_page(FileHandle(8), 2).unwrap();
+        {
+            let state = fs.state.read().unwrap();
+            let mapped = state
+                .paths
+                .get("/dup")
+                .map(|ino| state.nodes[ino].kind);
+            assert_ne!(
+                mapped,
+                Some(FileType::RegularFile),
+                "the later same-scan file claimed /dup after the directory inode was pruned"
+            );
+            assert!(
+                state.dirs["/"].scan_dirs.contains("dup"),
+                "the scan epoch lost the directory name"
+            );
+        }
+        let node = fs.ensure_child("/", "dup").unwrap().unwrap();
+        assert_eq!(node.kind, FileType::Directory);
+        assert_eq!(sent_requests(&fs).len(), 4);
     }
 
     #[test]
