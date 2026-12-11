@@ -6,6 +6,7 @@ import {
   DeleteObjectsCommand,
   DeleteObjectCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
   ListObjectVersionsCommand,
   PutBucketVersioningCommand,
   PutObjectCommand,
@@ -18,11 +19,10 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { handleApiRequest, handleConsoleApiRequest, handlePublicShareRequest } from './handler';
 import { runDeletionMaintenance } from './deletion';
 
-const pool = new Pool({
-  connectionString:
-    process.env.DATABASE_URL ??
-    'postgresql://agent_drive:agent_drive_local_only@localhost:5432/agent_drive',
-});
+const databaseUrl =
+  process.env.DATABASE_URL ??
+  'postgresql://agent_drive:agent_drive_local_only@localhost:5432/agent_drive';
+const pool = new Pool({ connectionString: databaseUrl });
 const db = drizzle(pool);
 const bucket = `agent-drive-deletion-${randomUUID().replaceAll('-', '').slice(0, 18)}`;
 const root = 'http://agent-drive.test';
@@ -141,6 +141,119 @@ async function createConsoleFixture(userId: string) {
 
 async function putVersionedObject(key: string, body: string) {
   return s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body }));
+}
+
+// In-memory S3 for prefixes too large to seed through PutObject: versions-mode
+// pagination plus exact {Key, VersionId} deletes. Marker semantics follow Ceph
+// RGW (encode_list_index_key, cls_rgw.cc): KeyMarker alone resumes after that
+// key; KeyMarker + VersionIdMarker resumes after that exact version, but if
+// the marker version no longer exists the listing advances past the whole
+// key. Commands outside the virtual prefix go to `delegate` (the real store by
+// default), and onDelete lets a test interleave a lease change between the
+// delete dispatch and the caller's next step. The page's last entry is the
+// returned NextKeyMarker/NextVersionIdMarker pair, which the worker treats
+// as opaque.
+function virtualVersionedStore(
+  prefix: string,
+  seed: Array<{ key: string; versionId?: string }>,
+  onDelete?: (objects: Array<{ Key: string; VersionId?: string }>) => Promise<void>,
+  delegate: (command: unknown) => Promise<unknown> = (command) => s3.send(command as never),
+) {
+  const byCodeUnit = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const entries = seed
+    .map((entry) => ({ Key: entry.key, VersionId: entry.versionId ?? 'v1' }))
+    .sort((a, b) =>
+      a.Key === b.Key ? byCodeUnit(a.VersionId, b.VersionId) : byCodeUnit(a.Key, b.Key),
+    );
+  const deleted: Array<{ Key: string; VersionId?: string }> = [];
+  const send = vi.fn(async (command: unknown) => {
+    if (command instanceof ListObjectVersionsCommand && command.input.Prefix === prefix) {
+      const { MaxKeys = 1000, KeyMarker, VersionIdMarker } = command.input;
+      let start = 0;
+      if (KeyMarker !== undefined) {
+        const markerExists =
+          VersionIdMarker !== undefined &&
+          entries.some((entry) => entry.Key === KeyMarker && entry.VersionId === VersionIdMarker);
+        const index = entries.findIndex(
+          (entry) =>
+            entry.Key > KeyMarker ||
+            (markerExists && entry.Key === KeyMarker && entry.VersionId > VersionIdMarker!),
+        );
+        start = index === -1 ? entries.length : index;
+      }
+      const page = entries.slice(start, start + MaxKeys);
+      const truncated = start + page.length < entries.length;
+      const last = page.at(-1);
+      return {
+        Versions: page.map((entry) => ({ Key: entry.Key, VersionId: entry.VersionId })),
+        DeleteMarkers: [],
+        IsTruncated: truncated,
+        NextKeyMarker: truncated ? last!.Key : undefined,
+        NextVersionIdMarker: truncated ? last!.VersionId : undefined,
+      };
+    }
+    if (command instanceof DeleteObjectsCommand) {
+      const requested = command.input.Delete?.Objects ?? [];
+      // Narrow ObjectIdentifier (Key optional) to keyed entries, keeping each
+      // VersionId exactly as sent so deletes stay exact-version.
+      const objects = requested.flatMap((object) =>
+        object.Key === undefined
+          ? []
+          : [
+              {
+                Key: object.Key,
+                ...(object.VersionId === undefined ? {} : { VersionId: object.VersionId }),
+              },
+            ],
+      );
+      if (
+        objects.length &&
+        objects.length === requested.length &&
+        objects.every((object) => object.Key.startsWith(prefix))
+      ) {
+        for (const object of objects) {
+          const index = entries.findIndex(
+            (entry) => entry.Key === object.Key && entry.VersionId === object.VersionId,
+          );
+          if (index !== -1) entries.splice(index, 1);
+        }
+        deleted.push(...objects);
+        await onDelete?.(objects);
+        return { Errors: [] };
+      }
+    }
+    return delegate(command);
+  });
+  return {
+    send,
+    deleted,
+    remaining: () => entries.length,
+    has: (key: string, versionId = 'v1') =>
+      entries.some((entry) => entry.Key === key && entry.VersionId === versionId),
+  };
+}
+
+// Live versions on another account's drive referencing `count` keys
+// `${keyPrefix}00000`... — foreign references that make a purge preserve them.
+async function preserveKeys(
+  owner: { driveId: string; agentId: string },
+  keyPrefix: string,
+  count: number,
+) {
+  const file = await pool.query<{ id: string }>(
+    'INSERT INTO files (drive_id,path) VALUES ($1,$2) RETURNING id',
+    [owner.driveId, `/ref-${randomUUID()}`],
+  );
+  await pool.query(
+    `INSERT INTO versions (id,file_id,drive_id,object_key,ciphertext_size,wrapped_key,agent_id)
+     SELECT gen_random_uuid(), $1, $2, $3::text || lpad(g::text, 5, '0'), 5, 'wrapped', $4
+       FROM generate_series(0, $5::int - 1) AS g`,
+    [file.rows[0]!.id, owner.driveId, keyPrefix, owner.agentId, count],
+  );
+  return Array.from(
+    { length: count },
+    (_, index) => `${keyPrefix}${String(index).padStart(5, '0')}`,
+  );
 }
 
 // Simulates the guarded cancellation contract a future route would perform:
@@ -585,11 +698,15 @@ describe('deletion lifecycle', () => {
         .drive_ids,
     ).not.toContain(fixture.driveId);
 
-    // Completed jobs older than the 24-hour safety window stop being re-swept.
+    // Completed jobs stop being re-swept once a clean sweep has landed at or
+    // after irreversible_started_at + 24 hours. Here the cutoff is one hour
+    // past and the final post-cutoff sweep already ran two minutes ago, so
+    // the job is no longer selected.
     await pool.query(
       `UPDATE deletion_jobs
-          SET completed_at=now()-interval '25 hours',
-              last_swept_at=now()-interval '25 hours',
+          SET irreversible_started_at=now()-interval '25 hours',
+              completed_at=now()-interval '25 hours',
+              last_swept_at=now()-interval '2 minutes',
               lease_until=NULL
         WHERE id=$1`,
       [deletion.id],
@@ -1714,14 +1831,15 @@ describe('deletion lifecycle', () => {
         .completed_at,
     ).not.toBeNull();
 
-    // Age the completion past the 24-hour confirmation tail with a dirty
-    // sweep marker and a leftover object. The account row is gone and can
-    // never re-enter the active purge, so this sweep is the only path that
-    // reclaims the object — it must still be selected.
+    // Age the irreversible start and completion past the 24-hour confirmation
+    // tail with a dirty sweep marker and a leftover object. The account row is
+    // gone and can never re-enter the active purge, so this sweep is the only
+    // path that reclaims the object — it must still be selected.
     await putVersionedObject(`objects/${fixture.accountId}/aged-late`, 'aged leftover');
     await pool.query(
       `UPDATE deletion_jobs
-          SET completed_at = now() - interval '25 hours',
+          SET irreversible_started_at = now() - interval '25 hours',
+              completed_at = now() - interval '25 hours',
               last_error = 'Deletion cleanup is retryable.',
               last_swept_at = now() - interval '2 minutes'
         WHERE id = $1`,
@@ -1743,19 +1861,19 @@ describe('deletion lifecycle', () => {
     );
     expect([...(remaining.Versions ?? []), ...(remaining.DeleteMarkers ?? [])]).toHaveLength(0);
 
-    // The clean sweep is the durable terminal checkpoint: even with the
-    // throttle satisfied, an aged job whose last sweep was clean is no
-    // longer selected — last_swept_at must not be re-stamped.
-    await pool.query(
-      `UPDATE deletion_jobs SET last_swept_at = '2001-01-01T00:00:00Z' WHERE id=$1`,
-      [jobId],
-    );
+    // The clean sweep is the durable terminal checkpoint: a sweep stamped at
+    // or after irreversible_started_at + 24h means the job is done. Rewind
+    // last_swept_at to a post-cutoff, throttle-satisfying instant — still
+    // eligible by timestamp alone — and prove the eligibility clause, not the
+    // one-minute throttle, is what keeps the job unselected.
+    const cutoff = new Date(Date.now() - 2 * 60_000);
+    await pool.query('UPDATE deletion_jobs SET last_swept_at=$2 WHERE id=$1', [jobId, cutoff]);
     await runDeletionMaintenance({ objectStore: s3, jobIds: [jobId] });
     const afterClean = await pool.query<{ last_swept_at: Date | null }>(
       'SELECT last_swept_at FROM deletion_jobs WHERE id=$1',
       [jobId],
     );
-    expect(afterClean.rows[0]?.last_swept_at?.getTime()).toBe(Date.UTC(2001, 0, 1));
+    expect(afterClean.rows[0]?.last_swept_at?.getTime()).toBe(cutoff.getTime());
   });
 
   it('keeps an interrupted completed sweep eligible after its lease is lost', async () => {
@@ -1827,11 +1945,13 @@ describe('deletion lifecycle', () => {
     );
     expect([...(drained.Versions ?? []), ...(drained.DeleteMarkers ?? [])]).toHaveLength(0);
 
-    // The clean checkpoint is terminal: even with the sweep throttle
-    // satisfied and completion aged, the job is not selected again.
-    await pool.query(`UPDATE deletion_jobs SET last_swept_at='2001-01-01T00:00:00Z' WHERE id=$1`, [
-      jobId,
-    ]);
+    // The clean checkpoint is terminal: a sweep stamped at or after
+    // irreversible_started_at + 24h (here completed_at - 25h + 24h = an hour
+    // ago) is not selected again even with the sweep throttle satisfied.
+    await pool.query(
+      `UPDATE deletion_jobs SET last_swept_at=now()-interval '2 minutes' WHERE id=$1`,
+      [jobId],
+    );
     const send = vi.fn(async (command: unknown) => s3.send(command as never));
     await runDeletionMaintenance({
       objectStore: { send } as unknown as S3Client,
@@ -2976,5 +3096,1338 @@ describe('deletion lifecycle', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it('keeps a preserved-prefix purge retryable until every eligible entry is deleted', async () => {
+    const userId = `e2e_${randomUUID()}`;
+    const survivorUserId = `e2e_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const survivor = await createConsoleFixture(survivorUserId);
+    // Same merge simulation as the transferred-drive preservation test: the
+    // drive and its agents move to the survivor while the version's object
+    // key stays under the deleted account's prefix, so the purge must skip it.
+    await pool.query('UPDATE drives SET account_id=$2 WHERE id=$1', [
+      fixture.driveId,
+      survivor.accountId,
+    ]);
+    await pool.query(
+      `UPDATE agents SET account_id=$2, name=name||'-'||substr(id::text,1,8)
+        WHERE account_id=$1`,
+      [fixture.accountId, survivor.accountId],
+    );
+    const preservedKey = `objects/${fixture.accountId}/0-preserved`;
+    const file = await pool.query('INSERT INTO files (drive_id,path) VALUES ($1,$2) RETURNING id', [
+      fixture.driveId,
+      `/pres-${randomUUID()}`,
+    ]);
+    await pool.query(
+      `INSERT INTO versions (id,file_id,drive_id,object_key,ciphertext_size,wrapped_key,agent_id)
+       VALUES ($1,$2,$3,$4,5,'wrapped',$5)`,
+      [randomUUID(), file.rows[0]!.id, fixture.driveId, preservedKey, fixture.agentId],
+    );
+    // 149 unreferenced orphans sort after the preserved key. Page one holds
+    // the preserved entry plus 99 orphans; page two holds the remaining 50.
+    // The per-invocation budget (100 deletions) therefore ends mid-page with
+    // 49 eligible entries still unprocessed — the prefix is not clean.
+    const orphanKeys = Array.from(
+      { length: 149 },
+      (_, index) => `objects/${fixture.accountId}/1-orphan-${String(index).padStart(3, '0')}`,
+    );
+    for (const key of [preservedKey, ...orphanKeys]) await putVersionedObject(key, 'payload');
+
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    expect(queued.status).toBe(202);
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    const adapters = {
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      drainBilling: vi.fn(async () => {
+        await pool.query('UPDATE billing_meter_reports SET reported_at=now() WHERE account_id=$1', [
+          fixture.accountId,
+        ]);
+      }),
+      deleteIdentity: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    };
+    await runDeletionMaintenance(adapters);
+
+    // The first pass must not report clean: the job stays active and retryable
+    // with its listing position checkpointed for the next invocation.
+    const midJob = await pool.query<{ completed_at: Date | null }>(
+      'SELECT completed_at FROM deletion_jobs WHERE id=$1',
+      [jobId],
+    );
+    expect(midJob.rows[0]?.completed_at).toBeNull();
+    const progress = await pool.query<{ prefix: string; mode: string }>(
+      'SELECT prefix,mode FROM deletion_s3_progress WHERE job_id=$1',
+      [jobId],
+    );
+    expect(progress.rows).toEqual([{ prefix: `objects/${fixture.accountId}/`, mode: 'versions' }]);
+    const midListing = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: `objects/${fixture.accountId}/`,
+      }),
+    );
+    const midKeys = [...(midListing.Versions ?? []), ...(midListing.DeleteMarkers ?? [])].map(
+      (entry) => entry.Key,
+    );
+    expect(midKeys).toHaveLength(50);
+    expect(midKeys).toContain(preservedKey);
+    expect(midKeys).toContain(orphanKeys[148]);
+    expect(midKeys).not.toContain(orphanKeys[0]);
+
+    // The resumed pass finishes the prefix: every orphan is reclaimed, the
+    // referenced object survives, and the progress group clears with completion.
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    await runDeletionMaintenance(adapters);
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).not.toBeNull();
+    const finalListing = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: `objects/${fixture.accountId}/`,
+      }),
+    );
+    expect(
+      [...(finalListing.Versions ?? []), ...(finalListing.DeleteMarkers ?? [])].map(
+        (entry) => entry.Key,
+      ),
+    ).toEqual([preservedKey]);
+    expect(
+      (await pool.query('SELECT 1 FROM deletion_s3_progress WHERE job_id=$1', [jobId])).rowCount,
+    ).toBe(0);
+  });
+
+  it('resumes a preserved-prefix purge past more preserved entries than one scan budget', async () => {
+    const userId = `e2e_${randomUUID()}`;
+    const survivor = await createConsoleFixture(`e2e_${randomUUID()}`);
+    const fixture = await createConsoleFixture(userId);
+    await pool.query('UPDATE drives SET account_id=$2 WHERE id=$1', [
+      fixture.driveId,
+      survivor.accountId,
+    ]);
+    await pool.query(
+      `UPDATE agents SET account_id=$2, name=name||'-'||substr(id::text,1,8)
+        WHERE account_id=$1`,
+      [fixture.accountId, survivor.accountId],
+    );
+    const file = await pool.query('INSERT INTO files (drive_id,path) VALUES ($1,$2) RETURNING id', [
+      fixture.driveId,
+      `/bulk-${randomUUID()}`,
+    ]);
+    // 10,050 live references under the prefix — more preserved leading entries
+    // than one pass's 100-page scan budget — followed by a single orphan.
+    const preservedCount = 10050;
+    await pool.query(
+      `INSERT INTO versions (id,file_id,drive_id,object_key,ciphertext_size,wrapped_key,agent_id)
+       SELECT gen_random_uuid(), $1, $2,
+              'objects/' || $3 || '/pres-' || lpad(g::text, 5, '0'), 5, 'wrapped', $4
+         FROM generate_series(0, $5 - 1) AS g`,
+      [file.rows[0]!.id, fixture.driveId, fixture.accountId, fixture.agentId, preservedCount],
+    );
+    const prefix = `objects/${fixture.accountId}/`;
+    const orphanKey = `${prefix}zzz-orphan`;
+    const store = virtualVersionedStore(prefix, [
+      ...Array.from({ length: preservedCount }, (_, index) => ({
+        key: `${prefix}pres-${String(index).padStart(5, '0')}`,
+      })),
+      { key: orphanKey },
+    ]);
+
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    expect(queued.status).toBe(202);
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    const adapters = {
+      objectStore: { send: store.send } as unknown as S3Client,
+      closeBilling: vi.fn(async () => true),
+      drainBilling: vi.fn(async () => {
+        await pool.query('UPDATE billing_meter_reports SET reported_at=now() WHERE account_id=$1', [
+          fixture.accountId,
+        ]);
+      }),
+      deleteIdentity: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    };
+    // Pass one walks exactly the 100-page budget of preserved entries and
+    // stops with the orphan still unreached; the durable cursor must carry
+    // the listing position instead of restarting at the head.
+    await runDeletionMaintenance(adapters);
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).toBeNull();
+    // Every page's service marker is a preserved entry that survives, so the
+    // checkpoint is the last page's opaque service pair, unchanged.
+    const cursor = await pool.query<{
+      mode: string;
+      key_marker: string | null;
+      version_id_marker: string | null;
+    }>(
+      `SELECT mode,key_marker,version_id_marker FROM deletion_s3_progress
+        WHERE job_id=$1 AND prefix=$2`,
+      [jobId, prefix],
+    );
+    expect(cursor.rows).toEqual([
+      { mode: 'versions', key_marker: `${prefix}pres-09999`, version_id_marker: 'v1' },
+    ]);
+    expect(store.deleted).toHaveLength(0);
+
+    // Pass two resumes after the checkpoint: the preserved tail is skipped by
+    // reference, the orphan is reclaimed, and the job completes.
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    await runDeletionMaintenance(adapters);
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).not.toBeNull();
+    expect(store.deleted.map((entry) => entry.Key)).toEqual([orphanKey]);
+    expect(store.remaining()).toBe(preservedCount);
+    expect(
+      (await pool.query('SELECT 1 FROM deletion_s3_progress WHERE job_id=$1', [jobId])).rowCount,
+    ).toBe(0);
+  });
+
+  it('does not advance the S3 cursor when the worker lease is lost mid-pass', async () => {
+    const userId = `e2e_${randomUUID()}`;
+    const survivorUserId = `e2e_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const survivor = await createConsoleFixture(survivorUserId);
+    await pool.query('UPDATE drives SET account_id=$2 WHERE id=$1', [
+      fixture.driveId,
+      survivor.accountId,
+    ]);
+    await pool.query(
+      `UPDATE agents SET account_id=$2, name=name||'-'||substr(id::text,1,8)
+        WHERE account_id=$1`,
+      [fixture.accountId, survivor.accountId],
+    );
+    const prefix = `objects/${fixture.accountId}/`;
+    // Page one is 100 preserved entries (no deletes, cursor advances to its
+    // end). Page two is 99 eligible entries ending on a preserved key, so its
+    // service marker survives the batch and the guarded write would advance
+    // the cursor to it. The orphan tail keeps page two truncated.
+    const keys = (name: string, count: number) =>
+      Array.from(
+        { length: count },
+        (_, index) => `${prefix}${name}${String(index).padStart(3, '0')}`,
+      );
+    const pageEndKey = `${prefix}1-pres-end`;
+    const preservedKeys = [...keys('0-pres-', 100), pageEndKey];
+    const orphanKeys = [...keys('1-orph-', 99), ...keys('2-orph-', 50)];
+    const file = await pool.query('INSERT INTO files (drive_id,path) VALUES ($1,$2) RETURNING id', [
+      fixture.driveId,
+      `/pres-${randomUUID()}`,
+    ]);
+    await pool.query(
+      `INSERT INTO versions (id,file_id,drive_id,object_key,ciphertext_size,wrapped_key,agent_id)
+       SELECT gen_random_uuid(), $1, $2, key, 5, 'wrapped', $3
+         FROM unnest($4::text[]) AS key`,
+      [file.rows[0]!.id, fixture.driveId, fixture.agentId, preservedKeys],
+    );
+    let jobId = '';
+    let deleteCalls = 0;
+    let successorLease = '';
+    const store = virtualVersionedStore(
+      prefix,
+      [...preservedKeys, ...orphanKeys].map((key) => ({ key })),
+      async () => {
+        deleteCalls += 1;
+        // A successor claims the job between page two's delete dispatch and
+        // the cursor write, holding its own different, still-live lease. The
+        // stale worker must not persist page two's position, and must not
+        // release or overwrite the successor's claim.
+        if (deleteCalls === 1) {
+          const taken = await pool.query<{ lease_until: string }>(
+            `UPDATE deletion_jobs SET lease_until=clock_timestamp()+interval '2 hours'
+              WHERE id=$1 RETURNING lease_until::text AS lease_until`,
+            [jobId],
+          );
+          successorLease = taken.rows[0]!.lease_until;
+        }
+      },
+    );
+
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    expect(queued.status).toBe(202);
+    jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    const adapters = {
+      objectStore: { send: store.send } as unknown as S3Client,
+      closeBilling: vi.fn(async () => true),
+      drainBilling: vi.fn(async () => {
+        await pool.query('UPDATE billing_meter_reports SET reported_at=now() WHERE account_id=$1', [
+          fixture.accountId,
+        ]);
+      }),
+      deleteIdentity: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    };
+    await runDeletionMaintenance(adapters);
+
+    // The stale pass stopped at the guarded write: the cursor still points at
+    // page one's end — page two's input — not page two's surviving service
+    // marker, and the job remains retryable.
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).toBeNull();
+    const cursor = await pool.query<{
+      key_marker: string | null;
+      version_id_marker: string | null;
+    }>(
+      'SELECT key_marker,version_id_marker FROM deletion_s3_progress WHERE job_id=$1 AND prefix=$2',
+      [jobId, prefix],
+    );
+    expect(cursor.rows).toEqual([{ key_marker: `${prefix}0-pres-099`, version_id_marker: 'v1' }]);
+    // Only page two's batch was dispatched: the stale pass did not continue.
+    expect(deleteCalls).toBe(1);
+    expect(store.has(pageEndKey)).toBe(true);
+    // The successor's claim is untouched: same exact future lease, no error
+    // or retry backoff written by the stale worker's failure path.
+    const successorView = await pool.query<{
+      lease_until: string;
+      last_error: string | null;
+      live: boolean;
+    }>(
+      `SELECT lease_until::text AS lease_until, last_error,
+              lease_until > clock_timestamp() AS live
+         FROM deletion_jobs WHERE id=$1`,
+      [jobId],
+    );
+    expect(successorView.rows[0]).toEqual({
+      lease_until: successorLease,
+      last_error: null,
+      live: true,
+    });
+    // While that lease is live no other worker may claim the job.
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    const blocked = vi.fn(async (command: unknown) => s3.send(command as never));
+    await runDeletionMaintenance({
+      ...adapters,
+      objectStore: { send: blocked } as unknown as S3Client,
+    });
+    expect(blocked).not.toHaveBeenCalled();
+
+    // The successor's run ends and releases its claim; the next scheduled
+    // worker resumes from the committed position and finishes: the entries
+    // the stale worker deleted are already gone, the orphan tail is
+    // reclaimed, preserved keys are never dispatched, and the progress group
+    // clears with completion.
+    await pool.query('UPDATE deletion_jobs SET lease_until=NULL,not_before=now() WHERE id=$1', [
+      jobId,
+    ]);
+    await runDeletionMaintenance(adapters);
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).not.toBeNull();
+    expect(store.deleted.map((entry) => entry.Key).sort()).toEqual([...orphanKeys].sort());
+    expect(store.remaining()).toBe(preservedKeys.length);
+    expect(
+      (await pool.query('SELECT 1 FROM deletion_s3_progress WHERE job_id=$1', [jobId])).rowCount,
+    ).toBe(0);
+  });
+
+  it('replays a budget-cut preserved page and rejects a stale cursor clear', async () => {
+    const userId = `e2e_${randomUUID()}`;
+    const survivorUserId = `e2e_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const survivor = await createConsoleFixture(survivorUserId);
+    await pool.query('UPDATE drives SET account_id=$2 WHERE id=$1', [
+      fixture.driveId,
+      survivor.accountId,
+    ]);
+    await pool.query(
+      `UPDATE agents SET account_id=$2, name=name||'-'||substr(id::text,1,8)
+        WHERE account_id=$1`,
+      [fixture.accountId, survivor.accountId],
+    );
+    const prefix = `objects/${fixture.accountId}/`;
+    // Page one: 98 orphans then two preserved keys, so its service marker
+    // (the last preserved key) survives and the cursor advances to it. Page
+    // two: 100 of 150 further orphans; the per-invocation budget ends it
+    // after two deletes — a truncated page whose output must NOT be
+    // persisted, or its unprocessed orphans would be skipped.
+    const preservedKeys = [`${prefix}0-pres`, `${prefix}1-pres`];
+    const pageOneEnd = preservedKeys[1]!;
+    const keys = (name: string, count: number) =>
+      Array.from(
+        { length: count },
+        (_, index) => `${prefix}${name}${String(index).padStart(3, '0')}`,
+      );
+    const orphanKeys = [...keys('0-orph-', 98), ...keys('2-orph-', 150)];
+    const file = await pool.query('INSERT INTO files (drive_id,path) VALUES ($1,$2) RETURNING id', [
+      fixture.driveId,
+      `/pres-${randomUUID()}`,
+    ]);
+    await pool.query(
+      `INSERT INTO versions (id,file_id,drive_id,object_key,ciphertext_size,wrapped_key,agent_id)
+       SELECT gen_random_uuid(), $1, $2, key, 5, 'wrapped', $3
+         FROM unnest($4::text[]) AS key`,
+      [file.rows[0]!.id, fixture.driveId, fixture.agentId, preservedKeys],
+    );
+    let jobId = '';
+    let deleteCalls = 0;
+    let successorLease = '';
+    const store = virtualVersionedStore(
+      prefix,
+      [...preservedKeys, ...orphanKeys].map((key) => ({ key })),
+      async () => {
+        deleteCalls += 1;
+        // Pass three issues exactly one delete dispatch (48 orphans). A
+        // successor claims the job there with its own different, still-live
+        // lease, so the stale exhaustion-time write must be rejected.
+        if (deleteCalls === 4) {
+          const taken = await pool.query<{ lease_until: string }>(
+            `UPDATE deletion_jobs SET lease_until=clock_timestamp()+interval '2 hours'
+              WHERE id=$1 RETURNING lease_until::text AS lease_until`,
+            [jobId],
+          );
+          successorLease = taken.rows[0]!.lease_until;
+        }
+      },
+    );
+
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    expect(queued.status).toBe(202);
+    jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    const adapters = {
+      objectStore: { send: store.send } as unknown as S3Client,
+      closeBilling: vi.fn(async () => true),
+      drainBilling: vi.fn(async () => {
+        await pool.query('UPDATE billing_meter_reports SET reported_at=now() WHERE account_id=$1', [
+          fixture.accountId,
+        ]);
+      }),
+      deleteIdentity: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    };
+    const cursorAt = async () =>
+      (
+        await pool.query<{
+          key_marker: string | null;
+          version_id_marker: string | null;
+          finished: boolean;
+        }>(
+          `SELECT key_marker, version_id_marker, finished_at IS NOT NULL AS finished
+             FROM deletion_s3_progress WHERE job_id=$1 AND prefix=$2`,
+          [jobId, prefix],
+        )
+      ).rows;
+    const atPageTwo = [{ key_marker: pageOneEnd, version_id_marker: 'v1', finished: false }];
+    const orphansLeft = () => orphanKeys.filter((key) => store.has(key)).length;
+
+    // Pass one: page one completes and checkpoints its surviving service
+    // marker; page two's budget covers two deletes of 100 eligible entries,
+    // so the cursor must stay at page two's input, not page two's end.
+    await runDeletionMaintenance(adapters);
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).toBeNull();
+    expect(await cursorAt()).toEqual(atPageTwo);
+    expect(orphansLeft()).toBe(148);
+
+    // Pass two replays page two from its input: the 100 orphans it lists all
+    // delete, including its service marker, so the checkpoint keeps the
+    // input pair instead of advancing to a deleted marker version.
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    await runDeletionMaintenance(adapters);
+    expect(await cursorAt()).toEqual(atPageTwo);
+    expect(orphansLeft()).toBe(48);
+
+    // Pass three deletes the tail but a successor claimed the job during
+    // that delete: the exhaustion-time write is rejected, the checkpoint is
+    // neither advanced nor marked finished, and the successor's claim is not
+    // released or overwritten by the stale worker's failure path.
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    await runDeletionMaintenance(adapters);
+    const afterStale = await pool.query<{
+      completed_at: Date | null;
+      lease_until: string;
+      last_error: string | null;
+    }>(
+      'SELECT completed_at, lease_until::text AS lease_until, last_error FROM deletion_jobs WHERE id=$1',
+      [jobId],
+    );
+    expect(afterStale.rows[0]).toEqual({
+      completed_at: null,
+      lease_until: successorLease,
+      last_error: null,
+    });
+    expect(await cursorAt()).toEqual(atPageTwo);
+    expect(orphansLeft()).toBe(0);
+    expect(deleteCalls).toBe(4);
+
+    // The successor's run ends and releases its claim; the next scheduled
+    // worker resumes past the checkpoint, finds the prefix exhausted, and
+    // completes — every orphan reclaimed, the referenced object preserved.
+    await pool.query('UPDATE deletion_jobs SET lease_until=NULL,not_before=now() WHERE id=$1', [
+      jobId,
+    ]);
+    await runDeletionMaintenance(adapters);
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).not.toBeNull();
+    expect(store.deleted.map((entry) => entry.Key).sort()).toEqual([...orphanKeys].sort());
+    expect(store.remaining()).toBe(preservedKeys.length);
+    expect(
+      (await pool.query('SELECT 1 FROM deletion_s3_progress WHERE job_id=$1', [jobId])).rowCount,
+    ).toBe(0);
+  });
+
+  it('quotes drive deletion usage for the job request month across a month boundary', async () => {
+    const userId = `e2e_drive_billing_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    vi.stubEnv('BILLING_DRIVE_MONTH_CENTS', '100');
+    vi.stubEnv('BILLING_STORAGE_GIB_MONTH_CENTS', '100');
+    vi.stubEnv('BILLING_EGRESS_GIB_CENTS', '100');
+    vi.stubEnv('BILLING_OPERATIONS_1000_CENTS', '100');
+    try {
+      await pool.query(
+        `INSERT INTO billing_accounts (account_id,plan,stripe_customer_id)
+         VALUES ($1,'developer',$2)`,
+        [fixture.accountId, `cus_${randomUUID().replaceAll('-', '')}`],
+      );
+      // The job's request lands in the month before the current one; usage
+      // accrued then must still be quoted even though no billing_periods row
+      // exists for it. Timestamps are computed on UTC bounds so the fixture
+      // means the same instant in any session timezone.
+      const nowUtc = new Date();
+      const requestAt = new Date(
+        Date.UTC(nowUtc.getUTCFullYear(), nowUtc.getUTCMonth(), 1) - 3_600_000,
+      );
+      const requestMonthStart = Date.UTC(requestAt.getUTCFullYear(), requestAt.getUTCMonth(), 1);
+      await pool.query(
+        `INSERT INTO billing_egress_events (id,account_id,bytes_sent,occurred_at,object_key)
+         VALUES ($1,$2,$3,$4,'objects/drive-request-month')`,
+        [`egress-${randomUUID()}`, fixture.accountId, '107374182401', requestAt],
+      );
+      const driveName = (
+        await pool.query<{ name: string }>('SELECT name FROM drives WHERE id=$1', [fixture.driveId])
+      ).rows[0]!.name;
+      const queued = await consoleRequest(userId, `drives/${fixture.driveId}`, 'DELETE', {
+        confirmation: driveName,
+      });
+      expect(queued.status).toBe(202);
+      const jobId = ((await json(queued)).deletion as { id: string }).id;
+      await pool.query('UPDATE deletion_jobs SET requested_at=$2, not_before=now() WHERE id=$1', [
+        jobId,
+        requestAt,
+      ]);
+      await runDeletionMaintenance({ objectStore: s3, jobIds: [jobId] });
+      expect(
+        (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+          .completed_at,
+      ).not.toBeNull();
+      // The account survives a drive deletion, so its meter reports remain
+      // directly observable: the request month's usage was quoted.
+      const reports = await pool.query<{ period_start: Date }>(
+        'SELECT period_start FROM billing_meter_reports WHERE account_id=$1',
+        [fixture.accountId],
+      );
+      expect(reports.rows.map((row) => row.period_start.getTime())).toContain(requestMonthStart);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('bills deletion months on UTC bounds under a non-UTC session timezone', async () => {
+    const userId = `clerk_tz_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    vi.stubEnv('BILLING_DRIVE_MONTH_CENTS', '100');
+    vi.stubEnv('BILLING_STORAGE_GIB_MONTH_CENTS', '100');
+    vi.stubEnv('BILLING_EGRESS_GIB_CENTS', '100');
+    vi.stubEnv('BILLING_OPERATIONS_1000_CENTS', '100');
+    try {
+      await pool.query(
+        `INSERT INTO billing_accounts (account_id,plan,stripe_customer_id)
+         VALUES ($1,'developer',$2)`,
+        [fixture.accountId, `cus_${randomUUID().replaceAll('-', '')}`],
+      );
+      // deleting_at sits in the last UTC hour of the prior month — already the
+      // next day in Asia/Tokyo — so session-timezone month truncation would
+      // shift the billing window off the request month entirely.
+      const nowUtc = new Date();
+      const requestAt = new Date(
+        Date.UTC(nowUtc.getUTCFullYear(), nowUtc.getUTCMonth(), 1) - 3_600_000,
+      );
+      const requestMonthStart = Date.UTC(requestAt.getUTCFullYear(), requestAt.getUTCMonth(), 1);
+      await pool.query(
+        `INSERT INTO billing_egress_events (id,account_id,bytes_sent,occurred_at,object_key)
+         VALUES ($1,$2,$3,$4,'objects/tz-boundary')`,
+        [`egress-${randomUUID()}`, fixture.accountId, '107374182401', requestAt],
+      );
+      const queued = await consoleRequest(userId, 'account', 'DELETE', {
+        confirmation: 'DELETE MY ACCOUNT',
+      });
+      expect(queued.status).toBe(202);
+      const jobId = ((await json(queued)).deletion as { id: string }).id;
+      await pool.query('UPDATE accounts SET deleting_at=$2 WHERE id=$1', [
+        fixture.accountId,
+        requestAt,
+      ]);
+      await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+      // Run the worker on a fresh pool whose sessions start in Asia/Tokyo via
+      // startup options: month generation must not depend on the session
+      // timezone. vi.resetModules gives the re-imported worker its own
+      // getPool() singleton, leaving the shared pool untouched.
+      // Same database as the shared pool (CI leaves DATABASE_URL unset and
+      // relies on the local default).
+      const separator = databaseUrl.includes('?') ? '&' : '?';
+      vi.stubEnv(
+        'DATABASE_URL',
+        `${databaseUrl}${separator}options=${encodeURIComponent('-c timezone=Asia/Tokyo')}`,
+      );
+      vi.resetModules();
+      const tzDeletion = await import('./deletion');
+      const tzDb = await import('../db/client');
+      let reportPeriods: number[] = [];
+      try {
+        const zone = await tzDb.getPool().query<{ TimeZone: string }>('SHOW timezone');
+        expect(zone.rows[0]!.TimeZone).toBe('Asia/Tokyo');
+        await tzDeletion.runDeletionMaintenance({
+          objectStore: s3,
+          closeBilling: vi.fn(async () => true),
+          drainBilling: vi.fn(async () => {
+            const reports = await pool.query<{ period_start: Date }>(
+              'SELECT period_start FROM billing_meter_reports WHERE account_id=$1',
+              [fixture.accountId],
+            );
+            reportPeriods = reports.rows.map((row) => row.period_start.getTime());
+            await pool.query(
+              'UPDATE billing_meter_reports SET reported_at=now() WHERE account_id=$1',
+              [fixture.accountId],
+            );
+          }),
+          deleteIdentity: vi.fn(async () => undefined),
+          jobIds: [jobId],
+        });
+      } finally {
+        await tzDb.getPool().end();
+      }
+      expect(
+        (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+          .completed_at,
+      ).not.toBeNull();
+      expect(reportPeriods).toContain(requestMonthStart);
+      const receipts = await pool.query<{ period_start: Date }>(
+        'SELECT period_start FROM deletion_billing_receipts WHERE account_id=$1',
+        [fixture.accountId],
+      );
+      expect(receipts.rows.map((row) => row.period_start.getTime())).toContain(requestMonthStart);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('keeps a completed job sweepable until a clean sweep lands after the 24-hour cutoff', async () => {
+    const userId = `e2e_sweep_cutoff_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    expect(queued.status).toBe(202);
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    await runDeletionMaintenance({
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      drainBilling: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    });
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).not.toBeNull();
+
+    // Irreversible deletion began 25 hours ago, so the confirmation cutoff is
+    // one hour past. A clean sweep already landed at hour 23 — before the
+    // cutoff — so it cannot be the final sweep: the job must stay eligible.
+    await pool.query(
+      `UPDATE deletion_jobs
+          SET irreversible_started_at = now() - interval '25 hours',
+              completed_at = now() - interval '25 hours',
+              last_swept_at = now() - interval '2 hours',
+              last_error = NULL,
+              lease_until = NULL
+        WHERE id = $1`,
+      [jobId],
+    );
+    // A late upload lands after that pre-cutoff clean sweep.
+    await putVersionedObject(`objects/${fixture.accountId}/post-cutoff-late`, 'late upload');
+    await runDeletionMaintenance({ objectStore: s3, jobIds: [jobId] });
+
+    // The post-cutoff worker still selects the job and reclaims the object.
+    const swept = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: `objects/${fixture.accountId}/`,
+      }),
+    );
+    expect([...(swept.Versions ?? []), ...(swept.DeleteMarkers ?? [])]).toHaveLength(0);
+    const state = await pool.query<{ last_error: string | null; last_swept_at: Date | null }>(
+      'SELECT last_error,last_swept_at FROM deletion_jobs WHERE id=$1',
+      [jobId],
+    );
+    expect(state.rows[0]?.last_error).toBeNull();
+    expect(state.rows[0]?.last_swept_at).not.toBeNull();
+
+    // That sweep landed after the cutoff, so the job is now terminal: rewind
+    // last_swept_at to a post-cutoff, throttle-satisfying instant and prove
+    // the eligibility clause — not the throttle — keeps it unselected.
+    const terminal = new Date(Date.now() - 2 * 60_000);
+    await pool.query('UPDATE deletion_jobs SET last_swept_at=$2 WHERE id=$1', [jobId, terminal]);
+    const send = vi.fn(async (command: unknown) => s3.send(command as never));
+    await runDeletionMaintenance({
+      objectStore: { send } as unknown as S3Client,
+      jobIds: [jobId],
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(
+      (
+        await pool.query<{ last_swept_at: Date | null }>(
+          'SELECT last_swept_at FROM deletion_jobs WHERE id=$1',
+          [jobId],
+        )
+      ).rows[0]?.last_swept_at?.getTime(),
+    ).toBe(terminal.getTime());
+  });
+
+  it('rolls back the account cascade when the lease expires inside the final transaction', async () => {
+    const userId = `clerk_final_lease_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    expect(queued.status).toBe(202);
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    // Test-only seam: expire this job's lease inside the final transaction —
+    // after the first billing receipt insert, before the cascades and the
+    // conditional completion write. The completion UPDATE must then match zero
+    // rows and roll the whole transaction back.
+    const fn = `expire_final_lease_${randomUUID().replaceAll('-', '')}`;
+    await pool.query(`CREATE OR REPLACE FUNCTION ${fn}() RETURNS trigger AS $fn$
+      BEGIN
+        IF NEW.account_id = '${fixture.accountId}'::uuid THEN
+          UPDATE deletion_jobs SET lease_until = clock_timestamp() - interval '1 second'
+           WHERE id = '${jobId}'::uuid AND completed_at IS NULL;
+        END IF;
+        RETURN NEW;
+      END $fn$ LANGUAGE plpgsql`);
+    await pool.query(
+      `CREATE TRIGGER ${fn}_trg AFTER INSERT ON deletion_billing_receipts
+       FOR EACH ROW EXECUTE FUNCTION ${fn}()`,
+    );
+    try {
+      await runDeletionMaintenance({
+        objectStore: s3,
+        closeBilling: vi.fn(async () => true),
+        drainBilling: vi.fn(async () => {
+          await pool.query(
+            'UPDATE billing_meter_reports SET reported_at=now() WHERE account_id=$1',
+            [fixture.accountId],
+          );
+        }),
+        deleteIdentity: vi.fn(async () => undefined),
+        jobIds: [jobId],
+      });
+    } finally {
+      await pool.query(`DROP TRIGGER IF EXISTS ${fn}_trg ON deletion_billing_receipts`);
+      await pool.query(`DROP FUNCTION IF EXISTS ${fn}()`);
+    }
+
+    // Nothing partial committed: the account row, its receipts, and its
+    // identity tombstone all rolled back with the failed completion write,
+    // while the earlier irreversible marker stays durable.
+    const job = await pool.query<{
+      completed_at: Date | null;
+      irreversible_started_at: Date | null;
+      last_error: string | null;
+    }>('SELECT completed_at,irreversible_started_at,last_error FROM deletion_jobs WHERE id=$1', [
+      jobId,
+    ]);
+    expect(job.rows[0]?.completed_at).toBeNull();
+    expect(job.rows[0]?.irreversible_started_at).not.toBeNull();
+    expect(job.rows[0]?.last_error).toBe('Deletion cleanup is retryable.');
+    expect(
+      (await pool.query('SELECT 1 FROM accounts WHERE id=$1', [fixture.accountId])).rowCount,
+    ).toBe(1);
+    expect(
+      (
+        await pool.query('SELECT 1 FROM deletion_billing_receipts WHERE account_id=$1', [
+          fixture.accountId,
+        ])
+      ).rowCount,
+    ).toBe(0);
+    expect(
+      (
+        await pool.query('SELECT 1 FROM console_user_tombstones WHERE external_user_hash=$1', [
+          tokenHash(userId),
+        ])
+      ).rowCount,
+    ).toBe(0);
+
+    // The rolled-back lease leaves the job reclaimable: a clean retry completes
+    // the same deletion without resurrecting anything.
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    await runDeletionMaintenance({
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      drainBilling: vi.fn(async () => {
+        await pool.query('UPDATE billing_meter_reports SET reported_at=now() WHERE account_id=$1', [
+          fixture.accountId,
+        ]);
+      }),
+      deleteIdentity: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    });
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).not.toBeNull();
+    expect(
+      (await pool.query('SELECT 1 FROM accounts WHERE id=$1', [fixture.accountId])).rowCount,
+    ).toBe(0);
+  });
+
+  it('rolls back the drive cascade when the lease expires inside the final transaction', async () => {
+    const userId = `e2e_drive_final_lease_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const driveName = (
+      await pool.query<{ name: string }>('SELECT name FROM drives WHERE id=$1', [fixture.driveId])
+    ).rows[0]!.name;
+    const queued = await consoleRequest(userId, `drives/${fixture.driveId}`, 'DELETE', {
+      confirmation: driveName,
+    });
+    expect(queued.status).toBe(202);
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    // Test-only seam: expire this job's lease inside the drive's final
+    // transaction — at the api_keys update, after the claim check and before
+    // the drive delete and the conditional completion write.
+    const fn = `expire_drive_lease_${randomUUID().replaceAll('-', '')}`;
+    await pool.query(`CREATE OR REPLACE FUNCTION ${fn}() RETURNS trigger AS $fn$
+      BEGIN
+        IF NEW.id = '${fixture.keyId}'::uuid THEN
+          UPDATE deletion_jobs SET lease_until = clock_timestamp() - interval '1 second'
+           WHERE id = '${jobId}'::uuid AND completed_at IS NULL;
+        END IF;
+        RETURN NEW;
+      END $fn$ LANGUAGE plpgsql`);
+    await pool.query(
+      `CREATE TRIGGER ${fn}_trg AFTER UPDATE ON api_keys
+       FOR EACH ROW EXECUTE FUNCTION ${fn}()`,
+    );
+    try {
+      await runDeletionMaintenance({ objectStore: s3, jobIds: [jobId] });
+    } finally {
+      await pool.query(`DROP TRIGGER IF EXISTS ${fn}_trg ON api_keys`);
+      await pool.query(`DROP FUNCTION IF EXISTS ${fn}()`);
+    }
+
+    // Nothing from the cascade committed: the drive row survives, the job is
+    // not complete, and the irreversible marker stays durable.
+    const job = await pool.query<{
+      completed_at: Date | null;
+      irreversible_started_at: Date | null;
+      last_error: string | null;
+    }>('SELECT completed_at,irreversible_started_at,last_error FROM deletion_jobs WHERE id=$1', [
+      jobId,
+    ]);
+    expect(job.rows[0]?.completed_at).toBeNull();
+    expect(job.rows[0]?.irreversible_started_at).not.toBeNull();
+    expect(job.rows[0]?.last_error).toBe('Deletion cleanup is retryable.');
+    expect((await pool.query('SELECT 1 FROM drives WHERE id=$1', [fixture.driveId])).rowCount).toBe(
+      1,
+    );
+
+    // A clean retry finishes the same deletion.
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    await runDeletionMaintenance({ objectStore: s3, jobIds: [jobId] });
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).not.toBeNull();
+    expect((await pool.query('SELECT 1 FROM drives WHERE id=$1', [fixture.driveId])).rowCount).toBe(
+      0,
+    );
+  });
+
+  it('does not let a sweep that resumed a pre-cutoff cursor become the final sweep', async () => {
+    const fixture = await createConsoleFixture(`e2e_${randomUUID()}`);
+    const survivor = await createConsoleFixture(`e2e_${randomUUID()}`);
+    // A completed drive job whose drive row is gone. A live version on another
+    // account's drive still references a key under the deleted drive's prefix,
+    // so the sweep takes the preserving, cursor-checkpointed path.
+    await pool.query('DELETE FROM drives WHERE id=$1', [fixture.driveId]);
+    const prefix = `objects/${fixture.accountId}/${fixture.driveId}/`;
+    const preservedKey = `${prefix}0-pres`;
+    const behindKey = `${prefix}1-late-behind-cursor`;
+    const aheadKey = `${prefix}7-ahead-of-cursor`;
+    const file = await pool.query('INSERT INTO files (drive_id,path) VALUES ($1,$2) RETURNING id', [
+      survivor.driveId,
+      `/ref-${randomUUID()}`,
+    ]);
+    await pool.query(
+      `INSERT INTO versions (id,file_id,drive_id,object_key,ciphertext_size,wrapped_key,agent_id)
+       VALUES ($1,$2,$3,$4,5,'wrapped',$5)`,
+      [randomUUID(), file.rows[0]!.id, survivor.driveId, preservedKey, survivor.agentId],
+    );
+    const store = virtualVersionedStore(
+      prefix,
+      [preservedKey, behindKey, aheadKey].map((key) => ({ key })),
+    );
+    // Irreversible deletion began 25 hours ago, so the cutoff is one hour
+    // past. A sweep claim two hours ago — before the cutoff — began a scan,
+    // checkpointed a cursor past behindKey, and ran out of budget (dirty);
+    // behindKey then landed behind that cursor.
+    const job = await pool.query<{ id: string }>(
+      `INSERT INTO deletion_jobs
+         (kind,target_id,account_id,not_before,irreversible_started_at,completed_at,
+          last_swept_at,last_error,lease_until)
+       VALUES ('drive',$1,$2,now(),now()-interval '25 hours',now()-interval '25 hours',
+               now()-interval '2 minutes','Deletion cleanup is retryable.',NULL)
+       RETURNING id`,
+      [fixture.driveId, fixture.accountId],
+    );
+    const jobId = job.rows[0]!.id;
+    await pool.query(
+      `INSERT INTO deletion_s3_progress (job_id,prefix,mode,key_marker,scan_started_at)
+       VALUES ($1,$2,'versions',$3,now()-interval '2 hours')`,
+      [jobId, prefix, `${prefix}5-cursor`],
+    );
+    const adapters = {
+      objectStore: { send: store.send } as unknown as S3Client,
+      jobIds: [jobId],
+    };
+    const sweepState = async () =>
+      (
+        await pool.query<{ before_cutoff: boolean; last_error: string | null }>(
+          `SELECT last_swept_at < irreversible_started_at + interval '24 hours' AS before_cutoff,
+                  last_error
+             FROM deletion_jobs WHERE id=$1`,
+          [jobId],
+        )
+      ).rows[0];
+
+    // Pass one resumes the cursor: it reclaims aheadKey and reaches the end of
+    // the listing clean, but never re-lists behindKey. Its coverage dates from
+    // the pre-cutoff scan start, so it cannot be the final sweep.
+    await runDeletionMaintenance(adapters);
+    expect(store.deleted.map((entry) => entry.Key)).toEqual([aheadKey]);
+    expect(await sweepState()).toEqual({ before_cutoff: true, last_error: null });
+    expect(
+      (await pool.query('SELECT 1 FROM deletion_s3_progress WHERE job_id=$1', [jobId])).rowCount,
+    ).toBe(0);
+
+    // Pass two rescans from the head after the cutoff, reclaims behindKey,
+    // and its clean stamp is the post-cutoff terminal checkpoint.
+    await runDeletionMaintenance(adapters);
+    expect(store.deleted.map((entry) => entry.Key)).toEqual([aheadKey, behindKey]);
+    expect(store.remaining()).toBe(1);
+    expect(await sweepState()).toEqual({ before_cutoff: false, last_error: null });
+
+    // Terminal: even with the throttle satisfied the job is not selected.
+    await pool.query(
+      `UPDATE deletion_jobs SET last_swept_at=now()-interval '2 minutes' WHERE id=$1`,
+      [jobId],
+    );
+    const send = vi.fn(async (command: unknown) => s3.send(command as never));
+    await runDeletionMaintenance({
+      objectStore: { send } as unknown as S3Client,
+      jobIds: [jobId],
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('resumes a saved list-mode cursor after a cold-start version-listing 501', async () => {
+    const fixture = await createConsoleFixture(`e2e_${randomUUID()}`);
+    const survivor = await createConsoleFixture(`e2e_${randomUUID()}`);
+    // Completed drive job with a foreign reference under its prefix, so the
+    // sweep takes the preserving, cursor-checkpointed path.
+    await pool.query('DELETE FROM drives WHERE id=$1', [fixture.driveId]);
+    const prefix = `objects/${fixture.accountId}/${fixture.driveId}/`;
+    const file = await pool.query('INSERT INTO files (drive_id,path) VALUES ($1,$2) RETURNING id', [
+      survivor.driveId,
+      `/ref-${randomUUID()}`,
+    ]);
+    await pool.query(
+      `INSERT INTO versions (id,file_id,drive_id,object_key,ciphertext_size,wrapped_key,agent_id)
+       VALUES ($1,$2,$3,$4,5,'wrapped',$5)`,
+      [randomUUID(), file.rows[0]!.id, survivor.driveId, `${prefix}0-pres`, survivor.agentId],
+    );
+    const job = await pool.query<{ id: string }>(
+      `INSERT INTO deletion_jobs
+         (kind,target_id,account_id,not_before,irreversible_started_at,completed_at,
+          last_swept_at,last_error,lease_until)
+       VALUES ('drive',$1,$2,now(),now()-interval '25 hours',now()-interval '25 hours',
+               now()-interval '2 minutes','Deletion cleanup is retryable.',NULL)
+       RETURNING id`,
+      [fixture.driveId, fixture.accountId],
+    );
+    const jobId = job.rows[0]!.id;
+    // An earlier process on this backend already fell back to V2 and saved a
+    // list-mode checkpoint from a scan that began two hours ago.
+    await pool.query(
+      `INSERT INTO deletion_s3_progress (job_id,prefix,mode,continuation_token,scan_started_at)
+       VALUES ($1,$2,'list','saved-v2-token',now()-interval '2 hours')`,
+      [jobId, prefix],
+    );
+    // Backend without version listing: ListObjectVersions answers 501 and V2
+    // records the continuation token of every request for this prefix.
+    const v2Tokens: Array<string | undefined> = [];
+    const send = vi.fn(async (command: unknown) => {
+      if (command instanceof ListObjectVersionsCommand && command.input.Prefix === prefix)
+        throw Object.assign(new Error('not implemented'), { name: 'NotImplemented' });
+      if (command instanceof ListObjectsV2Command && command.input.Prefix === prefix) {
+        v2Tokens.push(command.input.ContinuationToken);
+        return { Contents: [], IsTruncated: false };
+      }
+      return s3.send(command as never);
+    });
+    // Cold module: versionListingSupported starts true again, so the saved
+    // list-mode cursor is ignored until the 501 probe flips the fallback.
+    vi.resetModules();
+    const cold = await import('./deletion');
+    const coldDb = await import('../db/client');
+    try {
+      await cold.runDeletionMaintenance({
+        objectStore: { send } as unknown as S3Client,
+        jobIds: [jobId],
+      });
+    } finally {
+      await coldDb.getPool().end();
+    }
+
+    // The V2 fallback resumed the saved token instead of restarting at the head.
+    expect(v2Tokens).toEqual(['saved-v2-token']);
+    // The resumed scan kept its pre-cutoff origin: clean, but not terminal.
+    const state = await pool.query<{ before_cutoff: boolean; last_error: string | null }>(
+      `SELECT last_swept_at < irreversible_started_at + interval '24 hours' AS before_cutoff,
+              last_error
+         FROM deletion_jobs WHERE id=$1`,
+      [jobId],
+    );
+    expect(state.rows[0]).toEqual({ before_cutoff: true, last_error: null });
+    expect(
+      (await pool.query('SELECT 1 FROM deletion_s3_progress WHERE job_id=$1', [jobId])).rowCount,
+    ).toBe(0);
+  });
+
+  it('never re-quotes settled months before a drive deletion request', async () => {
+    const userId = `e2e_drive_history_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    vi.stubEnv('BILLING_DRIVE_MONTH_CENTS', '100');
+    vi.stubEnv('BILLING_STORAGE_GIB_MONTH_CENTS', '100');
+    vi.stubEnv('BILLING_EGRESS_GIB_CENTS', '100');
+    vi.stubEnv('BILLING_OPERATIONS_1000_CENTS', '100');
+    try {
+      const customer = `cus_${randomUUID().replaceAll('-', '')}`;
+      await pool.query(
+        `INSERT INTO billing_accounts (account_id,plan,stripe_customer_id)
+         VALUES ($1,'developer',$2)`,
+        [fixture.accountId, customer],
+      );
+      // A settled month two months before the request: its 50 GiB storage
+      // peak sat inside the 100 GiB developer allowance, and its delivered
+      // report is the month's history.
+      const nowUtc = new Date();
+      const settledStart = new Date(Date.UTC(nowUtc.getUTCFullYear(), nowUtc.getUTCMonth() - 2, 1));
+      await pool.query(
+        `INSERT INTO billing_periods (account_id,period_start,plan,peak_storage_bytes,rates,base_cents)
+         VALUES ($1,$2,'developer',$3,$4::jsonb,2000)`,
+        [
+          fixture.accountId,
+          settledStart,
+          String(50n * 1024n ** 3n),
+          JSON.stringify({ drive: '100', storage: '100', egress: '100', operations: '100' }),
+        ],
+      );
+      const settledReport = randomUUID();
+      await pool.query(
+        `INSERT INTO billing_meter_reports (id,account_id,period_start,stripe_customer_id,cents,reported_at)
+         VALUES ($1,$2,$3,$4,1,now()-interval '40 days')`,
+        [settledReport, fixture.accountId, settledStart, customer],
+      );
+      const driveName = (
+        await pool.query<{ name: string }>('SELECT name FROM drives WHERE id=$1', [fixture.driveId])
+      ).rows[0]!.name;
+      const queued = await consoleRequest(userId, `drives/${fixture.driveId}`, 'DELETE', {
+        confirmation: driveName,
+      });
+      expect(queued.status).toBe(202);
+      const jobId = ((await json(queued)).deletion as { id: string }).id;
+      // The allowance changes after settlement: re-quoting the settled month
+      // with a 10 GiB storage allowance would bill 40 GiB of new overage.
+      await pool.query('UPDATE billing_accounts SET storage_limit_bytes=$2 WHERE account_id=$1', [
+        fixture.accountId,
+        String(10n * 1024n ** 3n),
+      ]);
+      await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+      await runDeletionMaintenance({ objectStore: s3, jobIds: [jobId] });
+      expect(
+        (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+          .completed_at,
+      ).not.toBeNull();
+      const history = await pool.query<{ id: string }>(
+        'SELECT id FROM billing_meter_reports WHERE account_id=$1 AND period_start=$2',
+        [fixture.accountId, settledStart],
+      );
+      expect(history.rows).toEqual([{ id: settledReport }]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('re-lists a key whose versions straddle a page after deleting the page-end version', async () => {
+    const fixture = await createConsoleFixture(`e2e_${randomUUID()}`);
+    const survivor = await createConsoleFixture(`e2e_${randomUUID()}`);
+    await pool.query('DELETE FROM drives WHERE id=$1', [fixture.driveId]);
+    const prefix = `objects/${fixture.accountId}/${fixture.driveId}/`;
+    // From the head, page one is 97 preserved keys + split-a v1..v3 (v4, v5
+    // follow). Its service marker names split-a v3, which the page deletes;
+    // resuming from that pair, the store (RGW semantics) would skip the rest
+    // of split-a. The same holds later for split-b behind 98 more preserved
+    // keys. The worker must keep the page's input pair and re-list instead.
+    const firstPreserved = await preserveKeys(survivor, `${prefix}0-pres-`, 97);
+    const secondPreserved = await preserveKeys(survivor, `${prefix}2-pres-`, 98);
+    const splitA = `${prefix}1-split-a`;
+    const splitB = `${prefix}3-split-b`;
+    const versions = ['v1', 'v2', 'v3', 'v4', 'v5'];
+    const store = virtualVersionedStore(prefix, [
+      ...[...firstPreserved, ...secondPreserved].map((key) => ({ key })),
+      ...versions.flatMap((versionId) => [
+        { key: splitA, versionId },
+        { key: splitB, versionId },
+      ]),
+    ]);
+    const job = await pool.query<{ id: string }>(
+      `INSERT INTO deletion_jobs
+         (kind,target_id,account_id,not_before,irreversible_started_at,completed_at,lease_until)
+       VALUES ('drive',$1,$2,now(),now(),now(),NULL) RETURNING id`,
+      [fixture.driveId, fixture.accountId],
+    );
+    const jobId = job.rows[0]!.id;
+    // The second listing of the prefix fails once: the pass stops right after
+    // committing page one's position, so the retry starts from that cursor.
+    let lists = 0;
+    const flaky = vi.fn(async (command: unknown) => {
+      if (
+        command instanceof ListObjectVersionsCommand &&
+        command.input.Prefix === prefix &&
+        ++lists === 2
+      )
+        throw new Error('transient list');
+      return store.send(command);
+    });
+    await runDeletionMaintenance({
+      objectStore: { send: flaky } as unknown as S3Client,
+      jobIds: [jobId],
+    });
+
+    // Page one's eligible versions are gone; the versions past its deleted
+    // marker are untouched. The committed position is page one's unchanged
+    // input pair — the head — not the deleted split-a v3 marker, and the
+    // write still records the scan (an unfinished progress row exists).
+    for (const versionId of ['v1', 'v2', 'v3']) expect(store.has(splitA, versionId)).toBe(false);
+    for (const versionId of ['v4', 'v5']) expect(store.has(splitA, versionId)).toBe(true);
+    const cursor = await pool.query<{
+      key_marker: string | null;
+      version_id_marker: string | null;
+      finished: boolean;
+    }>(
+      `SELECT key_marker, version_id_marker, finished_at IS NOT NULL AS finished
+         FROM deletion_s3_progress WHERE job_id=$1 AND prefix=$2`,
+      [jobId, prefix],
+    );
+    expect(cursor.rows).toEqual([{ key_marker: null, version_id_marker: null, finished: false }]);
+
+    // Across the retry, the resumed pass re-lists from that position: it
+    // reaches split-a v4, v5, advances on a surviving service marker, replays
+    // split-b's page after deleting its marker version, and reclaims every
+    // remaining version; preserved keys are never deleted.
+    await pool.query(
+      `UPDATE deletion_jobs SET last_swept_at=now()-interval '2 minutes',lease_until=NULL
+        WHERE id=$1`,
+      [jobId],
+    );
+    await runDeletionMaintenance({
+      objectStore: { send: store.send } as unknown as S3Client,
+      jobIds: [jobId],
+    });
+    for (const versionId of versions) {
+      expect(store.has(splitA, versionId)).toBe(false);
+      expect(store.has(splitB, versionId)).toBe(false);
+    }
+    expect(store.remaining()).toBe(firstPreserved.length + secondPreserved.length);
+    expect(store.deleted).toHaveLength(versions.length * 2);
+    expect(
+      (await pool.query('SELECT last_error FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .last_error,
+    ).toBeNull();
+  });
+
+  it('finishes a sweep whose prefixes need several passes and run out of phase after a crash', async () => {
+    const fixture = await createConsoleFixture(`e2e_${randomUUID()}`);
+    const survivor = await createConsoleFixture(`e2e_${randomUUID()}`);
+    await pool.query('DELETE FROM drives WHERE id=$1', [fixture.driveId]);
+    const objectsPrefix = `objects/${fixture.accountId}/${fixture.driveId}/`;
+    const stagingPrefix = `staging/${fixture.accountId}/${fixture.driveId}/`;
+    // Each prefix holds more preserved entries than one pass's 100-page scan
+    // budget, then one orphan: each needs two invocations to finish.
+    const preservedCount = 10050;
+    const objectsPreserved = await preserveKeys(survivor, `${objectsPrefix}pres-`, preservedCount);
+    const stagingPreserved = await preserveKeys(survivor, `${stagingPrefix}pres-`, preservedCount);
+    const objectsStore = virtualVersionedStore(objectsPrefix, [
+      ...objectsPreserved.map((key) => ({ key })),
+      { key: `${objectsPrefix}zzz-orphan` },
+    ]);
+    const stagingStore = virtualVersionedStore(
+      stagingPrefix,
+      [...stagingPreserved.map((key) => ({ key })), { key: `${stagingPrefix}zzz-orphan` }],
+      undefined,
+      objectsStore.send,
+    );
+    const job = await pool.query<{ id: string }>(
+      `INSERT INTO deletion_jobs
+         (kind,target_id,account_id,not_before,irreversible_started_at,completed_at,lease_until)
+       VALUES ('drive',$1,$2,now(),now(),now(),NULL) RETURNING id`,
+      [fixture.driveId, fixture.accountId],
+    );
+    const jobId = job.rows[0]!.id;
+    let crash = true;
+    const send = vi.fn(async (command: unknown) => {
+      // Invocation one crashes on its first staging listing, after objects
+      // used its whole scan budget: the two prefixes are now out of phase.
+      if (
+        crash &&
+        command instanceof ListObjectVersionsCommand &&
+        command.input.Prefix === stagingPrefix
+      ) {
+        crash = false;
+        throw new Error('worker crashed');
+      }
+      return stagingStore.send(command);
+    });
+    const adapters = { objectStore: { send } as unknown as S3Client, jobIds: [jobId] };
+    const rearm = () =>
+      pool.query(
+        `UPDATE deletion_jobs SET last_swept_at=now()-interval '2 minutes',lease_until=NULL
+          WHERE id=$1`,
+        [jobId],
+      );
+    const objectsLists = () =>
+      objectsStore.send.mock.calls.filter(
+        ([command]) =>
+          command instanceof ListObjectVersionsCommand && command.input.Prefix === objectsPrefix,
+      ).length;
+    const progress = async () =>
+      (
+        await pool.query<{ prefix: string; finished: boolean }>(
+          `SELECT prefix, finished_at IS NOT NULL AS finished
+             FROM deletion_s3_progress WHERE job_id=$1 ORDER BY prefix`,
+          [jobId],
+        )
+      ).rows;
+
+    await runDeletionMaintenance(adapters);
+    // Invocation two: objects finishes, staging uses its whole budget. The
+    // finished objects prefix keeps its marker instead of being cleared.
+    await rearm();
+    await runDeletionMaintenance(adapters);
+    expect(await progress()).toEqual([
+      { prefix: objectsPrefix, finished: true },
+      { prefix: stagingPrefix, finished: false },
+    ]);
+    expect(objectsStore.has(`${objectsPrefix}zzz-orphan`)).toBe(false);
+
+    // Invocation three skips the finished objects prefix (no listing at all)
+    // and finishes staging, so the whole pass completes: clean, group cleared.
+    const listsBefore = objectsLists();
+    await rearm();
+    await runDeletionMaintenance(adapters);
+    expect(objectsLists()).toBe(listsBefore);
+    expect(stagingStore.has(`${stagingPrefix}zzz-orphan`)).toBe(false);
+    expect(objectsStore.remaining()).toBe(preservedCount);
+    expect(stagingStore.remaining()).toBe(preservedCount);
+    expect(
+      (await pool.query('SELECT last_error FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .last_error,
+    ).toBeNull();
+    expect(await progress()).toEqual([]);
+  });
+
+  it('re-sweeps a legacy clean sweep that finished after the cutoff but began before it', async () => {
+    const legacy = await createConsoleFixture(`e2e_${randomUUID()}`);
+    const confirmed = await createConsoleFixture(`e2e_${randomUUID()}`);
+    for (const fixture of [legacy, confirmed])
+      await pool.query('DELETE FROM drives WHERE id=$1', [fixture.driveId]);
+    // Irreversible deletion began 25 hours ago, so the cutoff is one hour
+    // past. Older releases stamped last_swept_at with a clean sweep's FINISH
+    // time and left clean_sweep_started_at unset; last_attempt_at is that
+    // sweep's claim. The legacy job's sweep started 90 minutes ago (before
+    // the cutoff) and finished 30 minutes ago (after it); the confirmed job's
+    // sweep started 50 minutes ago, after the cutoff.
+    const insertLegacy = async (fixture: { driveId: string; accountId: string }, start: string) =>
+      (
+        await pool.query<{ id: string }>(
+          `INSERT INTO deletion_jobs
+             (kind,target_id,account_id,not_before,irreversible_started_at,completed_at,
+              last_attempt_at,last_swept_at,last_error,lease_until)
+           VALUES ('drive',$1,$2,now(),now()-interval '25 hours',now()-interval '25 hours',
+                   now()-$3::interval,now()-interval '30 minutes',NULL,NULL)
+           RETURNING id`,
+          [fixture.driveId, fixture.accountId, start],
+        )
+      ).rows[0]!.id;
+    const legacyJob = await insertLegacy(legacy, '90 minutes');
+    const confirmedJob = await insertLegacy(confirmed, '50 minutes');
+    // A late upload the pre-cutoff scan may have missed.
+    const lateKey = `objects/${legacy.accountId}/${legacy.driveId}/late-${randomUUID()}`;
+    await putVersionedObject(lateKey, 'late upload');
+
+    // The confirmed legacy job carries valid evidence of a post-cutoff start.
+    const untouched = vi.fn(async (command: unknown) => s3.send(command as never));
+    await runDeletionMaintenance({
+      objectStore: { send: untouched } as unknown as S3Client,
+      jobIds: [confirmedJob],
+    });
+    expect(untouched).not.toHaveBeenCalled();
+
+    // The terminal-looking legacy job is still selected and reclaims the
+    // late object; its new clean sweep records a post-cutoff scan start.
+    await runDeletionMaintenance({ objectStore: s3, jobIds: [legacyJob] });
+    const remaining = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: `objects/${legacy.accountId}/${legacy.driveId}/`,
+      }),
+    );
+    expect([...(remaining.Versions ?? []), ...(remaining.DeleteMarkers ?? [])]).toHaveLength(0);
+    const state = await pool.query<{ last_error: string | null; past_cutoff: boolean }>(
+      `SELECT last_error,
+              clean_sweep_started_at >= irreversible_started_at + interval '24 hours'
+                AS past_cutoff
+         FROM deletion_jobs WHERE id=$1`,
+      [legacyJob],
+    );
+    expect(state.rows[0]).toEqual({ last_error: null, past_cutoff: true });
   });
 });

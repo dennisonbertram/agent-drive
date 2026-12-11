@@ -8,6 +8,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { getPool, withTransaction } from '../db/client';
 import { queueBillingDeliveries, billingState } from '../billing/ledger';
+import { monthBounds } from '../billing/policy';
 import { closeStripeBillingForDeletion } from '../billing/providers';
 import { drainOutboxes } from '../billing/maintenance';
 import { storageBucket, storageClient } from './storage';
@@ -36,8 +37,31 @@ type DeletionJob = {
   target_id: string;
   account_id: string;
   lease_until: string;
+  requested_at: Date;
   completed_at: Date | null;
 };
+
+// UTC month starts from the month containing `since` through the month before
+// the current one — the deletion billing window. Computed in JS on UTC
+// boundaries: date_trunc/generate_series over timestamptz follows the session
+// timezone and could shift the window across a month boundary. "Current" is
+// the database clock billingState itself uses, so app/DB clock skew at a
+// month boundary cannot drop the month before the one billingState treats as
+// current.
+async function billingWindowMonths(client: PoolClient, since: Date) {
+  const clock = await client.query<{ now: Date }>('SELECT now() AS now');
+  const months: Date[] = [];
+  const last = monthBounds(clock.rows[0]!.now).start;
+  last.setUTCMonth(last.getUTCMonth() - 1);
+  for (
+    let cursor = monthBounds(since).start;
+    cursor.getTime() <= last.getTime();
+    cursor = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, 1))
+  ) {
+    months.push(new Date(cursor));
+  }
+  return months;
+}
 
 async function renewClaim(job: Pick<DeletionJob, 'id' | 'lease_until'>) {
   const claim = await getPool().query<{ lease_until: string }>(
@@ -90,27 +114,185 @@ async function foreignReferencedKeys(prefix: string, ownerAccountId: string) {
 // is empty or a single transferred drive's objects.
 const PRESERVE_SCAN_PAGE_LIMIT = 100;
 
+type S3Progress = {
+  mode: 'versions' | 'list';
+  keyMarker: string | null;
+  versionIdMarker: string | null;
+  continuationToken: string | null;
+  finished: boolean;
+};
+
+// Durable listing position for one (job, prefix) pair, committed after every
+// processed page so a pass that exhausts its scan budget resumes where it
+// stopped instead of re-walking preserved entries from the head. Reads are
+// unguarded: a stale worker resuming an old position only re-lists entries it
+// already handled, and deletes are idempotent.
+//
+// Versions-mode cursors are the service's opaque NextKeyMarker +
+// NextVersionIdMarker pair, persisted and sent back unchanged. A pair only
+// replaces the page's input pair once the whole page was processed and the
+// exact (Key, VersionId) it names was not deleted by that page's batch: some
+// implementations (Ceph RGW) advance past the whole key when the marker
+// version no longer exists, which would skip the key's remaining versions.
+// Otherwise the input pair is kept and the same page is listed again; its
+// deleted entries are gone, so the replay makes progress. Every advanced pair
+// therefore names a preserved entry (or the first entry not returned).
+//
+// A finished row (finished_at set) records that its prefix was exhausted in
+// the current logical pass, with the pass's scan_started_at kept. Later
+// invocations skip that prefix until every prefix of the job's pass is
+// finished and the group is cleared atomically under the exact live claim
+// (the completion transaction for purges, the clean-sweep checkpoint for
+// sweeps). Clearing each prefix on its own would let two prefixes that each
+// need several invocations restart out of phase forever.
+async function loadS3Progress(jobId: string, prefix: string) {
+  const { rows } = await getPool().query<S3Progress>(
+    `SELECT mode, key_marker AS "keyMarker", version_id_marker AS "versionIdMarker",
+            continuation_token AS "continuationToken", finished_at IS NOT NULL AS finished
+       FROM deletion_s3_progress WHERE job_id=$1 AND prefix=$2`,
+    [jobId, prefix],
+  );
+  return rows[0] ?? null;
+}
+
+// Every progress write first locks the job row and re-verifies the exact
+// claimed lease token is still live, all inside one transaction with the
+// cursor write: a worker that lost its claim cannot persist a position a
+// successor would resume from. The job row is locked before the progress row —
+// the same order the final cascade transaction uses — so the two cannot
+// deadlock. S3 listing and deletes never happen inside this transaction.
+async function withS3ProgressClaim<T>(
+  job: Pick<DeletionJob, 'id' | 'lease_until'>,
+  write: (client: PoolClient) => Promise<T>,
+) {
+  return withTransaction(async (client) => {
+    const claim = await client.query(
+      `SELECT id FROM deletion_jobs
+        WHERE id=$1 AND lease_until=$2::timestamptz
+          AND lease_until > clock_timestamp()
+        FOR UPDATE`,
+      [job.id, job.lease_until],
+    );
+    if (!claim.rowCount) throw new Error('Deletion claim expired.');
+    return write(client);
+  });
+}
+
+// scan_started_at is when the scan this cursor belongs to began from the head:
+// the claim time (deletion_jobs.last_attempt_at, written only by the claim
+// that owns this lease) for a scan this invocation started, or the stored
+// value carried forward while resuming. Entries behind the cursor are not
+// re-listed on resume, so a clean result only proves the prefix was clean of
+// objects present when the scan began — the completed-job sweep stamps that
+// instant, not its finish time, as last_swept_at.
+// `finished` marks the prefix exhausted for this logical pass (markers
+// cleared); otherwise the row is an in-progress cursor.
+async function saveS3Progress(
+  job: Pick<DeletionJob, 'id' | 'lease_until'>,
+  prefix: string,
+  progress: Omit<S3Progress, 'finished'>,
+  resumed: boolean,
+  finished = false,
+) {
+  await withS3ProgressClaim(job, (client) =>
+    client.query(
+      `INSERT INTO deletion_s3_progress
+         (job_id, prefix, mode, key_marker, version_id_marker, continuation_token,
+          scan_started_at, finished_at, updated_at)
+       SELECT $1,$2,$3,$4,$5,$6,j.last_attempt_at,
+              CASE WHEN $8::boolean THEN clock_timestamp() END,clock_timestamp()
+         FROM deletion_jobs j WHERE j.id=$1
+       ON CONFLICT (job_id, prefix) DO UPDATE SET
+         mode=EXCLUDED.mode, key_marker=EXCLUDED.key_marker,
+         version_id_marker=EXCLUDED.version_id_marker,
+         continuation_token=EXCLUDED.continuation_token,
+         scan_started_at=CASE WHEN $7::boolean THEN deletion_s3_progress.scan_started_at
+                              ELSE EXCLUDED.scan_started_at END,
+         finished_at=EXCLUDED.finished_at,
+         updated_at=EXCLUDED.updated_at`,
+      [
+        job.id,
+        prefix,
+        progress.mode,
+        finished ? null : progress.keyMarker,
+        finished ? null : progress.versionIdMarker,
+        finished ? null : progress.continuationToken,
+        resumed,
+        finished,
+      ],
+    ),
+  );
+}
+
+// Drops an unfinished cursor that no longer applies (the prefix lost every
+// foreign reference and is now rescanned from the head in one pass).
+async function clearS3Progress(job: Pick<DeletionJob, 'id' | 'lease_until'>, prefix: string) {
+  await withS3ProgressClaim(job, (client) =>
+    client.query(
+      'DELETE FROM deletion_s3_progress WHERE job_id=$1 AND prefix=$2 AND finished_at IS NULL',
+      [job.id, prefix],
+    ),
+  );
+}
+
 // purgePrefix variant for prefixes holding keys another account still
 // references: paginates the whole prefix with S3 key markers (the plain
 // purgePrefix re-lists from the head because deleted rows shrink it; preserved
 // rows never do), deletes every unpreserved entry in bounded batches, and
-// reports empty only after a full scan finds nothing left to remove.
+// reports empty only after a full scan finds nothing left to remove. The S3
+// position is checkpointed in deletion_s3_progress after each processed page
+// so preserved entries larger than one pass's scan budget cannot pin every
+// invocation to the same head page.
 async function purgePrefixPreserving(
   store: S3Client,
   prefix: string,
   preserved: ReadonlySet<string>,
-  beforeBatch?: () => Promise<void>,
+  beforeBatch: (() => Promise<void>) | undefined,
+  job: Pick<DeletionJob, 'id' | 'lease_until'> | undefined,
+  existing: S3Progress | null,
 ) {
   let removed = 0;
   let pages = 0;
   let useVersions = versionListingSupported;
+  // Versions-mode input pair for the next request; undefined means the head.
   let keyMarker: string | undefined;
   let versionIdMarker: string | undefined;
   let continuationToken: string | undefined;
+  // Whether this pass continues the stored scan (keeping its scan_started_at)
+  // or starts a new one from the head (a mode mismatch or the fallback below).
+  let resumed = false;
+  if (existing && existing.mode === (useVersions ? 'versions' : 'list')) {
+    resumed = true;
+    keyMarker = existing.keyMarker ?? undefined;
+    versionIdMarker = existing.versionIdMarker ?? undefined;
+    continuationToken = existing.continuationToken ?? undefined;
+  }
+  // Exhausted: keep the row as this prefix's finished marker for the logical
+  // pass (see loadS3Progress) rather than deleting it.
+  const finish = async () => {
+    if (job)
+      await saveS3Progress(
+        job,
+        prefix,
+        {
+          mode: useVersions ? 'versions' : 'list',
+          keyMarker: null,
+          versionIdMarker: null,
+          continuationToken: null,
+        },
+        resumed,
+        true,
+      );
+    return true;
+  };
   while (pages < PRESERVE_SCAN_PAGE_LIMIT && removed < batchSize) {
     pages += 1;
     let entries: Array<{ Key: string; VersionId?: string | undefined }>;
     let truncated: boolean;
+    // The service's outgoing pair for a truncated versions page. It replaces
+    // the input pair only after the checks below; until then the input pair
+    // stays intact so the page can be listed again.
+    let next: { Key: string; VersionId: string } | undefined;
     if (useVersions) {
       try {
         const listed = await store.send(
@@ -119,7 +301,10 @@ async function purgePrefixPreserving(
             Prefix: prefix,
             MaxKeys: batchSize,
             ...(keyMarker !== undefined
-              ? { KeyMarker: keyMarker, VersionIdMarker: versionIdMarker }
+              ? {
+                  KeyMarker: keyMarker,
+                  ...(versionIdMarker !== undefined ? { VersionIdMarker: versionIdMarker } : {}),
+                }
               : {}),
           }),
         );
@@ -127,17 +312,31 @@ async function purgePrefixPreserving(
           .filter((entry) => entry.Key)
           .map((entry) => ({ Key: entry.Key!, VersionId: entry.VersionId }));
         truncated = !!listed.IsTruncated;
-        keyMarker = listed.NextKeyMarker;
-        versionIdMarker = listed.NextVersionIdMarker;
+        // A truncated listing without both continuation markers cannot be
+        // resumed safely: persisting nothing would restart the next pass at
+        // the head and re-scan the same preserved entries forever.
+        if (truncated) {
+          if (listed.NextKeyMarker === undefined || listed.NextVersionIdMarker === undefined)
+            throw new Error('Object version listing did not return continuation markers.');
+          next = { Key: listed.NextKeyMarker, VersionId: listed.NextVersionIdMarker };
+        }
       } catch (error) {
         if (!isUnimplemented(error)) throw error;
         versionListingSupported = false;
         useVersions = false;
-        // Restart the scan on the plain listing; already-deleted objects stay
-        // gone and preserved keys are skipped again by the set.
+        // Switch to the plain listing. versionListingSupported resets on every
+        // cold start, so a backend without version listing reaches this probe
+        // each process: a saved list-mode checkpoint (ignored above while the
+        // flag still read true) must be resumed here, keeping its scan origin,
+        // or repeated cold invocations would restart at the head and never
+        // get past the scan budget. Only without a usable list-mode cursor —
+        // none saved, or a versions-mode one that does not apply to V2 — does
+        // the scan restart from the head; deleted objects stay gone and
+        // preserved keys are skipped again by the set.
         keyMarker = undefined;
         versionIdMarker = undefined;
-        continuationToken = undefined;
+        resumed = existing?.mode === 'list';
+        continuationToken = resumed ? (existing!.continuationToken ?? undefined) : undefined;
         continue;
       }
     } else {
@@ -151,26 +350,75 @@ async function purgePrefixPreserving(
       );
       entries = (listed.Contents ?? []).flatMap((entry) => (entry.Key ? [{ Key: entry.Key }] : []));
       truncated = !!listed.IsTruncated;
+      if (truncated && listed.NextContinuationToken === undefined)
+        throw new Error('Object listing did not return a continuation token.');
       continuationToken = listed.NextContinuationToken;
     }
-    if (!entries.length) return true;
-    const batch = entries
-      .filter((entry) => !preserved.has(entry.Key))
-      .slice(0, batchSize - removed);
-    if (batch.length) {
-      // Same re-verification as purgePrefix: a cancelled target or a lost
-      // lease must stop object deletion rather than race the check.
-      await beforeBatch?.();
-      const deleted = await store.send(
-        new DeleteObjectsCommand({
-          Bucket: storageBucket(),
-          Delete: { Objects: batch, Quiet: true },
-        }),
-      );
-      if (deleted.Errors?.length) throw new Error('Object deletion was incomplete.');
-      removed += batch.length;
+    // A page is only fully processed when every eligible entry fit the
+    // remaining delete budget. A truncated page cut short by the budget must
+    // be replayed: persisting its Next markers would skip the unprocessed tail
+    // forever. Leaving the cursor at this page's input position is safe —
+    // exact-version deletes are idempotent and preserved entries are
+    // re-filtered on the replay.
+    let pageComplete = true;
+    let batch: typeof entries = [];
+    if (!entries.length) {
+      if (!truncated) return finish();
+    } else {
+      const eligible = entries.filter((entry) => !preserved.has(entry.Key));
+      batch = eligible.slice(0, batchSize - removed);
+      if (batch.length) {
+        // Same re-verification as purgePrefix: a cancelled target or a lost
+        // lease must stop object deletion rather than race the check.
+        await beforeBatch?.();
+        const deleted = await store.send(
+          new DeleteObjectsCommand({
+            Bucket: storageBucket(),
+            Delete: { Objects: batch, Quiet: true },
+          }),
+        );
+        if (deleted.Errors?.length) throw new Error('Object deletion was incomplete.');
+        removed += batch.length;
+      }
+      pageComplete = eligible.length === batch.length;
+      if (!truncated) {
+        // Clean only when this final page's eligible entries all fit the
+        // remaining budget: preserved references may be ignored, but an
+        // eligible entry left unprocessed means the prefix is not clean.
+        return pageComplete ? finish() : false;
+      }
     }
-    if (!truncated) return true;
+    // An incomplete page keeps its input pair (in memory and in the DB); the
+    // budget is spent, so the loop ends and the next invocation replays it.
+    if (!pageComplete) continue;
+    // The whole page was processed. Advance to the service's pair only if the
+    // exact entry it names was not deleted by this batch — it may also name
+    // the first entry not returned, which is never in the batch. If it was
+    // deleted, keep the input pair and list the same page again: its deleted
+    // entries are gone, so the replay makes progress.
+    const out = next;
+    if (out && !batch.some((entry) => entry.Key === out.Key && entry.VersionId === out.VersionId)) {
+      keyMarker = out.Key;
+      versionIdMarker = out.VersionId;
+    }
+    // Commit the position — advanced or the unchanged input pair — under the
+    // exact live lease. Persisting an unchanged input pair still records this
+    // scan's origin (scan_started_at) so its provenance survives a replay.
+    // Deletes replay idempotently if this write or a later step fails.
+    if (job) {
+      await saveS3Progress(
+        job,
+        prefix,
+        {
+          mode: useVersions ? 'versions' : 'list',
+          keyMarker: useVersions ? (keyMarker ?? null) : null,
+          versionIdMarker: useVersions ? (versionIdMarker ?? null) : null,
+          continuationToken: useVersions ? null : (continuationToken ?? null),
+        },
+        resumed,
+      );
+      resumed = true;
+    }
   }
   return false;
 }
@@ -180,10 +428,21 @@ export async function purgePrefix(
   prefix: string,
   beforeBatch?: () => Promise<void>,
   preservedOwnerId?: string,
+  job?: Pick<DeletionJob, 'id' | 'lease_until'>,
 ) {
   if (preservedOwnerId) {
+    const existing = job ? await loadS3Progress(job.id, prefix) : null;
+    // Already exhausted in this logical pass: skip until the whole group is
+    // finished and cleared (see loadS3Progress).
+    if (existing?.finished) return true;
     const preserved = await foreignReferencedKeys(prefix, preservedOwnerId);
-    if (preserved.size) return purgePrefixPreserving(store, prefix, preserved, beforeBatch);
+    if (preserved.size)
+      return purgePrefixPreserving(store, prefix, preserved, beforeBatch, job, existing);
+    // No live foreign references remain under this prefix: any saved position
+    // is stale (the preserved set that justified it is gone), so drop it and
+    // let the plain head-rescan below reclaim everything, including entries a
+    // preserving pass had skipped.
+    if (job && existing) await clearS3Progress(job, prefix);
   }
   let removed = 0;
   while (removed < batchSize) {
@@ -494,7 +753,7 @@ async function purgeForeign(
   let empty = true;
   for (const prefix of await foreignPrefixes(job.account_id, driveId)) {
     await renewClaim(job);
-    empty = (await purgePrefix(store, prefix, beforeBatch, job.account_id)) && empty;
+    empty = (await purgePrefix(store, prefix, beforeBatch, job.account_id, job)) && empty;
   }
   return empty;
 }
@@ -523,6 +782,7 @@ async function purgeDrive(store: S3Client, job: DeletionJob) {
     `objects/${job.account_id}/${job.target_id}/`,
     guard,
     job.account_id,
+    job,
   );
   await renewClaim(job);
   const stagingEmpty = await purgePrefix(
@@ -530,6 +790,7 @@ async function purgeDrive(store: S3Client, job: DeletionJob) {
     `staging/${job.account_id}/${job.target_id}/`,
     guard,
     job.account_id,
+    job,
   );
   const foreignEmpty = await purgeForeign(store, job, job.target_id, guard);
   if (!objectEmpty || !stagingEmpty || !foreignEmpty) return false;
@@ -556,8 +817,21 @@ async function purgeDrive(store: S3Client, job: DeletionJob) {
        ON CONFLICT (object_key_hash) DO NOTHING`,
       [job.target_id, job.account_id],
     );
-    const state = await billingState(client, job.account_id);
-    await queueBillingDeliveries(client, state);
+    // Quote exactly the UTC months from the job's request month through the
+    // current (finalization) month — including months without a
+    // billing_periods row, so execution crossing a month boundary cannot omit
+    // usage. Months before the request are settled history and are never
+    // re-quoted: billingState applies the account's current allowance (for
+    // example a changed storage_limit_bytes), which could otherwise queue a
+    // new report against an already-settled month. The account survives a
+    // drive deletion, so its regular billing keeps owning earlier months.
+    for (const periodStart of [
+      undefined,
+      ...(await billingWindowMonths(client, new Date(job.requested_at))),
+    ]) {
+      const state = await billingState(client, job.account_id, periodStart);
+      await queueBillingDeliveries(client, state);
+    }
     await client.query(
       `UPDATE billing_egress_events SET drive_id=NULL, object_key='deleted'
         WHERE drive_id=$1`,
@@ -587,6 +861,22 @@ async function purgeDrive(store: S3Client, job: DeletionJob) {
       job.target_id,
       job.account_id,
     ]);
+    // Same final guard as the account purge: completion is recorded in this
+    // transaction, conditional on the exact claimed lease still being live
+    // now — the billing work above can outlive the lease taken at the top.
+    // Zero rows rolls back the whole metadata cascade. processJob sees the
+    // already-completed row and accepts it. The job row is already locked
+    // here, so cursor cleanup keeps the deletion_jobs -> deletion_s3_progress
+    // order.
+    const completed = await client.query(
+      `UPDATE deletion_jobs SET completed_at=now(), lease_until=NULL, last_error=NULL
+        WHERE id=$1 AND lease_until=$2::timestamptz AND completed_at IS NULL
+          AND lease_until > clock_timestamp()
+        RETURNING id`,
+      [job.id, job.lease_until],
+    );
+    if (!completed.rowCount) throw new Error('Deletion claim expired.');
+    await client.query('DELETE FROM deletion_s3_progress WHERE job_id=$1', [job.id]);
   });
   return true;
 }
@@ -605,9 +895,9 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
     await assertAccountPurgeActive(job);
     const guard = accountPurgeGuard(job);
     await renewClaim(job);
-    const objectsEmpty = await purgePrefix(store, `objects/${targetId}/`, guard, targetId);
+    const objectsEmpty = await purgePrefix(store, `objects/${targetId}/`, guard, targetId, job);
     await renewClaim(job);
-    const stagingEmpty = await purgePrefix(store, `staging/${targetId}/`, guard, targetId);
+    const stagingEmpty = await purgePrefix(store, `staging/${targetId}/`, guard, targetId, job);
     await assertAccountPurgeActive(job);
     return objectsEmpty && stagingEmpty;
   }
@@ -643,16 +933,12 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
     // month boundary cannot omit usage that never got its own period row.
     // billingState is idempotent per period, so overlapping the existing
     // rows costs nothing; months before the request stay covered by them.
-    const windowMonths = await client.query<{ period_start: Date }>(
-      `SELECT generate_series(
-          date_trunc('month', $1::timestamptz),
-          date_trunc('month', now()) - interval '1 month',
-          interval '1 month') AS period_start`,
-      [account.rows[0]!.deleting_at],
-    );
+    // The window is generated on explicit UTC month bounds — session
+    // timezone must never shift which periods get billed.
+    const windowMonths = await billingWindowMonths(client, new Date(account.rows[0]!.deleting_at!));
     const periodStarts = [
       undefined,
-      ...windowMonths.rows.map((row) => row.period_start),
+      ...windowMonths,
       ...periods.rows.map((row) => row.period_start),
     ];
     for (const periodStart of periodStarts) {
@@ -760,9 +1046,9 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
   }
   const guard = accountPurgeGuard(job);
   await renewClaim(job);
-  const objectsEmpty = await purgePrefix(store, `objects/${targetId}/`, guard, targetId);
+  const objectsEmpty = await purgePrefix(store, `objects/${targetId}/`, guard, targetId, job);
   await renewClaim(job);
-  const stagingEmpty = await purgePrefix(store, `staging/${targetId}/`, guard, targetId);
+  const stagingEmpty = await purgePrefix(store, `staging/${targetId}/`, guard, targetId, job);
   const foreignEmpty = await purgeForeign(store, job, null, guard);
   if (!objectsEmpty || !stagingEmpty || !foreignEmpty) return false;
   const accountRemoved = await withTransaction(async (client) => {
@@ -796,16 +1082,11 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
     // Same request-month window as the marker transaction: receipts must
     // cover every month the grace period can bill, including months that
     // only gained a billing_periods row moments ago or never had usage.
-    const windowMonths = await client.query<{ period_start: Date }>(
-      `SELECT generate_series(
-          date_trunc('month', $1::timestamptz),
-          date_trunc('month', now()) - interval '1 month',
-          interval '1 month') AS period_start`,
-      [locked.rows[0]!.deleting_at],
-    );
+    // Explicit UTC bounds, same as the marker transaction.
+    const windowMonths = await billingWindowMonths(client, new Date(locked.rows[0]!.deleting_at!));
     for (const periodStart of [
       undefined,
-      ...windowMonths.rows.map((row) => row.period_start),
+      ...windowMonths,
       ...periods.rows.map((row) => row.period_start),
     ]) {
       const state = await billingState(client, targetId, periodStart, { allowDeleting: true });
@@ -862,12 +1143,28 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
     await client.query('DELETE FROM accounts WHERE id = $1', [targetId]);
     // Completion is recorded in this same transaction: a lost acknowledgement
     // cannot resurrect the job, and processJob treats the already-completed row
-    // (lease cleared) as done rather than failing the claim check.
-    await client.query(
+    // (lease cleared) as done rather than failing the claim check. The update
+    // is conditional on the exact claimed lease still being live at the moment
+    // completion is recorded — the billing/receipt work above can outlive the
+    // lease, and a worker that lost the claim must roll back the whole cascade
+    // rather than commit a completion it no longer owns.
+    const completed = await client.query(
       `UPDATE deletion_jobs SET completed_at=now(), lease_until=NULL, last_error=NULL
-        WHERE id=$1`,
-      [job.id],
+        WHERE id=$1 AND lease_until=$2::timestamptz AND completed_at IS NULL
+          AND lease_until > clock_timestamp()
+        RETURNING id`,
+      [job.id, job.lease_until],
     );
+    if (!completed.rowCount) throw new Error('Deletion claim expired.');
+    // The purge's logical pass is complete: clear its whole progress group —
+    // finished markers, plus stragglers such as a foreign prefix that stopped
+    // being derived mid-purge — atomically with completion under the exact
+    // live claim, so the first sweep scans from the head. If this transaction
+    // rolls back (or returns false above for pending reports) the finished
+    // markers survive and the retry skips those prefixes. This runs after the job-row lock so
+    // every transaction touches deletion_jobs before deletion_s3_progress —
+    // the same order the cursor transactions use.
+    await client.query('DELETE FROM deletion_s3_progress WHERE job_id=$1', [job.id]);
     return true;
   });
   return accountRemoved;
@@ -878,17 +1175,26 @@ async function processJob(job: DeletionJob, adapters: Adapters) {
   const done =
     job.kind === 'drive' ? await purgeDrive(store, job) : await purgeAccount(store, job, adapters);
   if (done) {
-    const completed = await getPool().query(
-      `UPDATE deletion_jobs SET completed_at=now(),lease_until=NULL,last_error=NULL
-        WHERE id=$1 AND lease_until=$2::timestamptz AND completed_at IS NULL
-          AND lease_until > clock_timestamp()
-        RETURNING id`,
-      [job.id, job.lease_until],
-    );
-    if (!completed.rowCount) {
-      // Account purges record completion inside their final transaction, which
-      // also clears the lease — the row is already done. Verify rather than
-      // fail so a committed deletion is not reported as a lost claim.
+    // Progress rows go in the same transaction as the completion, so a sweep
+    // that claims the freshly completed job cannot have its new cursor
+    // deleted by this worker afterwards.
+    const completed = await withTransaction(async (client) => {
+      const row = await client.query(
+        `UPDATE deletion_jobs SET completed_at=now(),lease_until=NULL,last_error=NULL
+          WHERE id=$1 AND lease_until=$2::timestamptz AND completed_at IS NULL
+            AND lease_until > clock_timestamp()
+          RETURNING id`,
+        [job.id, job.lease_until],
+      );
+      if (row.rowCount)
+        await client.query('DELETE FROM deletion_s3_progress WHERE job_id=$1', [job.id]);
+      return row.rowCount;
+    });
+    if (!completed) {
+      // Account purges and drive purges that removed the drive row record
+      // completion inside their final transaction, which also clears the
+      // lease — the row is already done. Verify rather than fail so a
+      // committed deletion is not reported as a lost claim.
       const state = await getPool().query<{ completed_at: Date | null }>(
         'SELECT completed_at FROM deletion_jobs WHERE id=$1',
         [job.id],
@@ -910,7 +1216,15 @@ async function processJob(job: DeletionJob, adapters: Adapters) {
 
 export async function runDeletionMaintenance(adapters: Adapters = {}) {
   // Sweep eligibility: the 24-hour window is the confirmation tail for
-  // late-arriving objects. A completed job whose sweep last came back
+  // late-arriving objects, anchored at irreversible_started_at — the moment
+  // object deletion became unavoidable — not at completed_at. A completed job
+  // stays eligible until a clean sweep that began at or after that cutoff: a
+  // clean sweep stamps last_swept_at and clean_sweep_started_at with the
+  // start of its scan (resumed cursors and prefixes finished by earlier
+  // claims included), so a scan begun before the cutoff cannot be the final
+  // one and keeps the job selectable even with last_error cleared. Once a
+  // clean scan that started past the cutoff is recorded the job is terminal
+  // and drops out. A completed job whose sweep last came back
   // non-empty or errored (last_error = 'Deletion cleanup is retryable.') —
   // or that was never swept at all — stays eligible indefinitely: its
   // target row is gone, so it can never re-enter the active purge and this
@@ -924,6 +1238,20 @@ export async function runDeletionMaintenance(adapters: Adapters = {}) {
   // worker that dies after claiming — before any checkpoint or catch-path
   // update can run — still leaves the job eligible beyond the tail instead
   // of stranding it with a recent last_swept_at and a NULL last_error.
+  // irreversible_started_at is NULL only for jobs completed before the
+  // checkpoint existed; those fall back to completed_at, preserving the
+  // original 24-hours-after-completion tail.
+  //
+  // Terminal evidence is the START of the last clean sweep's scan:
+  // clean_sweep_started_at for sweeps recorded by this code. Older releases
+  // stamped last_swept_at with the clean sweep's finish time, which can land
+  // after the cutoff for a scan begun before it, so for those rows
+  // (clean_sweep_started_at NULL) the bound is last_attempt_at — the claim
+  // that ran that clean sweep — and only when it is not after last_swept_at.
+  // A later last_attempt_at means some other claim ran after the clean sweep
+  // and the sweep's own start is unknown; a NULL one has no evidence at all.
+  // Either way the job stays eligible for one more head-to-tail sweep. No
+  // backfill: the old rows are read conservatively in place.
   const jobs = await getPool().query<DeletionJob>(
     `WITH active_jobs AS (
        SELECT id FROM deletion_jobs
@@ -938,10 +1266,14 @@ export async function runDeletionMaintenance(adapters: Adapters = {}) {
           AND ($1::uuid[] IS NULL OR id=ANY($1::uuid[]))
           AND (last_swept_at IS NULL OR last_swept_at < now()-interval '1 minute')
           AND (lease_until IS NULL OR lease_until < clock_timestamp())
-          AND (completed_at > now() - interval '24 hours'
-               OR (kind IN ('account', 'drive')
-                   AND (last_swept_at IS NULL
-                        OR last_error = 'Deletion cleanup is retryable.')))
+          AND (kind IN ('account', 'drive')
+               AND (last_swept_at IS NULL
+                    OR last_error = 'Deletion cleanup is retryable.'
+                    OR (COALESCE(clean_sweep_started_at,
+                                 CASE WHEN last_attempt_at <= last_swept_at
+                                      THEN last_attempt_at END)
+                        >= COALESCE(irreversible_started_at, completed_at)
+                           + interval '24 hours') IS NOT TRUE))
         ORDER BY last_attempt_at NULLS FIRST, requested_at, id
         FOR UPDATE SKIP LOCKED LIMIT 2
      )
@@ -950,7 +1282,8 @@ export async function runDeletionMaintenance(adapters: Adapters = {}) {
          last_error=CASE WHEN completed_at IS NOT NULL
                          THEN 'Deletion cleanup is retryable.' ELSE last_error END
       WHERE id IN (SELECT id FROM active_jobs UNION ALL SELECT id FROM sweep_jobs)
-     RETURNING id, kind, target_id, account_id, lease_until::text AS lease_until, completed_at`,
+     RETURNING id, kind, target_id, account_id, lease_until::text AS lease_until,
+         requested_at, completed_at`,
     [adapters.jobIds ?? null],
   );
   for (const job of jobs.rows) {
@@ -983,18 +1316,40 @@ export async function runDeletionMaintenance(adapters: Adapters = {}) {
           // that finalized elsewhere stops the sweep rather than deleting for
           // a claim it no longer holds.
           empty =
-            (await purgePrefix(store, prefix, () => assertSweepClaim(job), job.account_id)) &&
+            (await purgePrefix(store, prefix, () => assertSweepClaim(job), job.account_id, job)) &&
             empty;
         }
         if (empty) {
-          const swept = await getPool().query(
-            `UPDATE deletion_jobs SET last_swept_at=now(),lease_until=NULL,last_error=NULL
-              WHERE id=$1 AND lease_until=$2::timestamptz AND completed_at IS NOT NULL
-                AND lease_until > clock_timestamp()
-              RETURNING id`,
-            [job.id, job.lease_until],
-          );
-          if (!swept.rowCount) throw new Error('Deletion claim expired.');
+          // Every prefix of this logical pass is finished. A clean result only
+          // covers objects present when its scan began: a resumed cursor or a
+          // prefix finished by an earlier claim is dated by its row's
+          // scan_started_at, a scan started now by this claim's last_attempt_at
+          // (set by the claim, untouched until here; LEAST ignores a NULL
+          // subquery). Stamp that start — never the finish time — so a scan
+          // begun before the 24-hour cutoff can never be the final one, and
+          // clear the group in the same transaction under the exact live
+          // claim. The UPDATE locks the job row before the progress rows are
+          // touched, the same order every cursor write uses. Account and drive
+          // completion drop every progress row, so any row here belongs to
+          // this job's own sweeps.
+          await withTransaction(async (client) => {
+            const stamped = await client.query(
+              `UPDATE deletion_jobs
+                  SET last_swept_at=LEAST(last_attempt_at,
+                        (SELECT min(p.scan_started_at) FROM deletion_s3_progress p
+                          WHERE p.job_id=deletion_jobs.id)),
+                      clean_sweep_started_at=LEAST(last_attempt_at,
+                        (SELECT min(p.scan_started_at) FROM deletion_s3_progress p
+                          WHERE p.job_id=deletion_jobs.id)),
+                      lease_until=NULL,last_error=NULL
+                WHERE id=$1 AND lease_until=$2::timestamptz AND completed_at IS NOT NULL
+                  AND lease_until > clock_timestamp()
+                RETURNING id`,
+              [job.id, job.lease_until],
+            );
+            if (!stamped.rowCount) throw new Error('Deletion claim expired.');
+            await client.query('DELETE FROM deletion_s3_progress WHERE job_id=$1', [job.id]);
+          });
         } else {
           // Completion is durable for both kinds: completed_at is only ever
           // written after the target row is gone (atomically with the account

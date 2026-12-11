@@ -126,6 +126,22 @@ have happened. For each row, reconcile by hand:
    treat an unverified prefix list as complete. Every candidate key, from any
    prefix, still needs the per-object proof below before deletion.
 
+   The same applies to a flagged **drive** job. A partner claim merge moves a
+   drive between accounts without rewriting its object keys, so the missing
+   drive's committed objects can sit under
+   `objects/<former-owner>/<drive_id>/…` and pending uploads under
+   `staging/<former-owner>/<drive_id>/…` — prefixes outside the job's own
+   `objects/<account_id>/<drive_id>/` and `staging/<account_id>/<drive_id>/`
+   pair. Because the drive row is already gone, those historical prefixes
+   cannot be re-derived from live tables either: enumerate them only from
+   backup/history evidence (a pre-deletion database backup, claim/merge audit
+   records, or provider-side inventory). If that evidence is unavailable,
+   keep the job blocked — do not guess at former-owner prefixes, do not
+   assume the account's own prefix pair is complete, and never treat an
+   unverified prefix list as complete. There is no automated reconciliation
+   for this: every candidate key still needs the per-object proof below
+   before deletion.
+
    List the bucket
    versions under each prefix (read-only), then prove every candidate object
    unreferenced before deleting it through the normal object-deletion path:
@@ -265,11 +281,19 @@ does not run the maintenance jobs.
 
 Deletion first denies new application access, waits at least the presigned-upload grace period,
 then purges objects and metadata. Direct S3 links/in-flight requests cannot be recalled instantly.
-Post-completion prefix sweeps continue for 24 hours after `completed_at` (alongside staging
-lifecycle rules) to remove late uploads. Every completed job remains sweep-eligible for
-the full first 24 hours — a clean sweep does not make it terminal early; after the cutoff,
-a job whose last sweep came back empty (`last_swept_at` stamped, `last_error` cleared) is
-no longer selected. For both account and drive jobs `completed_at` is
+Post-completion prefix sweeps continue until 24 hours after `irreversible_started_at` (or
+`completed_at` for jobs that predate that column), alongside staging lifecycle rules, to
+remove late uploads. A job becomes terminal only after a clean sweep whose scan _began_ at or
+after that cutoff: a clean sweep stamps `clean_sweep_started_at` (and `last_swept_at`) with
+its scan start — for a scan resumed from a saved `deletion_s3_progress` cursor, or a prefix
+finished by an earlier claim of the same pass, the time that scan first began — so a scan
+started before the cutoff keeps the job eligible and the next sweep rescans from the head.
+Jobs swept by earlier releases have `clean_sweep_started_at` NULL and a `last_swept_at` that is
+a finish time; for those the worker uses `last_attempt_at` (that sweep's claim) as the start,
+and only when it is not later than `last_swept_at`; otherwise the job is swept once more. No
+backfill is needed. Within one pass, a prefix that finishes keeps a finished marker until every
+prefix of the job is done, and the job's progress rows are then cleared together under the
+exact live claim, so prefixes needing several invocations cannot restart out of phase. For both account and drive jobs `completed_at` is
 durable: a non-empty or failed sweep never re-enters the active purge queue — the job keeps
 retrying through the completed-job sweep queue instead, because its target row is gone and
 the sweep is the only reclamation path. Claiming a completed job marks it dirty

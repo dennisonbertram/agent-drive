@@ -257,10 +257,13 @@ describe('oauth token endpoint rate limit', () => {
       // The seventh poll exceeds the per-IP burst budget.
       await allowPoll(first);
       expect((await poll(first)).status).toBe(429);
-      // Resetting the window restores service.
+      // Resetting the window restores service. Scope the reset to this test's
+      // own synthetic-IP bucket: a namespace-wide update would rewrite every
+      // oauth-token row other suites or runs may be exercising.
       await pool.query(
         `UPDATE partner_rate_limits SET window_start = now() - interval '2 minutes'
-          WHERE partner LIKE 'oauth-token:%'`,
+          WHERE partner = $1`,
+        [`oauth-token:${sha256hex(ip)}`],
       );
       await allowPoll(first);
       const recovered = await poll(first);

@@ -2215,6 +2215,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "clean_sweep_started_at": {
+          "name": "clean_sweep_started_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "last_attempt_at": {
           "name": "last_attempt_at",
           "type": "timestamp with time zone",
@@ -2294,6 +2300,96 @@
           "value": "\"deletion_jobs\".\"kind\" IN ('drive', 'account')"
         }
       },
+      "isRLSEnabled": false
+    },
+    "public.deletion_s3_progress": {
+      "name": "deletion_s3_progress",
+      "schema": "",
+      "columns": {
+        "job_id": {
+          "name": "job_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "prefix": {
+          "name": "prefix",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "mode": {
+          "name": "mode",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "key_marker": {
+          "name": "key_marker",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "version_id_marker": {
+          "name": "version_id_marker",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "continuation_token": {
+          "name": "continuation_token",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "scan_started_at": {
+          "name": "scan_started_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "finished_at": {
+          "name": "finished_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "deletion_s3_progress_job_id_deletion_jobs_id_fk": {
+          "name": "deletion_s3_progress_job_id_deletion_jobs_id_fk",
+          "tableFrom": "deletion_s3_progress",
+          "tableTo": "deletion_jobs",
+          "columnsFrom": [
+            "job_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "deletion_s3_progress_pk": {
+          "name": "deletion_s3_progress_pk",
+          "columns": [
+            "job_id",
+            "prefix"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "public.device_authorizations": {
