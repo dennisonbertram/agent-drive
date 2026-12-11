@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.4 (2026-12-11)
+
+- **Safer share downloads**: `share get` follows only trusted HTTPS destinations, refuses private and link-local addresses, times out stalled responses, never replaces an existing file unless asked, and cleans up after an interrupted download. It now saves into shared folders (with a warning) and onto filesystems without hard links.
+- **Drive keys are never silently replaced**: device login and `credentials import` refuse to overwrite a saved key with a different one or to move a key to another API origin.
+- **Linux mounts**: fixes for interrupted reads, failed staged writes, handle cleanup, large directory listings and recovery files.
+
 ## 0.6.3 (2026-12-07)
 
 - `credentials export --to clipboard` now prints its message as soon as the copy is done. It used to stay silent for 60 seconds and clear the clipboard at the moment it printed.
