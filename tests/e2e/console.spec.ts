@@ -1076,6 +1076,10 @@ test('console files: browse folders like a drive', async ({ page, context, baseU
     await expect(rows).toHaveCount(2);
     await page.reload();
     await expect(rows).toHaveCount(2);
+    // Back after a reload makes the Next router fetch the route again. Hold that fetch: the
+    // list must still follow a folder click made while it is outstanding.
+    const routeFetch = (url: URL) => url.searchParams.has('_rsc');
+    await page.route(routeFetch, () => undefined);
     await page.goBack();
     await expect(rows).toHaveCount(1);
     await expect(crumbNav.locator('[aria-current="page"]')).toHaveText('inbox');
@@ -1092,6 +1096,7 @@ test('console files: browse folders like a drive', async ({ page, context, baseU
     const rootListResponse = await rootList;
     expect(rootListResponse.ok()).toBe(true);
     await expect(rows).toHaveCount(7);
+    await page.unroute(routeFetch);
 
     // A file and a folder share a name; the folder opens, and the Unicode name survives reload.
     await page.getByRole('link', { name: 'reports', exact: true }).click();
