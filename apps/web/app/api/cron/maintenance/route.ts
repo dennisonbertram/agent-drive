@@ -1,6 +1,10 @@
 import { timingSafeEqual } from 'node:crypto';
 import { runDeletionMaintenance } from '@/src/api/deletion';
-import { cleanupAllExpiredUploads, cleanupDeviceAuthorizations } from '@/src/api/upload-cleanup';
+import {
+  cleanupAllExpiredUploads,
+  cleanupPartnerRateLimits,
+  cleanupDeviceAuthorizations,
+} from '@/src/api/upload-cleanup';
 import { runBillingMaintenance } from '@/src/billing/maintenance';
 
 export const runtime = 'nodejs';
@@ -56,6 +60,14 @@ export async function GET(request: Request) {
     } catch {
       console.error('Device authorization cleanup failed.');
       results.deviceAuthorizations = 'failed';
+    }
+
+    try {
+      await cleanupPartnerRateLimits();
+      results.partnerRateLimits = 'ok';
+    } catch {
+      console.error('Partner rate-limit cleanup failed.');
+      results.partnerRateLimits = 'failed';
     }
   } else {
     try {

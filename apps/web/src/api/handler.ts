@@ -528,6 +528,19 @@ export function actionFor(method: string, parts: string[], bearer = false) {
   return 'unknown';
 }
 
+// Safe server log for unauthenticated, unreserved failures: action, status, and
+// error code only — never headers, tokens, or request bodies.
+function logUnaudited(context: RequestContext) {
+  console.warn(
+    JSON.stringify({
+      event: 'request.unaudited',
+      action: context.action,
+      status: context.status,
+      errorCode: context.errorCode ?? null,
+    }),
+  );
+}
+
 async function audit(
   context: RequestContext,
   client: PoolClient | ReturnType<typeof getPool> = getPool(),
@@ -1214,9 +1227,11 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
         [keyId, auth.accountId],
       );
       const owner = key.rows[0];
+      // Canonical lock order: account, agent, request/code rows, then keys.
+      if (owner) await lockBillingAccount(client, auth.accountId, { allowDeleting: true });
       if (owner?.oauth_client_id) {
-        // Same order as token exchange and agent revoke: agent, codes, then keys. Otherwise an
-        // unredeemed code for this app would still mint a new key after the revoke.
+        // Unredeemed codes for this app go before the key, or one would still mint a new key
+        // after the revoke.
         await client.query('SELECT 1 FROM agents WHERE id = $1 FOR UPDATE', [owner.agent_id]);
         await client.query(
           `UPDATE oauth_codes SET consumed_at = now(), mcp_wrapped = NULL
@@ -2192,17 +2207,24 @@ async function consoleEndpoint(
   ) {
     const agentId = uuid(parts[1], 'agent id');
     const result = await withTransaction(async (client) => {
+      // Canonical lock order: account, agent, request/code rows, then keys (device exchange and
+      // drive deletion take the same order).
+      await lockBillingAccount(client, auth.accountId, { allowDeleting: true });
       const agent = await client.query(
         'SELECT id FROM agents WHERE id = $1 AND account_id = $2 FOR UPDATE',
         [agentId, auth.accountId],
       );
       if (!agent.rows[0]) throw new ApiError('not_found', 'Agent not found.');
-      // Unredeemed remote MCP authorization codes would otherwise still mint a key afterwards; a
-      // consumed code with no key is refused. Codes go before keys because drive deletion locks
-      // them in that order (its cascade deletes codes, then it updates every key's drive_ids).
+      // Unredeemed remote MCP authorization codes and approved but unredeemed device logins
+      // would otherwise still mint a key afterwards.
       await client.query(
         `UPDATE oauth_codes SET consumed_at = now(), mcp_wrapped = NULL
           WHERE agent_id = $1 AND account_id = $2 AND consumed_at IS NULL`,
+        [agentId, auth.accountId],
+      );
+      await client.query(
+        `UPDATE device_authorizations SET status = 'denied'
+          WHERE agent_id = $1 AND account_id = $2 AND status = 'approved'`,
         [agentId, auth.accountId],
       );
       const revoked = await client.query(
@@ -2210,12 +2232,6 @@ async function consoleEndpoint(
             SET revoked_at = COALESCE(revoked_at, now())
           WHERE agent_id = $1 AND account_id = $2 AND revoked_at IS NULL
           RETURNING id`,
-        [agentId, auth.accountId],
-      );
-      // The same for approved but unredeemed device logins.
-      await client.query(
-        `UPDATE device_authorizations SET status = 'denied'
-          WHERE agent_id = $1 AND account_id = $2 AND status = 'approved'`,
         [agentId, auth.accountId],
       );
       // Its remote MCP recovery codes stop working; each key's own wrap is cleared by the
@@ -3828,7 +3844,12 @@ async function handleRequest(request: Request, mode: RequestMode) {
     context.errorCode = mapped.code;
   }
   try {
-    await audit(context);
+    // Unauthenticated failures that never reserved a metering row must not write
+    // one audit_events row per request; they get a safe structured log instead.
+    // A reserved pending row (context.auditId) is always finalized, and every
+    // authenticated outcome — including rate-limit rejections — keeps its row.
+    if (context.auth || context.auditId) await audit(context);
+    else logUnaudited(context);
   } catch {
     return responseForError(
       new ApiError('internal_error', 'The audit record could not be written.'),

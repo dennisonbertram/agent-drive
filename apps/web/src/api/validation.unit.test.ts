@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { SLOT_VECTOR } from '../console/account-key.vectors';
 import { ApiError } from './errors';
 import {
   assertDelegation,
@@ -10,6 +11,7 @@ import {
   listDelimiter,
   listSort,
   MAX_BODY_BYTES,
+  sealedSlotField,
   secureTransportAllowed,
   withinWritePaths,
   writePaths,
@@ -174,5 +176,42 @@ describe('assertDelegation', () => {
         'modified',
       ),
     ).toThrow(ApiError);
+  });
+});
+
+describe('sealedSlotField', () => {
+  it('accepts the canonical browser-seal fixture', () => {
+    expect(sealedSlotField(SLOT_VECTOR.sealed)).toEqual(SLOT_VECTOR.sealed);
+  });
+
+  it.each([
+    ['an unknown field', { ...SLOT_VECTOR.sealed, extra: 'x' }],
+    ['a missing field', { epk: SLOT_VECTOR.sealed.epk, iv: SLOT_VECTOR.sealed.iv }],
+    ['noncanonical base64url', { ...SLOT_VECTOR.sealed, ct: `${SLOT_VECTOR.sealed.ct}=` }],
+    ['a short IV', { ...SLOT_VECTOR.sealed, iv: Buffer.alloc(11).toString('base64url') }],
+    ['a long ciphertext', { ...SLOT_VECTOR.sealed, ct: Buffer.alloc(60).toString('base64url') }],
+    [
+      'a compressed point prefix',
+      {
+        ...SLOT_VECTOR.sealed,
+        epk: Buffer.concat([Buffer.from([2]), Buffer.alloc(64, 1)]).toString('base64url'),
+      },
+    ],
+    [
+      'an off-curve point',
+      {
+        ...SLOT_VECTOR.sealed,
+        epk: Buffer.concat([Buffer.from([4]), Buffer.alloc(32), Buffer.alloc(32)]).toString(
+          'base64url',
+        ),
+      },
+    ],
+  ])('rejects %s', (_name, value) => {
+    expect(() => sealedSlotField(value)).toThrow(ApiError);
+  });
+
+  it('rejects non-object values', () => {
+    for (const value of [null, 'AAAA', [], 42])
+      expect(() => sealedSlotField(value)).toThrow(ApiError);
   });
 });

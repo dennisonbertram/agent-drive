@@ -1,12 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { ingestOpenRouterTrace, authorizeOpenRouterWebhook } = vi.hoisted(() => ({
-  ingestOpenRouterTrace: vi.fn(),
-  authorizeOpenRouterWebhook: vi.fn(),
-}));
+const { ingestOpenRouterTrace, authorizeOpenRouterWebhook, enforceOpenRouterBurstLimit } =
+  vi.hoisted(() => ({
+    ingestOpenRouterTrace: vi.fn(),
+    authorizeOpenRouterWebhook: vi.fn(),
+    enforceOpenRouterBurstLimit: vi.fn(),
+  }));
 vi.mock('../../../../../src/api/trace-webhook', () => ({
   ingestOpenRouterTrace,
   authorizeOpenRouterWebhook,
+  enforceOpenRouterBurstLimit,
 }));
 
 import { ApiError } from '../../../../../src/api/errors';
@@ -53,7 +56,11 @@ describe('openrouter webhook route', () => {
 
   it('rejects before reading the body when authorization fails', async () => {
     authorizeOpenRouterWebhook.mockRejectedValue(new ApiError('unauthorized', 'nope'));
-    const pull = vi.fn();
+    // If the route ever reads the body, the invalid chunk fails fast instead of hanging.
+    const pull = vi.fn((controller: ReadableStreamDefaultController) => {
+      controller.enqueue(new TextEncoder().encode('{'));
+      controller.close();
+    });
     const body = new ReadableStream({ pull }, { highWaterMark: 0 });
     const response = await POST(
       new Request(`https://agent-drive.test/api/webhooks/openrouter/${driveId}`, {
@@ -73,5 +80,31 @@ describe('openrouter webhook route', () => {
     const response = await call(new Uint8Array(1));
     expect(response.status).toBe(401);
     expect(await response.json()).toEqual({ error: { code: 'unauthorized', message: 'nope' } });
+  });
+
+  it('rejects on the burst limit before reading the body', async () => {
+    enforceOpenRouterBurstLimit.mockRejectedValueOnce(
+      new ApiError('rate_limited', 'too many requests'),
+    );
+    // clearAllMocks does not reset implementations; without this the rejection
+    // mocked above would leak in and mask the burst-limit path.
+    ingestOpenRouterTrace.mockResolvedValue(Response.json({ ok: true }, { status: 201 }));
+    const pull = vi.fn((controller: ReadableStreamDefaultController) => {
+      controller.enqueue(new TextEncoder().encode('{'));
+      controller.close();
+    });
+    const body = new ReadableStream({ pull }, { highWaterMark: 0 });
+    const response = await POST(
+      new Request(`https://agent-drive.test/api/webhooks/openrouter/${driveId}`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer x' },
+        body,
+        duplex: 'half',
+      } as RequestInit),
+      context,
+    );
+    expect(response.status).toBe(429);
+    expect(pull).not.toHaveBeenCalled();
+    expect(ingestOpenRouterTrace).not.toHaveBeenCalled();
   });
 });

@@ -5,7 +5,8 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getPool } from '../db/client';
 import { handleApiRequest, handleConsoleApiRequest } from './handler';
 import { handleOAuthRequest } from './device';
 import { handleMcpRequest, metadataResponse } from './remote-mcp';
@@ -138,6 +139,45 @@ function token(
 const mcp = (init: RequestInit = {}) =>
   handleMcpRequest(new Request(`${origin}/mcp`, { method: 'POST', ...init }));
 
+// Dedicated account + console user for tests that must not leak drives,
+// escrowed keys, agents, or billing state into the shared owner fixture.
+async function dedicatedAccount(tag: string) {
+  const userId = `oauth_${tag}_${suffix}`;
+  const account = await json(await consoleCall('/session', 'GET', undefined, false, userId));
+  const id = account.account.id as string;
+  // Backstop for afterAll if the test dies before its finally runs.
+  accountIds.push(id);
+  return { userId, accountId: id };
+}
+
+// FK-safe teardown mirroring afterAll: file_events reference drives without a
+// cascade; everything else cascades from drives/accounts.
+async function purgeDedicatedAccount(id: string) {
+  await pool.query('DELETE FROM deletion_jobs WHERE account_id = $1', [id]);
+  await pool.query(
+    'DELETE FROM file_events WHERE drive_id IN (SELECT id FROM drives WHERE account_id = $1)',
+    [id],
+  );
+  await pool.query('DELETE FROM drives WHERE account_id = $1', [id]);
+  await pool.query('DELETE FROM accounts WHERE id = $1', [id]);
+}
+
+async function accountRowCount(id: string) {
+  const { rows } = await pool.query<{ n: string }>(
+    `SELECT
+       (SELECT count(*) FROM accounts WHERE id = $1) +
+       (SELECT count(*) FROM drives WHERE account_id = $1) +
+       (SELECT count(*) FROM agents WHERE account_id = $1) +
+       (SELECT count(*) FROM api_keys WHERE account_id = $1) +
+       (SELECT count(*) FROM oauth_codes WHERE account_id = $1) +
+       (SELECT count(*) FROM mcp_drive_keys WHERE account_id = $1) +
+       (SELECT count(*) FROM billing_accounts WHERE account_id = $1) +
+       (SELECT count(*) FROM deletion_jobs WHERE account_id = $1) AS n`,
+    [id],
+  );
+  return Number(rows[0]!.n);
+}
+
 let clientId = '';
 let driveA = '';
 let keyA = '';
@@ -161,6 +201,12 @@ afterAll(async () => {
   await pool.query('DELETE FROM accounts WHERE id = ANY($1::uuid[])', [accountIds]);
   await pool.query('DELETE FROM oauth_clients WHERE id = ANY($1::uuid[])', [clientIds]);
   await pool.end();
+});
+
+// The suite runs off-Vercel, where x-forwarded-for is untrusted; the helpers
+// send distinct addresses to exercise per-IP buckets, so stub the signal.
+beforeEach(() => {
+  vi.stubEnv('VERCEL', '1');
 });
 
 describe('remote MCP off', () => {
@@ -342,15 +388,178 @@ describe('authorization code grant', () => {
     expect(revoked.rows[0].mcp_wrapped).toBeNull();
   });
 
-  it('rejects a PKCE mismatch and burns the code', async () => {
+  it('writes one attributable failure receipt for a replayed grant and none for an unknown one', async () => {
+    const { verifier, challenge } = pkce();
+    const approvedBody = await json(
+      await approve(clientId, challenge, {
+        newDriveName: `replay-${suffix}`,
+        driveKey: newDriveKey(),
+      }),
+    );
+    const replayDriveId = approvedBody.driveId as string;
+    try {
+      const code = codeOf(approvedBody.redirectUrl);
+      const agentId = (
+        await pool.query<{ agent_id: string }>(
+          'SELECT agent_id FROM oauth_codes WHERE code_hash = $1',
+          [createHash('sha256').update(code).digest('hex')],
+        )
+      ).rows[0]!.agent_id as string;
+      const failureCount = async () =>
+        Number(
+          (
+            await pool.query<{ n: number }>(
+              `SELECT count(*)::int AS n FROM audit_events WHERE outcome = 'failure'`,
+            )
+          ).rows[0]!.n,
+        );
+      const attributable = async () =>
+        Number(
+          (
+            await pool.query<{ n: number }>(
+              `SELECT count(*)::int AS n FROM audit_events
+                WHERE outcome = 'failure' AND account_id = $1 AND agent_id = $2`,
+              [accountId, agentId],
+            )
+          ).rows[0]!.n,
+        );
+      const base = await failureCount();
+      const baseForAgent = await attributable();
+
+      const issued = await token(clientId, code, verifier);
+      expect(issued.status).toBe(200);
+      // The first replay revokes the minted key and leaves exactly one durable,
+      // account/agent-attributed failure receipt.
+      const replay = await token(clientId, code, verifier);
+      expect(replay.status).toBe(400);
+      expect((await json(replay)).error).toBe('invalid_grant');
+      expect(await attributable()).toBe(baseForAgent + 1);
+      expect(await failureCount()).toBe(base + 1);
+
+      // Replaying the same grant again adds no further failure rows.
+      expect((await token(clientId, code, verifier)).status).toBe(400);
+      expect(await attributable()).toBe(baseForAgent + 1);
+      expect(await failureCount()).toBe(base + 1);
+
+      // A grant that resolves to no account writes nothing at all.
+      const unknown = await token(clientId, `unknown-${randomUUID()}`, verifier);
+      expect(unknown.status).toBe(400);
+      expect((await json(unknown)).error).toBe('invalid_grant');
+      expect(await failureCount()).toBe(base + 1);
+    } finally {
+      // The minted drive and its escrowed key must not leak into
+      // shared-account drive/key counts for later tests.
+      await pool.query('DELETE FROM drives WHERE id = $1', [replayDriveId]);
+    }
+  });
+
+  it('commits the replay revocation and its receipt together', async () => {
+    const { verifier, challenge } = pkce();
+    const approvedBody = await json(
+      await approve(clientId, challenge, {
+        newDriveName: `receipt-fail-${suffix}`,
+        driveKey: newDriveKey(),
+      }),
+    );
+    const receiptDriveId = approvedBody.driveId as string;
+    const code = codeOf(approvedBody.redirectUrl);
+    const codeHash = createHash('sha256').update(code).digest('hex');
+    const revokedAt = async () =>
+      (
+        await pool.query<{ revoked_at: Date | null }>(
+          `SELECT k.revoked_at FROM api_keys k
+             JOIN oauth_codes c ON c.api_key_id = k.id
+            WHERE c.code_hash = $1`,
+          [codeHash],
+        )
+      ).rows[0]!.revoked_at;
+    try {
+      expect((await token(clientId, code, verifier)).status).toBe(200);
+
+      // Fail the receipt insert inside the exchange transaction: the revocation
+      // must roll back with it rather than commit without its record.
+      const sourcePool = getPool();
+      const originalConnect = sourcePool.connect.bind(sourcePool);
+      const patched: Array<{ client: { query: unknown }; query: unknown }> = [];
+      const connectSpy = vi.spyOn(sourcePool, 'connect').mockImplementation(((
+        callback?: unknown,
+      ) => {
+        // pool.query() connects with a callback; pass those through untouched.
+        if (typeof callback === 'function') return originalConnect(callback as never);
+        return wrap();
+      }) as never);
+      async function wrap() {
+        const client = await originalConnect();
+        const query = client.query;
+        patched.push({ client, query });
+        // Forward every argument: pool.query() calls client.query with a callback.
+        client.query = ((...args: unknown[]) => {
+          const sql = args[0];
+          if (typeof sql !== 'string' || !sql.includes('audit_events') || !sql.includes('failure'))
+            return (query as (...rest: unknown[]) => unknown).apply(client, args);
+          const error = new Error('injected receipt failure');
+          const callback = args.at(-1);
+          if (typeof callback === 'function') return void callback(error);
+          return Promise.reject(error);
+        }) as never;
+        return client;
+      }
+      try {
+        const replay = await token(clientId, code, verifier);
+        expect(replay.status).toBe(500);
+      } finally {
+        connectSpy.mockRestore();
+        for (const entry of patched) entry.client.query = entry.query;
+      }
+      expect(await revokedAt()).toBeNull();
+
+      // The next replay revokes the key and records it in one commit.
+      const replay = await token(clientId, code, verifier);
+      expect(replay.status).toBe(400);
+      expect((await json(replay)).error).toBe('invalid_grant');
+      expect(await revokedAt()).not.toBeNull();
+      const receipts = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM audit_events a
+           JOIN oauth_codes c ON c.api_key_id = a.api_key_id
+          WHERE c.code_hash = $1 AND a.outcome = 'failure'`,
+        [codeHash],
+      );
+      expect(receipts.rows[0]!.n).toBe(1);
+    } finally {
+      // The minted drive and its escrowed key must not leak into
+      // shared-account drive/key counts for later tests.
+      await pool.query('DELETE FROM drives WHERE id = $1', [receiptDriveId]);
+    }
+  });
+
+  it('rejects a PKCE mismatch, burns the code and records one attributable failure', async () => {
     const { verifier, challenge } = pkce();
     const code = codeOf(
       (await json(await approve(clientId, challenge, { driveId: driveA, driveKey: keyA })))
         .redirectUrl,
     );
+    const agentId = (
+      await pool.query<{ agent_id: string }>(
+        'SELECT agent_id FROM oauth_codes WHERE code_hash = $1',
+        [createHash('sha256').update(code).digest('hex')],
+      )
+    ).rows[0]!.agent_id;
+    const failures = async () =>
+      (
+        await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM audit_events
+            WHERE outcome = 'failure' AND action = 'oauth.token'
+              AND account_id = $1 AND agent_id = $2 AND api_key_id IS NULL`,
+          [accountId, agentId],
+        )
+      ).rows[0]!.n;
+    const base = await failures();
     const wrong = await token(clientId, code, pkce().verifier);
     expect((await json(wrong)).error).toBe('invalid_grant');
+    expect(await failures()).toBe(base + 1);
+    // The burned code is refused without another row.
     expect((await json(await token(clientId, code, verifier))).error).toBe('invalid_grant');
+    expect(await failures()).toBe(base + 1);
   });
 
   it('rejects a wrong redirect_uri, a wrong client and a wrong resource', async () => {
@@ -1152,6 +1361,223 @@ describe('deletion', () => {
         [accountId],
       )
     ).rows.map((row) => row.drive_id as string);
+
+  // Canonical lock order: billing account → agent → request/code row → key rows.
+  // Each race holds a real row lock on a dedicated connection, fires both
+  // operations, and proves via pg_stat_activity that both are blocked on a lock
+  // before the barrier is released — a forced interleaving, not a timing hope.
+  const sha256hex = (value: string) => createHash('sha256').update(value).digest('hex');
+  const holdLock = async (sql: string, params: unknown[]) => {
+    const client = await pool.connect();
+    await client.query('BEGIN');
+    await client.query(sql, params);
+    return client;
+  };
+  const waitForLockWaiters = async (queryMarker: string, expected: number) => {
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      const { rows } = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE wait_event_type = 'Lock' AND state = 'active' AND query ILIKE $1`,
+        [queryMarker],
+      );
+      if (Number(rows[0]!.n) >= expected) return;
+      await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+    }
+    throw new Error(`timed out waiting for ${expected} lock waiter(s) matching ${queryMarker}`);
+  };
+  const apiCall = (tokenValue: string, path: string, method = 'GET', body?: unknown) =>
+    handleApiRequest(
+      new Request(`${origin}/api/v1${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${tokenValue}`,
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }),
+    );
+  const agentOfCode = async (code: string) =>
+    (
+      await pool.query<{ agent_id: string }>(
+        'SELECT agent_id FROM oauth_codes WHERE code_hash = $1',
+        [sha256hex(code)],
+      )
+    ).rows[0]!.agent_id as string;
+
+  it('forces code exchange against agent revoke on the agent row lock', async () => {
+    // Dedicated account + client: the rounds mint drives, escrowed keys, agents,
+    // and billing state that must never leak into the shared owner fixture.
+    const ns = await dedicatedAccount('lock_agent');
+    const raceClientId = (await json(await register([REDIRECT], `lock-agent-${suffix}`)))
+      .client_id as string;
+    await pool.query(
+      `INSERT INTO billing_accounts (account_id, plan, subscription_status)
+       VALUES ($1, 'developer', 'active')
+       ON CONFLICT (account_id)
+       DO UPDATE SET plan = 'developer', subscription_status = 'active'`,
+      [ns.accountId],
+    );
+    try {
+      for (let round = 0; round < 4; round += 1) {
+        const { verifier, challenge } = pkce();
+        const approved = await approve(
+          raceClientId,
+          challenge,
+          {
+            newDriveName: `lock-agent-${suffix}-${round}`,
+            driveKey: newDriveKey(),
+          },
+          ns.userId,
+        );
+        expect(approved.status).toBe(200);
+        const approvedBody = await json(approved);
+        const code = codeOf(approvedBody.redirectUrl);
+        const agentId = await agentOfCode(code);
+        const roundStart = new Date();
+        const locker = await holdLock('SELECT id FROM agents WHERE id = $1 FOR UPDATE', [agentId]);
+        try {
+          const exchangeReq = token(raceClientId, code, verifier);
+          await waitForLockWaiters('%agents%', 1);
+          const revokeReq = consoleCall(
+            `/agents/${agentId}/revoke`,
+            'POST',
+            undefined,
+            false,
+            ns.userId,
+          );
+          // The second party queues on the account row the first already holds.
+          await waitForLockWaiters('%FROM accounts%', 1);
+          await locker.query('COMMIT');
+          const [exchanged, revoked] = await Promise.all([exchangeReq, revokeReq]);
+          expect(revoked.status).toBe(200);
+          if (exchanged.status === 200) {
+            // The exchange committed first; the revoke still takes the key back.
+            const issued = await json(exchanged);
+            const key = await pool.query<{ revoked_at: Date | null }>(
+              'SELECT revoked_at FROM api_keys WHERE token_hash = $1',
+              [sha256hex(issued.access_token)],
+            );
+            expect(key.rows[0]!.revoked_at).not.toBeNull();
+          } else {
+            expect((await json(exchanged)).error).toBe('invalid_grant');
+          }
+        } finally {
+          await locker.query('ROLLBACK').catch(() => undefined);
+          locker.release();
+        }
+        // No key minted during this round survives the revoke.
+        const live = await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM api_keys
+            WHERE agent_id = $1 AND revoked_at IS NULL AND created_at > $2`,
+          [agentId, roundStart],
+        );
+        expect(live.rows[0]!.n).toBe(0);
+      }
+    } finally {
+      await purgeDedicatedAccount(ns.accountId);
+      await pool.query('DELETE FROM oauth_clients WHERE id = $1', [raceClientId]);
+    }
+    expect(await accountRowCount(ns.accountId)).toBe(0);
+  });
+
+  it('forces code exchange against per-key revoke on the agent row lock', async () => {
+    // Dedicated account + client: the rounds mint drives, escrowed keys, agents,
+    // and billing state that must never leak into the shared owner fixture.
+    const ns = await dedicatedAccount('lock_key');
+    const raceClientId = (await json(await register([REDIRECT], `lock-key-${suffix}`)))
+      .client_id as string;
+    await pool.query(
+      `INSERT INTO billing_accounts (account_id, plan, subscription_status)
+       VALUES ($1, 'developer', 'active')
+       ON CONFLICT (account_id)
+       DO UPDATE SET plan = 'developer', subscription_status = 'active'`,
+      [ns.accountId],
+    );
+    const manageToken = `adk_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+    try {
+      for (let round = 0; round < 3; round += 1) {
+        // A fresh OAuth-bound key to revoke, plus the pending code that races it.
+        const setup = pkce();
+        const setupBody = await json(
+          await approve(
+            raceClientId,
+            setup.challenge,
+            {
+              newDriveName: `lock-key-setup-${suffix}-${round}`,
+              driveKey: newDriveKey(),
+            },
+            ns.userId,
+          ),
+        );
+        const setupCode = codeOf(setupBody.redirectUrl);
+        const setupToken = await json(await token(raceClientId, setupCode, setup.verifier));
+        const keyRow = await pool.query<{ id: string; agent_id: string }>(
+          'SELECT id, agent_id FROM api_keys WHERE token_hash = $1',
+          [sha256hex(setupToken.access_token)],
+        );
+        const keyId = keyRow.rows[0]!.id as string;
+        const agentId = keyRow.rows[0]!.agent_id as string;
+        if (round === 0) {
+          await pool.query(
+            `INSERT INTO api_keys (account_id,agent_id,label,token_hash,drive_ids,scopes)
+             VALUES ($1,$2,'race-manage',$3,'{}'::uuid[],ARRAY['manage']::text[])`,
+            [ns.accountId, agentId, sha256hex(manageToken)],
+          );
+        }
+        const race = pkce();
+        const raceBody = await json(
+          await approve(
+            raceClientId,
+            race.challenge,
+            {
+              newDriveName: `lock-key-race-${suffix}-${round}`,
+              driveKey: newDriveKey(),
+            },
+            ns.userId,
+          ),
+        );
+        const raceCode = codeOf(raceBody.redirectUrl);
+        // The exchange and the revoke must contend on the same agent row.
+        expect(await agentOfCode(raceCode)).toBe(agentId);
+        const locker = await holdLock('SELECT id FROM agents WHERE id = $1 FOR UPDATE', [agentId]);
+        try {
+          const revokeReq = apiCall(manageToken, `/keys/${keyId}`, 'DELETE');
+          await waitForLockWaiters('%agents%', 1);
+          const exchangeReq = token(raceClientId, raceCode, race.verifier);
+          // The second party queues on the account row the first already holds.
+          await waitForLockWaiters('%FROM accounts%', 1);
+          await locker.query('COMMIT');
+          const [revoked, exchanged] = await Promise.all([revokeReq, exchangeReq]);
+          expect(revoked.status).toBe(200);
+          const revokedKey = await pool.query<{ revoked_at: Date | null }>(
+            'SELECT revoked_at FROM api_keys WHERE id = $1',
+            [keyId],
+          );
+          expect(revokedKey.rows[0]!.revoked_at).not.toBeNull();
+          if (exchanged.status === 200) {
+            // The exchange won the agent lock: its code was already consumed, so
+            // per-key revoke only took the named key — the new grant stays live.
+            const issued = await json(exchanged);
+            const minted = await pool.query<{ revoked_at: Date | null }>(
+              'SELECT revoked_at FROM api_keys WHERE token_hash = $1',
+              [sha256hex(issued.access_token)],
+            );
+            expect(minted.rows[0]!.revoked_at).toBeNull();
+          } else {
+            // Revoke won: it consumed the pending code for this OAuth client.
+            expect((await json(exchanged)).error).toBe('invalid_grant');
+          }
+        } finally {
+          await locker.query('ROLLBACK').catch(() => undefined);
+          locker.release();
+        }
+      }
+    } finally {
+      await purgeDedicatedAccount(ns.accountId);
+      await pool.query('DELETE FROM oauth_clients WHERE id = $1', [raceClientId]);
+    }
+    expect(await accountRowCount(ns.accountId)).toBe(0);
+  });
 
   it('deletes the stored key wraps when the drive or the account is deleted', async () => {
     const second = await json(

@@ -1,5 +1,6 @@
 import {
   authorizeOpenRouterWebhook,
+  enforceOpenRouterBurstLimit,
   ingestOpenRouterTrace,
 } from '../../../../../src/api/trace-webhook';
 import { responseForError } from '../../../../../src/api/errors';
@@ -23,6 +24,9 @@ export async function POST(request: Request, context: { params: Promise<{ driveI
   try {
     driveId = (await context.params).driveId;
     auth = await authorizeOpenRouterWebhook({ url, headers: request.headers, driveId });
+    // The per-token+drive burst guard runs after authorization but before the
+    // body is read or buffered; a rejection cancels the stream unread.
+    await enforceOpenRouterBurstLimit({ driveId, auth });
   } catch (error) {
     await request.body?.cancel().catch(() => undefined);
     return responseForError(error);

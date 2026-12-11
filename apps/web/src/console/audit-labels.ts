@@ -71,6 +71,8 @@ const LABELS: Record<string, string> = {
   'billing.settings.update': 'Changed spending controls',
   'billing.checkout': 'Started checkout',
   'billing.portal': 'Opened the billing portal',
+  'request.unaudited': 'Request could not be recorded',
+  'oauth.unaudited': 'Assistant sign-in could not be recorded',
   'partner.account.create': 'FreePi created this account',
   'partner.keys.create': 'FreePi created an API key',
   'partner.keys.revoke': 'FreePi revoked an API key',

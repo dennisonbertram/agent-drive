@@ -1,4 +1,5 @@
 import { createPublicKey } from 'node:crypto';
+import { isIP } from 'node:net';
 import { ApiError } from './errors';
 
 export const MAX_BODY_BYTES = 256 * 1024;
@@ -11,6 +12,33 @@ export const MAX_CHILD_CURSOR = 6144;
 
 export function secureTransportAllowed(protocol: string, environment: string | undefined) {
   return environment !== 'production' || protocol === 'https:';
+}
+
+/**
+ * The client address for rate limiting and audit hashing. Only Vercel's own
+ * ingress may vouch for `x-forwarded-for`: it overwrites the header with the
+ * client's public IP, so a single syntactically valid address is trustworthy
+ * there. On any other runtime (self-hosted, a proxy chain, a test harness) the
+ * header is caller-supplied and proves nothing, so every request shares the
+ * coarse 'unknown' bucket. If a proxy is ever placed in front of Vercel its
+ * overwrite contract must be configured and verified before trusting the
+ * header — never pick an arbitrary leftmost element of a list, and never
+ * invent a trusted custom header.
+ */
+export function trustedClientAddress(headers: Headers) {
+  if (process.env.VERCEL !== '1') return 'unknown';
+  const value = headers.get('x-forwarded-for')?.trim();
+  if (!value || value.includes(',')) return 'unknown';
+  return isIP(value) ? value : 'unknown';
+}
+
+/**
+ * Off Vercel every caller shares the 'unknown' address, so a per-address budget
+ * would become one small global limit. The shared bucket gets a larger, explicit
+ * budget instead; the spoofable header is still ignored.
+ */
+export function addressBudget(address: string, perAddress: number) {
+  return address === 'unknown' ? perAddress * 25 : perAddress;
 }
 
 export function objectBody(value: unknown): Record<string, unknown> {
