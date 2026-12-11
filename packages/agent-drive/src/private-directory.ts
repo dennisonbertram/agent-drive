@@ -50,11 +50,6 @@ const ACL_ENV_NAMES = [
   'USERPROFILE',
   'HOMEDRIVE',
   'HOMEPATH',
-  'APPDATA',
-  'LOCALAPPDATA',
-  'ProgramFiles',
-  'ProgramData',
-  'PSModulePath',
   'OS',
 ] as const;
 
@@ -212,13 +207,14 @@ async function ensureWindowsPrivateDirectory(
       env,
     );
   }
+  // Use .NET's built-in [System.IO.Directory]::GetAccessControl rather than Get-Acl so
+  // PowerShell does not need to autoload Microsoft.PowerShell.Security (which fails under
+  // stripped environments or when PSModulePath points at PowerShell 7 modules).
   const script = [
     '$p = $env:AGENT_DRIVE_ACL_TARGET;',
-    '$acl = Get-Acl -LiteralPath $p;',
-    'foreach ($ace in $acl.Access) {',
-    '  $id = $ace.IdentityReference.Value;',
-    '  try { $id = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {};',
-    "  '{0}|{1}|{2}|{3}' -f $id, $ace.AccessControlType, $ace.IsInherited, $ace.FileSystemRights",
+    '$acl = [System.IO.Directory]::GetAccessControl($p);',
+    'foreach ($ace in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {',
+    "  '{0}|{1}|{2}|{3}' -f $ace.IdentityReference.Value, $ace.AccessControlType, $ace.IsInherited, $ace.FileSystemRights",
     '}',
   ].join(' ');
   const listing = await run(
@@ -364,16 +360,14 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
   const script = [
     '$p = $env:AGENT_DRIVE_ACL_TARGET;',
     'while ($p) {',
-    '  $acl = Get-Acl -LiteralPath $p;',
+    '  $acl = [System.IO.Directory]::GetAccessControl($p);',
     "  $owner = '';",
     '  try { $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch {};',
     "  'DIR|{0}|{1}|{2}' -f $p, $owner, $acl.AreAccessRulesProtected;",
-    '  foreach ($ace in $acl.Access) {',
-    '    $id = $ace.IdentityReference.Value;',
-    '    try { $id = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {};',
-    "    'ACE|{0}|{1}|{2}|{3}|{4}|{5}' -f $p, $id, $ace.AccessControlType, [int]$ace.FileSystemRights, [int]$ace.InheritanceFlags, [int]$ace.PropagationFlags",
+    '  foreach ($ace in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {',
+    "    'ACE|{0}|{1}|{2}|{3}|{4}|{5}' -f $p, $ace.IdentityReference.Value, $ace.AccessControlType, [int]$ace.FileSystemRights, [int]$ace.InheritanceFlags, [int]$ace.PropagationFlags",
     '  };',
-    '  $parent = Split-Path $p -Parent;',
+    '  $parent = [System.IO.Path]::GetDirectoryName($p);',
     '  if (-not $parent -or $parent -eq $p) { break };',
     '  $p = $parent',
     '}',
