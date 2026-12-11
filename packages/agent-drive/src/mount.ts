@@ -1077,10 +1077,10 @@ export async function createMountBridge(
               // Only the explicit disposition may leave edits to automatic
               // recovery; the writeback still requires a durable
               // acknowledgement before honoring it.
-              result = await writer.closeWithoutFlush(
-                request.handleId,
-                request.recovery === 'automatic' ? 'automatic' : 'manual',
-              );
+              result =
+                request.recovery === 'automatic'
+                  ? await writer.closeWithoutFlush(request.handleId, 'automatic')
+                  : await writer.closeWithoutFlush(request.handleId);
             } catch (error) {
               if (mountErrno(error) !== 'EBADF') throw error;
               stagedHandles.delete(request.handleId);

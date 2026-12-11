@@ -1013,8 +1013,8 @@ describe('mount bridge', () => {
       // quarantine, so an old or malformed request can never widen it.
       expect(writeback.closeWithoutFlush.mock.calls).toEqual([
         ['stage-1', 'automatic'],
-        ['stage-2', 'manual'],
-        ['stage-3', 'manual'],
+        ['stage-2'],
+        ['stage-3'],
       ]);
       expect(writeback.flush).not.toHaveBeenCalled();
       expect(writeback.release).not.toHaveBeenCalled();
