@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { AgentDriveApiError, type PutOptions } from './client.js';
+import { configPath } from './config.js';
 import { writeFileSafely } from './safe-write.js';
 import { ensurePrivateStateDirectory } from './sync.js';
 
@@ -59,6 +60,25 @@ export class Spool {
       now?: () => number;
     } = {},
   ) {
+    // When the spool lives inside the shared state directory (e.g. `<config>.state/capture/<drive>`),
+    // secure the shared state root and each intermediate level before creating the nested spool so
+    // sync, backup, and account-seal do not later see an inherited-ACL parent state directory on Windows.
+    const stateRoot = resolve(`${configPath()}.state`);
+    const resolvedDir = resolve(dir);
+    const relFromState = relative(stateRoot, resolvedDir);
+    if (
+      relFromState &&
+      relFromState !== '..' &&
+      !relFromState.startsWith(`..${sep}`) &&
+      !isAbsolute(relFromState)
+    ) {
+      await ensurePrivateStateDirectory(stateRoot);
+      let current = stateRoot;
+      for (const segment of relFromState.split(sep).slice(0, -1)) {
+        current = join(current, segment);
+        await ensurePrivateStateDirectory(current);
+      }
+    }
     await ensurePrivateStateDirectory(dir);
     await ensurePrivateStateDirectory(join(dir, 'invalid'));
     const now = options.now?.() ?? Date.now();

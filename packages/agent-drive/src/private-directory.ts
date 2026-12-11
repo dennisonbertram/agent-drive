@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { chmod, lstat, mkdir, stat } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import { userInfo } from 'node:os';
@@ -64,35 +64,70 @@ function minimalAclEnvironment(): NodeJS.ProcessEnv {
 
 const defaultRunner: PrivateDirectoryCommandRunner = (command, args, env, options) =>
   new Promise((resolvePromise, rejectPromise) => {
-    const child = execFile(
-      command,
-      [...args],
-      {
-        env,
-        timeout: ACL_COMMAND_TIMEOUT_MS,
-        maxBuffer: ACL_COMMAND_MAX_BUFFER,
-        windowsHide: true,
-        encoding: 'utf8',
-        ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          const detail = String(stderr || stdout || error.message)
-            .replace(/[\u0000-\u001f\u007f]/gu, ' ')
-            .slice(0, 400);
-          rejectPromise(
-            new Error(
-              `Private directory ACL command failed (${command} ${args[0] ?? ''}): ${detail}`,
-            ),
-          );
-          return;
-        }
-        resolvePromise({ stdout: String(stdout), stderr: String(stderr) });
-      },
-    );
-    // Close stdin immediately: Windows PowerShell 5.1 blocks waiting for stdin
-    // EOF when stdin is an open pipe, which otherwise hangs until timeout.
-    child.stdin?.end();
+    // Use spawn with stdio[0] = 'ignore' (NUL on Windows) rather than execFile:
+    // Windows PowerShell 5.1 blocks waiting for stdin EOF when stdin is a pipe,
+    // even if closed immediately, which otherwise hangs until timeout.
+    const child = spawn(command, [...args], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const fail = (raw: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const detail = raw.replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 400);
+      rejectPromise(
+        new Error(`Private directory ACL command failed (${command} ${args[0] ?? ''}): ${detail}`),
+      );
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      fail(`timed out after ${ACL_COMMAND_TIMEOUT_MS}ms`);
+    }, ACL_COMMAND_TIMEOUT_MS);
+    timer.unref();
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      stdout += chunk;
+      if (Buffer.byteLength(stdout) > ACL_COMMAND_MAX_BUFFER) {
+        child.kill();
+        fail('stdout exceeded buffer limit');
+      }
+    });
+    child.stderr?.on('data', (chunk: string) => {
+      stderr += chunk;
+      if (Buffer.byteLength(stderr) > ACL_COMMAND_MAX_BUFFER) {
+        child.kill();
+        fail('stderr exceeded buffer limit');
+      }
+    });
+    child.once('error', (error) => {
+      fail(error.message);
+    });
+    child.once('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        const detail = String(
+          stderr || stdout || `exited with code ${code ?? 'null'} (signal ${signal ?? 'none'})`,
+        )
+          .replace(/[\u0000-\u001f\u007f]/gu, ' ')
+          .slice(0, 400);
+        rejectPromise(
+          new Error(
+            `Private directory ACL command failed (${command} ${args[0] ?? ''}): ${detail}`,
+          ),
+        );
+        return;
+      }
+      resolvePromise({ stdout, stderr });
+    });
   });
 
 function isEnoent(error: unknown) {
@@ -177,10 +212,10 @@ async function ensureWindowsPrivateDirectory(
     '  try { $id = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}',
     "  '{0}|{1}|{2}|{3}' -f $id, $ace.AccessControlType, $ace.IsInherited, $ace.FileSystemRights",
     '}',
-  ].join('; ');
+  ].join('\n');
   const listing = await run(
     join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    ['-NoProfile', '-NonInteractive', '-Command', script],
+    ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-Command', script],
     env,
   );
   const aceLines = listing.stdout
@@ -334,10 +369,10 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
     '  if (-not $parent -or $parent -eq $p) { break }',
     '  $p = $parent',
     '}',
-  ].join('; ');
+  ].join('\n');
   const listing = await run(
     join(system32Directory(env), 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    ['-NoProfile', '-NonInteractive', '-Command', script],
+    ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-Command', script],
     env,
   );
   const lines = listing.stdout

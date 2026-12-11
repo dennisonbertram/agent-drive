@@ -122,6 +122,7 @@ jobs:
           packages/agent-drive/src/account-seal.unit.test.ts
           packages/agent-drive/src/sync.unit.test.ts
           packages/agent-drive/src/cli-workflows.unit.test.ts
+          packages/agent-drive/src/capture-spool.unit.test.ts
           packages/agent-drive/src/mcp-drive.unit.test.ts
           packages/agent-drive/src/safe-write.unit.test.ts
 
