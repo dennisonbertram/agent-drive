@@ -14,6 +14,8 @@ const PROFILES: Record<string, { accountName: string; agentName: string; driveNa
 };
 const SCOPES = ['read', 'write', 'delete', 'share'];
 const MAX_ACTIVE_KEYS = 10;
+const DEFAULT_PARTNER_USAGE_LIMIT = 500;
+const MAX_PARTNER_USAGE_LIMIT = 1000;
 const PARTNER_USER_ID = /^[A-Za-z0-9_-]{1,128}$/u;
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest();
@@ -248,32 +250,88 @@ async function revokeAll(partner: string, partnerUserId: string) {
   });
 }
 
-// One statement, so every figure comes from the same snapshot. Storage, files and operations use
-// the billing meter's sources (versions, files, audit_events, billing_egress_events), limited to
-// what the partner can see: its drive (accounts.partner_drive_id) and requests made with keys it
-// minted. Once a user claims the account, their own drives and console activity stay private.
-// "Active" means a successful drive.* request (file reads and writes, rename replays included).
-const USAGE_SQL = `
-WITH p AS (
-  SELECT id, external_partner_user_id, partner_drive_id, created_at FROM accounts
-   WHERE external_partner = $1 AND deleting_at IS NULL
-), pk AS (
-  SELECT k.id, k.account_id FROM p JOIN api_keys k ON k.account_id = p.id AND k.partner = $1
-), per AS (
-  SELECT p.external_partner_user_id AS partner_user_id,
-    (SELECT COALESCE(sum(v.ciphertext_size), 0) FROM versions v
-      WHERE v.drive_id = p.partner_drive_id) AS storage_bytes,
-    (SELECT count(*) FROM files f
-      WHERE f.drive_id = p.partner_drive_id AND f.deleted_at IS NULL) AS files,
-    (SELECT max(e.created_at) FROM pk JOIN audit_events e ON e.api_key_id = pk.id
-      WHERE pk.account_id = p.id AND e.account_id = p.id AND e.outcome = 'success'
-        AND e.action LIKE 'drive.%') AS last_active_at
-  FROM p
-), bounds AS (
+// One statement, so every figure comes from the same snapshot. The candidate account set `p` is
+// strictly bounded by $3 (LIMIT) and optional keyset cursor ($2) over the
+// (external_partner, external_partner_user_id) index. Partner-owned drives (`pd`) and
+// partner-issued keys (`pk`) are restricted BEFORE joining versions, files, audit_events, or
+// billing_egress_events. Once a user claims the account, their own drives and console activity
+// stay private. "Active" means a successful drive.* request (rename replays included).
+export const PARTNER_USAGE_SQL = `
+WITH bounds AS (
   SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS generated_at,
          date_trunc('day', now() AT TIME ZONE 'UTC') AS today,
          date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS month_start,
          (date_trunc('month', now() AT TIME ZONE 'UTC') + interval '1 month') AT TIME ZONE 'UTC' AS month_end
+), p_window AS MATERIALIZED (
+  SELECT id, external_partner_user_id, partner_drive_id, created_at
+    FROM accounts
+   WHERE external_partner = $1
+     AND deleting_at IS NULL
+     AND ($2::text IS NULL OR external_partner_user_id > $2::text)
+   ORDER BY external_partner_user_id ASC
+   LIMIT $3 + 1
+), p AS MATERIALIZED (
+  SELECT id, external_partner_user_id, partner_drive_id, created_at
+    FROM p_window
+   ORDER BY external_partner_user_id ASC
+   LIMIT $3
+), pd AS MATERIALIZED (
+  SELECT p.id AS account_id, p.external_partner_user_id AS partner_user_id, d.id AS drive_id
+    FROM p
+    JOIN drives d ON d.id = p.partner_drive_id AND d.account_id = p.id
+), pk AS MATERIALIZED (
+  SELECT k.id AS key_id, k.account_id
+    FROM p
+    JOIN api_keys k ON k.account_id = p.id AND k.partner = $1
+), version_agg AS (
+  SELECT pd.account_id, COALESCE(sum(v.ciphertext_size), 0)::bigint AS storage_bytes
+    FROM pd
+    JOIN versions v ON v.drive_id = pd.drive_id
+   GROUP BY pd.account_id
+), file_agg AS (
+  SELECT pd.account_id, count(*)::bigint AS files
+    FROM pd
+    JOIN files f ON f.drive_id = pd.drive_id AND f.deleted_at IS NULL
+   GROUP BY pd.account_id
+), recent_activity AS MATERIALIZED (
+  SELECT pk.account_id, max(e.created_at) AS last_active_at
+    FROM pk
+    JOIN audit_events e ON e.api_key_id = pk.key_id
+   WHERE e.account_id = pk.account_id
+     AND e.created_at >= now() - interval '720 hours'
+     AND e.outcome = 'success'
+     AND e.action LIKE 'drive.%'
+   GROUP BY pk.account_id
+), per AS (
+  SELECT p.id AS account_id,
+         p.external_partner_user_id AS partner_user_id,
+         COALESCE(va.storage_bytes, 0)::bigint AS storage_bytes,
+         COALESCE(fa.files, 0)::bigint AS files,
+         ra.last_active_at AS recent_last_active_at
+    FROM p
+    LEFT JOIN version_agg va ON va.account_id = p.id
+    LEFT JOIN file_agg fa ON fa.account_id = p.id
+    LEFT JOIN recent_activity ra ON ra.account_id = p.id
+), top_base AS (
+  SELECT account_id, partner_user_id, storage_bytes, files, recent_last_active_at
+    FROM per
+   ORDER BY storage_bytes DESC, partner_user_id ASC
+   LIMIT 20
+), top_enriched AS (
+  SELECT t.partner_user_id,
+         t.storage_bytes,
+         t.files,
+         COALESCE(
+           t.recent_last_active_at,
+           (SELECT max(e.created_at)
+              FROM pk
+              JOIN audit_events e ON e.api_key_id = pk.key_id
+             WHERE pk.account_id = t.account_id
+               AND e.account_id = t.account_id
+               AND e.outcome = 'success'
+               AND e.action LIKE 'drive.%')
+         ) AS last_active_at
+    FROM top_base t
 ), signups AS (
   SELECT date_trunc('day', p.created_at AT TIME ZONE 'UTC') AS day, count(*)::int AS n
     FROM p, bounds WHERE p.created_at >= (today - interval '29 days') AT TIME ZONE 'UTC'
@@ -282,19 +340,22 @@ WITH p AS (
 SELECT
   (SELECT generated_at FROM bounds) AS generated_at,
   (SELECT count(*) FROM p)::int AS total,
+  (SELECT CASE WHEN (SELECT count(*) FROM p_window) > $3
+               THEN (SELECT max(external_partner_user_id) FROM p)
+               ELSE NULL END) AS next_cursor,
   (SELECT json_agg(json_build_object('date', to_char(s.day, 'YYYY-MM-DD'), 'count', COALESCE(signups.n, 0))
             ORDER BY s.day)
      FROM bounds, generate_series(today - interval '29 days', today, interval '1 day') AS s(day)
      LEFT JOIN signups ON signups.day = s.day) AS new_by_day,
-  (SELECT count(*) FROM per WHERE last_active_at >= now() - interval '168 hours')::int AS active_7d,
-  (SELECT count(*) FROM per WHERE last_active_at >= now() - interval '720 hours')::int AS active_30d,
+  (SELECT count(*) FROM recent_activity WHERE last_active_at >= now() - interval '168 hours')::int AS active_7d,
+  (SELECT count(*) FROM recent_activity WHERE last_active_at >= now() - interval '720 hours')::int AS active_30d,
   (SELECT COALESCE(sum(storage_bytes), 0) FROM per)::text AS storage_bytes,
   (SELECT COALESCE(sum(files), 0) FROM per)::text AS files,
-  (SELECT count(*) FROM bounds, pk JOIN audit_events e ON e.api_key_id = pk.id
+  (SELECT count(*) FROM bounds, pk JOIN audit_events e ON e.api_key_id = pk.key_id
     WHERE e.account_id = pk.account_id AND e.created_at >= month_start AND e.created_at < month_end AND e.outcome = 'success'
       AND e.action <> 'drive.rename.replay')::text AS operations,
-  (SELECT COALESCE(sum(b.bytes_sent), 0) FROM bounds, p JOIN billing_egress_events b
-      ON b.account_id = p.id AND b.drive_id = p.partner_drive_id
+  (SELECT COALESCE(sum(b.bytes_sent), 0) FROM bounds, pd JOIN billing_egress_events b
+      ON b.account_id = pd.account_id AND b.drive_id = pd.drive_id
     WHERE b.occurred_at >= month_start AND b.occurred_at < month_end)::text AS egress_bytes,
   (SELECT json_agg(json_build_object(
             'partner_user_id', partner_user_id,
@@ -302,10 +363,40 @@ SELECT
             'files', files,
             'last_active_at', to_char(last_active_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
           ORDER BY storage_bytes DESC, partner_user_id)
-     FROM (SELECT * FROM per ORDER BY storage_bytes DESC, partner_user_id LIMIT 20) top) AS top_accounts`;
+     FROM top_enriched) AS top_accounts`;
 
-async function partnerUsage(partner: string) {
-  const row = (await getPool().query(USAGE_SQL, [partner])).rows[0];
+function parsePartnerUsagePage(url: URL) {
+  const rawLimit = url.searchParams.get('limit');
+  let limit = DEFAULT_PARTNER_USAGE_LIMIT;
+  if (rawLimit !== null) {
+    if (!/^\d+$/u.test(rawLimit)) {
+      throw new ApiError(
+        'validation_error',
+        `limit must be an integer between 1 and ${MAX_PARTNER_USAGE_LIMIT}.`,
+      );
+    }
+    limit = Number(rawLimit);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_PARTNER_USAGE_LIMIT) {
+      throw new ApiError(
+        'validation_error',
+        `limit must be an integer between 1 and ${MAX_PARTNER_USAGE_LIMIT}.`,
+      );
+    }
+  }
+  const rawCursor = url.searchParams.get('cursor');
+  let cursor: string | null = null;
+  if (rawCursor !== null) {
+    if (!PARTNER_USER_ID.test(rawCursor)) {
+      throw new ApiError('validation_error', 'cursor is invalid.');
+    }
+    cursor = rawCursor;
+  }
+  return { limit, cursor };
+}
+
+async function partnerUsage(partner: string, request: Request) {
+  const { limit, cursor } = parsePartnerUsagePage(new URL(request.url));
+  const row = (await getPool().query(PARTNER_USAGE_SQL, [partner, cursor, limit])).rows[0];
   return {
     partner,
     generated_at: row.generated_at,
@@ -318,6 +409,10 @@ async function partnerUsage(partner: string) {
       egress_bytes: egressMeteringConfigured() ? row.egress_bytes : null,
     },
     top_accounts: row.top_accounts ?? [],
+    pagination: {
+      limit,
+      next_cursor: (row.next_cursor as string | null) ?? null,
+    },
   };
 }
 
@@ -379,7 +474,7 @@ export function handlePartnerRevokeRequest(request: Request) {
 }
 
 export function handlePartnerUsageRequest(request: Request) {
-  return partnerResponse(request, partnerUsage);
+  return partnerResponse(request, (partner) => partnerUsage(partner, request));
 }
 
 /**

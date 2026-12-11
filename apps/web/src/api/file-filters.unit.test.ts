@@ -43,4 +43,19 @@ describe('appendFileFilters', () => {
       expect((error as ApiError).code).toBe('validation_error');
     }
   });
+
+  it('scopes machine-name filtering by account_id so the composite index is used', () => {
+    const params: unknown[] = ['d'];
+    const accountId = '11111111-1111-4111-8111-111111111111';
+    const clause = appendFileFilters(url('?machine=mac-studio'), params, true, accountId);
+    expect(clause).toContain(
+      'v.machine_id IN (SELECT id FROM machines WHERE account_id = $2 AND name = $3)',
+    );
+    expect(params).toEqual(['d', accountId, 'mac-studio']);
+  });
+
+  it('fails closed when machine filter is requested without account scope', () => {
+    const params: unknown[] = ['d'];
+    expect(() => appendFileFilters(url('?machine=mac-studio'), params, true)).toThrow(ApiError);
+  });
 });

@@ -253,6 +253,13 @@
       "when": 1796930628645,
       "tag": "0035_token_locked_keys",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1797001181543,
+      "tag": "0036_billing_alerts_leases_and_indexes",
+      "breakpoints": true
     }
   ]
 }

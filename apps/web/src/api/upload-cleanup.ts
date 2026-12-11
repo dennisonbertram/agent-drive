@@ -1,40 +1,106 @@
+import { randomUUID } from 'node:crypto';
 import { getPool, withTransaction } from '../db/client';
 import { deleteObject } from './storage';
 import { deleteSpentLegacyKeys } from './oauth';
 
 type ExpiredIntent = { id: string; staging_key: string };
 
-export async function cleanupExpiredUploads(limit = 25, accountId?: string) {
+export type CleanupExpiredUploadsOptions = {
+  deleteObject?: (key: string) => Promise<void>;
+  leaseSeconds?: number;
+};
+
+/**
+ * S3 upload-cleanup state machine (no DB transaction held across S3 I/O):
+ * 1. Claim tx: select expired intents with FOR UPDATE SKIP LOCKED where cleanup_lease_until is
+ *    NULL or expired, stamp cleanup_lease_owner + cleanup_lease_until, and commit immediately.
+ * 2. External S3 delete outside tx: verify staging/ prefix and still-owned lease, then call
+ *    deleteObject (idempotent in S3). On failure, release the lease under the owner fence.
+ * 3. Fenced completion: DELETE only if id, staging_key, cleanup_lease_owner, and live
+ *    cleanup_lease_until all still match. Lease expiry makes worker crashes retryable.
+ */
+export async function cleanupExpiredUploads(
+  limit = 25,
+  accountId?: string,
+  options: CleanupExpiredUploadsOptions = {},
+) {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
     throw new RangeError('Cleanup limit must be an integer between 1 and 100.');
   }
+  const leaseSeconds = options.leaseSeconds ?? 300;
+  if (!Number.isSafeInteger(leaseSeconds) || leaseSeconds < 1 || leaseSeconds > 3600) {
+    throw new RangeError('Cleanup leaseSeconds must be an integer between 1 and 3600.');
+  }
+  const removeObject = options.deleteObject ?? deleteObject;
+  const leaseOwner = randomUUID();
 
-  return withTransaction(async (client) => {
-    const params: unknown[] = [];
+  const claimed = await withTransaction(async (client) => {
+    const params: unknown[] = [leaseOwner, leaseSeconds];
     const accountClause = accountId ? ` AND account_id = $${params.push(accountId)}` : '';
     params.push(limit);
-    const expired = await client.query(
-      `SELECT id, staging_key FROM upload_intents
-        WHERE expires_at < now() - interval '60 seconds'${accountClause}
-        ORDER BY expires_at, id
-        LIMIT $${params.length}
-        FOR UPDATE SKIP LOCKED`,
+    const result = await client.query<ExpiredIntent>(
+      `WITH candidates AS (
+         SELECT id FROM upload_intents
+          WHERE expires_at < now() - interval '60 seconds'
+            AND (cleanup_lease_until IS NULL OR cleanup_lease_until <= clock_timestamp())${accountClause}
+          ORDER BY expires_at, id
+          LIMIT $${params.length}
+          FOR UPDATE SKIP LOCKED
+       )
+       UPDATE upload_intents u
+          SET cleanup_lease_owner = $1::uuid,
+              cleanup_lease_until = clock_timestamp() + make_interval(secs => $2)
+         FROM candidates c
+        WHERE u.id = c.id
+        RETURNING u.id, u.staging_key`,
       params,
     );
-
-    for (const intent of expired.rows as ExpiredIntent[]) {
-      if (!intent.staging_key.startsWith('staging/')) {
-        throw new Error('Refusing to remove a non-staging object.');
-      }
-      await deleteObject(intent.staging_key);
-      const removed = await client.query(
-        'DELETE FROM upload_intents WHERE id = $1 AND staging_key = $2 RETURNING id',
-        [intent.id, intent.staging_key],
-      );
-      if (removed.rowCount !== 1) throw new Error('Expired upload intent changed during cleanup.');
-    }
-    return expired.rows.length;
+    return result.rows;
   });
+
+  let cleaned = 0;
+  for (const intent of claimed) {
+    if (!intent.staging_key.startsWith('staging/')) {
+      await getPool().query(
+        `UPDATE upload_intents
+            SET cleanup_lease_owner = NULL, cleanup_lease_until = NULL
+          WHERE id = $1 AND cleanup_lease_owner = $2::uuid`,
+        [intent.id, leaseOwner],
+      );
+      throw new Error('Refusing to remove a non-staging object.');
+    }
+    const stillOwned = await getPool().query(
+      `SELECT 1 FROM upload_intents
+        WHERE id = $1 AND staging_key = $2
+          AND cleanup_lease_owner = $3::uuid
+          AND cleanup_lease_until > clock_timestamp()`,
+      [intent.id, intent.staging_key, leaseOwner],
+    );
+    if (!stillOwned.rowCount) continue;
+
+    try {
+      await removeObject(intent.staging_key);
+    } catch (error) {
+      await getPool().query(
+        `UPDATE upload_intents
+            SET cleanup_lease_owner = NULL, cleanup_lease_until = NULL
+          WHERE id = $1 AND cleanup_lease_owner = $2::uuid`,
+        [intent.id, leaseOwner],
+      );
+      throw error;
+    }
+
+    const removed = await getPool().query(
+      `DELETE FROM upload_intents
+        WHERE id = $1 AND staging_key = $2
+          AND cleanup_lease_owner = $3::uuid
+          AND cleanup_lease_until > clock_timestamp()
+        RETURNING id`,
+      [intent.id, intent.staging_key, leaseOwner],
+    );
+    if (removed.rowCount === 1) cleaned += 1;
+  }
+  return cleaned;
 }
 
 export async function cleanupAllExpiredUploads(batchSize = 25) {

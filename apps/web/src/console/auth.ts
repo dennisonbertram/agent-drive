@@ -1,31 +1,18 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { cookies } from 'next/headers';
 import { auth as clerkAuth } from '@clerk/nextjs/server';
-import { clerkKeysConfigured } from './clerk-config';
+import {
+  clerkConfigured,
+  testAuthEnabled,
+  testModeRequested,
+  testSecret,
+} from './clerk-auth-state';
+
+export { clerkConfigured, testAuthEnabled };
 
 export const testSessionCookieName = 'agent_drive_test_session';
 const testUserIdPattern = /^e2e_[a-zA-Z0-9_-]+$/;
 const testSessionLifetimeMs = 60 * 60 * 1000;
-
-function testModeRequested() {
-  return process.env.AGENT_DRIVE_TEST_AUTH === '1';
-}
-
-function testSecret() {
-  const secret = process.env.AGENT_DRIVE_TEST_AUTH_SECRET;
-  return secret && secret.length >= 32 ? secret : undefined;
-}
-
-export function testAuthEnabled() {
-  return process.env.NODE_ENV === 'development' && testModeRequested() && !!testSecret();
-}
-
-export function clerkConfigured() {
-  return (
-    !testModeRequested() &&
-    clerkKeysConfigured(process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY, process.env.CLERK_SECRET_KEY)
-  );
-}
 
 function signature(payload: string, secret: string) {
   return createHmac('sha256', secret).update(payload).digest('base64url');
