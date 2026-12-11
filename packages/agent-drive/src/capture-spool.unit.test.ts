@@ -14,8 +14,10 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
 async function tempDir() {
-  const dir = await mkdtemp(join(tmpdir(), 'spool-test-'));
-  dirs.push(dir);
+  const parent = await mkdtemp(join(tmpdir(), 'spool-test-'));
+  dirs.push(parent);
+  const dir = join(parent, 'spool');
+  await ensurePrivateStateDirectory(dir);
   return dir;
 }
 const meta = (path: string) => ({ path, wrappedKey: 'w', ciphertextSize: 3, tags: ['trace'] });
