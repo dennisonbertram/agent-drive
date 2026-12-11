@@ -546,6 +546,20 @@ async function detectPasskey() {
   }
 }
 
+// The Files list reads the address bar itself. After Back, the Next router can leave
+// useSearchParams on the old URL for good when a folder is clicked before its own
+// refetch ends, so it only serves the server render here.
+const URL_CHANGE = 'agent-drive:url';
+function subscribeUrl(onChange: () => void) {
+  window.addEventListener('popstate', onChange);
+  window.addEventListener(URL_CHANGE, onChange);
+  return () => {
+    window.removeEventListener('popstate', onChange);
+    window.removeEventListener(URL_CHANGE, onChange);
+  };
+}
+const urlChanged = () => window.dispatchEvent(new Event(URL_CHANGE));
+
 export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
   // clerkEnabled is constant for the life of the deployment, so the hook order never changes.
   const useIdentity = clerkEnabled ? useClerkIdentity : useNoIdentity;
@@ -826,7 +840,13 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
   // The search box text the server is asked about, 250 ms after the last keystroke.
   const [typed, setTyped] = useState('');
   // Where the Files list is: drive, folder and view live in the URL so reload and Back work.
-  const params = useSearchParams();
+  const routerParams = useSearchParams();
+  const search = useSyncExternalStore(
+    subscribeUrl,
+    () => window.location.search,
+    () => `?${routerParams}`,
+  );
+  const params = new URLSearchParams(search);
   const folder = folderFromParam(params.get('path'));
   const viewParam = params.get('view');
   const view = viewParam === 'recent' || viewParam === 'shared' ? viewParam : 'browse';
@@ -1534,6 +1554,7 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
       next.set('drive', fallback.id);
       next.delete('path');
       window.history.replaceState(null, '', `${window.location.pathname}?${next}`);
+      urlChanged();
     }
     setNotice(`The linked drive isn’t available in this account. Opened ${fallback.name} instead.`);
   }, [linkedDriveMissing, selected, drives]);
@@ -1783,6 +1804,7 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
     }
     const text = query.toString();
     window.history.pushState(null, '', text ? `?${text}` : window.location.pathname);
+    urlChanged();
     setFilter('');
   }
   function selectDrive(id: string) {
