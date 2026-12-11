@@ -48,7 +48,11 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.resetModules();
   process.exitCode = undefined;
-  await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
+  await Promise.all(
+    dirs
+      .splice(0)
+      .map((d) => rm(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })),
+  );
 });
 
 async function dir() {

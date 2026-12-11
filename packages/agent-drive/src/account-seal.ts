@@ -9,7 +9,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { open, readFile, rename, rm } from 'node:fs/promises';
+import { lstat, open, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AgentDriveApiError, AgentDriveClient } from './client.js';
 import {
@@ -161,12 +161,13 @@ type SealStateRead =
  * the file 'unreadable' so callers fail closed instead of resetting pin protection.
  */
 async function readSealStateFile(): Promise<SealStateRead> {
+  const path = accountSealStatePath();
   let serialized: string;
   try {
-    const handle = await open(
-      accountSealStatePath(),
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
-    );
+    // Windows lacks O_NOFOLLOW; check lstat before open so symlinks fail closed on all platforms.
+    const meta = await lstat(path);
+    if (meta.isSymbolicLink() || !meta.isFile()) return { kind: 'unreadable' };
+    const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
       serialized = await handle.readFile('utf8');
     } finally {
