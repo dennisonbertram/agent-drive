@@ -1850,16 +1850,62 @@ describe('downloadShareToFile publication', () => {
     expect((failure.cause as Error).message).toBe('synthetic EACCES');
   });
 
-  it('keeps the link failure as the cause and removes the marker when probing fails', async () => {
-    publicationHooks.beforeLink = (_existing, newPath) => {
-      if (newPath.endsWith('.link')) throw synthetic('EXDEV');
+  // Filesystems without hard links (FAT/exFAT, some SMB/NFS/FUSE): the probe fails, and
+  // publication falls back to an exclusive-create copy that never replaces an existing path.
+  const refuseHardLinks = () => {
+    publicationHooks.beforeLink = () => {
+      throw synthetic('EPERM');
     };
-    const { failure, names } = await failConstruction();
-    expect(failure.message).toMatch(/does not support atomic no-replace publication/u);
-    expect((failure.cause as Error).message).toBe('synthetic EXDEV');
-    // Nothing was left behind, so nothing extra is reported.
-    expect(names).toEqual([]);
-    expect(failure.message).not.toMatch(/could not be removed/u);
+  };
+
+  it('publishes by exclusive copy when the output directory refuses hard links', async () => {
+    const { url, ciphertext } = await fixture('copied without links');
+    okShareFetch(ciphertext);
+    refuseHardLinks();
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    const result = await downloadShareToFile(url, out);
+    expect(result.cleanupWarning).toBeUndefined();
+    expect(await readFile(out, 'utf8')).toBe('copied without links');
+    const info = await stat(out);
+    expect(info.nlink).toBe(1);
+    expect(info.mode & 0o777).toBe(0o600);
+    // No marker, probe link, or staging directory is left behind.
+    expect(await readdir(dir)).toEqual(['out.txt']);
+  });
+
+  it('never replaces a destination created during a copy-mode download', async () => {
+    const { url, ciphertext } = await fixture('copy race');
+    okShareFetch(ciphertext);
+    refuseHardLinks();
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    const gate = holdFirstPayloadWrite();
+    const pending = downloadShareToFile(url, out);
+    const assertion = expect(pending).rejects.toThrow(/changed|already exists|EEXIST/u);
+    await gate.writing;
+    await writeFile(out, 'competitor');
+    gate.release();
+    await assertion;
+    expect(await readFile(out, 'utf8')).toBe('competitor');
+    expect(await readdir(dir)).toEqual(['out.txt']);
+  });
+
+  it('removes a partial copy and the staged plaintext when the copy fails', async () => {
+    const { url, ciphertext } = await fixture('copy fails midway');
+    okShareFetch(ciphertext);
+    refuseHardLinks();
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    fileHandleHooks.afterOpen = (path, handle) => {
+      if (basename(path) !== 'out.txt') return;
+      const target = handle as unknown as { write: (...args: unknown[]) => Promise<unknown> };
+      target.write = async () => {
+        throw synthetic('ENOSPC');
+      };
+    };
+    await expect(downloadShareToFile(url, out)).rejects.toThrow(/synthetic ENOSPC/u);
+    expect(await readdir(dir)).toEqual([]);
   });
 
   it('reports plaintext staging cleanup failure with the primary error as cause', async () => {
@@ -2055,9 +2101,7 @@ describe('downloadShareToFile publication', () => {
 
   it('never removes a pre-existing foreign probe-link path', async () => {
     const { url, ciphertext } = await fixture('probe foreign');
-    const calls = stubFetch(() => {
-      throw new Error('fetch must not be called');
-    });
+    okShareFetch(ciphertext);
     const dir = await tempDir();
     const out = join(dir, 'out.txt');
     // A foreign pathname already sits where this invocation's hard-link probe wants to link:
@@ -2069,14 +2113,11 @@ describe('downloadShareToFile publication', () => {
         await writeFile(probeLinkPath, 'foreign probe');
       }
     };
-    try {
-      await expect(downloadShareToFile(url, out)).rejects.toThrow(/atomic no-replace/u);
-    } finally {
-      publicationHooks.beforeLink = undefined;
-    }
+    // The failed probe falls back to copy publication and leaves the foreign entry alone.
+    await downloadShareToFile(url, out);
     expect(probeLinkPath).toBeDefined();
     expect(await readFile(probeLinkPath!, 'utf8')).toBe('foreign probe');
-    expect(calls).toHaveLength(0);
+    expect(await readFile(out, 'utf8')).toBe('probe foreign');
   });
 
   it('treats verified publication as the commit point: a later abort is not a failure', async () => {
@@ -2489,24 +2530,34 @@ describe('response body cleanup', () => {
     await expect(stat(outputPath)).rejects.toThrow();
   });
 
-  it('rejects a world-writable non-sticky output parent before any fetch', async () => {
+  // The output folder is the user's choice: a folder other users can write is a one-line
+  // warning, not a refusal. Staging stays private (0700 directory, 0600 file).
+  it('warns once and downloads into a world-writable non-sticky output parent', async () => {
     const { url, ciphertext } = await fixture('shared parent');
-    const calls = okShareFetch(ciphertext);
+    okShareFetch(ciphertext);
     const dir = await tempDir();
     const shared = join(dir, 'shared');
     await mkdir(shared);
     await chmod(shared, 0o777);
-    await expect(downloadShareToFile(url, join(shared, 'report.txt'))).rejects.toThrow(
-      /shared writable/u,
-    );
-    // The trust check runs before ciphertext egress: not even the metadata probe may fire.
-    expect(calls).toHaveLength(0);
-    expect((await readdir(shared)).filter((n) => n.includes('agent-drive-share'))).toHaveLength(0);
+    const warnings: string[] = [];
+    let stagingMode: number | undefined;
+    privateDirectoryHooks.afterEnsure = async (path) => {
+      stagingMode = (await stat(path)).mode & 0o777;
+    };
+    const outputPath = join(shared, 'report.txt');
+    await downloadShareToFile(url, outputPath, { onWarning: (m) => warnings.push(m) });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/^Warning: .*shared writable.*downloading anyway/u);
+    expect(warnings[0]).not.toContain('\n');
+    expect(stagingMode).toBe(0o700);
+    expect(await readFile(outputPath, 'utf8')).toBe('shared parent');
+    expect((await stat(outputPath)).mode & 0o777).toBe(0o600);
+    expect(await readdir(shared)).toEqual(['report.txt']);
   });
 
-  it('rejects output nested under a shared-writable ancestor before any fetch', async () => {
+  it('warns about a shared-writable ancestor and still downloads', async () => {
     const { url, ciphertext } = await fixture('nested shared');
-    const calls = okShareFetch(ciphertext);
+    okShareFetch(ciphertext);
     const dir = await tempDir();
     const shared = join(dir, 'shared');
     await mkdir(shared);
@@ -2516,10 +2567,13 @@ describe('response body cleanup', () => {
     const privateChild = join(shared, 'private');
     await mkdir(privateChild);
     await chmod(privateChild, 0o700);
-    await expect(downloadShareToFile(url, join(privateChild, 'report.txt'))).rejects.toThrow(
-      /shared writable/u,
-    );
-    expect(calls).toHaveLength(0);
+    const warnings: string[] = [];
+    await downloadShareToFile(url, join(privateChild, 'report.txt'), {
+      onWarning: (m) => warnings.push(m),
+    });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(shared);
+    expect(await readFile(join(privateChild, 'report.txt'), 'utf8')).toBe('nested shared');
   });
 
   it('downloads into a sticky shared parent owned by the current user', async () => {
@@ -2530,7 +2584,11 @@ describe('response body cleanup', () => {
     await mkdir(shared);
     await chmod(shared, 0o1777);
     const outputPath = join(shared, 'report.txt');
-    const result = await downloadShareToFile(url, outputPath);
+    const warnings: string[] = [];
+    const result = await downloadShareToFile(url, outputPath, {
+      onWarning: (m) => warnings.push(m),
+    });
+    expect(warnings).toEqual([]);
     expect(result.bytes).toBeGreaterThan(0);
     expect(await readFile(outputPath, 'utf8')).toBe('sticky parent ok');
     expect((await readdir(shared)).filter((n) => n.includes('agent-drive-share'))).toHaveLength(0);

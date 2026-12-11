@@ -966,6 +966,8 @@ type FileIdentity = { dev: bigint; ino: bigint };
 type DirectoryMarker = FileIdentity & {
   path: string;
   handle: Awaited<ReturnType<typeof open>>;
+  /** False when the directory refused a hard link: publication then uses an exclusive copy. */
+  linkSupported: boolean;
 };
 
 const sameIdentity = (entry: FileIdentity, id: FileIdentity) =>
@@ -1005,8 +1007,9 @@ function withMarkerProblem(primary: unknown, markerProblem: string | undefined) 
 // a directory that was replaced or moved — even by a new directory that happens to reuse the
 // old inode number — no longer holds it. The open handle keeps the marker inode allocated, so
 // its number cannot be recycled for an impostor while the download runs. When publication will
-// be a hard link, the marker doubles as the link-support probe, so filesystems that cannot
-// publish atomically fail before any ciphertext egress.
+// be a hard link, the marker doubles as the link-support probe: a filesystem without hard links
+// (FAT/exFAT, some SMB/NFS/FUSE mounts) is detected before egress and publishes by exclusive
+// copy instead (publishByExclusiveCopy), which still never replaces an existing path.
 async function createDirectoryMarker(
   directory: string,
   probeLink: boolean,
@@ -1023,26 +1026,25 @@ async function createDirectoryMarker(
   try {
     const info = await handle.stat({ bigint: true });
     id = { dev: info.dev, ino: info.ino };
+    let linkSupported = probeLink;
     if (probeLink) {
       const candidate = `${path}.link`;
       try {
         await link(path, candidate);
-      } catch (error) {
+        linkPath = candidate;
+      } catch {
         // A link() that failed (e.g. EEXIST) created nothing: that pathname is someone
-        // else's and is never touched.
-        const unsupported = new Error(
-          `Output directory does not support atomic no-replace publication: ${directory} (${(error as Error).message})`,
-        );
-        unsupported.cause = error;
-        throw unsupported;
+        // else's and is never touched. Publication falls back to an exclusive copy.
+        linkSupported = false;
       }
-      linkPath = candidate;
-      // The probe link is a second name for the marker inode; remove it only while it is.
-      // A failure here fails construction, before any egress.
-      await unlinkIfSameFile(candidate, id);
-      linkPath = undefined;
+      if (linkPath) {
+        // The probe link is a second name for the marker inode; remove it only while it is.
+        // A failure here fails construction, before any egress.
+        await unlinkIfSameFile(linkPath, id);
+        linkPath = undefined;
+      }
     }
-    return { path, handle, ...id };
+    return { path, handle, ...id, linkSupported };
   } catch (error) {
     // Construction failed before any network request. Remove what this call created, but
     // never a path that is absent or now names another file (unlinkIfSameFile leaves those
@@ -1072,6 +1074,60 @@ async function createDirectoryMarker(
   }
 }
 
+// Publishes without hard links: creates the destination exclusively (O_EXCL, so an existing
+// path — including a symlink — is never replaced or followed) and copies the private staged
+// plaintext into it. On failure the partial file is truncated and removed while its path still
+// names the file this call created; a file that cannot be removed is named in the error.
+async function publishByExclusiveCopy(
+  source: Awaited<ReturnType<typeof open>>,
+  destinationPath: string,
+): Promise<FileIdentity> {
+  const out = await open(
+    destinationPath,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+    0o600,
+  );
+  let id: FileIdentity | undefined;
+  try {
+    const info = await out.stat({ bigint: true });
+    id = { dev: info.dev, ino: info.ino };
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    for (let position = 0; ; ) {
+      const { bytesRead } = await source.read(buffer, 0, buffer.length, position);
+      if (bytesRead === 0) break;
+      let offset = 0;
+      while (offset < bytesRead) {
+        const res = await out.write(buffer, offset, bytesRead - offset);
+        if (res.bytesWritten === 0) throw new Error('Short write while saving shared file.');
+        offset += res.bytesWritten;
+      }
+      position += bytesRead;
+    }
+    await out.sync();
+    await out.close();
+    return id;
+  } catch (error) {
+    await out.truncate(0).catch(() => undefined);
+    await out.close().catch(() => undefined);
+    let problem: string | undefined;
+    if (!id) problem = 'its identity could not be verified';
+    else
+      await unlinkIfSameFile(destinationPath, id).catch((cleanupError: Error) => {
+        problem = cleanupError.message;
+      });
+    if (problem === undefined) throw error;
+    const report = new Error(
+      `${(error as Error)?.message ?? String(error)} Additionally, the partial output file ${destinationPath} could not be removed (${problem}); remove it manually.`,
+    );
+    report.cause = error;
+    throw report;
+  }
+}
+
+const defaultWarn = (message: string) => {
+  process.stderr.write(`${message}\n`);
+};
+
 export async function downloadShareToFile(
   shareUrl: string,
   outputPath: string,
@@ -1080,6 +1136,8 @@ export async function downloadShareToFile(
     apiUrl?: string;
     signal?: AbortSignal;
     cipherTransport?: CipherTransport;
+    /** Receives one-line warnings (default: stderr), e.g. an output folder others can write. */
+    onWarning?: (message: string) => void;
   } = {},
 ) {
   // A trailing platform separator would make basename() collapse to the parent name, so an
@@ -1171,16 +1229,28 @@ export async function downloadShareToFile(
         mode: initialDestination.mode & 0o777,
       }
     : undefined;
-  // Prove the staging parent AND every ancestor resists rename/delete of its entries by
-  // other local users BEFORE any ciphertext egress: an owner-only directory or a
-  // correctly-owned sticky shared directory passes at each level; anything else fails
-  // closed so plaintext is never staged where another user could swap the verified staging
-  // directory or redirect the output path by renaming an ancestor.
-  await assertTrustedStagingParent(parentReal);
+  // The output location is the user's choice, so a folder that other local users can write
+  // (umask-002 group folders, bind mounts owned by another uid, team shares) is allowed with a
+  // warning rather than refused. Plaintext still stays private: it is staged in a 0700 /
+  // current-user-only directory, and every identity check below fails closed if another user
+  // renames or swaps the staging directory, marker, or destination. What such a user CAN do
+  // is rename, delete, or replace the published file afterwards, as with any file in that folder.
+  try {
+    await assertTrustedStagingParent(parentReal);
+  } catch (error) {
+    const detail = ((error as Error)?.message ?? String(error)).replace(
+      /^Refusing to stage plaintext /u,
+      '',
+    );
+    (options.onWarning ?? defaultWarn)(
+      `Warning: ${outputDirectory} is not private to you (${detail}); downloading anyway, but other local users may be able to rename, delete, or replace the saved file.`,
+    );
+  }
   // Publication is a no-replace hard link unless overwriting an existing regular file. Probe
-  // link support now so unsupported filesystems fail before ciphertext egress.
+  // link support now; without it, publication falls back to an exclusive-create copy.
   const willPublishByLink = !(overwrite && expectedDestination);
   marker = await createDirectoryMarker(parentReal, willPublishByLink);
+  const linkSupported = marker.linkSupported;
   let share: Awaited<ReturnType<typeof fetchPublicShare>>;
   try {
     share = await fetchPublicShare(
@@ -1241,9 +1311,11 @@ export async function downloadShareToFile(
     // Verify the staging path still resolves to the verified inode before creating payload.bin
     // at all — open() resolves the directory by pathname.
     if (!(await stagingMatches())) throw new Error('Staging directory changed during download.');
+    // Read access too: publishByExclusiveCopy reads the staged plaintext back through this
+    // handle, which follows the verified inode rather than a pathname.
     handle = await open(
       tempPath,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+      constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
       0o600,
     );
     // The open resolved stagingDir by path: if the entry was swapped after verification the
@@ -1280,9 +1352,9 @@ export async function downloadShareToFile(
     if (options.signal?.aborted) throw abortError(options.signal);
     if (!(await stagingMatches())) throw new Error('Staging directory changed during download.');
     // Recheck immediately before publication. Residual race, irreducible with Node's APIs:
-    // rename(2) cannot compare-and-swap the destination inode, so a same-UID process (the
-    // only principal still able to write the trusted parent — other users were excluded by
-    // assertTrustedStagingParent) can substitute destinationPath between this check and the
+    // rename(2) cannot compare-and-swap the destination inode, so a same-UID process (or, in
+    // an output folder that failed assertTrustedStagingParent and was accepted with a warning,
+    // another user who can write it) can substitute destinationPath between this check and the
     // rename, and the rename would then replace that substitute. Such a process can already
     // delete or replace the destination itself, so no privilege boundary is crossed; the
     // post-rename inode check below still verifies OUR staged file is what got published.
@@ -1291,25 +1363,30 @@ export async function downloadShareToFile(
     await assertDestinationUnchanged(destinationPath, expectedDestination);
     // Last check before publication: the parent path, its dev/ino, AND the open marker inside
     // it are all still the ones captured before egress. The same residual applies: a same-UID
-    // process can still relocate the parent between this check and link()/rename(); it cannot
-    // be another user (assertTrustedStagingParent), and the post-publication inode check
-    // below still proves which file was published.
+    // process (or another user, in a folder accepted with a warning) can still relocate the
+    // parent between this check and link()/rename(); the post-publication inode check below
+    // still proves which file was published.
     await assertParentUnchanged();
     if (options.signal?.aborted) throw abortError(options.signal);
+    let publishedId: FileIdentity = stagedStat;
     if (overwrite && expectedDestination) {
       await rename(tempPath, destinationPath);
-    } else {
+    } else if (linkSupported) {
       // A hard link publishes a new file without replacing a path created during the download.
       await link(tempPath, destinationPath);
+    } else {
+      publishedId = await publishByExclusiveCopy(handle, destinationPath);
     }
     // The publication operation succeeded: the staged inode is now reachable at the
     // destination. Commit BEFORE the pathname verification — if a same-UID watcher moved or
     // replaced destinationPath in between, the inode check below fails closed but the
     // published plaintext must NOT be scrubbed: it is already the user's file (wherever the
     // watcher moved it), and truncating it would destroy delivered output.
-    committed = true;
+    // After a copy the staged inode is NOT the output, so it stays uncommitted: a failure
+    // below still scrubs that private copy, and the copy itself is never touched.
+    committed = publishedId === stagedStat;
     const published = await lstat(destinationPath, { bigint: true });
-    if (!published.isFile() || !sameIdentity(published, stagedStat)) {
+    if (!published.isFile() || !sameIdentity(published, publishedId)) {
       // Whatever sits at the destination is NOT the verified staged inode — it belongs to
       // another writer (or was swapped in after publication). It is not ours to remove:
       // deleting it could destroy a file this process never created.
@@ -1319,13 +1396,15 @@ export async function downloadShareToFile(
     // correct, so a later abort must not turn it into a reported failure. The staging path
     // may still have been swapped since the last check: only remove it by path while it
     // still resolves to the verified inode. On a mismatch the directory is left in place —
-    // after publication its payload.bin is the same inode as the output file, so there is
-    // no separate plaintext copy to scrub, and deleting by path could remove a foreign
-    // directory.
+    // after link/rename publication its payload.bin is the same inode as the output file (and
+    // after a copy it is zeroed below), so there is no separate plaintext copy left, and
+    // deleting by path could remove a foreign directory.
     // Recursive removal by path needs BOTH the verified parent and the verified staging inode.
     const stagingIntact = (await parentUnchanged()) && (await stagingMatches());
     // Publication already committed: a close error here must not report failure for a file
-    // that is correctly in place.
+    // that is correctly in place. After a copy, the staged inode is a second plaintext copy:
+    // zero it through the handle first, so it is gone even if the directory was moved.
+    if (publishedId !== stagedStat) await handle.truncate(0).catch(() => undefined);
     await handle.close().catch(() => undefined);
     handle = undefined;
     const warnings: string[] = [];
