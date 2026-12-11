@@ -10,8 +10,14 @@ export type AgentDriveConfig = {
   apiUrl?: string;
   apiKey?: string;
   driveKeys?: Record<string, string>;
-  /** Origin each drive key was saved for; keys with none are assigned the saved apiUrl's origin when read. */
+  /** Origin each drive key was saved for; keys with none are assigned the saved apiUrl's origin when read, unless driveKeyOriginsComplete marks the record authoritative. */
   driveKeyOrigins?: Record<string, string>;
+  /**
+   * Written by writeConfig alongside driveKeyOrigins: the origins map accounts for every
+   * drive key, so a missing entry is a deliberate "unbound" state — never back-filled by
+   * the readConfig migration. Absent in files written before origins covered every key.
+   */
+  driveKeyOriginsComplete?: boolean;
   /** Where each stored drive key came from; absent in configs written before sources were tracked. */
   driveKeySources?: Record<string, DriveKeySource>;
   /** Where each drive key was last backed up (§9). */
@@ -40,10 +46,12 @@ export async function resolveLoginApiUrl(flag: string | undefined) {
 
 /** The --drive flag, else the only drive key saved for this API origin, else an error naming the choices. */
 export function resolveDriveId(flag: string | undefined, config: AgentDriveConfig, apiUrl: string) {
-  if (flag) return flag;
+  // Drive ids are case-insensitive UUIDs; an explicit flag is normalized so every downstream
+  // lookup and record write sees the canonical spelling.
+  if (flag) return canonicalDriveId(flag);
   const origin = originOf(apiUrl);
   const ids = Object.keys(config.driveKeys ?? {}).filter(
-    (id) => config.driveKeyOrigins?.[id] === origin,
+    (id) => driveRecordEntry(config.driveKeyOrigins, id) === origin,
   );
   if (ids.length === 1) return ids[0]!;
   throw new Error(
@@ -88,6 +96,8 @@ export async function readConfig(): Promise<AgentDriveConfig> {
         typeof record.driveKeyOrigins !== 'object' ||
         Array.isArray(record.driveKeyOrigins) ||
         Object.values(record.driveKeyOrigins).some((origin) => typeof origin !== 'string'))) ||
+    (record.driveKeyOriginsComplete !== undefined &&
+      typeof record.driveKeyOriginsComplete !== 'boolean') ||
     (record.driveKeySources !== undefined &&
       (!record.driveKeySources ||
         typeof record.driveKeySources !== 'object' ||
@@ -111,11 +121,29 @@ export async function readConfig(): Promise<AgentDriveConfig> {
   }
   // One-time migration: a key saved before origins were recorded belongs to the saved apiUrl's
   // origin. It is persisted by the next writeConfig, which merges what readConfig returns.
+  // The migration applies only while the origins record is not authoritative: files written
+  // before origins were tracked at all (field absent) and partial records written before
+  // every key had an entry both bind missing keys to the saved apiUrl — the API the whole
+  // config belongs to. Once writeConfig marks the record complete, a missing entry is an
+  // explicit "unbound" state: a later apiUrl — e.g. one an imported credentials bundle just
+  // saved — must never back-fill an origin the key was never proven to belong to.
+  // Even without the marker, a missing entry is deliberate when the key carries recorded
+  // provenance: driveKeySources is written by the same origins-aware flows that bind keys,
+  // so a sourced key without an origin was left unbound on purpose, while a sourceless key
+  // predates tracking and keeps the legacy apiUrl binding. Lookups go through
+  // driveRecordEntry so an origin or source recorded under another spelling of the same
+  // drive id still counts — and conflicting case variants fail closed.
   const legacyOrigin = typeof record.apiUrl === 'string' ? originOf(record.apiUrl) : undefined;
   const keys = (record.driveKeys ?? {}) as Record<string, string>;
   const origins = { ...(record.driveKeyOrigins as Record<string, string> | undefined) };
-  if (legacyOrigin)
-    for (const id of Object.keys(keys)) if (origins[id] === undefined) origins[id] = legacyOrigin;
+  const sources = (record.driveKeySources ?? {}) as Record<string, DriveKeySource>;
+  if (legacyOrigin && record.driveKeyOriginsComplete !== true)
+    for (const id of Object.keys(keys))
+      if (
+        driveRecordEntry(origins, id) === undefined &&
+        driveRecordEntry(sources, id) === undefined
+      )
+        origins[id] = legacyOrigin;
   return {
     ...(typeof record.apiUrl === 'string' ? { apiUrl: record.apiUrl } : {}),
     ...(typeof record.apiKey === 'string' ? { apiKey: record.apiKey } : {}),
@@ -125,11 +153,14 @@ export async function readConfig(): Promise<AgentDriveConfig> {
     ...(Object.keys(origins).length || record.driveKeyOrigins !== undefined
       ? { driveKeyOrigins: origins }
       : {}),
+    ...(record.driveKeyOriginsComplete === true ? { driveKeyOriginsComplete: true } : {}),
     ...(record.driveKeySources !== undefined
       ? { driveKeySources: { ...(record.driveKeySources as Record<string, DriveKeySource>) } }
       : {}),
+    // Backup records are reconciled on read too, so read-path lookups (check, whoami, unbackedUp)
+    // never trip driveRecordEntry's strict case-variant rule on metadata the next write merges.
     ...(record.keyBackup !== undefined
-      ? { keyBackup: { ...(record.keyBackup as Record<string, KeyBackup>) } }
+      ? { keyBackup: canonicalizeKeyBackupRecord(record.keyBackup as Record<string, KeyBackup>) }
       : {}),
     ...(record.accountKeyPins !== undefined
       ? { accountKeyPins: { ...(record.accountKeyPins as Record<string, string>) } }
@@ -148,12 +179,171 @@ export function originOf(url: string) {
   }
 }
 
-export function writeConfig(config: AgentDriveConfig) {
-  const path = resolve(configPath());
-  return withConfigWriteLock(`${path}.lock.sqlite`, () => writeConfigUnlocked(config, path));
+export type WriteConfigOptions = {
+  /**
+   * Runs on the freshly-read config while the write lock is held, before merging.
+   * Throw to abort the write without changing the file.
+   */
+  guard?: (current: AgentDriveConfig) => void;
+};
+
+// Drive-id-keyed records are canonicalized to lowercase before merging: drive ids are
+// case-insensitive UUIDs, and persisting two spellings of one id would collide on the next
+// read (exact-match lookups such as resolveDriveKey would also miss). Only UUID-shaped keys
+// are treated as drive ids — anything else passes through untouched. A case collision
+// carrying different values inside one record fails closed; across the saved config and the
+// incoming write the incoming value wins.
+const DRIVE_ID_KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+export function canonicalizeDriveRecord<T>(record: Record<string, T>): Record<string, T>;
+export function canonicalizeDriveRecord<T>(
+  record: Record<string, T> | undefined,
+): Record<string, T> | undefined;
+export function canonicalizeDriveRecord<T>(record: Record<string, T> | undefined) {
+  if (record === undefined) return undefined;
+  const out: Record<string, T> = {};
+  for (const [id, value] of Object.entries(record)) {
+    const key = DRIVE_ID_KEY.test(id) ? id.toLowerCase() : id;
+    if (Object.hasOwn(out, key)) {
+      const existing = out[key];
+      const same =
+        typeof existing === 'object' &&
+        existing !== null &&
+        typeof value === 'object' &&
+        value !== null
+          ? JSON.stringify(existing) === JSON.stringify(value)
+          : existing === value;
+      if (!same) throw new Error('Saved config contains case variants of the same drive id.');
+      continue;
+    }
+    out[key] = value;
+  }
+  return out;
 }
 
-async function writeConfigUnlocked(config: AgentDriveConfig, path: string) {
+const KEY_BACKUP_METHODS = new Set(['file', 'stdout', 'env']);
+
+// A backup record is only meaningful when it carries a parseable timestamp and a known
+// backup method; anything else is corrupt metadata. This is THE validity rule: readConfig and
+// writeConfig drop invalid records, and check uses it for keys made on this machine.
+export function isValidKeyBackup(value: unknown): value is KeyBackup {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const { at, method } = value as { at?: unknown; method?: unknown };
+  return (
+    typeof at === 'string' &&
+    !Number.isNaN(Date.parse(at)) &&
+    typeof method === 'string' &&
+    KEY_BACKUP_METHODS.has(method)
+  );
+}
+
+// JSON with object keys sorted, so ordering never depends on the field order a hand-edited
+// file happened to write its records in.
+function stableJson(value: unknown): string {
+  return (
+    JSON.stringify(value, (_key, nested) =>
+      nested !== null && typeof nested === 'object' && !Array.isArray(nested)
+        ? Object.fromEntries(
+            Object.entries(nested).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+          )
+        : nested,
+    ) ?? 'null'
+  );
+}
+
+// Orders VALID backup records best-first: a newer timestamp outranks an older one, and an
+// exact tie resolves to the lexicographically smallest stable serialization — the survivor
+// never depends on the order the spellings were written in.
+function compareKeyBackups(a: KeyBackup, b: KeyBackup): number {
+  const aTime = Date.parse(a.at);
+  const bTime = Date.parse(b.at);
+  if (aTime !== bTime) return bTime - aTime;
+  const aJson = stableJson(a);
+  const bJson = stableJson(b);
+  return aJson < bJson ? -1 : aJson > bJson ? 1 : 0;
+}
+
+// keyBackup is reconcilable metadata, not identity: case-variant spellings of one drive id
+// can legitimately carry different {at, method} records written by different releases, so
+// the strict same-value collision rule does not apply — the newest valid record wins under
+// the canonical lowercase id. Invalid records are dropped, and a drive whose every record is
+// invalid has no backup record at all: corrupt metadata must never read as "backed up".
+function canonicalizeKeyBackupRecord(record: Record<string, unknown>) {
+  const groups = new Map<string, KeyBackup[]>();
+  for (const [id, value] of Object.entries(record)) {
+    if (!isValidKeyBackup(value)) continue;
+    const key = DRIVE_ID_KEY.test(id) ? id.toLowerCase() : id;
+    const group = groups.get(key);
+    if (group) group.push(value);
+    else groups.set(key, [value]);
+  }
+  const out: Record<string, KeyBackup> = {};
+  for (const [key, values] of groups) out[key] = [...values].sort(compareKeyBackups)[0]!;
+  return out;
+}
+
+export function canonicalizeDriveRecords(config: AgentDriveConfig): AgentDriveConfig {
+  const out: AgentDriveConfig = { ...config };
+  if (config.driveKeys !== undefined) out.driveKeys = canonicalizeDriveRecord(config.driveKeys);
+  if (config.driveKeyOrigins !== undefined)
+    out.driveKeyOrigins = canonicalizeDriveRecord(config.driveKeyOrigins);
+  if (config.driveKeySources !== undefined)
+    out.driveKeySources = canonicalizeDriveRecord(config.driveKeySources);
+  if (config.keyBackup !== undefined) out.keyBackup = canonicalizeKeyBackupRecord(config.keyBackup);
+  return out;
+}
+
+/** Canonical lowercase form of a UUID-shaped drive id; anything else passes through. */
+export function canonicalDriveId(id: string) {
+  return DRIVE_ID_KEY.test(id) ? id.toLowerCase() : id;
+}
+
+/**
+ * Case-insensitive lookup in a drive-id-keyed config record. Records written before
+ * canonicalization may still carry another spelling of the same UUID, and callers may pass a
+ * --drive id in any case, so EVERY stored spelling of the id must agree before a value is
+ * returned — an exact match does not exempt the other spellings from the conflict check.
+ * Two stored spellings whose values differ fail closed — which is authoritative is
+ * unknowable. Non-UUID keys match exactly only.
+ */
+export function driveRecordEntry<T>(
+  record: Record<string, T> | undefined,
+  id: string,
+): T | undefined {
+  if (record === undefined) return undefined;
+  if (!DRIVE_ID_KEY.test(id)) return Object.hasOwn(record, id) ? record[id] : undefined;
+  const lower = id.toLowerCase();
+  let found: T | undefined;
+  let matched = false;
+  for (const [key, value] of Object.entries(record)) {
+    // A case-variant of a UUID-shaped id is itself UUID-shaped, so case-insensitive
+    // equality is the whole match — no shape check on the stored key is needed.
+    if (key.toLowerCase() !== lower) continue;
+    if (matched) {
+      const same =
+        typeof found === 'object' && found !== null && typeof value === 'object' && value !== null
+          ? JSON.stringify(found) === JSON.stringify(value)
+          : found === value;
+      if (!same) throw new Error('Saved config contains case variants of the same drive id.');
+    }
+    found = value;
+    matched = true;
+  }
+  return matched ? found : undefined;
+}
+
+export function writeConfig(config: AgentDriveConfig, options?: WriteConfigOptions) {
+  const path = resolve(configPath());
+  return withConfigWriteLock(`${path}.lock.sqlite`, () =>
+    writeConfigUnlocked(config, path, options),
+  );
+}
+
+async function writeConfigUnlocked(
+  config: AgentDriveConfig,
+  path: string,
+  options?: WriteConfigOptions,
+) {
   const directory = dirname(path);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const lockDbPath = `${path}.lock.sqlite`;
@@ -181,36 +371,77 @@ async function writeConfigUnlocked(config: AgentDriveConfig, path: string) {
     lockOwned = true;
 
     const current = await readConfig();
+    options?.guard?.(current);
+    // Canonicalize drive-id-keyed records under the same lock, before merging, so a saved
+    // uppercase id and an incoming lowercase id become one entry rather than two.
+    const savedRecords = canonicalizeDriveRecords(current);
+    const incomingRecords = canonicalizeDriveRecords(config);
     // A new API key makes an exported bundle's API key stale, but a drive key that did not
     // change is still backed up there. Only records of drive keys that changed are dropped;
     // backupsCleared tells the caller to mention the stale API key in that bundle.
     const keyChanged = config.apiKey !== undefined && config.apiKey !== current.apiKey;
-    backupsCleared = keyChanged && Object.keys(current.keyBackup ?? {}).length > 0;
-    const mergedDriveKeys = { ...current.driveKeys, ...config.driveKeys };
+    backupsCleared = keyChanged && Object.keys(savedRecords.keyBackup ?? {}).length > 0;
+    const mergedDriveKeys = { ...savedRecords.driveKeys, ...incomingRecords.driveKeys };
     const previousBackup = keyChanged
       ? Object.fromEntries(
-          Object.entries(current.keyBackup ?? {}).filter(
-            ([id]) => current.driveKeys?.[id] === mergedDriveKeys[id],
+          Object.entries(savedRecords.keyBackup ?? {}).filter(
+            ([id]) => savedRecords.driveKeys?.[id] === mergedDriveKeys[id],
           ),
         )
-      : current.keyBackup;
+      : savedRecords.keyBackup;
     const merged: AgentDriveConfig = {
-      ...current,
-      ...Object.fromEntries(Object.entries(config).filter(([, value]) => value !== undefined)),
-      ...(current.driveKeys || config.driveKeys ? { driveKeys: mergedDriveKeys } : {}),
-      ...(current.driveKeyOrigins || config.driveKeyOrigins
-        ? { driveKeyOrigins: { ...current.driveKeyOrigins, ...config.driveKeyOrigins } }
+      ...savedRecords,
+      ...Object.fromEntries(
+        Object.entries(incomingRecords).filter(([, value]) => value !== undefined),
+      ),
+      ...(savedRecords.driveKeys || incomingRecords.driveKeys
+        ? { driveKeys: mergedDriveKeys }
         : {}),
-      ...(current.driveKeySources || config.driveKeySources
-        ? { driveKeySources: { ...current.driveKeySources, ...config.driveKeySources } }
+      // The origins field is emitted whenever drive keys are tracked — even when every key
+      // is deliberately unbound ({}) — so the file records that origins-aware writes have
+      // run. driveKeyOriginsComplete marks the merged map authoritative: readConfig's
+      // legacy migration only fills missing entries while the record is NOT complete, so
+      // persisting the marker is what keeps an unbound key unbound across a later apiUrl
+      // change. (The merge input is already migrated by readConfig, so the persisted map
+      // genuinely accounts for every key.)
+      ...(savedRecords.driveKeys ||
+      incomingRecords.driveKeys ||
+      savedRecords.driveKeyOrigins ||
+      incomingRecords.driveKeyOrigins
+        ? {
+            driveKeyOrigins: {
+              ...savedRecords.driveKeyOrigins,
+              // An imported origin is only meaningful paired with an imported key for the
+              // same drive: an origin entry without its key would silently rebind the SAVED
+              // key to a different API origin. Unpaired entries are dropped so the prior
+              // binding is retained (fail closed).
+              ...Object.fromEntries(
+                Object.entries(incomingRecords.driveKeyOrigins ?? {}).filter(
+                  ([id]) => incomingRecords.driveKeys?.[id] !== undefined,
+                ),
+              ),
+            },
+            driveKeyOriginsComplete: true,
+          }
         : {}),
-      ...(Object.keys(previousBackup ?? {}).length || config.keyBackup
-        ? { keyBackup: { ...previousBackup, ...config.keyBackup } }
+      ...(savedRecords.driveKeySources || incomingRecords.driveKeySources
+        ? {
+            driveKeySources: {
+              ...savedRecords.driveKeySources,
+              ...incomingRecords.driveKeySources,
+            },
+          }
+        : {}),
+      ...(Object.keys(previousBackup ?? {}).length || incomingRecords.keyBackup
+        ? { keyBackup: { ...previousBackup, ...incomingRecords.keyBackup } }
         : {}),
     };
     // A key overwritten without a new source must not inherit the previous value's provenance.
-    for (const [id, key] of Object.entries(config.driveKeys ?? {}))
-      if (key !== current.driveKeys?.[id] && config.driveKeySources?.[id] === undefined)
+    for (const [id, key] of Object.entries(incomingRecords.driveKeys ?? {}))
+      if (
+        key !== savedRecords.driveKeys?.[id] &&
+        incomingRecords.driveKeySources?.[id] === undefined
+      )
         delete merged.driveKeySources?.[id];
     if (keyChanged && !config.keyBackup && !Object.keys(previousBackup ?? {}).length)
       delete merged.keyBackup;
@@ -527,7 +758,8 @@ export function machineName() {
 export function keysForOrigin(config: AgentDriveConfig, origin: string) {
   return Object.fromEntries(
     Object.entries(config.driveKeys ?? {}).filter(
-      ([id, key]) => config.driveKeyOrigins?.[id] === origin && isValidDriveKey(key),
+      ([id, key]) =>
+        driveRecordEntry(config.driveKeyOrigins, id) === origin && isValidDriveKey(key),
     ),
   );
 }
@@ -572,8 +804,10 @@ export async function resolveDriveKey(
   const origin = originOf(apiUrl);
   if (origin === undefined) return undefined;
   const saved = config ?? {};
-  const key = saved.driveKeys?.[driveId];
-  return key !== undefined && saved.driveKeyOrigins?.[driveId] === origin && isValidDriveKey(key)
+  const key = driveRecordEntry(saved.driveKeys, driveId);
+  return key !== undefined &&
+    driveRecordEntry(saved.driveKeyOrigins, driveId) === origin &&
+    isValidDriveKey(key)
     ? key
     : undefined;
 }

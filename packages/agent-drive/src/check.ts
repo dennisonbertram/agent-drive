@@ -1,5 +1,11 @@
 import { randomBytes } from 'node:crypto';
-import { driveKeyEnvironmentName, type AgentDriveConfig, type DriveKeySource } from './config.js';
+import {
+  driveKeyEnvironmentName,
+  driveRecordEntry,
+  isValidKeyBackup,
+  type AgentDriveConfig,
+  type DriveKeySource,
+} from './config.js';
 import { BACKUP_HINT } from './credentials.js';
 import { DriveCryptoError } from './crypto.js';
 import { AgentDriveApiError, conflictHint, type AgentDriveClient } from './client.js';
@@ -162,7 +168,7 @@ export function keySourceLabel(
   if (env[driveKeyEnvironmentName(driveId)] || env.AGENT_DRIVE_KEY)
     return 'the AGENT_DRIVE_KEY environment variable';
   if (context.keyFile && driveId === context.checkedDriveId) return 'the file passed as --key-file';
-  const source = context.config.driveKeySources?.[driveId];
+  const source = driveRecordEntry(context.config.driveKeySources, driveId);
   if (!source || source === 'generated') return undefined;
   return SOURCE_LABELS[source];
 }
@@ -172,6 +178,10 @@ export function keySourceLabel(
  * backup, the only kind that fails check — and `notes`, keys that came from elsewhere (so a copy
  * already exists off this machine) with a human label naming where.
  */
+// A backup record only counts when it passes the one validity rule readConfig and writeConfig
+// apply (a parseable timestamp and a known method). A null, missing-field, or malformed record
+// is no backup at all — a generated key must not pass check on the strength of junk metadata.
+
 export function backupState(
   keys: Record<string, boolean>,
   checkedDriveId: string,
@@ -184,7 +194,7 @@ export function backupState(
   for (const id of Object.keys(keys).filter((id) => keys[id])) {
     const label = keySourceLabel(id, { config, checkedDriveId, keyFile, env });
     if (label) notes.push({ driveId: id, label });
-    else if (!config.keyBackup?.[id]) missing.push(id);
+    else if (!isValidKeyBackup(driveRecordEntry(config.keyBackup, id))) missing.push(id);
   }
   return { missing, notes };
 }

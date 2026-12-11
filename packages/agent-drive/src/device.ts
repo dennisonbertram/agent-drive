@@ -1,8 +1,17 @@
 import { spawn } from 'node:child_process';
-import { AgentDriveApiError, validateUrl, type AgentDriveClient } from './client.js';
+import {
+  AgentDriveApiError,
+  isValidApiToken,
+  readJsonCapped,
+  ResponseTooLargeError,
+  validateUrl,
+  type AgentDriveClient,
+} from './client.js';
 import {
   type AgentDriveConfig,
+  canonicalDriveId,
   configPath,
+  driveRecordEntry,
   isValidDriveKey,
   keysForOrigin,
   machineName,
@@ -18,6 +27,43 @@ import {
   type SealedDriveKey,
 } from './seal.js';
 import { normalizeVerificationCode, verificationCode } from './verification.js';
+
+// RFC 4122 shape matching the API's uuid() contract (apps/web/src/api/validation.ts): versions
+// 1-5 and variant 8-b. Matching is case-insensitive and every id is canonicalized to lowercase
+// before use.
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+
+// The API issues 600-second grants (EXPIRES_IN_SECONDS in apps/web/src/api/device.ts). Accept at
+// most that: a larger "safe" expiry would overflow the deadline arithmetic and fail confusingly.
+const MAX_GRANT_EXPIRES_IN_SECONDS = 600;
+
+// Device-flow JSON bodies are bounded by the largest response the API contract can produce:
+// 100 approved drives plus the newly created one (101 ids), one sealed key per listed
+// non-new drive (100), and at most 16 write paths of up to 1024 characters each. At the seal
+// decode bounds (epk 96, iv 32, ct 4096 chars) 100 seals alone approach ~430 KiB, so the byte
+// cap is sized for that worst case plus token/URL/agent fields — still a finite hard cap.
+const MAX_DEVICE_JSON_BYTES = 512 * 1024;
+const MAX_DEVICE_DRIVE_IDS = 101;
+const MAX_SEALED_DRIVE_KEYS = 100;
+const MAX_DEVICE_WRITE_PATHS = 16;
+const MAX_DEVICE_WRITE_PATH_CHARS = 1024;
+
+function canonicalUuid(id: string) {
+  return id.toLowerCase();
+}
+
+// Lowercases record keys for canonical lookup. Two case variants of one UUID are ambiguous —
+// which key is authoritative? — so a collision fails closed instead of silently keeping one.
+function canonicalRecord(record: Record<string, string> | undefined) {
+  const out: Record<string, string> = {};
+  for (const [id, value] of Object.entries(record ?? {})) {
+    const key = canonicalUuid(id);
+    if (Object.hasOwn(out, key))
+      throw new Error('Saved config contains case variants of the same drive id.');
+    out[key] = value;
+  }
+  return out;
+}
 
 type TokenResponse = {
   access_token: string;
@@ -36,6 +82,8 @@ export type DeviceLoginOptions = {
   machine: string;
   fetch?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
+  /** Millisecond clock for the grant deadline; defaults to Date.now. Tests may inject a fake. */
+  now?: () => number;
   log: (line: string) => void;
   openBrowser: boolean;
 };
@@ -97,10 +145,16 @@ function shownUrl(value: string) {
 export async function deviceLogin(options: DeviceLoginOptions) {
   const fetcher = options.fetch ?? globalThis.fetch.bind(globalThis);
   const sleep = options.sleep ?? ((ms) => new Promise<void>((done) => setTimeout(done, ms)));
+  const now = options.now ?? Date.now;
   // Same transport policy as the API client: HTTPS, or exact loopback HTTP.
   const apiUrl = validateUrl(options.apiUrl, true);
   const base = options.apiUrl.replace(/\/+$/u, '');
-  const post = async (path: string, body: Record<string, unknown>, bearer?: string) => {
+  const post = async (
+    path: string,
+    body: Record<string, unknown>,
+    bearer?: string,
+    signal?: AbortSignal,
+  ) => {
     let response: Response;
     try {
       response = await fetcher(`${base}${path}`, {
@@ -112,11 +166,18 @@ export async function deviceLogin(options: DeviceLoginOptions) {
           ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
         },
         body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
       });
     } catch {
       throw new NetworkError();
     }
-    const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    let data: Record<string, unknown>;
+    try {
+      data = (await readJsonCapped(response, MAX_DEVICE_JSON_BYTES)) as Record<string, unknown>;
+    } catch (error) {
+      if (error instanceof ResponseTooLargeError) throw error;
+      throw new NetworkError();
+    }
     return { ok: response.ok, status: response.status, data };
   };
 
@@ -126,6 +187,12 @@ export async function deviceLogin(options: DeviceLoginOptions) {
   // Drive keys are selected by their own recorded origin (a recovery-file import on a fresh
   // machine has no saved apiUrl); only the API credential needs the saved apiUrl to match.
   const savedKeys = keysForOrigin(saved, origin);
+  // Canonical (lowercase) views: response ids are canonicalized, so every config lookup and
+  // comparison must use the same canonical form. The snapshot records let the write guard detect
+  // any change to a returned drive that landed while approval was pending.
+  const savedKeysCanonical = canonicalRecord(savedKeys);
+  const snapshotDriveKeys = canonicalRecord(saved.driveKeys);
+  const snapshotDriveKeyOrigins = canonicalRecord(saved.driveKeyOrigins);
   const previousKey = sameOrigin(saved.apiUrl, base) ? saved.apiKey : undefined;
   const knownDriveIds = Object.keys(savedKeys).slice(0, 20);
   const { privateKey, publicKey } = await generateDeviceKeyPair();
@@ -141,7 +208,8 @@ export async function deviceLogin(options: DeviceLoginOptions) {
       },
       previousKey,
     );
-  } catch {
+  } catch (error) {
+    if (error instanceof ResponseTooLargeError) throw error;
     throw new Error(`Could not reach Agent Drive at ${base}. Check the network and try again.`);
   }
   if (!started.ok) {
@@ -162,6 +230,19 @@ export async function deviceLogin(options: DeviceLoginOptions) {
     expires_in: number;
     interval?: number;
   };
+  // The API response is untrusted input: the grant must carry a usable lifetime and a finite
+  // poll interval before any of it drives the polling loop. Both must be safe integers within
+  // the server's documented contract — a fractional, unsafe, or oversized value cannot be
+  // trusted to describe a real schedule.
+  if (
+    !Number.isSafeInteger(grant.expires_in) ||
+    grant.expires_in <= 0 ||
+    grant.expires_in > MAX_GRANT_EXPIRES_IN_SECONDS
+  )
+    throw new Error('Agent Drive returned an invalid login grant. Run `agent-drive login` again.');
+  const grantedInterval = grant.interval ?? 5;
+  if (!Number.isSafeInteger(grantedInterval) || grantedInterval < 1)
+    throw new Error('Agent Drive returned an invalid login grant. Run `agent-drive login` again.');
   // The API response is untrusted terminal input. Accept only the server's fixed user-code
   // alphabet, then build the URL from the API origin the caller configured; never print or open
   // a server-supplied URL that could contain terminal controls or send the human elsewhere.
@@ -180,28 +261,54 @@ export async function deviceLogin(options: DeviceLoginOptions) {
   options.log('Waiting for approval...');
   if (options.openBrowser) openUrl(link);
 
-  let interval = grant.interval ?? 5;
+  // Poll on an absolute wall-clock deadline: a stalled or retried fetch can never outlive the
+  // grant. The server's interval is honored as given — including values above 60 seconds —
+  // and `elapsed` tracks the grant's own schedule for expiry.
+  const deadlineAt = now() + grant.expires_in * 1000;
+  let interval = grantedInterval;
   let elapsed = 0;
   let failures = 0;
   let token: TokenResponse | undefined;
   while (!token) {
+    // The next permitted poll must land inside BOTH the grant's schedule and the wall-clock
+    // deadline; one that could only arrive after either means the login is already over.
     if (elapsed + interval > grant.expires_in) throw expired();
+    const wallRemaining = deadlineAt - now();
+    if (wallRemaining <= interval * 1000) throw expired();
     await sleep(interval * 1000);
     elapsed += interval;
+    if (now() >= deadlineAt) throw expired();
+    // Abort the in-flight token request if the deadline passes while it is outstanding. The
+    // abort timer is real time even when `now` is injected; tests that inject a clock resolve
+    // their fetches immediately so the timer is always cleared before it can fire.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(0, deadlineAt - now()));
     let result;
     try {
-      result = await post('/oauth/token', {
-        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-        device_code: grant.device_code,
-      });
+      result = await post(
+        '/oauth/token',
+        {
+          grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+          device_code: grant.device_code,
+        },
+        undefined,
+        controller.signal,
+      );
       failures = 0;
-    } catch {
+    } catch (error) {
+      if (error instanceof ResponseTooLargeError) throw error;
+      if (now() >= deadlineAt) throw expired();
       if (++failures >= 5)
         throw new Error(
           `Lost contact with Agent Drive at ${base}. Run \`agent-drive login\` again.`,
         );
       continue;
+    } finally {
+      clearTimeout(timer);
     }
+    // A response that resolves after the deadline — or after its request was aborted — must not
+    // be trusted; fail before it can reach the config write.
+    if (controller.signal.aborted || now() >= deadlineAt) throw expired();
     if (result.ok) {
       token = result.data as unknown as TokenResponse;
       continue;
@@ -223,48 +330,169 @@ export async function deviceLogin(options: DeviceLoginOptions) {
       );
   }
 
+  // The token response is untrusted input: it must carry a usable API token, drive ids must be
+  // unique RFC 4122 UUIDs (canonicalized to lowercase so mixed-case aliases cannot slip past
+  // duplicate detection), a new drive must be one of the listed drives, and sealed keys may only
+  // arrive for listed non-new drives — all within the API's documented bounds.
+  const invalidLogin = () =>
+    new Error('Agent Drive returned an invalid login response. Run `agent-drive login` again.');
+  if (!isValidApiToken(token.access_token)) throw invalidLogin();
+  if (
+    (token.api_url !== undefined && typeof token.api_url !== 'string') ||
+    (token.scope !== undefined && typeof token.scope !== 'string') ||
+    (token.agent_name !== undefined && typeof token.agent_name !== 'string') ||
+    (token.write_paths !== undefined &&
+      (!Array.isArray(token.write_paths) ||
+        token.write_paths.length > MAX_DEVICE_WRITE_PATHS ||
+        token.write_paths.some(
+          (path) =>
+            typeof path !== 'string' ||
+            path.length === 0 ||
+            path.length > MAX_DEVICE_WRITE_PATH_CHARS,
+        )))
+  )
+    throw invalidLogin();
+  const rawDriveIds = token.drive_ids ?? [];
+  if (
+    !Array.isArray(rawDriveIds) ||
+    rawDriveIds.length > MAX_DEVICE_DRIVE_IDS ||
+    rawDriveIds.some((id) => typeof id !== 'string' || !UUID_PATTERN.test(id))
+  )
+    throw invalidLogin();
+  const driveIds = rawDriveIds.map(canonicalUuid);
+  if (new Set(driveIds).size !== driveIds.length) throw invalidLogin();
+  // Legacy servers sealed drive keys with the drive id's original (possibly uppercase) bytes
+  // as HKDF info and AES-GCM AAD. Preserve every validated spelling the response carried so
+  // unsealing can try them; stored and emitted ids stay canonical lowercase.
+  const idSpellings = new Map<string, Set<string>>();
+  const noteSpelling = (canonical: string, raw: string) => {
+    if (raw === canonical) return;
+    const set = idSpellings.get(canonical) ?? new Set<string>();
+    set.add(raw);
+    idSpellings.set(canonical, set);
+  };
+  rawDriveIds.forEach((raw, index) => noteSpelling(driveIds[index]!, raw));
+  const rawNewDriveId = token.new_drive_id ?? null;
+  if (
+    rawNewDriveId !== null &&
+    (typeof rawNewDriveId !== 'string' || !UUID_PATTERN.test(rawNewDriveId))
+  )
+    throw invalidLogin();
+  const newDriveId = rawNewDriveId === null ? null : canonicalUuid(rawNewDriveId);
+  if (newDriveId !== null && !driveIds.includes(newDriveId)) throw invalidLogin();
+  const rawSealedKeys = token.sealed_drive_keys;
+  let sealedKeys: Record<string, SealedDriveKey> | undefined;
+  if (rawSealedKeys !== undefined) {
+    if (!rawSealedKeys || typeof rawSealedKeys !== 'object' || Array.isArray(rawSealedKeys))
+      throw invalidLogin();
+    const entries = Object.entries(rawSealedKeys);
+    if (entries.length > MAX_SEALED_DRIVE_KEYS) throw invalidLogin();
+    sealedKeys = {};
+    const seen = new Set<string>();
+    for (const [rawId, sealed] of entries) {
+      if (!UUID_PATTERN.test(rawId)) throw invalidLogin();
+      const id = canonicalUuid(rawId);
+      if (!driveIds.includes(id) || id === newDriveId || seen.has(id)) throw invalidLogin();
+      seen.add(id);
+      noteSpelling(id, rawId);
+      sealedKeys[id] = sealed as SealedDriveKey;
+    }
+  }
+
   const driveKeys: Record<string, string> = {};
   const unsealed: string[] = [];
   const noKey: string[] = [];
-  for (const driveId of token.drive_ids ?? []) {
+  for (const driveId of driveIds) {
     // The new drive's key is generated below, so it is never "missing".
-    if (driveId === token.new_drive_id) continue;
-    const sealed = token.sealed_drive_keys?.[driveId];
+    if (driveId === newDriveId) continue;
+    const sealed = sealedKeys?.[driveId];
     if (!sealed) {
-      if (savedKeys[driveId]) continue;
+      if (savedKeysCanonical[driveId]) continue;
       noKey.push(driveId);
       continue;
     }
-    try {
-      const key = await unsealDriveKey(privateKey, driveId, sealed);
-      if (!isValidDriveKey(key)) throw new Error('Invalid key.');
-      driveKeys[driveId] = key;
-      unsealed.push(driveId);
-    } catch {
+    // Try the canonical spelling first, then every original spelling the response carried:
+    // a legacy seal's AAD used the server's original UUID bytes, so only that spelling
+    // authenticates. A wrong spelling simply fails GCM verification and moves to the next.
+    const spellings = idSpellings.get(driveId);
+    const candidates = spellings ? [driveId, ...spellings] : [driveId];
+    let key: string | undefined;
+    for (const spelling of candidates) {
+      try {
+        const candidate = await unsealDriveKey(privateKey, spelling, sealed);
+        if (isValidDriveKey(candidate)) {
+          key = candidate;
+          break;
+        }
+      } catch {
+        // Authentication failed for this spelling; the next candidate may match.
+      }
+    }
+    if (key === undefined) {
       options.log(
         `Could not unseal the key for drive ${safeTerminalText(driveId)}; it is not saved.`,
       );
       noKey.push(driveId);
+      continue;
     }
+    driveKeys[driveId] = key;
+    unsealed.push(driveId);
   }
   if (token.api_url && token.api_url.replace(/\/+$/u, '') !== base)
     options.log(
       `The server reported a different API URL (${shownUrl(token.api_url)}). Keeping ${shownUrl(base)}, the one you logged in with.`,
     );
-  if (token.new_drive_id) driveKeys[token.new_drive_id] = generateDriveKey();
-  const { backupsCleared } = await writeConfig({
-    apiUrl: base,
-    apiKey: token.access_token,
-    driveKeys,
-    driveKeyOrigins: Object.fromEntries(Object.keys(driveKeys).map((id) => [id, origin])),
-    // The new drive's key was made here; every sealed key arrived from another agent.
-    driveKeySources: Object.fromEntries(
-      Object.keys(driveKeys).map((id) => [
-        id,
-        id === token.new_drive_id ? ('generated' as const) : ('grant' as const),
-      ]),
-    ),
-  });
+  if (newDriveId) driveKeys[newDriveId] = generateDriveKey();
+  const { backupsCleared } = await writeConfig(
+    {
+      apiUrl: base,
+      apiKey: token.access_token,
+      driveKeys,
+      driveKeyOrigins: Object.fromEntries(Object.keys(driveKeys).map((id) => [id, origin])),
+      // The new drive's key was made here; every sealed key arrived from another agent.
+      driveKeySources: Object.fromEntries(
+        Object.keys(driveKeys).map((id) => [
+          id,
+          id === newDriveId ? ('generated' as const) : ('grant' as const),
+        ]),
+      ),
+    },
+    {
+      // Compare every returned drive against the config as it exists under the write lock: a
+      // key or origin that changed while polling (another login, an import) fails closed, and a
+      // multi-drive conflict saves none of the result. Drives this login writes are checked for
+      // origin/key conflicts; drives it reuses unchanged must be byte-identical to the pre-poll
+      // snapshot or the whole write is rejected.
+      guard: (current) => {
+        const currentKeys = canonicalRecord(current.driveKeys);
+        const currentOrigins = canonicalRecord(current.driveKeyOrigins);
+        for (const id of driveIds) {
+          const written = driveKeys[id];
+          if (written !== undefined) {
+            const savedKey = currentKeys[id];
+            const savedOrigin = currentOrigins[id];
+            if (savedKey === undefined && savedOrigin === undefined) continue;
+            if (savedOrigin !== origin)
+              throw new Error(
+                `Refusing to save drive ${safeTerminalText(id)}: it is already recorded for a different API origin.`,
+              );
+            if (savedKey !== undefined && savedKey !== written)
+              throw new Error(
+                `Refusing to replace the saved key for drive ${safeTerminalText(id)}: the login returned a different key.`,
+              );
+            continue;
+          }
+          if (
+            currentKeys[id] !== snapshotDriveKeys[id] ||
+            currentOrigins[id] !== snapshotDriveKeyOrigins[id]
+          )
+            throw new Error(
+              `Refusing to save login: drive ${safeTerminalText(id)} changed while approval was pending.`,
+            );
+        }
+      },
+    },
+  );
 
   if (backupsCleared)
     options.log(
@@ -272,8 +500,8 @@ export async function deviceLogin(options: DeviceLoginOptions) {
     );
   const usable = [
     ...new Set(
-      [...(token.drive_ids ?? []), ...(token.new_drive_id ? [token.new_drive_id] : [])].filter(
-        (id) => driveKeys[id] || savedKeys[id],
+      [...driveIds, ...(newDriveId ? [newDriveId] : [])].filter(
+        (id) => driveKeys[id] || savedKeysCanonical[id],
       ),
     ),
   ];
@@ -287,9 +515,9 @@ export async function deviceLogin(options: DeviceLoginOptions) {
   if (token.write_paths?.length)
     options.log(`Writes limited to: ${token.write_paths.map(safeTerminalText).join(', ')}`);
   options.log(`Config: ${configPath()}`);
-  if (token.new_drive_id) {
+  if (newDriveId) {
     options.log(
-      `New drive ${safeTerminalText(token.new_drive_id)} created; its key is saved in the config file.`,
+      `New drive ${safeTerminalText(newDriveId)} created; its key is saved in the config file.`,
     );
     options.log(BACKUP_HINT);
   }
@@ -297,7 +525,7 @@ export async function deviceLogin(options: DeviceLoginOptions) {
     options.log(
       `No usable key for: ${noKey.map(safeTerminalText).join(', ')}. You can list names but not read contents.`,
     );
-  return { unsealed, noKey, usable, newDriveId: token.new_drive_id ?? null };
+  return { unsealed, noKey, usable, newDriveId };
 }
 
 class NetworkError extends Error {}
@@ -332,9 +560,13 @@ export async function grantLogin(options: {
   // origin and are never offered by grant.
   const driveKeys = keysForOrigin(options.config, client.apiOrigin);
   const ids = Object.keys(driveKeys);
-  const drive = options.drive ?? (ids.length === 1 ? ids[0] : undefined);
-  if (!drive) throw new Error('Pass --drive <id>; this machine holds no single default drive key.');
-  const driveKey = driveKeys[drive];
+  const requested = options.drive ?? (ids.length === 1 ? ids[0] : undefined);
+  if (!requested)
+    throw new Error('Pass --drive <id>; this machine holds no single default drive key.');
+  // --drive is a UUID: normalize its case, then match stored keys case-insensitively so a
+  // legacy uppercase record spelling still resolves.
+  const drive = canonicalDriveId(requested);
+  const driveKey = driveRecordEntry(driveKeys, drive);
   if (!driveKey) throw new Error(`There is no drive key for ${drive} on this machine.`);
   const code = options.code.toUpperCase();
   const who = await client.whoami();

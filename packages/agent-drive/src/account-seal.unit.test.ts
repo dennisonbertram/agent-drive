@@ -495,6 +495,33 @@ describe('sealDrivesToAccount', () => {
     expect((await readSealState()).agentOnly).not.toContain(A);
   });
 
+  it('honors a legacy agent-only mark stored with an uppercase drive-id spelling', async () => {
+    const d = await dir();
+    const upper = 'EEEEEEEE-EEEE-4EEE-8EEE-EEEEEEEEEEEE';
+    const lower = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    // State written before canonicalization can carry the server's original uppercase bytes;
+    // the mark must still match the canonical lowercase target.
+    await writeSealStateFile(
+      d,
+      JSON.stringify({
+        pins: {},
+        checked: {},
+        agentOnly: [`https://x.test\n${upper}`],
+      }),
+    );
+    const account = await accountKeyPair();
+    const { client, posts } = mockClient({ publicKey: account.publicKey });
+    const result = await sealDrivesToAccount({
+      client,
+      config: baseConfig,
+      targets: [{ driveId: lower, driveKey: KEY_A }],
+      force: true,
+      expectedFingerprint: accountKeyFingerprint(account.publicKey),
+    });
+    expect(result.get(lower)).toBe('agent-only');
+    expect(posts).toHaveLength(0);
+  });
+
   it('records the no-account-key check so the throttled path skips it next run', async () => {
     await dir();
     const { client } = mockClient({
@@ -598,7 +625,10 @@ async function cli(
     driveKeys: saved.keys,
     driveKeyOrigins: saved.origins,
     keyBackup: Object.fromEntries(
-      Object.keys(saved.keys).map((id) => [id, { at: 'now', method: 'file' as const }]),
+      Object.keys(saved.keys).map((id) => [
+        id,
+        { at: '2024-01-01T00:00:00.000Z', method: 'file' as const },
+      ]),
     ),
     ...(extra?.pins ? { accountKeyPins: extra.pins } : {}),
   });

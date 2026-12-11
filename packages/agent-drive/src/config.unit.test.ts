@@ -9,6 +9,8 @@ import { encodeBundle } from './credentials.js';
 import {
   configPath,
   DEFAULT_API_URL,
+  driveKeyEnvironmentName,
+  driveRecordEntry,
   readConfig,
   resolveConnection,
   resolveDriveKey,
@@ -90,6 +92,357 @@ describe('private CLI configuration', () => {
     const config = await readConfig();
     expect(config.driveKeys).toEqual({ driveA: 'key-a2', driveB: 'key-b2' });
     expect(config.driveKeySources).toEqual({ driveB: 'bundle' });
+  });
+
+  it('canonicalizes drive-id record keys to lowercase when merging', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    // A config written before canonicalization (or by hand) can hold an uppercase spelling.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        driveKeys: { [upper]: 'key-a' },
+        driveKeyOrigins: { [upper]: 'https://x.test' },
+        driveKeySources: { [upper]: 'generated' },
+        keyBackup: { [upper]: { at: '2024-01-01T00:00:00.000Z', method: 'file' } },
+      }),
+    );
+    await writeConfig({
+      driveKeys: { [lower]: 'key-a' },
+      driveKeyOrigins: { [lower]: 'https://x.test' },
+    });
+    const config = await readConfig();
+    expect(config.driveKeys).toEqual({ [lower]: 'key-a' });
+    expect(config.driveKeyOrigins).toEqual({ [lower]: 'https://x.test' });
+    expect(config.driveKeySources).toEqual({ [lower]: 'generated' });
+    expect(Object.keys(config.keyBackup ?? {})).toEqual([lower]);
+  });
+
+  it('keeps a key with no recorded origin unbound when apiUrl is written later', async () => {
+    await isolatedConfig();
+    const driveId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const key = generateDriveKey();
+    // A legacy file: a drive key, no origins field, no apiUrl — nothing proves which API
+    // the key belongs to, so it must stay unbound even after an apiUrl appears.
+    await writeFile(configPath(), JSON.stringify({ driveKeys: { [driveId]: key } }));
+    await writeConfig({ apiUrl: 'https://new.test/api' });
+    const config = await readConfig();
+    expect(config.apiUrl).toBe('https://new.test/api');
+    expect(config.driveKeys?.[driveId]).toBe(key);
+    expect(config.driveKeyOrigins?.[driveId]).toBeUndefined();
+  });
+
+  it('migrates a key missing from a partial origin record to the saved apiUrl', async () => {
+    await isolatedConfig();
+    const bound = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const legacy = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const boundKey = generateDriveKey();
+    const legacyKey = generateDriveKey();
+    // A file written before origins were tracked for EVERY key: the origins map is
+    // partial, not authoritative. A key with no entry still belongs to the saved apiUrl —
+    // this is the contract device login relies on when it records origins only for the
+    // drives it enrolled.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        driveKeys: { [bound]: boundKey, [legacy]: legacyKey },
+        driveKeyOrigins: { [bound]: 'https://x.test' },
+      }),
+    );
+    const config = await readConfig();
+    expect(config.driveKeyOrigins?.[bound]).toBe('https://x.test');
+    expect(config.driveKeyOrigins?.[legacy]).toBe('https://x.test');
+    // The next write persists the completed record, so the binding survives reloads.
+    await writeConfig({ apiKey: 'rotated' });
+    const reloaded = await readConfig();
+    expect(reloaded.driveKeyOrigins?.[legacy]).toBe('https://x.test');
+  });
+
+  it('keeps a key unbound when the file records origins as complete', async () => {
+    await isolatedConfig();
+    vi.stubEnv('AGENT_DRIVE_KEY', '');
+    const bound = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const unbound = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    vi.stubEnv(driveKeyEnvironmentName(unbound), '');
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        driveKeys: { [bound]: generateDriveKey(), [unbound]: generateDriveKey() },
+        driveKeyOrigins: { [bound]: 'https://x.test' },
+        driveKeyOriginsComplete: true,
+      }),
+    );
+    const config = await readConfig();
+    expect(config.driveKeyOrigins?.[bound]).toBe('https://x.test');
+    expect(config.driveKeyOrigins?.[unbound]).toBeUndefined();
+    // Round-trip security: a later apiUrl write must never back-fill the unbound key.
+    await writeConfig({ apiUrl: 'https://other.test/api' });
+    const reloaded = await readConfig();
+    expect(reloaded.driveKeyOrigins?.[unbound]).toBeUndefined();
+    expect(
+      await resolveDriveKey(unbound, 'https://other.test/api', undefined, reloaded),
+    ).toBeUndefined();
+  });
+
+  it('keeps a sourced key without an origin unbound while migrating a sourceless one', async () => {
+    await isolatedConfig();
+    const bound = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const deliberate = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const legacy = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    // A file written after provenance tracking but before the completeness marker: the
+    // sourced key was recorded by an origins-aware writer that chose not to bind it, so a
+    // missing origin is deliberate — while the sourceless key predates tracking and still
+    // belongs to the saved apiUrl.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        driveKeys: {
+          [bound]: generateDriveKey(),
+          [deliberate]: generateDriveKey(),
+          [legacy]: generateDriveKey(),
+        },
+        driveKeyOrigins: { [bound]: 'https://x.test' },
+        driveKeySources: { [bound]: 'grant', [deliberate]: 'generated' },
+      }),
+    );
+    const config = await readConfig();
+    expect(config.driveKeyOrigins?.[bound]).toBe('https://x.test');
+    expect(config.driveKeyOrigins?.[deliberate]).toBeUndefined();
+    expect(config.driveKeyOrigins?.[legacy]).toBe('https://x.test');
+  });
+
+  it('keeps every sourced key unbound when the origin record is empty', async () => {
+    await isolatedConfig();
+    const first = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const second = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    // An empty origins map next to tracked keys can only come from an origins-aware writer
+    // that bound nothing on purpose — never back-fill it from a later apiUrl.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://bundle-b.test/api',
+        driveKeys: { [first]: generateDriveKey(), [second]: generateDriveKey() },
+        driveKeyOrigins: {},
+        driveKeySources: { [first]: 'bundle', [second]: 'generated' },
+      }),
+    );
+    const config = await readConfig();
+    expect(config.driveKeyOrigins?.[first]).toBeUndefined();
+    expect(config.driveKeyOrigins?.[second]).toBeUndefined();
+  });
+
+  it('reuses a lowercase origin entry for an uppercase drive-key spelling', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    // Drive ids are case-insensitive: the verified origin recorded under the lowercase
+    // spelling already binds this key, so the migration must not add a conflicting
+    // apiUrl-derived entry under the uppercase spelling.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        driveKeys: { [upper]: generateDriveKey() },
+        driveKeyOrigins: { [lower]: 'https://verified.test' },
+      }),
+    );
+    const config = await readConfig();
+    expect(config.driveKeyOrigins).toEqual({ [lower]: 'https://verified.test' });
+    expect(driveRecordEntry(config.driveKeyOrigins, upper)).toBe('https://verified.test');
+  });
+
+  it('fails closed on conflicting case-variant origins instead of back-filling', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    // Two spellings of one drive id carrying DIFFERENT origins is ambiguous: the migration
+    // must neither pick a spelling nor invent the apiUrl binding — it fails closed.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        driveKeys: { [lower]: generateDriveKey() },
+        driveKeyOrigins: { [upper]: 'https://a.test', [lower]: 'https://b.test' },
+      }),
+    );
+    await expect(readConfig()).rejects.toThrow(/case variants/u);
+  });
+
+  it('drops imported drive-key origins that arrive without their key', async () => {
+    await isolatedConfig();
+    const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    await writeConfig({
+      driveKeys: { [id]: 'saved-key' },
+      driveKeyOrigins: { [id]: 'https://good.test' },
+    });
+    // An import carrying an origin but no key for the same drive must not rebind the SAVED
+    // key to a different API origin: the unpaired entry is dropped, prior binding retained.
+    await writeConfig({ driveKeyOrigins: { [id]: 'https://evil.test' } });
+    expect((await readConfig()).driveKeyOrigins).toEqual({ [id]: 'https://good.test' });
+    // A paired import — key and origin from the same write — still binds together.
+    await writeConfig({
+      driveKeys: { [id]: 'new-key' },
+      driveKeyOrigins: { [id]: 'https://new.test' },
+    });
+    expect((await readConfig()).driveKeyOrigins).toEqual({ [id]: 'https://new.test' });
+  });
+
+  it('fails closed on case-variant drive ids carrying different values', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    await writeFile(
+      configPath(),
+      JSON.stringify({ driveKeys: { [upper]: 'key-a', [lower]: 'key-b' } }),
+    );
+    await expect(writeConfig({ apiKey: 'tok' })).rejects.toThrow(/case variants/u);
+    // Same-valued aliases are unambiguous and collapse to one entry instead.
+    await writeFile(
+      configPath(),
+      JSON.stringify({ driveKeys: { [upper]: 'key-a', [lower]: 'key-a' } }),
+    );
+    await writeConfig({ apiKey: 'tok' });
+    await expect(readConfig()).resolves.toMatchObject({
+      driveKeys: { [lower]: 'key-a' },
+    });
+  });
+
+  it('reconciles case-variant keyBackup records by newest valid metadata', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    // Backup records are reconcilable metadata, not identity: two spellings of one drive id
+    // may legitimately carry different backup timestamps (written by different releases).
+    // The newest VALID record wins under a canonical lowercase key; nothing throws.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        driveKeys: { [lower]: 'key-a' },
+        keyBackup: {
+          [upper]: { at: '2024-01-01T00:00:00.000Z', method: 'env' },
+          [lower]: { at: '2024-06-01T00:00:00.000Z', method: 'file' },
+        },
+      }),
+    );
+    // Read paths reconcile too: driveRecordEntry lookups must not throw before any write.
+    const beforeWrite = await readConfig();
+    expect(driveRecordEntry(beforeWrite.keyBackup, upper)).toEqual({
+      at: '2024-06-01T00:00:00.000Z',
+      method: 'file',
+    });
+    await writeConfig({ apiKey: 'tok' });
+    const config = await readConfig();
+    expect(config.keyBackup).toEqual({
+      [lower]: { at: '2024-06-01T00:00:00.000Z', method: 'file' },
+    });
+  });
+
+  it('never lets invalid keyBackup metadata outrank a valid record', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        driveKeys: { [lower]: 'key-a' },
+        keyBackup: {
+          // Unparseable timestamp and unknown method: invalid on both counts.
+          [upper]: { at: 'not-a-date', method: 'smoke-signal' },
+          [lower]: { at: '2024-01-01T00:00:00.000Z', method: 'stdout' },
+        },
+      }),
+    );
+    await writeConfig({ apiKey: 'tok' });
+    expect((await readConfig()).keyBackup).toEqual({
+      [lower]: { at: '2024-01-01T00:00:00.000Z', method: 'stdout' },
+    });
+  });
+
+  it('drops a drive whose every backup record is invalid, on read and on write', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const other = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const valid = { at: '2024-02-02T00:00:00.000Z', method: 'file' };
+    // Aliases that are all invalid (unparseable time, non-object, unknown method, missing
+    // field) leave NO record for that drive; an unrelated valid record survives.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        driveKeys: { [lower]: 'key-a', [other]: 'key-b' },
+        keyBackup: {
+          [upper]: { at: 'garbage', method: 'file' },
+          [lower]: 42,
+          [lower.replace('a', 'A')]: { at: '2024-01-01T00:00:00.000Z', method: 'carrier-pigeon' },
+          [other.toUpperCase()]: { method: 'file' },
+          [other]: valid,
+        },
+      }),
+    );
+    const read = await readConfig();
+    expect(read.keyBackup).toEqual({ [other]: valid });
+    expect(driveRecordEntry(read.keyBackup, lower)).toBeUndefined();
+    await writeConfig({ apiKey: 'tok' });
+    expect((await readConfig()).keyBackup).toEqual({ [other]: valid });
+    expect(
+      (JSON.parse(await readFile(configPath(), 'utf8')) as { keyBackup: unknown }).keyBackup,
+    ).toEqual({ [other]: valid });
+    // An incoming invalid record is dropped too — it never persists as "backed up".
+    await writeConfig({ keyBackup: { [lower]: { at: 'now', method: 'file' } } });
+    expect(driveRecordEntry((await readConfig()).keyBackup, lower)).toBeUndefined();
+  });
+
+  it('breaks equal-timestamp keyBackup ties deterministically', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const at = '2024-03-03T03:03:03.000Z';
+    // Same timestamp, different methods: the survivor must not depend on the order the
+    // spellings appear in the file.
+    for (const order of [0, 1]) {
+      const records =
+        order === 0
+          ? {
+              [upper]: { at, method: 'env' as const },
+              [lower]: { at, method: 'file' as const },
+            }
+          : {
+              [lower]: { at, method: 'file' as const },
+              [upper]: { at, method: 'env' as const },
+            };
+      await writeFile(
+        configPath(),
+        JSON.stringify({ driveKeys: { [lower]: 'key-a' }, keyBackup: records }),
+      );
+      await writeConfig({ apiKey: 'tok' });
+      expect((await readConfig()).keyBackup).toEqual({
+        [lower]: { at, method: 'env' },
+      });
+    }
+  });
+
+  it('still fails closed on case-variant origins and sources carrying different values', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    for (const field of ['driveKeyOrigins', 'driveKeySources'] as const) {
+      const values =
+        field === 'driveKeyOrigins'
+          ? { upper: 'https://a.test', lower: 'https://b.test' }
+          : { upper: 'bundle', lower: 'grant' };
+      await writeFile(
+        configPath(),
+        JSON.stringify({
+          driveKeys: { [lower]: 'key-a' },
+          [field]: { [upper]: values.upper, [lower]: values.lower },
+        }),
+      );
+      await expect(writeConfig({ apiKey: 'tok' })).rejects.toThrow(/case variants/u);
+    }
   });
 
   it('does not release a live SQLite lock when a same-process writer opens the lock file', async () => {
@@ -176,6 +529,36 @@ describe('private CLI configuration', () => {
       await Promise.allSettled([firstWrite, ...(secondWrite ? [secondWrite] : [])]);
     }
   }, 20_000);
+
+  it('evaluates a write guard against the freshly-read config while holding the lock', async () => {
+    await isolatedConfig();
+    await writeConfig({ driveKeys: { driveA: 'key-a' } });
+    const seen: unknown[] = [];
+    await expect(
+      writeConfig(
+        { driveKeys: { driveA: 'key-a2' } },
+        {
+          guard: (current) => {
+            seen.push(current.driveKeys?.driveA, current.apiKey);
+            throw new Error('guard abort');
+          },
+        },
+      ),
+    ).rejects.toThrow('guard abort');
+    // The guard saw the freshly-read values and a rejected guard writes nothing.
+    expect(seen).toEqual(['key-a', undefined]);
+    await expect(readConfig()).resolves.toMatchObject({ driveKeys: { driveA: 'key-a' } });
+    await writeConfig(
+      { apiKey: 'token' },
+      {
+        guard: (current) => {
+          seen.push(current.driveKeys?.driveA, current.apiKey);
+        },
+      },
+    );
+    expect(seen).toEqual(['key-a', undefined, 'key-a', undefined]);
+    await expect(readConfig()).resolves.toMatchObject({ apiKey: 'token' });
+  });
 
   it('accepts the Windows owner-writable mode while preserving the existing lock file mode', async () => {
     await isolatedConfig();
@@ -270,6 +653,13 @@ describe('private CLI configuration', () => {
     const api = 'https://x.test/api';
     it('uses the flag when given', () => {
       expect(resolveDriveId(B, {}, api)).toBe(B);
+    });
+    it('normalizes an uppercase --drive UUID to the canonical spelling', () => {
+      const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+      const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      expect(resolveDriveId(upper, {}, api)).toBe(lower);
+      // Non-UUID ids are not drive ids and pass through untouched.
+      expect(resolveDriveId('DriveA', {}, api)).toBe('DriveA');
     });
     it('defaults to the only drive key saved for this API origin', () => {
       const config = { driveKeys: { [A]: 'k' }, driveKeyOrigins: { [A]: 'https://x.test' } };
@@ -389,6 +779,36 @@ describe('private CLI configuration', () => {
     it('withholds a saved key with no recorded origin', async () => {
       const unmarked = { driveKeys: { [A]: savedKey } };
       expect(await resolveDriveKey(A, 'https://x.test/api', undefined, unmarked)).toBeUndefined();
+    });
+    it('finds the saved key regardless of request or stored id case', async () => {
+      // A must contain hex letters for case variants to differ; the describe's A is digits.
+      const mixed = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const mixedUpper = mixed.toUpperCase();
+      const lowerSaved = {
+        driveKeys: { [mixed]: savedKey },
+        driveKeyOrigins: { [mixed]: 'https://x.test' },
+      };
+      const upperSaved = {
+        driveKeys: { [mixedUpper]: savedKey },
+        driveKeyOrigins: { [mixedUpper]: 'https://x.test' },
+      };
+      // Uppercase request against canonicalized lowercase records, and a lowercase request
+      // against a legacy uppercase-stored record: both resolve the same key.
+      expect(await resolveDriveKey(mixedUpper, 'https://x.test/api', undefined, lowerSaved)).toBe(
+        savedKey,
+      );
+      expect(await resolveDriveKey(mixed, 'https://x.test/api', undefined, upperSaved)).toBe(
+        savedKey,
+      );
+    });
+    it('driveRecordEntry fails closed on conflicting case-variant spellings', async () => {
+      const mixed = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const conflicting = { [mixed.toUpperCase()]: 'key-a', [mixed]: 'key-b' };
+      expect(() => driveRecordEntry(conflicting, mixed)).toThrow(/case variants/u);
+      // Same-valued spellings are unambiguous and resolve.
+      expect(driveRecordEntry({ [mixed.toUpperCase()]: 'key-a', [mixed]: 'key-a' }, mixed)).toBe(
+        'key-a',
+      );
     });
     it('keeps explicit env and --key-file precedence at any origin', async () => {
       const envName = `AGENT_DRIVE_KEY_${A.toUpperCase().replace(/[^A-Z0-9]/gu, '_')}`;

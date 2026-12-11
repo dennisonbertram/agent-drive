@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { importCredentials } from './credentials.js';
 import { deviceLogin, defaultAgentName, grantLogin } from './device.js';
 import { AgentDriveApiError, AgentDriveClient } from './client.js';
+import { readConfig, writeConfig } from './config.js';
 import { unsealDriveKey } from './seal.js';
 import { verificationCode } from './verification.js';
 import { DriveCryptoError } from './crypto.js';
@@ -27,6 +28,14 @@ const K1 = Buffer.alloc(32, 1).toString('base64url');
 const K2 = Buffer.alloc(32, 2).toString('base64url');
 const UID = '11111111-1111-4111-8111-111111111111';
 const K9 = Buffer.alloc(32, 9).toString('base64url');
+const DA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const DB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const DC = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const DD = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+const D9 = '99999999-9999-4999-8999-999999999999';
+// Deterministic valid v4-shaped UUIDs for boundary-count fixtures.
+const uuid = (n: number) =>
+  `${n.toString(16).padStart(8, '0')}-0000-4000-8000-${n.toString(16).padStart(12, '0')}`;
 afterEach(async () => {
   vi.unstubAllEnvs();
   await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
@@ -55,7 +64,13 @@ type Handler = (n: number, publicKey: string) => Response | Promise<Response>;
 
 function run(
   tokens: Handler,
-  extra: { apiUrl?: string; started?: Record<string, unknown>; startedStatus?: number } = {},
+  extra: {
+    apiUrl?: string;
+    started?: Record<string, unknown>;
+    startedStatus?: number;
+    now?: () => number;
+    tick?: (ms: number) => void;
+  } = {},
 ) {
   const calls: { url: string; body: Record<string, string> }[] = [];
   const out: string[] = [];
@@ -73,7 +88,11 @@ function run(
     name: 'bot',
     machine: 'box',
     fetch: fetcher as typeof fetch,
-    sleep: async (ms) => void sleeps.push(ms),
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      extra.tick?.(ms);
+    },
+    ...(extra.now ? { now: extra.now } : {}),
     log: (line) => out.push(line),
     openBrowser: false,
   });
@@ -162,11 +181,11 @@ describe('deviceLogin', () => {
         api_url: 'https://x.test/api',
         agent_name: 'bot',
         // The server lists the new drive in drive_ids too.
-        drive_ids: ['d1', 'd2', 'd3'],
-        new_drive_id: 'd3',
+        drive_ids: [DA, DB, DC],
+        new_drive_id: DC,
         sealed_drive_keys: {
-          d1: await seal(publicKey, 'd1', K1),
-          d2: { epk: 'bad', iv: 'bad', ct: 'bad' },
+          [DA]: await seal(publicKey, DA, K1),
+          [DB]: { epk: 'bad', iv: 'bad', ct: 'bad' },
         },
       });
     });
@@ -186,12 +205,12 @@ describe('deviceLogin', () => {
     };
     expect(saved.apiUrl).toBe('https://x.test/api');
     expect(saved.apiKey).toBe('adk_SECRETTOKEN');
-    expect(saved.driveKeys.d1).toBe(K1);
-    expect(saved.driveKeys.d2).toBeUndefined();
-    expect(saved.driveKeys.d3).toBeTruthy();
-    expect(saved.driveKeyOrigins).toEqual({ d1: 'https://x.test', d3: 'https://x.test' });
+    expect(saved.driveKeys[DA]).toBe(K1);
+    expect(saved.driveKeys[DB]).toBeUndefined();
+    expect(saved.driveKeys[DC]).toBeTruthy();
+    expect(saved.driveKeyOrigins).toEqual({ [DA]: 'https://x.test', [DC]: 'https://x.test' });
     // The sealed key came from another agent; the new drive's key was generated here.
-    expect(saved.driveKeySources).toEqual({ d1: 'grant', d3: 'generated' });
+    expect(saved.driveKeySources).toEqual({ [DA]: 'grant', [DC]: 'generated' });
     const printed = r.out.join('\n');
     expect(printed).toContain('BCDF-GHJK');
     expect(printed).toContain('https://x.test/connect?code=BCDF-GHJK');
@@ -199,9 +218,9 @@ describe('deviceLogin', () => {
     // value the owner types on /connect or relays to `grant --verify`.
     const loginKey = r.calls[0]!.body.public_key as string;
     expect(printed).toContain(`Verification code: ${await verificationCode(loginKey)}`);
-    expect(printed).toMatch(/d2/u);
-    expect(printed).toMatch(/No usable key for: d2\./u);
-    for (const secret of ['adk_SECRETTOKEN', K1, saved.driveKeys.d3 ?? 'x'])
+    expect(printed).toMatch(new RegExp(DB, 'u'));
+    expect(printed).toMatch(new RegExp(`No usable key for: ${DB}\\.`, 'u'));
+    for (const secret of ['adk_SECRETTOKEN', K1, saved.driveKeys[DC] ?? 'x'])
       expect(printed).not.toContain(secret);
   });
 
@@ -234,14 +253,22 @@ describe('deviceLogin', () => {
       json(200, {
         access_token: 'adk_T',
         scope: 'read write',
-        drive_ids: ['d3'],
-        new_drive_id: 'd3',
+        drive_ids: [DC],
+        new_drive_id: DC,
         write_paths,
       });
     const limited = run(token(['/inbox/x', '/outputs']));
     await limited.promise;
     expect(limited.out).toContain('Writes limited to: /inbox/x, /outputs');
-    const open = run(token([]));
+    // The second login sees the drive DC already has a saved key, so it is not "new" again.
+    const open = run(async () =>
+      json(200, {
+        access_token: 'adk_T2',
+        scope: 'read write',
+        drive_ids: [DC],
+        write_paths: [],
+      }),
+    );
     await open.promise;
     expect(open.out.join('\n')).not.toContain('Writes limited');
   });
@@ -284,7 +311,15 @@ describe('deviceLogin', () => {
 
   it('gives up after expires_in without server help', async () => {
     await setup();
-    const r = run(() => json(400, { error: 'authorization_pending' }));
+    // A fake clock that the injected sleep advances makes the wall-clock deadline deterministic:
+    // real time never passes, yet the grant still expires.
+    let clock = 1_000_000;
+    const r = run(() => json(400, { error: 'authorization_pending' }), {
+      now: () => clock,
+      tick: (ms) => {
+        clock += ms;
+      },
+    });
     await expect(r.promise).rejects.toThrow(/expired/iu);
     expect(r.sleeps.length).toBeLessThanOrEqual(121);
   });
@@ -327,8 +362,8 @@ describe('deviceLogin', () => {
       json(200, {
         access_token: 'adk_T',
         api_url: 'http://evil.example/api',
-        drive_ids: ['dn'],
-        new_drive_id: 'dn',
+        drive_ids: [DD],
+        new_drive_id: DD,
       }),
     );
     await r.promise;
@@ -343,14 +378,14 @@ describe('deviceLogin', () => {
       JSON.stringify({
         apiUrl: 'https://x.test/api',
         apiKey: 'k',
-        driveKeys: { a: K1, b: K2 },
-        driveKeyOrigins: { a: 'https://x.test', b: 'https://x.test' },
+        driveKeys: { [DA]: K1, [DB]: K2 },
+        driveKeyOrigins: { [DA]: 'https://x.test', [DB]: 'https://x.test' },
       }),
     );
-    const same = run(() => json(200, { access_token: 't', drive_ids: ['a'] }));
+    const same = run(() => json(200, { access_token: 't', drive_ids: [DA] }));
     await same.promise;
-    expect(same.calls[0]?.body.known_drive_ids).toEqual(['a', 'b']);
-    const other = run(() => json(200, { access_token: 't', drive_ids: ['n'], new_drive_id: 'n' }), {
+    expect(same.calls[0]?.body.known_drive_ids).toEqual([DA, DB]);
+    const other = run(() => json(200, { access_token: 't', drive_ids: [DD], new_drive_id: DD }), {
       apiUrl: 'https://other.test/api',
     });
     await other.promise;
@@ -373,30 +408,30 @@ describe('deviceLogin', () => {
     const path = await setup();
     await writeFile(
       path,
-      JSON.stringify({ driveKeys: { a: K1 }, driveKeyOrigins: { a: 'https://x.test' } }),
+      JSON.stringify({ driveKeys: { [DA]: K1 }, driveKeyOrigins: { [DA]: 'https://x.test' } }),
     );
-    const r = run(() => json(200, { access_token: 't', drive_ids: ['a'] }));
+    const r = run(() => json(200, { access_token: 't', drive_ids: [DA] }));
     await r.promise;
-    expect(r.calls[0]?.body.known_drive_ids).toEqual(['a']);
+    expect(r.calls[0]?.body.known_drive_ids).toEqual([DA]);
   });
 
   it('migrates legacy keys without origins to the saved apiUrl origin', async () => {
     const path = await setup();
     await writeFile(
       path,
-      JSON.stringify({ apiUrl: 'https://x.test/api', apiKey: 'k', driveKeys: { a: K1 } }),
+      JSON.stringify({ apiUrl: 'https://x.test/api', apiKey: 'k', driveKeys: { [DA]: K1 } }),
     );
-    const same = run(() => json(200, { access_token: 't', drive_ids: ['a'] }));
+    const same = run(() => json(200, { access_token: 't', drive_ids: [DA] }));
     await same.promise;
-    expect(same.calls[0]?.body.known_drive_ids).toEqual(['a']);
-    expect(same.out.join('\n')).toContain('Usable drives: a');
+    expect(same.calls[0]?.body.known_drive_ids).toEqual([DA]);
+    expect(same.out.join('\n')).toContain(`Usable drives: ${DA}`);
     const saved = JSON.parse(await readFile(path, 'utf8')) as { driveKeyOrigins: unknown };
-    expect(saved.driveKeyOrigins).toEqual({ a: 'https://x.test' });
+    expect(saved.driveKeyOrigins).toEqual({ [DA]: 'https://x.test' });
     await writeFile(
       path,
-      JSON.stringify({ apiUrl: 'https://x.test/api', apiKey: 'k', driveKeys: { a: K1 } }),
+      JSON.stringify({ apiUrl: 'https://x.test/api', apiKey: 'k', driveKeys: { [DA]: K1 } }),
     );
-    const other = run(() => json(200, { access_token: 't', drive_ids: ['n'], new_drive_id: 'n' }), {
+    const other = run(() => json(200, { access_token: 't', drive_ids: [DD], new_drive_id: DD }), {
       apiUrl: 'https://other.test/api',
     });
     await other.promise;
@@ -405,7 +440,7 @@ describe('deviceLogin', () => {
 
   it('fails with the contract message when no granted drive has a key, but keeps the config', async () => {
     const path = await setup();
-    const r = run(() => json(200, { access_token: 'adk_T', drive_ids: ['d9'] }));
+    const r = run(() => json(200, { access_token: 'adk_T', drive_ids: [D9] }));
     await expect(r.promise).rejects.toThrow(
       "Login finished but this agent has no usable drive key. Run `agent-drive login` again; the owner's approval will create a drive for this agent.",
     );
@@ -418,13 +453,13 @@ describe('deviceLogin', () => {
       path,
       JSON.stringify({
         apiUrl: 'https://x.test/api',
-        driveKeys: { d9: K9 },
-        driveKeyOrigins: { d9: 'https://x.test' },
+        driveKeys: { [D9]: K9 },
+        driveKeyOrigins: { [D9]: 'https://x.test' },
       }),
     );
-    const r = run(() => json(200, { access_token: 't', drive_ids: ['d9'] }));
+    const r = run(() => json(200, { access_token: 't', drive_ids: [D9] }));
     await r.promise;
-    expect(r.out.join('\n')).toContain('Usable drives: d9');
+    expect(r.out.join('\n')).toContain(`Usable drives: ${D9}`);
   });
 
   it('sends the saved key as a bearer header only to the saved origin', async () => {
@@ -440,7 +475,7 @@ describe('deviceLogin', () => {
           headers.push(init?.headers as Record<string, string>);
           return String(url).endsWith('/oauth/device_authorization')
             ? json(200, start)
-            : json(200, { access_token: 't', drive_ids: ['n'], new_drive_id: 'n' });
+            : json(200, { access_token: 't', drive_ids: [DD], new_drive_id: DD });
         }) as typeof fetch,
         sleep: async () => undefined,
         log: () => undefined,
@@ -457,25 +492,27 @@ describe('deviceLogin', () => {
 
   it('does not send or count keys from another origin, or malformed (a missing origin is migrated)', async () => {
     const path = await setup();
+    const good = '11111111-2222-4333-8444-555555555555';
+    const other = '66666666-7777-4888-8999-aaaaaaaaaaaa';
+    const unknown = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff';
+    const bad = 'dddddddd-eeee-4fff-8000-000000000000';
     await writeFile(
       path,
       JSON.stringify({
         apiUrl: 'https://x.test/api',
         apiKey: 'k',
-        driveKeys: { good: K1, other: K2, unknown: K9, bad: 'K' },
+        driveKeys: { [good]: K1, [other]: K2, [unknown]: K9, [bad]: 'K' },
         driveKeyOrigins: {
-          good: 'https://x.test',
-          other: 'https://other.test',
-          bad: 'https://x.test',
+          [good]: 'https://x.test',
+          [other]: 'https://other.test',
+          [bad]: 'https://x.test',
         },
       }),
     );
-    const r = run(() =>
-      json(200, { access_token: 't', drive_ids: ['good', 'other', 'unknown', 'bad'] }),
-    );
+    const r = run(() => json(200, { access_token: 't', drive_ids: [good, other, unknown, bad] }));
     await r.promise;
-    expect(r.calls[0]?.body.known_drive_ids).toEqual(['good', 'unknown']);
-    expect(r.out.join('\n')).toContain('Usable drives: good, unknown\n');
+    expect(r.calls[0]?.body.known_drive_ids).toEqual([good, unknown]);
+    expect(r.out.join('\n')).toContain(`Usable drives: ${good}, ${unknown}\n`);
   });
 
   it('caps the default name at 64 characters', () => {
@@ -488,6 +525,586 @@ describe('deviceLogin', () => {
     vi.stubEnv('AGENT_DRIVE_MACHINE', 'laptop');
     expect(defaultAgentName()).toBe('laptop agent');
   });
+
+  it('rejects malformed drive records in the token response', async () => {
+    await setup();
+    const bad: Record<string, unknown>[] = [
+      { drive_ids: ['not-a-uuid'] },
+      { drive_ids: [DA, DA] },
+      // Mixed-case aliases of one UUID must not bypass duplicate detection.
+      { drive_ids: [DA, DA.toUpperCase()] },
+      { drive_ids: 'not-an-array' },
+      { drive_ids: [DA], new_drive_id: 'not-a-uuid' },
+      { drive_ids: [DA], new_drive_id: DB },
+      { drive_ids: [DA], sealed_drive_keys: { [DB]: {} } },
+      { drive_ids: [DA], new_drive_id: DA, sealed_drive_keys: { [DA]: {} } },
+      { sealed_drive_keys: { [DA]: {} } },
+      { drive_ids: [DA], sealed_drive_keys: [] },
+      // RFC 4122 versions 1-5 only, matching the API's uuid() contract.
+      { drive_ids: ['aaaaaaaa-aaaa-0aaa-8aaa-aaaaaaaaaaaa'] },
+      { drive_ids: ['aaaaaaaa-aaaa-6aaa-8aaa-aaaaaaaaaaaa'] },
+      { drive_ids: ['aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa'] },
+      { drive_ids: ['aaaaaaaa-aaaa-8aaa-8aaa-aaaaaaaaaaaa'] },
+      { drive_ids: ['aaaaaaaa-aaaa-faaa-8aaa-aaaaaaaaaaaa'] },
+      { drive_ids: ['aaaaaaaa-aaaa-4aaa-0aaa-aaaaaaaaaaaa'] },
+      { drive_ids: ['aaaaaaaa-aaaa-4aaa-caaa-aaaaaaaaaaaa'] },
+      // The API approves at most 100 drives plus the new one (101 ids): 102 is beyond it.
+      { drive_ids: Array.from({ length: 102 }, (_, i) => uuid(i + 1)) },
+    ];
+    for (const fields of bad) {
+      const r = run(() => json(200, { access_token: 't', ...fields }));
+      await expect(r.promise).rejects.toThrow(/invalid login response/iu);
+    }
+    await expect(readConfig()).resolves.toEqual({});
+  });
+
+  it('refuses to replace a saved key with a different key from the login', async () => {
+    const path = await setup();
+    await writeFile(
+      path,
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        driveKeys: { [DA]: K2 },
+        driveKeyOrigins: { [DA]: 'https://x.test' },
+      }),
+    );
+    const r = run(async (_n, publicKey) =>
+      json(200, {
+        access_token: 'adk_NEW',
+        drive_ids: [DA],
+        sealed_drive_keys: { [DA]: await seal(publicKey, DA, K1) },
+      }),
+    );
+    await expect(r.promise).rejects.toThrow(/different key|refus/iu);
+    const saved = JSON.parse(await readFile(path, 'utf8')) as {
+      apiKey?: string;
+      driveKeys: Record<string, string>;
+    };
+    expect(saved.apiKey).toBeUndefined();
+    expect(saved.driveKeys[DA]).toBe(K2);
+  });
+
+  it('refuses a saved UUID that belongs to a different origin, even with the same key', async () => {
+    const path = await setup();
+    await writeFile(
+      path,
+      JSON.stringify({
+        driveKeys: { [DA]: K1 },
+        driveKeyOrigins: { [DA]: 'https://other.test' },
+      }),
+    );
+    const r = run(async (_n, publicKey) =>
+      json(200, {
+        access_token: 'adk_T',
+        drive_ids: [DA],
+        sealed_drive_keys: { [DA]: await seal(publicKey, DA, K1) },
+      }),
+    );
+    await expect(r.promise).rejects.toThrow(/origin|refus/iu);
+    const saved = JSON.parse(await readFile(path, 'utf8')) as {
+      apiKey?: string;
+      driveKeys: Record<string, string>;
+      driveKeyOrigins: Record<string, string>;
+    };
+    expect(saved.apiKey).toBeUndefined();
+    expect(saved.driveKeys[DA]).toBe(K1);
+    expect(saved.driveKeyOrigins[DA]).toBe('https://other.test');
+  });
+
+  it('accepts a re-login that returns the same key for the same origin', async () => {
+    const path = await setup();
+    await writeFile(
+      path,
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        apiKey: 'adk_OLD',
+        driveKeys: { [DA]: K1 },
+        driveKeyOrigins: { [DA]: 'https://x.test' },
+      }),
+    );
+    const r = run(async (_n, publicKey) =>
+      json(200, {
+        access_token: 'adk_NEW',
+        drive_ids: [DA, DC],
+        new_drive_id: DC,
+        sealed_drive_keys: { [DA]: await seal(publicKey, DA, K1) },
+      }),
+    );
+    await r.promise;
+    const saved = JSON.parse(await readFile(path, 'utf8')) as {
+      apiKey: string;
+      driveKeys: Record<string, string>;
+    };
+    expect(saved.apiKey).toBe('adk_NEW');
+    expect(saved.driveKeys[DA]).toBe(K1);
+    expect(saved.driveKeys[DC]).toBeTruthy();
+  });
+
+  it('saves none of the result when one drive of several conflicts', async () => {
+    const path = await setup();
+    await writeFile(
+      path,
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        driveKeys: { [DB]: K2 },
+        driveKeyOrigins: { [DB]: 'https://x.test' },
+      }),
+    );
+    const r = run(async (_n, publicKey) =>
+      json(200, {
+        access_token: 'adk_NEW',
+        drive_ids: [DA, DB],
+        sealed_drive_keys: {
+          [DA]: await seal(publicKey, DA, K1),
+          [DB]: await seal(publicKey, DB, K1),
+        },
+      }),
+    );
+    await expect(r.promise).rejects.toThrow(/different key|refus/iu);
+    const saved = JSON.parse(await readFile(path, 'utf8')) as {
+      apiKey?: string;
+      driveKeys: Record<string, string>;
+    };
+    expect(saved.apiKey).toBeUndefined();
+    expect(saved.driveKeys).toEqual({ [DB]: K2 });
+  });
+
+  it('detects a config write that lands after polling starts', async () => {
+    const path = await setup();
+    const r = run(async (n, publicKey) => {
+      if (n === 0) {
+        // A competing writer saves a different key for DA while our first poll is in flight.
+        await writeConfig({
+          driveKeys: { [DA]: K2 },
+          driveKeyOrigins: { [DA]: 'https://x.test' },
+        });
+        return json(200, {
+          access_token: 'adk_NEW',
+          drive_ids: [DA],
+          sealed_drive_keys: { [DA]: await seal(publicKey, DA, K1) },
+        });
+      }
+      return json(400, { error: 'authorization_pending' });
+    });
+    await expect(r.promise).rejects.toThrow(/different key|refus|changed/iu);
+    const saved = JSON.parse(await readFile(path, 'utf8')) as {
+      apiKey?: string;
+      driveKeys: Record<string, string>;
+    };
+    expect(saved.driveKeys[DA]).toBe(K2);
+    expect(saved.apiKey).toBeUndefined();
+  });
+
+  it('canonicalizes mixed-case UUIDs before membership and key checks', async () => {
+    const path = await setup();
+    const r = run(async (_n, publicKey) =>
+      json(200, {
+        access_token: 'adk_T',
+        // The API stores lowercase UUIDs, but a hostile or buggy response could send any case.
+        drive_ids: [DA.toUpperCase(), DB],
+        new_drive_id: DB.toUpperCase(),
+        sealed_drive_keys: { [DA.toUpperCase()]: await seal(publicKey, DA, K1) },
+      }),
+    );
+    await r.promise;
+    const saved = JSON.parse(await readFile(path, 'utf8')) as {
+      driveKeys: Record<string, string>;
+      driveKeyOrigins: Record<string, string>;
+    };
+    expect(saved.driveKeys[DA]).toBe(K1);
+    expect(Object.keys(saved.driveKeys).every((id) => id === id.toLowerCase())).toBe(true);
+    expect(saved.driveKeyOrigins[DA]).toBe('https://x.test');
+    expect(r.out.join('\n')).toContain(`Usable drives: ${DA}, ${DB}`);
+  });
+
+  it('unseals a legacy drive key whose AAD used the original uppercase spelling', async () => {
+    const path = await setup();
+    const r = run(async (_n, publicKey) =>
+      json(200, {
+        access_token: 'adk_T',
+        drive_ids: [DA],
+        // A legacy server sealed with the drive id's original uppercase bytes as HKDF info
+        // and AES-GCM AAD: only that spelling authenticates. The saved record stays canonical.
+        sealed_drive_keys: { [DA.toUpperCase()]: await seal(publicKey, DA.toUpperCase(), K1) },
+      }),
+    );
+    await r.promise;
+    const saved = JSON.parse(await readFile(path, 'utf8')) as {
+      driveKeys: Record<string, string>;
+    };
+    expect(saved.driveKeys).toEqual({ [DA]: K1 });
+  });
+
+  it('fails closed when the config holds case variants of one drive id', async () => {
+    const path = await setup();
+    await writeFile(
+      path,
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        driveKeys: { [DA]: K1, [DA.toUpperCase()]: K2 },
+        driveKeyOrigins: { [DA]: 'https://x.test', [DA.toUpperCase()]: 'https://x.test' },
+      }),
+    );
+    const r = run(() => json(200, { access_token: 't', drive_ids: [DA] }));
+    await expect(r.promise).rejects.toThrow(/case variants/iu);
+    // The collision is detected before any request is sent.
+    expect(r.calls).toHaveLength(0);
+    const saved = JSON.parse(await readFile(path, 'utf8')) as { apiKey?: string };
+    expect(saved.apiKey).toBeUndefined();
+  });
+
+  it('normalizes a saved uppercase drive id on re-login instead of duplicating it', async () => {
+    const path = await setup();
+    // A config written before canonicalization (or by hand) can hold an uppercase UUID. The
+    // lowercase seal in the login response is the same drive: the write must collapse them to
+    // one canonical entry, not persist both spellings.
+    await writeFile(
+      path,
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        apiKey: 'adk_OLD',
+        driveKeys: { [DA.toUpperCase()]: K1 },
+        driveKeyOrigins: { [DA.toUpperCase()]: 'https://x.test' },
+        driveKeySources: { [DA.toUpperCase()]: 'generated' },
+        keyBackup: { [DA.toUpperCase()]: { at: '2024-01-01T00:00:00.000Z', method: 'file' } },
+      }),
+    );
+    const r = run(async (_n, publicKey) =>
+      json(200, {
+        access_token: 'adk_NEW',
+        drive_ids: [DA],
+        sealed_drive_keys: { [DA]: await seal(publicKey, DA, K1) },
+      }),
+    );
+    await r.promise;
+    const saved = JSON.parse(await readFile(path, 'utf8')) as {
+      apiKey: string;
+      driveKeys: Record<string, string>;
+      driveKeyOrigins: Record<string, string>;
+      driveKeySources: Record<string, string>;
+      keyBackup: Record<string, unknown>;
+    };
+    expect(saved.apiKey).toBe('adk_NEW');
+    expect(saved.driveKeys).toEqual({ [DA]: K1 });
+    expect(saved.driveKeyOrigins).toEqual({ [DA]: 'https://x.test' });
+    expect(Object.keys(saved.driveKeySources)).toEqual([DA]);
+    expect(Object.keys(saved.keyBackup)).toEqual([DA]);
+    // A subsequent login sees exactly one canonical record and does not trip the collision
+    // guard that two persisted spellings would cause.
+    const again = run(async (_n, publicKey) =>
+      json(200, {
+        access_token: 'adk_NEWER',
+        drive_ids: [DA],
+        sealed_drive_keys: { [DA]: await seal(publicKey, DA, K1) },
+      }),
+    );
+    await again.promise;
+    const resaved = JSON.parse(await readFile(path, 'utf8')) as {
+      driveKeys: Record<string, string>;
+    };
+    expect(resaved.driveKeys).toEqual({ [DA]: K1 });
+  });
+
+  it('reconciles case-variant keyBackup metadata instead of failing the login write', async () => {
+    const path = await setup();
+    // Backup records are reconcilable metadata: two spellings of one drive id can carry
+    // different {at, method} values written by different releases. The login's writeConfig
+    // must collapse them to the newest valid record under the canonical id — not die on a
+    // case-variant collision the way identity records do.
+    await writeFile(
+      path,
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        apiKey: 'adk_OLD',
+        driveKeys: { [DA]: K1 },
+        driveKeyOrigins: { [DA]: 'https://x.test' },
+        driveKeySources: { [DA]: 'generated' },
+        keyBackup: {
+          [DA]: { at: '2024-01-01T00:00:00.000Z', method: 'env' },
+          [DA.toUpperCase()]: { at: '2024-06-01T00:00:00.000Z', method: 'file' },
+        },
+      }),
+    );
+    const r = run(async (_n, publicKey) =>
+      json(200, {
+        access_token: 'adk_NEW',
+        drive_ids: [DA],
+        sealed_drive_keys: { [DA]: await seal(publicKey, DA, K1) },
+      }),
+    );
+    await r.promise;
+    const saved = JSON.parse(await readFile(path, 'utf8')) as {
+      keyBackup: Record<string, { at: string; method: string }>;
+    };
+    expect(saved.keyBackup).toEqual({
+      [DA]: { at: '2024-06-01T00:00:00.000Z', method: 'file' },
+    });
+  });
+
+  it('rejects a token response without a usable access token or with malformed fields', async () => {
+    await setup();
+    for (const fields of [
+      {},
+      { access_token: '' },
+      { access_token: 42 },
+      // Tokens that cannot travel in an Authorization header are rejected before they can
+      // overwrite saved credentials.
+      { access_token: '   ' },
+      { access_token: 'has space' },
+      { access_token: 'tok\nen' },
+      { access_token: 'tok\té' },
+      { access_token: 't', drive_ids: 'nope' },
+      { access_token: 't', drive_ids: [DA], write_paths: 'x' },
+      { access_token: 't', drive_ids: [DA], scope: 7 },
+      { access_token: 't', drive_ids: [DA], api_url: 9 },
+    ]) {
+      const r = run(() => json(200, fields));
+      await expect(r.promise).rejects.toThrow(/invalid login response/iu);
+    }
+    await expect(readConfig()).resolves.toEqual({});
+  });
+
+  it('rejects a token response that resolves after the deadline', async () => {
+    await setup();
+    let clock = 1_000_000;
+    let pollStarted = false;
+    let resolveToken!: (response: Response) => void;
+    const fetcher = async (url: RequestInfo | URL) => {
+      if (String(url).endsWith('/oauth/device_authorization'))
+        return json(200, { ...start, expires_in: 10, interval: 5 });
+      pollStarted = true;
+      return new Promise<Response>((resolve) => {
+        resolveToken = resolve;
+      });
+    };
+    const promise = deviceLogin({
+      apiUrl: 'https://x.test/api',
+      name: 'bot',
+      machine: 'box',
+      fetch: fetcher as typeof fetch,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      now: () => clock,
+      log: () => undefined,
+      openBrowser: false,
+    });
+    for (let i = 0; i < 100 && !pollStarted; i++)
+      await new Promise((resolve) => setImmediate(resolve));
+    expect(pollStarted).toBe(true);
+    // The grant expires while the token request is still in flight; its late success must not
+    // reach the config write.
+    clock += 60_000;
+    resolveToken(json(200, { access_token: 't', drive_ids: [DD], new_drive_id: DD }));
+    await expect(promise).rejects.toThrow(/expired/iu);
+    await expect(readConfig()).resolves.toEqual({});
+  });
+
+  it('fails fast when a device endpoint returns an oversized body', async () => {
+    await setup();
+    const r = run(() => new Response('x'.repeat(600 * 1024), { status: 200 }));
+    await expect(r.promise).rejects.toThrow(/byte limit|exceeds/iu);
+    expect(r.sleeps).toEqual([5000]);
+  });
+
+  it('accepts the maximum legitimate response: 101 drive ids, 100 seals, 16 write paths', async () => {
+    await setup();
+    const ids = Array.from({ length: 101 }, (_, i) => uuid(i + 1));
+    const r = run(async (_n, publicKey) =>
+      json(200, {
+        access_token: 'adk_T',
+        drive_ids: ids,
+        new_drive_id: ids[100],
+        // Sealed entries only cover non-new drives; unusable seals are skipped, not fatal.
+        sealed_drive_keys: Object.fromEntries(
+          ids.slice(0, 100).map((id) => [id, { epk: 'bad', iv: 'bad', ct: 'bad' }]),
+        ),
+        write_paths: Array.from({ length: 16 }, (_, i) => `/w${i}/${'p'.repeat(1019)}`),
+      }),
+    );
+    await r.promise;
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    [
+      '101 sealed drive keys',
+      {
+        sealed_drive_keys: Object.fromEntries(
+          Array.from({ length: 101 }, (_, i) => [uuid(i + 1), { epk: 'e', iv: 'i', ct: 'c' }]),
+        ),
+      },
+    ],
+    ['17 write paths', { write_paths: Array.from({ length: 17 }, (_, i) => `/p${i}`) }],
+    ['a 1025-character write path', { write_paths: ['/' + 'p'.repeat(1024)] }],
+    ['an empty write path', { write_paths: [''] }],
+    ['a non-string write path', { write_paths: [42] }],
+  ])('rejects %s beyond the API contract', async (_label, extra) => {
+    await setup();
+    const fields: Record<string, unknown> = {
+      access_token: 't',
+      drive_ids: [DA],
+      new_drive_id: DA,
+      ...extra,
+    };
+    if (extra.sealed_drive_keys !== undefined) {
+      // Seal entries must name listed non-new drives; pad drive_ids so the count check is
+      // what rejects, not membership.
+      fields.drive_ids = Array.from({ length: 101 }, (_, i) => uuid(i + 1));
+      delete fields.new_drive_id;
+      fields.sealed_drive_keys = Object.fromEntries(
+        (fields.drive_ids as string[]).map((id) => [id, { epk: 'e', iv: 'i', ct: 'c' }]),
+      );
+    }
+    const r = run(() => json(200, fields));
+    await expect(r.promise).rejects.toThrow(/invalid login response/iu);
+  });
+
+  it('rejects the whole write when a reused saved key changes during polling', async () => {
+    const path = await setup();
+    await writeFile(
+      path,
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        driveKeys: { [DA]: K1 },
+        driveKeyOrigins: { [DA]: 'https://x.test' },
+      }),
+    );
+    const r = run(async (n) => {
+      if (n === 0) {
+        // The response carries no sealed entry for DA, so its saved key is reused — but a
+        // competing writer replaces that key while approval is pending.
+        await writeConfig({
+          driveKeys: { [DA]: K2 },
+          driveKeyOrigins: { [DA]: 'https://x.test' },
+        });
+        return json(200, { access_token: 'adk_NEW', drive_ids: [DA] });
+      }
+      return json(400, { error: 'authorization_pending' });
+    });
+    await expect(r.promise).rejects.toThrow(/changed while approval was pending/iu);
+    const saved = JSON.parse(await readFile(path, 'utf8')) as {
+      apiKey?: string;
+      driveKeys: Record<string, string>;
+    };
+    expect(saved.apiKey).toBeUndefined();
+    expect(saved.driveKeys).toEqual({ [DA]: K2 });
+  });
+
+  it('rejects non-finite or out-of-range expiry and interval values', async () => {
+    await setup();
+    for (const expires_in of [
+      0,
+      -5,
+      600.5,
+      601,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      '600',
+      Number.MAX_SAFE_INTEGER,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      const r = run(() => json(400, {}), { started: { ...start, expires_in } });
+      await expect(r.promise).rejects.toThrow(/invalid/iu);
+      expect(r.sleeps).toEqual([]);
+    }
+    // JSON cannot carry NaN or Infinity; non-number, non-positive, and non-safe-integer
+    // interval values are what the API could send. Unsafe values are rejected, never clamped.
+    for (const interval of ['fast', true, {}, [5], 0.5, 0, -5, Number.MAX_SAFE_INTEGER + 1]) {
+      const r = run(() => json(400, {}), { started: { ...start, interval } });
+      await expect(r.promise).rejects.toThrow(/invalid/iu);
+      expect(r.sleeps).toEqual([]);
+    }
+  });
+
+  it('honors server poll intervals above 60 seconds', async () => {
+    const token = () => json(200, { access_token: 't', drive_ids: [DD], new_drive_id: DD });
+    for (const [interval, expected] of [
+      [5, 5000],
+      [120, 120_000],
+      [500, 500_000],
+    ] as const) {
+      await setup();
+      const r = run(token, { started: { ...start, interval, expires_in: 600 } });
+      await r.promise;
+      expect(r.sleeps).toEqual([expected]);
+    }
+  });
+
+  it('adds a full 5 seconds on slow_down even beyond the old 60-second cap', async () => {
+    await setup();
+    const r = run(
+      async (n) => {
+        if (n === 0) return json(400, { error: 'slow_down' });
+        return json(200, { access_token: 't', drive_ids: [DD], new_drive_id: DD });
+      },
+      { started: { ...start, interval: 59, expires_in: 600 } },
+    );
+    await r.promise;
+    // 59s initial interval, then slow_down raises it to 64s — never clamped back to 60.
+    expect(r.sleeps).toEqual([59_000, 64_000]);
+  });
+
+  it('stops without sleeping when the next permitted poll would exceed the deadline', async () => {
+    await setup();
+    let clock = 1_000_000;
+    const sleeps: number[] = [];
+    let polls = 0;
+    const fetcher = async (url: RequestInfo | URL) => {
+      if (String(url).endsWith('/oauth/device_authorization'))
+        return json(200, { ...start, expires_in: 10, interval: 5 });
+      polls += 1;
+      // The poll response is slow: it consumes wall-clock budget without advancing the
+      // grant's own interval schedule.
+      clock += 3000;
+      return json(400, { error: 'authorization_pending' });
+    };
+    await expect(
+      deviceLogin({
+        apiUrl: 'https://x.test/api',
+        name: 'bot',
+        machine: 'box',
+        fetch: fetcher as typeof fetch,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          clock += ms;
+        },
+        now: () => clock,
+        log: () => undefined,
+        openBrowser: false,
+      }),
+    ).rejects.toThrow(/expired/iu);
+    // The grant schedule still permits a second poll at t=10s, but wall time ran out at
+    // t=8s after the first slow poll: that poll could never complete, so no truncated
+    // sleep toward the deadline happens — the loop stops immediately.
+    expect(sleeps).toEqual([5000]);
+    expect(polls).toBe(1);
+  });
+
+  it('aborts a stalled token fetch when the deadline expires', async () => {
+    await setup();
+    const fetcher = async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (String(url).endsWith('/oauth/device_authorization'))
+        return json(200, { ...start, expires_in: 2, interval: 1 });
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () =>
+          reject(new DOMException('The operation was aborted.', 'AbortError')),
+        );
+      });
+    };
+    const began = Date.now();
+    await expect(
+      deviceLogin({
+        apiUrl: 'https://x.test/api',
+        name: 'bot',
+        machine: 'box',
+        fetch: fetcher as typeof fetch,
+        sleep: async () => undefined,
+        log: () => undefined,
+        openBrowser: false,
+      }),
+    ).rejects.toThrow(/expired/iu);
+    expect(Date.now() - began).toBeLessThan(10_000);
+  }, 15_000);
 });
 
 describe('check and key helpers', () => {

@@ -601,6 +601,36 @@ export async function runCapture(input: {
 
   let proxy: Awaited<ReturnType<typeof startProxy>>;
   const log = (line: string) => process.stderr.write(`${line}\n`);
+  // The account-key seal starts before the child so it never delays it, but it belongs to
+  // this command: every exit path — normal, unwrapped fallback, or a throw — waits for it up
+  // to the seal's deadline plus a 1s grace. The deadline aborts the seal's network calls, but
+  // not its local state/key-file reads, so the task itself may still be running when that
+  // wait gives up. Its warnings are therefore muted the moment the command finishes: work
+  // that outlives the command can never write into whatever runs next.
+  let sealTask: Promise<void> | undefined;
+  let sealDeadlineAt = 0;
+  let sealWarnings = true;
+  const sealWarn = (line: string) => {
+    if (sealWarnings) log(line);
+  };
+  const settleSeal = async () => {
+    try {
+      if (!sealTask) return;
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        sealTask,
+        // Deliberately referenced: an unref'd timer would let the event loop empty out
+        // while the seal is still pending, ending the process before the child's exit
+        // code reaches process.exitCode. The wait stays bounded by deadline + 1s.
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(0, sealDeadlineAt - Date.now()) + 1_000);
+        }),
+      ]);
+      clearTimeout(timer);
+    } finally {
+      sealWarnings = false;
+    }
+  };
   try {
     const connection = await resolveConnection(input.apiUrl);
     const driveId = resolveDriveId(input.drive, connection.config, connection.apiUrl);
@@ -619,18 +649,22 @@ export async function runCapture(input: {
       machine: machineName(),
       driveKey,
     });
-    // Throttled account-key sealing on the capture path too; background, so the wrapped
-    // command never waits on it.
+    // Throttled account-key sealing on the capture path too; concurrent with the wrapped
+    // command, which never waits on it to start.
     const seal = sealClientWithDeadline(connection.apiUrl, connection.apiKey, machineName());
-    void autoSealHeldKeys({
+    sealDeadlineAt = seal.deadlineAt;
+    sealTask = autoSealHeldKeys({
       client: seal.client,
       config: connection.config,
       selectedDriveId: driveId,
       keys: { [driveId]: driveKey },
       deadline: seal.deadline,
       deadlineAt: seal.deadlineAt,
-      warn: log,
-    });
+      warn: sealWarn,
+    }).then(
+      () => undefined,
+      () => undefined,
+    );
     const spool = await Spool.open(join(`${configPath()}.state`, 'capture', driveId));
     const drainer = new Drainer(spool, client, driveId, { log });
     proxy = await startProxy({ agent, driveId, driveKey, drainer, log });
@@ -638,23 +672,33 @@ export async function runCapture(input: {
     const reason = (error instanceof Error ? error.message : String(error))
       .replace(/\s+/gu, ' ')
       .replace(/\.$/u, '');
-    return unwrapped(reason);
+    try {
+      return await unwrapped(reason);
+    } finally {
+      await settleSeal();
+    }
   }
 
-  proxy.drainer.kick(); // leftovers from earlier offline runs
-  const origin = `http://127.0.0.1:${proxy.port}`;
-  const env = {
-    ...process.env,
-    ANTHROPIC_BASE_URL: `${origin}/${proxy.secret}/anthropic`,
-    // Codex itself uses its per-provider OpenAI URL and custom header below.
-    // Descendant SDK clients inherit these path-authenticated base URLs.
-    OPENAI_BASE_URL: `${origin}/${proxy.secret}/openai/v1`,
-    ...(base === 'codex' ? { [CODEX_CAPTURE_TOKEN_ENV]: proxy.secret } : {}),
-  };
-  const args =
-    base === 'codex' ? [...codexProviderFlags(proxy.port), ...command.slice(1)] : command.slice(1);
-  const code = await spawnChild(command, env, args);
-  await proxy.close();
-  log(await proxy.summary());
-  return code;
+  try {
+    proxy.drainer.kick(); // leftovers from earlier offline runs
+    const origin = `http://127.0.0.1:${proxy.port}`;
+    const env = {
+      ...process.env,
+      ANTHROPIC_BASE_URL: `${origin}/${proxy.secret}/anthropic`,
+      // Codex itself uses its per-provider OpenAI URL and custom header below.
+      // Descendant SDK clients inherit these path-authenticated base URLs.
+      OPENAI_BASE_URL: `${origin}/${proxy.secret}/openai/v1`,
+      ...(base === 'codex' ? { [CODEX_CAPTURE_TOKEN_ENV]: proxy.secret } : {}),
+    };
+    const args =
+      base === 'codex'
+        ? [...codexProviderFlags(proxy.port), ...command.slice(1)]
+        : command.slice(1);
+    const code = await spawnChild(command, env, args);
+    await proxy.close();
+    log(await proxy.summary());
+    return code;
+  } finally {
+    await settleSeal();
+  }
 }

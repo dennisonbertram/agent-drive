@@ -16,6 +16,7 @@ import { dirname, isAbsolute, join, posix, resolve } from 'node:path';
 import {
   configPath,
   DEFAULT_API_URL,
+  driveRecordEntry,
   isValidDriveKey,
   originOf,
   readConfig,
@@ -366,10 +367,10 @@ async function requireSavedAuthorization(entry: DriveMountRegistryEntry) {
     throw new Error(
       `No saved API key for ${origin}. Run \`agent-drive login --api ${entry.apiUrl}\` before registering the mount.`,
     );
-  const key = saved.driveKeys?.[entry.driveId];
+  const key = driveRecordEntry(saved.driveKeys, entry.driveId);
   if (
     key === undefined ||
-    saved.driveKeyOrigins?.[entry.driveId] !== origin ||
+    driveRecordEntry(saved.driveKeyOrigins, entry.driveId) !== origin ||
     !isValidDriveKey(key)
   )
     throw new Error(

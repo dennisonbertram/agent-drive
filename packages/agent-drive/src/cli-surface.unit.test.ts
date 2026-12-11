@@ -1,6 +1,8 @@
+import type { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -8,6 +10,62 @@ import { AgentDriveClient } from './client.js';
 import { writeConfig } from './config.js';
 import { encryptFile, generateDriveKey, unwrapFileKey } from './crypto.js';
 import { createMcpServer } from './mcp.js';
+
+// `share get` fetches distinct HTTPS ciphertext origins through a pinned-DNS https.request
+// transport. Route it back through the per-test fetch stub the same way
+// share-download.unit.test.ts does: fixed public DNS answer, and the Response body adapted
+// into a lazy Node stream so pull timing is preserved.
+vi.mock('node:dns/promises', () => ({
+  lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+}));
+
+vi.mock('node:https', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:https')>();
+  const { Readable } = await import('node:stream');
+  const { EventEmitter } = await import('node:events');
+  const request = (url: unknown, options: unknown, callback?: unknown) => {
+    const respond = (typeof options === 'function' ? options : callback) as (res: unknown) => void;
+    const target = String(url);
+    const req = new EventEmitter() as EventEmitter & {
+      end: () => void;
+      destroy: (error?: unknown) => void;
+    };
+    req.end = () => {
+      void (async () => {
+        try {
+          const response = await globalThis.fetch(target, { redirect: 'error' });
+          const reader = response.body?.getReader();
+          const res = new Readable({
+            highWaterMark: 0,
+            read(this: Readable) {
+              if (!reader) {
+                this.push(null);
+                return;
+              }
+              void reader.read().then(
+                ({ done, value }) =>
+                  this.push(done || value === undefined ? null : Buffer.from(value)),
+                (error: unknown) => this.destroy(error as Error),
+              );
+            },
+          });
+          (res as { statusCode?: number }).statusCode = response.status;
+          res.on('close', () => {
+            void reader?.cancel().catch(() => undefined);
+          });
+          respond(res);
+        } catch (error) {
+          queueMicrotask(() => req.emit('error', error as Error));
+        }
+      })();
+    };
+    req.destroy = (error?: unknown) => {
+      if (error !== undefined) queueMicrotask(() => req.emit('error', error as Error));
+    };
+    return req;
+  };
+  return { ...actual, request };
+});
 
 const A = '11111111-1111-4111-8111-111111111111';
 const SHARE_ID = 'AbCdEfGhIjKlMnOpQrStUv';
@@ -30,7 +88,11 @@ async function runCli(
     search: string,
     rawUrl: string,
   ) => unknown = () => ({}),
-  options: { withConfig?: boolean; driveKey?: string } = { withConfig: true },
+  options: {
+    withConfig?: boolean;
+    driveKey?: string;
+    env?: Record<string, string>;
+  } = { withConfig: true },
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'agent-drive-surface-'));
   dirs.push(dir);
@@ -40,13 +102,14 @@ async function runCli(
   vi.stubEnv('AGENT_DRIVE_API_URL', '');
   vi.stubEnv('AGENT_DRIVE_API_KEY', '');
   vi.stubEnv('AGENT_DRIVE_KEY', '');
+  for (const [key, value] of Object.entries(options.env ?? {})) vi.stubEnv(key, value);
   if (options.withConfig !== false) {
     await writeConfig({
       apiUrl: 'https://x.test/api',
       apiKey: 'tok',
       driveKeys: { [A]: driveKey },
       driveKeyOrigins: { [A]: 'https://x.test' },
-      keyBackup: { [A]: { at: 'now', method: 'file' } },
+      keyBackup: { [A]: { at: '2024-01-01T00:00:00.000Z', method: 'file' } },
     });
   }
   const calls: Array<{ path: string; search: string; method: string; body?: string }> = [];
@@ -228,7 +291,7 @@ describe('P0/P1/P2 CLI surface area', () => {
             name: 'hello.txt',
             ciphertextSize: enc.ciphertext.byteLength,
             expiresAt: '2099-01-01T00:00:00Z',
-            downloadUrl: 'https://storage.test/blob',
+            downloadUrl: 'https://storage.public-cdn.io/blob',
           };
         }
         return new Response(enc.ciphertext, { status: 200 });
@@ -247,7 +310,7 @@ describe('P0/P1/P2 CLI surface area', () => {
             name: 'hello.txt',
             ciphertextSize: enc.ciphertext.byteLength,
             expiresAt: '2099-01-01T00:00:00Z',
-            downloadUrl: 'https://storage.test/blob',
+            downloadUrl: 'https://storage.public-cdn.io/blob',
           };
         }
         return new Response(enc.ciphertext, { status: 200 });
@@ -256,6 +319,80 @@ describe('P0/P1/P2 CLI surface area', () => {
     );
     expect(sgFile.exitCode).toBe(0);
     expect(await readFile(tmpOut, 'utf8')).toBe('hello shared world\n');
+  });
+
+  it('share get --api retrieves a public share without reading local credentials', async () => {
+    const driveKey = generateDriveKey();
+    const enc = await encryptFile(new TextEncoder().encode('public share\n'), driveKey);
+    const fileKey = await unwrapFileKey(enc.wrappedKey, driveKey);
+    const shareUrl = `https://x.test/s/${SHARE_ID}#k=${fileKey}`;
+    // A malformed credentials bundle would make loadConfig throw; an explicit --api must
+    // drive share trust policy BEFORE any config or credential loading, so public
+    // retrieval still succeeds. Without the flag the same bundle must fail closed.
+    const respond = (path: string) => {
+      if (path === `/api/shares/${SHARE_ID}`) {
+        return {
+          name: 'hello.txt',
+          ciphertextSize: enc.ciphertext.byteLength,
+          expiresAt: '2099-01-01T00:00:00Z',
+          downloadUrl: 'https://storage.public-cdn.io/blob',
+        };
+      }
+      return new Response(enc.ciphertext, { status: 200 });
+    };
+    const env = { AGENT_DRIVE_CREDENTIALS: 'adcred1.not-a-real-bundle' };
+    const flagged = await runCli(
+      ['share', 'get', shareUrl, '--api', 'https://api.test/api'],
+      respond,
+      {
+        withConfig: false,
+        env,
+      },
+    );
+    expect(flagged.exitCode).toBe(0);
+    expect(flagged.out).toBe('public share\n');
+    const unflagged = await runCli(['share', 'get', shareUrl], respond, {
+      withConfig: false,
+      env,
+    });
+    expect(unflagged.exitCode).not.toBe(0);
+  });
+
+  it('share get honors AGENT_DRIVE_API_URL without reading local credentials', async () => {
+    const driveKey = generateDriveKey();
+    const enc = await encryptFile(new TextEncoder().encode('env share\n'), driveKey);
+    const fileKey = await unwrapFileKey(enc.wrappedKey, driveKey);
+    const shareUrl = `https://x.test/s/${SHARE_ID}#k=${fileKey}`;
+    // An explicit AGENT_DRIVE_API_URL is an origin override exactly like --api: it must
+    // drive share trust policy BEFORE config or credential loading, so a malformed
+    // unrelated bundle cannot block public retrieval. With no override the same bundle
+    // must still fail closed through the normal resolution path.
+    const respond = (path: string) => {
+      if (path === `/api/shares/${SHARE_ID}`) {
+        return {
+          name: 'hello.txt',
+          ciphertextSize: enc.ciphertext.byteLength,
+          expiresAt: '2099-01-01T00:00:00Z',
+          downloadUrl: 'https://storage.public-cdn.io/blob',
+        };
+      }
+      return new Response(enc.ciphertext, { status: 200 });
+    };
+    const env = {
+      AGENT_DRIVE_CREDENTIALS: 'adcred1.not-a-real-bundle',
+      AGENT_DRIVE_API_URL: 'https://api.test/api',
+    };
+    const overridden = await runCli(['share', 'get', shareUrl], respond, {
+      withConfig: false,
+      env,
+    });
+    expect(overridden.exitCode).toBe(0);
+    expect(overridden.out).toBe('env share\n');
+    const unoverridden = await runCli(['share', 'get', shareUrl], respond, {
+      withConfig: false,
+      env: { AGENT_DRIVE_CREDENTIALS: 'adcred1.not-a-real-bundle' },
+    });
+    expect(unoverridden.exitCode).not.toBe(0);
   });
 
   it('supports pull / get -r (with --dry-run and --overwrite) and rm -r (with --dry-run)', async () => {
@@ -411,6 +548,69 @@ describe('P0/P1/P2 CLI surface area', () => {
     } finally {
       await client.close();
       await server.close();
+    }
+  });
+});
+
+describe('share get interrupts', () => {
+  // The download is replaced by a stand-in that delivers the signal to the command's OWN
+  // handler (never to the test runner's), then behaves as the real download does.
+  function mockDownload(
+    signalName: 'SIGINT' | 'SIGTERM',
+    after: (signal: AbortSignal) => Promise<never>,
+  ) {
+    const before = new Set(process.listeners(signalName));
+    const seen: { signal?: AbortSignal | undefined } = {};
+    vi.doMock('./share-download.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('./share-download.js')>()),
+      downloadShareToFile: async (
+        _url: string,
+        _out: string,
+        options: { signal?: AbortSignal },
+      ) => {
+        seen.signal = options.signal;
+        const handlers = process.listeners(signalName).filter((l) => !before.has(l));
+        expect(handlers).toHaveLength(1);
+        (handlers[0] as (name: string) => void)(signalName);
+        return await after(options.signal!);
+      },
+    }));
+    return { before, seen };
+  }
+  const shareUrl = `https://x.test/s/${SHARE_ID}#k=${'A'.repeat(43)}`;
+
+  it('aborts the download on SIGINT, exits 130 quietly, and removes its handlers', async () => {
+    const { before, seen } = mockDownload('SIGINT', async (signal) => {
+      // The real download rejects with the abort reason once its cleanup finished.
+      throw signal.reason;
+    });
+    try {
+      const r = await runCli(['share', 'get', shareUrl, 'out.bin'], undefined, {
+        withConfig: false,
+      });
+      expect(seen.signal?.aborted).toBe(true);
+      expect(r.exitCode).toBe(130);
+      expect(r.err).toBe('');
+      expect(new Set(process.listeners('SIGINT'))).toEqual(before);
+    } finally {
+      vi.doUnmock('./share-download.js');
+    }
+  });
+
+  it('still reports a cleanup failure during SIGTERM, with exit status 143', async () => {
+    mockDownload('SIGTERM', async () => {
+      throw new Error(
+        'Download failed and the plaintext staging directory could not be fully removed: /tmp/x.',
+      );
+    });
+    try {
+      const r = await runCli(['share', 'get', shareUrl, 'out.bin'], undefined, {
+        withConfig: false,
+      });
+      expect(r.exitCode).toBe(143);
+      expect(r.err).toContain('could not be fully removed: /tmp/x.');
+    } finally {
+      vi.doUnmock('./share-download.js');
     }
   });
 });

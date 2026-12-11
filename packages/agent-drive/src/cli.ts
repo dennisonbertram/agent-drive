@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { AgentDriveClient, AgentDriveApiError, publicOutput } from './client.js';
+import { AgentDriveClient, AgentDriveApiError, isValidApiToken, publicOutput } from './client.js';
 import { decodeDriveKey, generateDriveKey } from './crypto.js';
 import {
   apiErrorLines,
@@ -30,9 +30,12 @@ import {
 } from './credentials.js';
 import { installSkill, packagedSkillPath } from './skill.js';
 import {
+  canonicalDriveId,
   configPath,
   DEFAULT_API_URL,
   driveKeyEnvironmentName,
+  driveRecordEntry,
+  isValidKeyBackup,
   keysForOrigin,
   machineName,
   originOf,
@@ -242,7 +245,8 @@ async function connect(
   } catch (error) {
     missingDrive = error instanceof Error ? error.message : undefined;
   }
-  const drive = args.values.drive?.[0] ?? defaultDrive;
+  const driveFlag = args.values.drive?.[0];
+  const drive = driveFlag ? canonicalDriveId(driveFlag) : defaultDrive;
   const driveKey = drive
     ? await resolveDriveKey(drive, connection.apiUrl, args.values['key-file'], connection.config)
     : undefined;
@@ -303,7 +307,7 @@ async function sealSavedConnectionAfterKeyChange() {
 function requiredDrive(args: ReturnType<typeof parse>) {
   const id = args.values.drive?.[0] ?? defaultDrive;
   if (!id) throw new Error(missingDrive ?? 'A --drive ID is required.');
-  return id;
+  return canonicalDriveId(id);
 }
 
 function parsePositiveInt(flag: string, value: string | undefined) {
@@ -685,7 +689,8 @@ async function run(command: string, raw: string[]) {
     } else {
       if (
         args.values.drive !== undefined &&
-        (args.values.drive.length !== 1 || args.values.drive[0] !== registryMount.driveId)
+        (args.values.drive.length !== 1 ||
+          canonicalDriveId(args.values.drive[0]!) !== canonicalDriveId(registryMount.driveId))
       )
         throw new Error(`--drive does not match the drive registered for '${name}'.`);
       if (args.values.api !== undefined && args.values.api !== registryMount.apiUrl)
@@ -752,6 +757,12 @@ async function run(command: string, raw: string[]) {
       await sealSavedConnectionAfterKeyChange();
       return;
     }
+    // Reject tokens that cannot travel in an Authorization header BEFORE they overwrite the
+    // saved credentials: whitespace-only or control-character values are never valid.
+    if (!isValidApiToken(apiKey))
+      throw new Error(
+        'The API key contains characters that cannot be sent in an Authorization header.',
+      );
     const client = new AgentDriveClient({ apiUrl, apiKey, machine: machineName() });
     const who = await client.whoami();
     const { backupsCleared } = await writeConfig({ apiUrl, apiKey });
@@ -1060,10 +1071,12 @@ async function run(command: string, raw: string[]) {
         drives: Object.fromEntries(
           Object.keys(config.driveKeys ?? {}).map((id) => {
             const keyFrom = keySourceLabel(id, { config, checkedDriveId: id });
+            const entry = driveRecordEntry(config.keyBackup, id);
+            const backup = isValidKeyBackup(entry) ? entry : undefined;
             return [
               id,
-              config.keyBackup?.[id]
-                ? { backedUp: true, ...config.keyBackup[id], ...(keyFrom ? { keyFrom } : {}) }
+              backup
+                ? { backedUp: true, ...backup, ...(keyFrom ? { keyFrom } : {}) }
                 : keyFrom
                   ? { backedUp: true, keyFrom }
                   : { backedUp: false },
@@ -1456,22 +1469,74 @@ async function run(command: string, raw: string[]) {
     if (args.positionals[2] && args.values.output)
       throw new Error('Give the local file either as LOCAL or with --output, not both.');
     const outputPath = args.values.output ?? args.positionals[2];
-    const apiUrl = args.values.api ?? process.env.AGENT_DRIVE_API_URL ?? DEFAULT_API_URL;
-    if (outputPath === '-') {
-      await downloadShareToStream(shareUrl, process.stdout, { apiUrl });
-      return;
+    // The effective configured API — flag, env, saved config, credentials bundle — is the
+    // only origin share downloads may treat as trusted; resolving it here keeps loopback
+    // development working without making the share link's own origin self-authorizing. An
+    // explicit --api or AGENT_DRIVE_API_URL is used directly: share download is a public
+    // operation and malformed unrelated local credentials must never block it.
+    const apiUrl =
+      args.values.api ||
+      process.env.AGENT_DRIVE_API_URL ||
+      (await loadConfig()).apiUrl ||
+      DEFAULT_API_URL;
+    // An interrupt aborts the download so its own cleanup (scrub staged plaintext, remove the
+    // verified staging directory and marker) runs before exit; a second signal exits at once.
+    const controller = new AbortController();
+    let interruptedBy: 'SIGINT' | 'SIGTERM' | undefined;
+    const onSignal = (signal: 'SIGINT' | 'SIGTERM') => {
+      if (interruptedBy) {
+        process.exit(signal === 'SIGINT' ? 130 : 143);
+        return;
+      }
+      interruptedBy = signal;
+      controller.abort(new DOMException(`Interrupted by ${signal}.`, 'AbortError'));
+    };
+    const onSigint = () => onSignal('SIGINT');
+    const onSigterm = () => onSignal('SIGTERM');
+    process.on('SIGINT', onSigint);
+    process.on('SIGTERM', onSigterm);
+    const signal = controller.signal;
+    let diagnostic: string | undefined;
+    try {
+      if (outputPath === '-') {
+        await downloadShareToStream(shareUrl, process.stdout, { apiUrl, signal });
+      } else if (outputPath) {
+        output(
+          await downloadShareToFile(shareUrl, outputPath, {
+            overwrite: Boolean(args.values.output),
+            apiUrl,
+            signal,
+          }),
+        );
+      } else {
+        const text = await downloadShareToText(shareUrl, { apiUrl, signal });
+        process.stdout.write(`${text}${text.endsWith('\n') ? '' : '\n'}`);
+      }
+    } catch (error) {
+      if (!interruptedBy) throw error;
+      // The interrupt itself needs no message; anything else — a cleanup report naming
+      // leftover plaintext or a marker — is still shown. The exit status stays conventional.
+      if (error !== signal.reason)
+        diagnostic = `${error instanceof Error ? error.message : String(error)}\n`;
+    } finally {
+      process.off('SIGINT', onSigint);
+      process.off('SIGTERM', onSigterm);
     }
-    if (outputPath) {
-      output(
-        await downloadShareToFile(shareUrl, outputPath, {
-          overwrite: Boolean(args.values.output),
-          apiUrl,
-        }),
-      );
-      return;
+    if (interruptedBy) {
+      const status = interruptedBy === 'SIGINT' ? 130 : 143;
+      process.exitCode = status;
+      // Interrupted `--output -` whose reader stopped draining: the download has already
+      // cleaned up, but its last stdout write stays queued and would keep Node alive forever.
+      // Nothing else of this command is pending, so exit now — after the diagnostic (if any)
+      // has been handed to the OS, so exiting cannot truncate it.
+      if (outputPath === '-' && process.stdout.writableLength > 0) {
+        const pending = diagnostic;
+        if (pending !== undefined)
+          await new Promise<void>((resolve) => process.stderr.write(pending, () => resolve()));
+        process.exit(status);
+      }
+      if (diagnostic !== undefined) process.stderr.write(diagnostic);
     }
-    const text = await downloadShareToText(shareUrl, { apiUrl });
-    process.stdout.write(`${text}${text.endsWith('\n') ? '' : '\n'}`);
     return;
   }
   // Validate command name, subcommand, options, positionals, paths, and numeric values BEFORE
@@ -2057,14 +2122,17 @@ async function run(command: string, raw: string[]) {
       keyBackup: Object.fromEntries(
         Object.keys(config.driveKeys ?? {})
           .filter((id) => !who.driveIds || who.driveIds.includes(id))
-          .map((id) => [id, config.keyBackup?.[id] ?? null]),
+          .map((id) => {
+            const backup = driveRecordEntry(config.keyBackup, id);
+            return [id, isValidKeyBackup(backup) ? backup : null];
+          }),
       ),
     });
   }
   if (command === 'check') {
     const who = await client.whoami();
     const candidates = who.driveIds ?? Object.keys(connection.config.driveKeys ?? {});
-    const explicit = args.values.drive?.[0];
+    const explicit = args.values.drive?.[0] ? canonicalDriveId(args.values.drive[0]) : undefined;
     const keys = await localKeyMap([...candidates, ...(explicit ? [explicit] : [])], (id) =>
       resolveDriveKey(id, connection.apiUrl, args.values['key-file'], connection.config),
     );

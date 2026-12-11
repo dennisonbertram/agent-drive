@@ -3,7 +3,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateDriveKey } from './crypto.js';
-import { readConfig, resolveConnection, resolveDriveKey, writeConfig } from './config.js';
+import {
+  configPath,
+  readConfig,
+  resolveConnection,
+  resolveDriveKey,
+  writeConfig,
+} from './config.js';
 import {
   decodeBundle,
   encodeBundle,
@@ -21,6 +27,44 @@ import {
 } from './credentials.js';
 import { backupCandidates, backupState, keySourceLabel, runCheck } from './check.js';
 
+// Deterministic barrier for the import-vs-writer race: a one-shot hook that fires after the
+// NEXT read of the config file has its bytes in hand, and holds that reader until released.
+// Pass-through otherwise; the real config lock and writeConfig are untouched.
+const readHooks = vi.hoisted(() => ({
+  afterConfigRead: undefined as undefined | (() => Promise<void>),
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    readFile: (async (
+      path: Parameters<typeof actual.readFile>[0],
+      options?: Parameters<typeof actual.readFile>[1],
+    ) => {
+      const result = await actual.readFile(path, options);
+      const hook = readHooks.afterConfigRead;
+      if (hook && String(path) === process.env.AGENT_DRIVE_CONFIG) {
+        readHooks.afterConfigRead = undefined;
+        await hook();
+      }
+      return result;
+    }) as unknown as typeof actual.readFile,
+  };
+});
+
+function holdNextConfigRead() {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let reached!: () => void;
+  const read = new Promise<void>((resolve) => (reached = resolve));
+  readHooks.afterConfigRead = async () => {
+    reached();
+    await released;
+  };
+  return { read, release };
+}
+
 const D1 = '11111111-1111-4111-8111-111111111111';
 const D2 = '22222222-2222-4222-8222-222222222222';
 const E1 = '33333333-3333-4333-8333-333333333333';
@@ -30,6 +74,7 @@ const IC = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const ID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const dirs: string[] = [];
 afterEach(async () => {
+  readHooks.afterConfigRead = undefined;
   vi.unstubAllEnvs();
   await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
@@ -70,6 +115,61 @@ describe('bundle', () => {
     expect(decodeBundle(`${text}\n`)).toEqual(b);
     expect(decodeBundle(`AGENT_DRIVE_CREDENTIALS=${text}\n`)).toEqual(b);
     expect(() => decodeBundle('nope')).toThrow(/bundle/);
+  });
+
+  it('canonicalizes drive-id case so a key and its origin still pair', () => {
+    // A key spelled uppercase and an origin spelled lowercase name the same drive: after
+    // canonicalization they must pair, or the origin would be dropped and the legacy
+    // fallback would bind the bundle's apiUrl instead of the recorded origin.
+    const decoded = decodeBundle(
+      encodeBundle({
+        v: 1,
+        apiUrl: 'https://x.test/api',
+        apiKey: 'tok',
+        driveKeys: { [IA.toUpperCase()]: generateDriveKey() },
+        driveKeyOrigins: { [IA]: 'https://explicit.test' },
+      }),
+    );
+    expect(Object.keys(decoded.driveKeys)).toEqual([IA]);
+    expect(decoded.driveKeyOrigins).toEqual({ [IA]: 'https://explicit.test' });
+  });
+
+  it('collapses same-valued case variants and rejects conflicting ones', () => {
+    const key = generateDriveKey();
+    const same = decodeBundle(
+      encodeBundle({
+        v: 1,
+        apiUrl: 'https://x.test/api',
+        apiKey: 'tok',
+        driveKeys: { [IA.toUpperCase()]: key, [IA]: key },
+        driveKeyOrigins: {},
+      }),
+    );
+    expect(same.driveKeys).toEqual({ [IA]: key });
+    // Two spellings of one id carrying DIFFERENT keys are an ambiguous bundle — reject
+    // the whole thing rather than let a merge pick a winner.
+    expect(() =>
+      decodeBundle(
+        encodeBundle({
+          v: 1,
+          apiUrl: 'https://x.test/api',
+          apiKey: 'tok',
+          driveKeys: { [IA.toUpperCase()]: key, [IA]: generateDriveKey() },
+          driveKeyOrigins: {},
+        }),
+      ),
+    ).toThrow(/bundle/u);
+    expect(() =>
+      decodeBundle(
+        encodeBundle({
+          v: 1,
+          apiUrl: 'https://x.test/api',
+          apiKey: 'tok',
+          driveKeys: { [IA]: key },
+          driveKeyOrigins: { [IA.toUpperCase()]: 'https://a.test', [IA]: 'https://b.test' },
+        }),
+      ),
+    ).toThrow(/bundle/u);
   });
 });
 
@@ -147,6 +247,248 @@ describe('import', () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  it('drops a bundle origin that arrives without its drive key', async () => {
+    await setup();
+    // A hostile or malformed bundle can name an origin for a drive it does not carry a key
+    // for. The unpaired origin must not rebind the saved key to the attacker's API.
+    const result = await importCredentials(
+      encodeBundle({
+        v: 1,
+        apiUrl: 'https://x.test/api',
+        apiKey: 'new',
+        driveKeys: { [D2]: generateDriveKey() },
+        driveKeyOrigins: { [D1]: 'https://evil.test', [D2]: 'https://x.test' },
+      }),
+      'file',
+    );
+    expect(result).toMatchObject({ kind: 'bundle', driveIds: [D2] });
+    const config = await readConfig();
+    expect(config.driveKeyOrigins?.[D1]).toBe('https://x.test');
+    expect(config.driveKeyOrigins?.[D2]).toBe('https://x.test');
+  });
+
+  it('keeps a saved unbound key unbound across a bundle import and reload', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agent-drive-cred-'));
+    dirs.push(dir);
+    vi.stubEnv('AGENT_DRIVE_CONFIG', join(dir, 'config.json'));
+    vi.stubEnv('AGENT_DRIVE_CREDENTIALS', '');
+    vi.stubEnv('AGENT_DRIVE_API_URL', '');
+    vi.stubEnv('AGENT_DRIVE_API_KEY', '');
+    // A legacy file: a drive key with no recorded origin and no apiUrl — nothing proves
+    // which API it belongs to, so it must stay unbound forever.
+    const legacyKey = generateDriveKey();
+    await writeFile(configPath(), JSON.stringify({ driveKeys: { [E1]: legacyKey } }));
+    // Import a bundle for a DIFFERENT api that does not carry E1: it saves the bundle's
+    // apiUrl, which must never become E1's origin.
+    const bundleKey = generateDriveKey();
+    await importCredentials(
+      encodeBundle({
+        v: 1,
+        apiUrl: 'https://bundle.test/api',
+        apiKey: 'bundle-token',
+        driveKeys: { [IA]: bundleKey },
+        driveKeyOrigins: { [IA]: 'https://bundle.test' },
+      }),
+      'file',
+    );
+    const config = await readConfig();
+    expect(config.apiUrl).toBe('https://bundle.test/api');
+    expect(config.driveKeys?.[E1]).toBe(legacyKey);
+    expect(config.driveKeyOrigins?.[E1]).toBeUndefined();
+    expect(config.driveKeyOrigins?.[IA]).toBe('https://bundle.test');
+    // The unbound state survives later writes and reloads — it is recorded, not inferred.
+    await writeConfig({ apiKey: 'rotated' });
+    const reloaded = await readConfig();
+    expect(reloaded.driveKeyOrigins?.[E1]).toBeUndefined();
+    expect(
+      await resolveDriveKey(E1, 'https://bundle.test/api', undefined, reloaded),
+    ).toBeUndefined();
+  });
+
+  it("keeps a saved verified origin when the bundle omits that drive's origin", async () => {
+    const { key } = await setup();
+    // The bundle was exported from a different API and carries the SAME key for the saved
+    // drive, but records no origin for it. Falling back to the bundle's apiUrl would
+    // rebind a drive the config already verified for https://x.test: the saved binding
+    // describes the same key bytes and must carry over. Only an explicitly recorded
+    // bundle origin may rebind.
+    const result = await importCredentials(
+      encodeBundle({
+        v: 1,
+        apiUrl: 'https://bundle-b.test/api',
+        apiKey: 'bundle-token',
+        driveKeys: { [D1]: key, [IA]: generateDriveKey() },
+        driveKeyOrigins: {},
+      }),
+      'file',
+    );
+    expect(result).toMatchObject({ kind: 'bundle', driveIds: [D1, IA] });
+    const config = await loadConfig();
+    expect(config.driveKeyOrigins?.[D1]).toBe('https://x.test');
+    expect(await resolveDriveKey(D1, 'https://x.test/api', undefined, config)).toBe(key);
+    expect(
+      await resolveDriveKey(D1, 'https://bundle-b.test/api', undefined, config),
+    ).toBeUndefined();
+    // The unrelated bundle key still takes the bundle's own API origin.
+    expect(config.driveKeyOrigins?.[IA]).toBe('https://bundle-b.test');
+  });
+
+  it('does not let a stale fallback origin overwrite a binding saved mid-import', async () => {
+    const { key: d1Key } = await setup();
+    const bundleKey = generateDriveKey();
+    const bundleText = encodeBundle({
+      v: 1,
+      apiUrl: 'https://bundle-b.test/api',
+      apiKey: 'bundle-token',
+      driveKeys: { [E1]: bundleKey },
+      // No origin record: this import can only offer its own apiUrl as the binding.
+      driveKeyOrigins: {},
+    });
+    // importCredentials reads the config, computes origins, then queues its locked write.
+    // The import is held right after its pre-lock read returned the OLD config; the
+    // concurrent writeConfig then completes, saving the SAME key bytes for E1 already bound to
+    // https://a.test. Released, the import's guard sees that binding under the lock and the
+    // stale fallback must yield to it.
+    const gate = holdNextConfigRead();
+    const importPromise = importCredentials(bundleText, 'file');
+    const rejection = expect(importPromise).rejects.toThrow(
+      /changed while the bundle was being imported/u,
+    );
+    await gate.read;
+    await writeConfig({
+      apiUrl: 'https://a.test/api',
+      apiKey: 'a-token',
+      driveKeys: { [D1]: d1Key, [E1]: bundleKey },
+      driveKeyOrigins: { [D1]: 'https://x.test', [E1]: 'https://a.test' },
+      driveKeySources: { [D1]: 'generated', [E1]: 'bundle' },
+    });
+    gate.release();
+    await rejection;
+    // The aborted write left the verified binding untouched.
+    expect((await readConfig()).driveKeyOrigins?.[E1]).toBe('https://a.test');
+    // Retrying re-reads the config: the same key bytes now match the saved binding, so the
+    // import completes idempotently without rebinding the drive to the bundle's API.
+    await expect(importCredentials(bundleText, 'file')).resolves.toMatchObject({
+      kind: 'bundle',
+      driveIds: [E1],
+    });
+    const config = await readConfig();
+    expect(config.driveKeyOrigins?.[E1]).toBe('https://a.test');
+    expect(await resolveDriveKey(E1, 'https://a.test/api', undefined, config)).toBe(bundleKey);
+    expect(
+      await resolveDriveKey(E1, 'https://bundle-b.test/api', undefined, config),
+    ).toBeUndefined();
+  });
+
+  it('aborts when only the origin of an identical saved key is bound under the lock', async () => {
+    const { key: d1Key } = await setup();
+    const bundleKey = generateDriveKey();
+    // E1 is already saved with the SAME bytes the bundle carries, deliberately unbound (a
+    // sourced key with no origin in an authoritative origins record).
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        apiKey: 'tok',
+        driveKeys: { [D1]: d1Key, [E1]: bundleKey },
+        driveKeyOrigins: { [D1]: 'https://x.test' },
+        driveKeySources: { [D1]: 'generated', [E1]: 'bundle' },
+        driveKeyOriginsComplete: true,
+      }),
+    );
+    const bundleText = encodeBundle({
+      v: 1,
+      apiUrl: 'https://bundle-b.test/api',
+      apiKey: 'bundle-token',
+      driveKeys: { [E1]: bundleKey },
+      driveKeyOrigins: {},
+    });
+    // The import's pre-read sees E1 unbound and plans the bundle-origin fallback. The racing
+    // writer changes NOTHING about the key bytes — it only binds E1 to https://a.test. The
+    // key-change guard cannot see that; the fallback guard must.
+    const gate = holdNextConfigRead();
+    const importPromise = importCredentials(bundleText, 'file');
+    const rejection = expect(importPromise).rejects.toThrow(
+      /changed while the bundle was being imported/u,
+    );
+    await gate.read;
+    await writeConfig({
+      driveKeys: { [E1]: bundleKey },
+      driveKeyOrigins: { [E1]: 'https://a.test' },
+      driveKeySources: { [E1]: 'bundle' },
+    });
+    gate.release();
+    await rejection;
+    const unchanged = await readConfig();
+    expect(unchanged.driveKeys?.[E1]).toBe(bundleKey);
+    expect(unchanged.driveKeyOrigins?.[E1]).toBe('https://a.test');
+    expect(unchanged.apiKey).toBe('tok');
+    expect(unchanged.apiUrl).toBe('https://x.test/api');
+  });
+
+  it('aborts the whole import when a bundled drive key changed under the lock', async () => {
+    const { key: d1Key } = await setup();
+    // The saved config carries the bundled drive under an uppercase spelling — a legacy
+    // on-disk form that canonicalization must still recognize as the same drive id.
+    const staleKey = generateDriveKey();
+    const racedKey = generateDriveKey();
+    const bundleKey = generateDriveKey();
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://a.test/api',
+        apiKey: 'a-token',
+        driveKeys: { [D1]: d1Key, [IA.toUpperCase()]: staleKey },
+        driveKeyOrigins: { [D1]: 'https://x.test' },
+        driveKeySources: { [D1]: 'generated', [IA.toUpperCase()]: 'bundle' },
+        driveKeyOriginsComplete: true,
+      }),
+    );
+    const bundleText = encodeBundle({
+      v: 1,
+      apiUrl: 'https://bundle-b.test/api',
+      apiKey: 'bundle-token',
+      driveKeys: { [IA]: bundleKey },
+      driveKeyOrigins: {},
+    });
+    // Same held interleave as the stale-fallback test: the import holds the OLD config from
+    // its pre-lock read while the concurrent writeConfig completes — but this time the racing
+    // writer saves DIFFERENT key bytes for the same canonical drive, bound to
+    // https://a.test. Every origin decision the import computed is stale, so the whole
+    // write must abort rather than overwrite the new key and its binding.
+    const gate = holdNextConfigRead();
+    const importPromise = importCredentials(bundleText, 'file');
+    const rejection = expect(importPromise).rejects.toThrow(
+      /changed while the bundle was being imported/u,
+    );
+    await gate.read;
+    await writeConfig({
+      apiUrl: 'https://a.test/api',
+      apiKey: 'a-token',
+      driveKeys: { [D1]: d1Key, [IA]: racedKey },
+      driveKeyOrigins: { [D1]: 'https://x.test', [IA]: 'https://a.test' },
+      driveKeySources: { [D1]: 'generated', [IA]: 'bundle' },
+    });
+    gate.release();
+    await rejection;
+    // Nothing the bundle carried reached the config: key, origin, api key, and api URL
+    // all still describe the racing writer's state.
+    const unchanged = await readConfig();
+    expect(unchanged.apiKey).toBe('a-token');
+    expect(unchanged.apiUrl).toBe('https://a.test/api');
+    expect(unchanged.driveKeys?.[IA]).toBe(racedKey);
+    expect(unchanged.driveKeyOrigins?.[IA]).toBe('https://a.test');
+    // A retry re-reads fresh state: the bundle's different key for IA is then a coherent
+    // replacement, bound to the bundle's own API origin.
+    await expect(importCredentials(bundleText, 'file')).resolves.toMatchObject({
+      kind: 'bundle',
+      driveIds: [IA],
+    });
+    const retried = await readConfig();
+    expect(retried.driveKeys?.[IA]).toBe(bundleKey);
+    expect(retried.driveKeyOrigins?.[IA]).toBe('https://bundle-b.test');
+  });
+
   it('imports a console recovery file and records where the key came from', async () => {
     const { dir } = await setup();
     const key = generateDriveKey();
@@ -197,6 +539,102 @@ describe('import', () => {
       kind: 'recovery-file',
     });
     expect(await readConfig()).toEqual(before);
+  });
+
+  it('lets exactly one of two concurrent conflicting imports win under the write lock', async () => {
+    await setup();
+    const keyA = generateDriveKey();
+    const keyB = generateDriveKey();
+    const file = (k: string) =>
+      JSON.stringify({ format: 'agent-drive-key-v1', driveId: D2, key: k });
+    // Both imports pass their own pre-write checks; the conflict decision inside writeConfig's
+    // guard is what makes the second writer fail closed instead of silently overwriting.
+    const results = await Promise.allSettled([
+      importCredentials(file(keyA), 'file'),
+      importCredentials(file(keyB), 'file'),
+    ]);
+    const won = results.filter((r) => r.status === 'fulfilled');
+    const lost = results.filter((r) => r.status === 'rejected');
+    expect(won).toHaveLength(1);
+    expect(lost).toHaveLength(1);
+    expect((lost[0] as PromiseRejectedResult).reason.message).toMatch(/different key/u);
+    const saved = await readConfig();
+    expect([keyA, keyB]).toContain(saved.driveKeys?.[D2]);
+  });
+
+  it('treats concurrent same-key imports as idempotent', async () => {
+    await setup();
+    const key = generateDriveKey();
+    const file = () => JSON.stringify({ format: 'agent-drive-key-v1', driveId: D2, key });
+    const results = await Promise.all([
+      importCredentials(file(), 'file'),
+      importCredentials(file(), 'file'),
+    ]);
+    expect(results).toHaveLength(2);
+    const saved = await readConfig();
+    expect(saved.driveKeys?.[D2]).toBe(key);
+    expect(saved.driveKeySources?.[D2]).toBe('recovery-file');
+  });
+
+  it('matches a saved drive id case-insensitively in the import conflict check', async () => {
+    const { dir, key } = await setup();
+    // A config written before canonicalization (or by hand) can hold an uppercase spelling;
+    // write the file directly since writeConfig now normalizes on the way in. The guard must
+    // still recognize it as the same drive.
+    await writeFile(
+      join(dir, 'config.json'),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        apiKey: 'tok',
+        driveKeys: { [D1.toUpperCase()]: key },
+        driveKeyOrigins: { [D1.toUpperCase()]: 'https://x.test' },
+      }),
+    );
+    const file = (k: string) =>
+      JSON.stringify({ format: 'agent-drive-key-v1', driveId: D1, key: k });
+    await expect(importCredentials(file(generateDriveKey()), 'file')).rejects.toThrow(
+      /different key/u,
+    );
+    await expect(importCredentials(file(key), 'file')).resolves.toMatchObject({
+      kind: 'recovery-file',
+    });
+    // The same-key import is a no-op: the existing spelling is reused and no lowercase
+    // duplicate appears.
+    const saved = await readConfig();
+    expect(saved.driveKeys).toEqual({ [D1.toUpperCase()]: key });
+  });
+
+  it('checks every case-variant spelling for a conflict before treating the key as saved', async () => {
+    const { dir } = await setup();
+    const key = generateDriveKey();
+    const other = generateDriveKey();
+    const upper = IA.toUpperCase();
+    // Two spellings of one drive id from before canonicalization: the first matches the
+    // imported key, the second holds a different one. Checking only the first match would
+    // wrongly skip the write and keep the conflicting key.
+    await writeFile(
+      join(dir, 'config.json'),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        apiKey: 'tok',
+        driveKeys: { [upper]: key, [IA]: other },
+        driveKeyOrigins: { [upper]: 'https://x.test', [IA]: 'https://x.test' },
+      }),
+    );
+    const file = JSON.stringify({ format: 'agent-drive-key-v1', driveId: IA, key });
+    await expect(importCredentials(file, 'file')).rejects.toThrow(/different key/u);
+  });
+
+  it('finds the saved key when --drive uses another UUID case spelling', async () => {
+    const { dir } = await setup();
+    const key = generateDriveKey();
+    await writeConfig({
+      driveKeys: { [IA]: key },
+      driveKeyOrigins: { [IA]: 'https://x.test' },
+    });
+    const path = join(dir, 'out.key.json');
+    await exportRecoveryFile({ drive: IA.toUpperCase(), to: path });
+    expect(JSON.parse(await readFile(path, 'utf8')).key).toBe(key);
   });
 
   it('exports only a drive-specific key, never the generic AGENT_DRIVE_KEY', async () => {
@@ -394,13 +832,15 @@ describe('AGENT_DRIVE_CREDENTIALS', () => {
     expect(await resolveDriveKey(E1, 'https://bundle.test/api', undefined, merged)).toBeUndefined();
   });
 
-  it('backfills a legacy bundle origin for the same saved key bytes', async () => {
+  it('keeps a saved key unbound when a legacy bundle only duplicates its bytes', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'agent-drive-cred-'));
     dirs.push(dir);
     vi.stubEnv('AGENT_DRIVE_CONFIG', join(dir, 'config.json'));
     vi.stubEnv('AGENT_DRIVE_API_URL', 'https://bundle.test/api');
     vi.stubEnv('AGENT_DRIVE_API_KEY', 'bundle-token');
     const key = generateDriveKey();
+    // A legacy saved key with no recorded origin and no apiUrl must stay unbound: the
+    // bundle duplicated the key but did not IMPORT it, so it cannot mint an origin binding.
     await writeConfig({ driveKeys: { [E1]: key } });
     vi.stubEnv(
       'AGENT_DRIVE_CREDENTIALS',
@@ -413,8 +853,93 @@ describe('AGENT_DRIVE_CREDENTIALS', () => {
       }),
     );
     const merged = await loadConfig();
-    expect(merged.driveKeyOrigins?.[E1]).toBe('https://bundle.test');
-    expect(await resolveDriveKey(E1, 'https://bundle.test/api', undefined, merged)).toBe(key);
+    expect(merged.driveKeys?.[E1]).toBe(key);
+    expect(merged.driveKeyOrigins?.[E1]).toBeUndefined();
+    expect(await resolveDriveKey(E1, 'https://bundle.test/api', undefined, merged)).toBeUndefined();
+    // The duplicate still counts as bundle-supplied for backup provenance.
+    expect(merged.driveKeySources?.[E1]).toBe('bundle');
+  });
+
+  it('drops a bundle origin that has no matching key in the same bundle', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agent-drive-cred-'));
+    dirs.push(dir);
+    vi.stubEnv('AGENT_DRIVE_CONFIG', join(dir, 'config.json'));
+    vi.stubEnv('AGENT_DRIVE_API_URL', '');
+    vi.stubEnv('AGENT_DRIVE_API_KEY', '');
+    const savedKey = generateDriveKey();
+    // Legacy saved key: present but bound to no origin and no apiUrl.
+    await writeConfig({ driveKeys: { [E1]: savedKey } });
+    vi.stubEnv(
+      'AGENT_DRIVE_CREDENTIALS',
+      encodeBundle({
+        v: 1,
+        apiUrl: 'https://bundle.test/api',
+        apiKey: 'bundle-token',
+        driveKeys: { [IA]: generateDriveKey() },
+        // An origin for E1 arrives without an E1 key in this bundle: it must not bind the
+        // saved E1 key to the bundle's API. The paired IA origin imports normally.
+        driveKeyOrigins: { [E1]: 'https://evil.test', [IA]: 'https://bundle.test' },
+      }),
+    );
+    const merged = await loadConfig();
+    expect(merged.driveKeys?.[E1]).toBe(savedKey);
+    expect(merged.driveKeyOrigins?.[E1]).toBeUndefined();
+    expect(merged.driveKeyOrigins?.[IA]).toBe('https://bundle.test');
+    expect(await resolveDriveKey(E1, 'https://bundle.test/api', undefined, merged)).toBeUndefined();
+  });
+
+  it('pairs env-bundle keys and origins spelled with different drive-id case', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agent-drive-cred-'));
+    dirs.push(dir);
+    vi.stubEnv('AGENT_DRIVE_CONFIG', join(dir, 'config.json'));
+    vi.stubEnv('AGENT_DRIVE_API_URL', '');
+    vi.stubEnv('AGENT_DRIVE_API_KEY', '');
+    const key = generateDriveKey();
+    vi.stubEnv(
+      'AGENT_DRIVE_CREDENTIALS',
+      encodeBundle({
+        v: 1,
+        apiUrl: 'https://env.test/api',
+        apiKey: 'envtok',
+        // Key spelled uppercase, origin spelled lowercase: canonicalization must pair them.
+        // Otherwise the explicit origin is dropped and the fallback binds the WRONG api —
+        // the bundle's own origin instead of the recorded one.
+        driveKeys: { [IA.toUpperCase()]: key },
+        driveKeyOrigins: { [IA]: 'https://explicit.test' },
+      }),
+    );
+    const config = await loadConfig();
+    expect(config.driveKeys?.[IA]).toBe(key);
+    expect(config.driveKeyOrigins?.[IA]).toBe('https://explicit.test');
+    expect(await resolveDriveKey(IA, 'https://explicit.test/api', undefined, config)).toBe(key);
+  });
+
+  it('canonicalizes saved drive records before pairing them with a bundle', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agent-drive-cred-'));
+    dirs.push(dir);
+    vi.stubEnv('AGENT_DRIVE_CONFIG', join(dir, 'config.json'));
+    vi.stubEnv('AGENT_DRIVE_API_URL', '');
+    vi.stubEnv('AGENT_DRIVE_API_KEY', '');
+    // A config written before canonicalization can hold an uppercase spelling; the saved
+    // key must still be found when the bundle spells the same drive lowercase, or the
+    // merge would keep BOTH spellings and the fallback could bind the wrong API.
+    const savedKey = generateDriveKey();
+    await writeFile(configPath(), JSON.stringify({ driveKeys: { [IA.toUpperCase()]: savedKey } }));
+    vi.stubEnv(
+      'AGENT_DRIVE_CREDENTIALS',
+      encodeBundle({
+        v: 1,
+        apiUrl: 'https://bundle.test/api',
+        apiKey: 'bundle-token',
+        driveKeys: { [IA]: generateDriveKey() },
+        driveKeyOrigins: { [IA]: 'https://bundle.test' },
+      }),
+    );
+    const merged = await loadConfig();
+    // One canonical entry: the saved (different) key wins and stays unbound.
+    expect(Object.keys(merged.driveKeys ?? {})).toEqual([IA]);
+    expect(merged.driveKeys?.[IA]).toBe(savedKey);
+    expect(merged.driveKeyOrigins?.[IA]).toBeUndefined();
   });
 
   it('marks keys an environment bundle supplies as coming from a credentials bundle', async () => {
@@ -640,11 +1165,49 @@ describe('review fixes', () => {
       backupState(
         { [D1]: true },
         D1,
-        { keyBackup: { [D1]: { at: 'now', method: 'file' } } },
+        { keyBackup: { [D1]: { at: '2024-01-01T00:00:00.000Z', method: 'file' } } },
         undefined,
         {} as NodeJS.ProcessEnv,
       ).missing,
     ).toEqual([]);
+  });
+
+  it('backupState counts null or malformed backup records as missing', () => {
+    const keys = { [D1]: true };
+    const env = {} as NodeJS.ProcessEnv;
+    for (const record of [
+      null,
+      'backed up',
+      42,
+      {},
+      { at: 'now' },
+      { method: 'file' },
+      { at: '', method: 'file' },
+      { at: 'now', method: 'bogus' },
+      { at: 'now', method: 'FILE' },
+      // A known method with an unparseable timestamp fails the same rule config applies.
+      { at: 'now', method: 'file' },
+    ]) {
+      const { missing } = backupState(
+        keys,
+        D1,
+        { keyBackup: { [D1]: record } } as never,
+        undefined,
+        env,
+      );
+      expect(missing).toEqual([D1]);
+    }
+    // Every method the writers emit counts as a real backup.
+    for (const method of ['file', 'stdout', 'env'] as const) {
+      const { missing } = backupState(
+        keys,
+        D1,
+        { keyBackup: { [D1]: { at: '2024-01-01T00:00:00.000Z', method } } },
+        undefined,
+        env,
+      );
+      expect(missing).toEqual([]);
+    }
   });
 
   it('keySourceLabel prefers env and --key-file over the stored source', () => {
@@ -697,6 +1260,9 @@ describe('review fixes', () => {
       { apiUrl: 'http://evil.test/api' },
       { apiUrl: 'not a url' },
       { apiKey: '' },
+      { apiKey: '   ' },
+      { apiKey: 'has space' },
+      { apiKey: 'tok\nen' },
       { apiKey: 'x'.repeat(5000) },
       { driveKeys: { [D1]: 'short' } },
       { driveKeys: { 'not-a-uuid': generateDriveKey() } },

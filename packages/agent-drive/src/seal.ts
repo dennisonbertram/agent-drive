@@ -1,10 +1,33 @@
 import { webcrypto } from 'node:crypto';
+import { decodeBase64Url } from './crypto.js';
 
 const { subtle } = webcrypto;
 const text = new TextEncoder();
 const curve = { name: 'ECDH', namedCurve: 'P-256' } as const;
 
 export type SealedDriveKey = { epk: string; iv: string; ct: string };
+
+// Small field-specific bounds applied before any allocation or curve import: an uncompressed
+// P-256 point is 65 bytes (~88 base64url chars), the GCM IV is 12 bytes (16 chars), and a
+// sealed drive key is far smaller than the ciphertext cap.
+const MAX_SEAL_FIELD_CHARS = { epk: 96, iv: 32, ct: 4096 } as const;
+const P256_PUBLIC_KEY_BYTES = 65;
+const UNCOMPRESSED_POINT_PREFIX = 0x04;
+const SEAL_IV_BYTES = 12;
+
+function decodeSealField(value: string, maxChars: number, what: string) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > maxChars)
+    throw new Error(`Invalid ${what}.`);
+  // decodeBase64Url accepts only canonical unpadded base64url (decode + re-encode equality).
+  return decodeBase64Url(value);
+}
+
+function decodeSealPublicKey(value: string, what: string) {
+  const bytes = decodeSealField(value, MAX_SEAL_FIELD_CHARS.epk, what);
+  if (bytes.length !== P256_PUBLIC_KEY_BYTES || bytes[0] !== UNCOMPRESSED_POINT_PREFIX)
+    throw new Error(`Invalid ${what}.`);
+  return bytes;
+}
 
 /** HKDF salt and the label used as both HKDF info and AES-GCM AAD. Default is the device seal. */
 export type SealContext = { salt: string; label: string };
@@ -29,7 +52,16 @@ export async function unsealDriveKey(
   sealed: SealedDriveKey,
   context: SealContext = deviceContext(driveId),
 ) {
-  const epk = await subtle.importKey('raw', Buffer.from(sealed.epk, 'base64url'), curve, false, []);
+  const epk = await subtle.importKey(
+    'raw',
+    decodeSealPublicKey(sealed.epk, 'ephemeral public key'),
+    curve,
+    false,
+    [],
+  );
+  const iv = decodeSealField(sealed.iv, MAX_SEAL_FIELD_CHARS.iv, 'IV');
+  if (iv.length !== SEAL_IV_BYTES) throw new Error('Invalid IV.');
+  const ct = decodeSealField(sealed.ct, MAX_SEAL_FIELD_CHARS.ct, 'sealed payload');
   const bits = await subtle.deriveBits({ name: 'ECDH', public: epk }, privateKey, 256);
   const hkdf = await subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
   const aes = await subtle.deriveKey(
@@ -47,11 +79,11 @@ export async function unsealDriveKey(
   const plain = await subtle.decrypt(
     {
       name: 'AES-GCM',
-      iv: Buffer.from(sealed.iv, 'base64url'),
+      iv,
       additionalData: text.encode(context.label),
     },
     aes,
-    Buffer.from(sealed.ct, 'base64url'),
+    ct,
   );
   return new TextDecoder().decode(plain);
 }
@@ -65,7 +97,7 @@ export async function sealDriveKey(
 ): Promise<SealedDriveKey> {
   const agent = await subtle.importKey(
     'raw',
-    Buffer.from(devicePublicKey, 'base64url'),
+    decodeSealPublicKey(devicePublicKey, 'device public key'),
     curve,
     false,
     [],

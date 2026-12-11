@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { validateUrl, type AgentDriveClient } from './client.js';
+import { isValidApiToken, validateUrl, type AgentDriveClient } from './client.js';
 import { decodeDriveKey } from './crypto.js';
 import { writeFileSafely } from './safe-write.js';
 import {
@@ -12,9 +12,13 @@ import {
   type TargetDeps,
 } from './backup-targets.js';
 import {
+  canonicalizeDriveRecord,
+  canonicalizeDriveRecords,
   readConfig,
   resolveDriveKey,
+  canonicalDriveId,
   driveKeyEnvironmentName,
+  driveRecordEntry,
   resolveDriveId,
   resolveLoginApiUrl,
   writeConfig,
@@ -98,7 +102,7 @@ export function decodeBundle(text: string): Bundle {
   } catch {
     throw bad();
   }
-  if (!value.apiKey || value.apiKey.length > 512) throw bad();
+  if (!isValidApiToken(value.apiKey) || value.apiKey.length > 512) throw bad();
   for (const [id, key] of Object.entries(value.driveKeys)) {
     if (!UUID.test(id)) throw bad();
     try {
@@ -108,7 +112,18 @@ export function decodeBundle(text: string): Bundle {
     }
   }
   for (const id of Object.keys(value.driveKeyOrigins)) if (!UUID.test(id)) throw bad();
-  return value as Bundle;
+  // Drive ids are case-insensitive UUIDs: canonicalize both maps so a key and its origin
+  // spelled with different case still pair. Two spellings of one id carrying different
+  // values are an ambiguous bundle — reject the whole thing rather than pick a winner.
+  try {
+    return {
+      ...(value as Bundle),
+      driveKeys: canonicalizeDriveRecord(value.driveKeys),
+      driveKeyOrigins: canonicalizeDriveRecord(value.driveKeyOrigins),
+    };
+  } catch {
+    throw bad();
+  }
 }
 
 /** What `credentials import` accepts: a console recovery file or a credentials bundle. */
@@ -196,36 +211,50 @@ export async function loadConfig(
     return withoutBundle;
   }
   const at = new Date().toISOString();
+  // Canonicalize the saved drive records before pairing: a stored uppercase spelling and a
+  // canonical bundle id name the same drive, and exact-match lookups would otherwise miss
+  // the saved key or origin — letting the bundle-origin fallback bind an API the saved
+  // record contradicts. Conflicting case variants fail closed here.
+  const savedRecords = canonicalizeDriveRecords(saved);
   // A bundle is a backup only of the connection it holds: same API key and origin.
   const sameConnection = apiKey === bundle.apiKey && originOf(bundle.apiUrl) === effectiveOrigin;
-  const driveKeys = { ...bundle.driveKeys, ...saved.driveKeys };
-  const driveKeyOrigins = { ...bundle.driveKeyOrigins, ...saved.driveKeyOrigins };
+  const driveKeys = { ...bundle.driveKeys, ...savedRecords.driveKeys };
+  // Origins are meaningful only paired with a key from the SAME bundle: an origin entry for
+  // a drive the bundle does not key would otherwise bind a saved (possibly unbound) key to
+  // an origin this import never supplied a key for.
+  const bundleKeyedOrigins = Object.fromEntries(
+    Object.entries(bundle.driveKeyOrigins).filter(([id]) => bundle.driveKeys[id] !== undefined),
+  );
+  const driveKeyOrigins = { ...bundleKeyedOrigins, ...savedRecords.driveKeyOrigins };
   // Bundles written before drive-key origins were recorded bind their keys to the bundle's
-  // own API — the same migration readConfig applies to saved configs.
+  // own API — the same migration readConfig applies to saved configs. The fallback applies
+  // ONLY to keys the bundle actually supplies: a saved key the bundle merely duplicates was
+  // not imported by it, so an unbound saved key stays unbound rather than acquiring the
+  // bundle's API origin.
   const bundleOrigin = originOf(bundle.apiUrl);
   for (const [id, bundleKey] of Object.entries(bundle.driveKeys)) {
-    const savedKey = saved.driveKeys?.[id];
+    const savedKey = savedRecords.driveKeys?.[id];
     // Keys and origins are one record. The saved key wins, so never leave the bundle's
     // origin attached to a different saved value that has no origin of its own.
     if (
       savedKey !== undefined &&
       savedKey !== bundleKey &&
-      saved.driveKeyOrigins?.[id] === undefined
+      savedRecords.driveKeyOrigins?.[id] === undefined
     )
       delete driveKeyOrigins[id];
     if (bundleOrigin)
-      if (driveKeyOrigins[id] === undefined && (savedKey === undefined || savedKey === bundleKey))
+      if (driveKeyOrigins[id] === undefined && savedKey === undefined)
         driveKeyOrigins[id] = bundleOrigin;
   }
   // A key the bundle supplies (or duplicates byte-for-byte) lives in AGENT_DRIVE_CREDENTIALS —
   // it came from a credentials bundle, so a copy already exists off this machine. A different
   // saved key wins the merge and keeps its own source.
-  const driveKeySources: AgentDriveConfig['driveKeySources'] = { ...saved.driveKeySources };
+  const driveKeySources: AgentDriveConfig['driveKeySources'] = { ...savedRecords.driveKeySources };
   for (const [id, bundleKey] of Object.entries(bundle.driveKeys)) {
-    const savedKey = saved.driveKeys?.[id];
+    const savedKey = savedRecords.driveKeys?.[id];
     if (savedKey === undefined || savedKey === bundleKey) driveKeySources[id] = 'bundle';
   }
-  const keyBackup: Record<string, KeyBackup> = { ...saved.keyBackup };
+  const keyBackup: Record<string, KeyBackup> = { ...savedRecords.keyBackup };
   for (const id of Object.keys(bundle.driveKeys))
     if (
       sameConnection &&
@@ -240,6 +269,7 @@ export async function loadConfig(
     driveKeyOrigins,
     driveKeySources,
     keyBackup,
+    ...(saved.driveKeyOriginsComplete === true ? { driveKeyOriginsComplete: true } : {}),
     // Pins were read from config.json by the first version of auto-sealing; keep the legacy
     // read as a fallback. New pins only ever live in `<config>.state/account-seal.json`.
     ...(saved.accountKeyPins ? { accountKeyPins: saved.accountKeyPins } : {}),
@@ -255,7 +285,7 @@ function originOf(url: string) {
 }
 
 export function unbackedUp(config: AgentDriveConfig, driveIds: string[]) {
-  return driveIds.filter((id) => !config.keyBackup?.[id]);
+  return driveIds.filter((id) => driveRecordEntry(config.keyBackup, id) === undefined);
 }
 
 type Io = { isTTY: boolean; write: (text: string) => Promise<void> };
@@ -474,7 +504,7 @@ export async function exportRecoveryFile(options: {
     throw new Error(`${options.to} already exists; pass --force to overwrite it.`);
   await requireParentFolder(options.to);
   const key = await recoveryKey(options);
-  const file = { format: 'agent-drive-key-v1', driveId: options.drive, key };
+  const file = { format: 'agent-drive-key-v1', driveId: canonicalDriveId(options.drive), key };
   await writeBundleFile(options.to, JSON.stringify(file, null, 2), options.force);
 }
 
@@ -487,7 +517,7 @@ export async function copyDriveKey(
   deps: TargetDeps = realTargetDeps,
 ) {
   const key = await recoveryKey(options);
-  const file = { format: 'agent-drive-key-v1', driveId: options.drive, key };
+  const file = { format: 'agent-drive-key-v1', driveId: canonicalDriveId(options.drive), key };
   return copyToClipboard(
     JSON.stringify(file),
     Boolean(options.keepClipboard),
@@ -503,10 +533,10 @@ async function recoveryKey(options: { drive: string; apiUrl?: string }) {
   // Only a key that is specifically for this drive: its per-drive env var, or the saved key
   // recorded for this drive at this origin. AGENT_DRIVE_KEY is not bound to a drive id.
   const origin = originOf(apiUrl);
-  const savedKey = config.driveKeys?.[options.drive];
+  const savedKey = driveRecordEntry(config.driveKeys, options.drive);
   const key =
     process.env[driveKeyEnvironmentName(options.drive)]?.trim() ||
-    (origin !== undefined && config.driveKeyOrigins?.[options.drive] === origin
+    (origin !== undefined && driveRecordEntry(config.driveKeyOrigins, options.drive) === origin
       ? savedKey
       : undefined);
   if (!key) throw new Error(`This machine has no saved key for drive ${options.drive}.`);
@@ -530,7 +560,7 @@ export async function confirmCredentials(method: 'stdout' | 'file' = 'stdout') {
     throw new Error(
       'There is no matching credentials export to confirm. Run `agent-drive credentials export` first.',
     );
-  const ids = pending.driveIds.filter((id) => config.driveKeys?.[id]);
+  const ids = pending.driveIds.filter((id) => driveRecordEntry(config.driveKeys, id) !== undefined);
   const at = new Date().toISOString();
   await writeConfig({
     keyBackup: Object.fromEntries(ids.map((id) => [id, { at, method }])),
@@ -551,21 +581,43 @@ export async function importCredentials(text: string, method: 'file' | 'stdout',
   const at = new Date().toISOString();
   if (text.trimStart().startsWith('{')) {
     const file = decodeRecoveryFile(text);
-    const existing = (await readConfig()).driveKeys?.[file.driveId];
-    if (existing !== undefined && existing !== file.key)
-      throw new Error(
-        `This machine already has a different key for drive ${file.driveId}. Nothing was changed.`,
-      );
     const url = apiUrl ?? (await resolveLoginApiUrl(undefined));
-    // The same key is already saved: nothing to change.
-    if (existing !== undefined)
-      return { kind: 'recovery-file' as const, driveIds: [file.driveId], apiUrl: url };
-    await writeConfig({
-      driveKeys: { [file.driveId]: file.key },
-      driveKeyOrigins: { [file.driveId]: new URL(url).origin },
-      driveKeySources: { [file.driveId]: 'recovery-file' },
-      keyBackup: { [file.driveId]: { at, method } },
-    });
+    // The conflict decision runs inside writeConfig's guard, under the same lock as the write:
+    // a check before the lock could be raced by a concurrent login or import that saves a
+    // different key for this drive in between. The sentinel aborts the write for the
+    // already-saved case so same-key imports stay a no-op that preserves origin and source.
+    const SKIP_WRITE = new Error('recovery-file already saved');
+    try {
+      await writeConfig(
+        {
+          driveKeys: { [file.driveId]: file.key },
+          driveKeyOrigins: { [file.driveId]: new URL(url).origin },
+          driveKeySources: { [file.driveId]: 'recovery-file' },
+          keyBackup: { [file.driveId]: { at, method } },
+        },
+        {
+          guard: (current) => {
+            // Drive ids are case-insensitive UUIDs; a saved record may still carry another
+            // spelling until the next write canonicalizes it. EVERY case-insensitive match
+            // must agree with the imported key before the already-saved no-op is allowed —
+            // checking only the first match could miss a second spelling holding a
+            // different key, which is a conflict, not a duplicate.
+            const existingEntries = Object.entries(current.driveKeys ?? {}).filter(
+              ([id]) => id.toLowerCase() === file.driveId.toLowerCase(),
+            );
+            for (const [, existing] of existingEntries)
+              if (existing !== file.key)
+                throw new Error(
+                  `This machine already has a different key for drive ${file.driveId}. Nothing was changed.`,
+                );
+            if (existingEntries.length > 0) throw SKIP_WRITE;
+          },
+        },
+      );
+    } catch (error) {
+      if (error !== SKIP_WRITE) throw error;
+    }
+    // Whether the key was just written or already saved, the outcome is the same.
     return { kind: 'recovery-file' as const, driveIds: [file.driveId], apiUrl: url };
   }
   let bundle: Bundle;
@@ -574,16 +626,75 @@ export async function importCredentials(text: string, method: 'file' | 'stdout',
   } catch {
     throw new Error(IMPORT_FORMAT_ERROR);
   }
-  await writeConfig({
-    apiUrl: bundle.apiUrl,
-    apiKey: bundle.apiKey,
-    driveKeys: bundle.driveKeys,
-    driveKeyOrigins: bundle.driveKeyOrigins,
-    driveKeySources: Object.fromEntries(
-      Object.keys(bundle.driveKeys).map((id) => [id, 'bundle' as const]),
-    ),
-    keyBackup: Object.fromEntries(Object.keys(bundle.driveKeys).map((id) => [id, { at, method }])),
-  });
+  // Every imported key gets an origin binding: its explicitly recorded one, the saved
+  // binding when the bundle carries the same key bytes the config already verified, or —
+  // for keys new to this machine — the bundle's own API origin, the same fallback
+  // loadConfig applies in memory. Persisting the binding means readConfig's legacy
+  // migration never has to guess, and a saved key the bundle did not carry stays unbound.
+  // A bundle that omits an origin record must never rebind a saved drive: the bundle's
+  // apiUrl is only a fallback for keys it introduces, never a verdict on a verified one.
+  const bundleApiOrigin = new URL(bundle.apiUrl).origin;
+  const saved = await readConfig();
+  const savedKeys = canonicalizeDriveRecord(saved.driveKeys ?? {});
+  const savedOrigins = canonicalizeDriveRecord(saved.driveKeyOrigins ?? {});
+  const preservedFromSaved = new Set<string>();
+  const fallbackOriginIds = new Set<string>();
+  const driveKeyOrigins: Record<string, string> = {};
+  for (const [id, key] of Object.entries(bundle.driveKeys)) {
+    const explicit = bundle.driveKeyOrigins[id];
+    if (explicit !== undefined) {
+      driveKeyOrigins[id] = explicit;
+    } else if (savedKeys[id] === key && savedOrigins[id] !== undefined) {
+      driveKeyOrigins[id] = savedOrigins[id]!;
+      preservedFromSaved.add(id);
+    } else {
+      driveKeyOrigins[id] = bundleApiOrigin;
+      fallbackOriginIds.add(id);
+    }
+  }
+  await writeConfig(
+    {
+      apiUrl: bundle.apiUrl,
+      apiKey: bundle.apiKey,
+      driveKeys: bundle.driveKeys,
+      driveKeyOrigins,
+      driveKeySources: Object.fromEntries(
+        Object.keys(bundle.driveKeys).map((id) => [id, 'bundle' as const]),
+      ),
+      keyBackup: Object.fromEntries(
+        Object.keys(bundle.driveKeys).map((id) => [id, { at, method }]),
+      ),
+    },
+    {
+      // Every binding above was decided against the pre-lock read. If the saved key for ANY
+      // drive this bundle carries changed underneath the import — replaced by a concurrent
+      // login or import, added where none was saved, or removed — every origin decision is
+      // stale, so the whole write aborts and the caller retries against fresh state.
+      // canonicalizeDriveRecord lowercases UUID spellings, so a saved uppercase alias of a
+      // bundled id is still the same canonical entry. A fallback origin is the weakest
+      // claim — it must also yield when the same key bytes have since been bound under the
+      // lock, so a racing import's verified origin is never overwritten.
+      guard: (current) => {
+        const currentKeys = canonicalizeDriveRecord(current.driveKeys ?? {});
+        const currentOrigins = canonicalizeDriveRecord(current.driveKeyOrigins ?? {});
+        for (const id of Object.keys(bundle.driveKeys))
+          if (currentKeys[id] !== savedKeys[id])
+            throw new Error(
+              'Agent Drive configuration changed while the bundle was being imported; retry the import.',
+            );
+        for (const id of preservedFromSaved)
+          if (currentOrigins[id] !== savedOrigins[id])
+            throw new Error(
+              'Agent Drive configuration changed while the bundle was being imported; retry the import.',
+            );
+        for (const id of fallbackOriginIds)
+          if (currentKeys[id] === bundle.driveKeys[id] && currentOrigins[id] !== undefined)
+            throw new Error(
+              'Agent Drive configuration changed while the bundle was being imported; retry the import.',
+            );
+      },
+    },
+  );
   return { kind: 'bundle' as const, driveIds: Object.keys(bundle.driveKeys) };
 }
 
@@ -647,8 +758,8 @@ export async function reportEnvBackups(
   const ids: string[] = [];
   for (const [id, key] of Object.entries(bundle.driveKeys))
     if (
-      effectiveConfig.driveKeyOrigins?.[id] === origin &&
-      effectiveConfig.driveKeys?.[id] === key &&
+      driveRecordEntry(effectiveConfig.driveKeyOrigins, id) === origin &&
+      driveRecordEntry(effectiveConfig.driveKeys, id) === key &&
       (await resolveDriveKey(id, apiUrl, undefined, effectiveConfig)) === key
     )
       ids.push(id);
