@@ -954,6 +954,9 @@ export async function createLiveWorkspaceProvider(options: LiveWorkspaceOptions)
       'release',
       'closeWrite',
     ],
+    // The helper's stat is a single-name no-follow POSIX stat, so mount
+    // lookups use it instead of scanning the parent listing.
+    lookupByStat: true,
   };
   return {
     capabilities,

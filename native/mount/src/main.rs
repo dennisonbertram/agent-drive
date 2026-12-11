@@ -1,4 +1,4 @@
-use agent_drive_mount::{Bridge, DriveFs, check_mountpoint};
+use agent_drive_mount::{Bridge, DriveFs, check_mountpoint, diagnostic_text};
 use fuser::{Config, MountOption};
 use std::{
     io::{BufReader, BufWriter},
@@ -21,7 +21,7 @@ extern "C" fn record_shutdown_signal(signal: libc::c_int) {
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("agent-drive-mount: {error}");
+        eprintln!("agent-drive-mount: {}", diagnostic_text(&error.to_string()));
         std::process::exit(1);
     }
 }

@@ -107,6 +107,13 @@ pub struct MountCapabilities {
     pub max_read_bytes: usize,
     pub max_write_bytes: usize,
     pub ops: Vec<String>,
+    /// The bridge's `stat` is a direct filesystem lookup of one name (a
+    /// live workspace's no-follow POSIX stat): the name has exactly one
+    /// kind, and names the listing hides answer ENOENT or EINVAL. Lookups
+    /// then stat instead of scanning the parent listing. Cloud listings
+    /// can hold a file and a directory under one name, so they never set it.
+    #[serde(default)]
+    pub lookup_by_stat: bool,
 }
 impl MountCapabilities {
     fn read_only() -> Self {
@@ -123,6 +130,7 @@ impl MountCapabilities {
                 "read".into(),
                 "capabilities".into(),
             ],
+            lookup_by_stat: false,
         }
     }
     pub fn supports(&self, op: &str) -> bool {
@@ -253,6 +261,33 @@ pub enum MountError {
 struct PublishFailure {
     errno: i32,
     refused: bool,
+}
+
+/// Text from the bridge or the drive (paths, handle ids, error text) made
+/// safe for one stderr line: control characters and bidirectional overrides
+/// become visible escapes, and everything else is kept as is.
+pub fn diagnostic_text(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => shown.push_str("\\n"),
+            '\r' => shown.push_str("\\r"),
+            '\t' => shown.push_str("\\t"),
+            '\u{0}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => shown.push_str(&format!("\\u{:04x}", ch as u32)),
+            _ => shown.push(ch),
+        }
+    }
+    shown
+}
+
+fn retained_recovery_message(path: &str) -> String {
+    format!(
+        "agent-drive-mount: staged write retained for recovery at {}",
+        diagnostic_text(path)
+    )
 }
 
 pub struct Bridge<R: BufRead, W: Write> {
@@ -1126,6 +1161,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             format!("{path}/{name}")
         };
         let _listing = self.list_lock.lock().unwrap();
+        if self.capabilities.lookup_by_stat && self.capabilities.supports("stat") {
+            return self.stat_child(&full_path, name);
+        }
         let mut fresh_scan = false;
         {
             let mut state = self.state.write().unwrap();
@@ -1423,13 +1461,19 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             Some(entry) => entry,
             None => return Ok(None),
         };
+        Ok(self
+            .stat_node(full_path, name, entry)
+            .map(|node| self.insert_node(node)))
+    }
+    /// The node a bridge `stat` entry describes, before it has an inode.
+    fn stat_node(&self, full_path: &str, name: &str, entry: StatEntry) -> Option<Node> {
         let kind = match entry.kind.as_str() {
             "directory" => FileType::Directory,
             "file" if entry.version_id.is_some() => FileType::RegularFile,
-            _ => return Ok(None),
+            _ => return None,
         };
         let read_only = kind == FileType::Directory || !self.can_write_path(full_path);
-        let node = Node {
+        Some(Node {
             ino: 0,
             path: full_path.to_owned(),
             name: name.to_owned(),
@@ -1442,8 +1486,64 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             mode: self.entry_mode(full_path, kind, read_only),
             uid: self.uid,
             gid: self.gid,
+        })
+    }
+    /// Look up one name on a bridge whose `stat` is a direct filesystem
+    /// lookup (`lookup_by_stat`). Unlike a cloud listing, the name has one
+    /// kind and no listing order to prove, so a cold name costs one stat
+    /// and no listing pages. A fresh cached node answers without a request,
+    /// as does a file whose current state the remote stat cannot see yet:
+    /// a staged view, an open handle's unpublished edits, or a file created
+    /// here and still open uncommitted.
+    fn stat_child(&self, full_path: &str, name: &str) -> Result<Option<Node>, i32> {
+        // Names a listing could never intern (a backslash, or a path past
+        // the length bound) do not exist on the mount.
+        if !Self::valid_path(full_path) {
+            return Ok(None);
+        }
+        let previous = {
+            let state = self.state.read().unwrap();
+            let cached = state
+                .paths
+                .get(full_path)
+                .and_then(|ino| state.nodes.get(ino));
+            if let Some(node) = cached {
+                let fresh =
+                    node.observed_at.elapsed() < TTL && !state.unsettled.contains(&node.ino);
+                let local = Self::staged_version_live(&state.handles, &node.version_id)
+                    || state.handles.values().any(|handle| {
+                        handle.node.ino == node.ino
+                            && handle
+                                .staged
+                                .as_ref()
+                                .is_some_and(|stage| stage.dirty || node.version_id.is_none())
+                    });
+                if fresh || local {
+                    return Ok(Some(node.clone()));
+                }
+            }
+            cached.map(|node| node.ino)
         };
-        Ok(Some(self.insert_node(node)))
+        let entry = match self.bridge.lock().unwrap().stat(full_path) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Ok(None),
+            // The path is valid, so EINVAL means the name is a symlink,
+            // a hard-linked or a special file, which the listing hides.
+            Err(MountError::Remote { ref errno, .. }) if errno == "EINVAL" => return Ok(None),
+            Err(error) => return Err(Self::errno(error)),
+        };
+        let Some(node) = self.stat_node(full_path, name, entry) else {
+            return Ok(None);
+        };
+        // insert_node reuses the inode only for the same kind; a kind
+        // change gets a fresh inode, and the old one keeps its handles
+        // until it can be pruned.
+        let node = self.insert_node(node);
+        self.state.write().unwrap().unsettled.remove(&node.ino);
+        if let Some(old) = previous.filter(|old| *old != node.ino) {
+            self.prune_nodes([old]);
+        }
+        Ok(Some(node))
     }
     /// Bound the per-directory scan cache, evicting the oldest scans but never
     /// the directory currently being scanned or interned.
@@ -2641,13 +2741,16 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                             }
                         }
                         eprintln!(
-                            "agent-drive-mount: could not close staged write {handle_id} without flushing: {error}"
+                            "agent-drive-mount: could not close staged write {} without flushing: {}",
+                            diagnostic_text(&handle_id),
+                            diagnostic_text(&error.to_string())
                         );
                     }
                 }
             } else {
                 eprintln!(
-                    "agent-drive-mount: staged write {handle_id} cannot be closed without flushing; leaving it for mount recovery"
+                    "agent-drive-mount: staged write {} cannot be closed without flushing; leaving it for mount recovery",
+                    diagnostic_text(&handle_id)
                 );
             }
         }
@@ -2658,7 +2761,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         }
         self.remove_handle(fh);
         if let Some(path) = recovery_path.as_ref() {
-            eprintln!("agent-drive-mount: staged write retained for recovery at {path}");
+            eprintln!("{}", retained_recovery_message(path));
         }
         recovery_path
     }
@@ -3228,7 +3331,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 .and_then(|handle| handle.staged.as_ref())
                 .and_then(|stage| stage.recovery_path.clone());
             if let Some(path) = recovery_path.as_ref() {
-                eprintln!("agent-drive-mount: staged write retained for recovery at {path}");
+                eprintln!("{}", retained_recovery_message(path));
             }
         }
         self.remove_handle(fh);
@@ -4336,6 +4439,7 @@ mod tests {
             max_read_bytes: MAX_READ,
             max_write_bytes: MAX_WRITE,
             ops: vec!["flush".into(), "release".into()],
+            lookup_by_stat: false,
         };
         let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
         let node = Node {
@@ -5899,6 +6003,7 @@ mod tests {
             max_read_bytes: MAX_READ,
             max_write_bytes: MAX_WRITE,
             ops: vec!["openWrite".into(), "write".into()],
+            lookup_by_stat: false,
         };
         let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
         let locked = fs.ensure_child("/", "locked.txt").unwrap().unwrap();
@@ -5936,6 +6041,7 @@ mod tests {
             max_read_bytes: MAX_READ,
             max_write_bytes: MAX_WRITE,
             ops: vec!["openWrite".into(), "write".into()],
+            lookup_by_stat: false,
         };
         let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
         let normal = fs.ensure_child("/", "normal.txt").unwrap().unwrap();
@@ -6052,6 +6158,7 @@ mod tests {
             max_read_bytes: MAX_READ,
             max_write_bytes: MAX_WRITE,
             ops: Vec::new(),
+            lookup_by_stat: false,
         };
         assert!(capabilities.can_write_path("/docs"));
         assert!(capabilities.can_write_path("/docs/nested/file.txt"));
@@ -6113,6 +6220,7 @@ mod tests {
             max_read_bytes: MAX_READ,
             max_write_bytes,
             ops: ops.iter().map(|op| (*op).to_owned()).collect(),
+            lookup_by_stat: false,
         }
     }
     fn staged_file_node(ino: u64, path: &str) -> Node {
@@ -6794,6 +6902,394 @@ mod tests {
         );
         assert!(fs.state.read().unwrap().handles.is_empty());
         assert!(fs.mount_activity().is_idle());
+    }
+
+    /// A live-workspace bridge answering from a modeled root directory:
+    /// `list` pages through `pages` with opaque `<listing>.<offset>`
+    /// cursors, and `stat` answers one path from `stats`. It records every
+    /// request so tests can count them.
+    #[derive(Clone, Default)]
+    struct LiveDirectory {
+        shared: std::sync::Arc<Mutex<LiveDirectoryState>>,
+    }
+    #[derive(Default)]
+    struct LiveDirectoryState {
+        pages: Vec<Vec<serde_json::Value>>,
+        stats: HashMap<String, Result<serde_json::Value, &'static str>>,
+        requests: Vec<serde_json::Value>,
+        partial: Vec<u8>,
+        responses: Vec<u8>,
+    }
+    struct LiveDirectoryReader {
+        live: LiveDirectory,
+        buffer: Vec<u8>,
+        position: usize,
+    }
+    fn live_file(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name, "kind": "file", "size": 3, "mtimeMs": 5, "versionId": format!("v-{name}")
+        })
+    }
+    fn live_dir(name: &str) -> serde_json::Value {
+        serde_json::json!({ "name": name, "kind": "directory", "size": 0, "mtimeMs": 5 })
+    }
+    impl LiveDirectory {
+        fn modeled(pages: Vec<Vec<serde_json::Value>>) -> Self {
+            let live = Self::default();
+            {
+                let mut state = live.shared.lock().unwrap();
+                for entry in pages.iter().flatten() {
+                    let path = format!("/{}", entry["name"].as_str().unwrap());
+                    state.stats.insert(path, Ok(entry.clone()));
+                }
+                state.pages = pages;
+            }
+            live
+        }
+        fn stat_error(&self, path: &str, errno: &'static str) {
+            self.shared
+                .lock()
+                .unwrap()
+                .stats
+                .insert(path.into(), Err(errno));
+        }
+        /// (op, path) of every request so far.
+        fn requests(&self) -> Vec<(String, String)> {
+            self.shared
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .map(|request| {
+                    (
+                        request["op"].as_str().unwrap().to_owned(),
+                        request["path"].as_str().unwrap_or("").to_owned(),
+                    )
+                })
+                .collect()
+        }
+        fn reader(&self) -> LiveDirectoryReader {
+            LiveDirectoryReader {
+                live: self.clone(),
+                buffer: Vec::new(),
+                position: 0,
+            }
+        }
+    }
+    impl LiveDirectoryState {
+        fn answer(&self, request: &serde_json::Value) -> serde_json::Value {
+            let id = request["id"].clone();
+            match request["op"].as_str() {
+                Some("list") => {
+                    let page = request["cursor"].as_str().map_or(0, |cursor| {
+                        cursor.rsplit_once('.').unwrap().1.parse::<usize>().unwrap()
+                    });
+                    let next = (page + 1 < self.pages.len()).then(|| format!("Zq4xLive.{}", page + 1));
+                    serde_json::json!({
+                        "id": id, "ok": true, "entries": self.pages[page], "nextCursor": next
+                    })
+                }
+                Some("stat") => match self.stats.get(request["path"].as_str().unwrap()) {
+                    Some(Ok(entry)) => serde_json::json!({ "id": id, "ok": true, "entry": entry }),
+                    Some(Err(errno)) => serde_json::json!({ "id": id, "ok": false, "errno": errno }),
+                    None => serde_json::json!({ "id": id, "ok": false, "errno": "ENOENT" }),
+                },
+                _ => serde_json::json!({ "id": id, "ok": false, "errno": "ENOSYS" }),
+            }
+        }
+    }
+    impl Write for LiveDirectory {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let mut state = self.shared.lock().unwrap();
+            state.partial.extend_from_slice(buf);
+            while let Some(end) = state.partial.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = state.partial.drain(..=end).collect();
+                let request: serde_json::Value = serde_json::from_slice(&line[..end]).unwrap();
+                let response = state.answer(&request);
+                state.requests.push(request);
+                state.responses.extend(format!("{response}\n").bytes());
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl std::io::Read for LiveDirectoryReader {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let available = self.fill_buf()?;
+            let count = available.len().min(out.len());
+            out[..count].copy_from_slice(&available[..count]);
+            self.consume(count);
+            Ok(count)
+        }
+    }
+    impl BufRead for LiveDirectoryReader {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if self.position >= self.buffer.len() {
+                self.buffer = std::mem::take(&mut self.live.shared.lock().unwrap().responses);
+                self.position = 0;
+            }
+            Ok(&self.buffer[self.position..])
+        }
+        fn consume(&mut self, amount: usize) {
+            self.position += amount;
+        }
+    }
+    /// A mount over `live`. Capabilities arrive as JSON, the way the bridge
+    /// delivers them, so a helper without `lookupByStat` ignores the field.
+    fn live_directory_fs(
+        live: &LiveDirectory,
+        lookup_by_stat: bool,
+        read_write: bool,
+    ) -> DriveFs<LiveDirectoryReader, LiveDirectory> {
+        let capabilities: MountCapabilities = serde_json::from_value(serde_json::json!({
+            "readOnly": !read_write,
+            "write": read_write,
+            "delete": false,
+            "writePaths": ["/"],
+            "maxReadBytes": MAX_READ,
+            "maxWriteBytes": MAX_WRITE,
+            "ops": ["stat", "list", "read", "openWrite", "write", "truncate", "readStaged",
+                    "flush", "release", "closeWrite"],
+            "lookupByStat": lookup_by_stat,
+        }))
+        .unwrap();
+        let bridge = Bridge::new(live.reader(), live.clone());
+        DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, read_write)
+    }
+    fn stats_of(paths: &[&str]) -> Vec<(String, String)> {
+        paths
+            .iter()
+            .map(|path| ("stat".to_owned(), (*path).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn live_cold_lookups_stat_each_name_once_without_listing_pages() {
+        let live = LiveDirectory::modeled(vec![
+            vec![live_file("a.txt"), live_file("b.txt")],
+            vec![live_file("c.txt"), live_dir("docs")],
+        ]);
+        let fs = live_directory_fs(&live, true, true);
+        let names = ["a.txt", "c.txt", "b.txt", "docs", "a.txt", "c.txt", "missing.txt"];
+        let found: Vec<_> = names
+            .iter()
+            .map(|name| fs.ensure_child("/", name))
+            .collect();
+        // One stat per distinct cold name, and no listing pages at all.
+        assert_eq!(
+            live.requests(),
+            stats_of(&["/a.txt", "/c.txt", "/b.txt", "/docs", "/missing.txt"])
+        );
+        let node = |index: usize| found[index].clone().unwrap().unwrap();
+        assert_eq!(node(0).kind, FileType::RegularFile);
+        assert_eq!(node(0).version_id.as_deref(), Some("v-a.txt"));
+        assert_eq!((node(0).size, node(0).mtime_ms, node(0).mode), (3, 5, 0o600));
+        assert_eq!(node(3).kind, FileType::Directory);
+        assert_eq!(node(4).ino, node(0).ino, "a fresh known file is reused");
+        assert_eq!(node(5).ino, node(1).ino);
+        assert!(matches!(found[6], Ok(None)));
+        let state = fs.state.read().unwrap();
+        assert_eq!(state.paths.get("/docs"), Some(&node(3).ino));
+        assert!(state.dirs.is_empty(), "no listing scan state is kept");
+    }
+
+    #[test]
+    fn opaque_listing_lookup_without_the_capability_still_scans_for_directory_precedence() {
+        // A cloud listing may hold a file and a directory under one name on
+        // different pages; without lookupByStat the scan stays authoritative.
+        let live = LiveDirectory::modeled(vec![vec![live_file("dup")], vec![live_dir("dup")]]);
+        let fs = live_directory_fs(&live, false, true);
+        let found = fs.ensure_child("/", "dup").unwrap().unwrap();
+        assert_eq!(found.kind, FileType::Directory);
+        assert_eq!(
+            live.requests(),
+            [("list".to_owned(), "/".to_owned()), ("list".to_owned(), "/".to_owned())]
+        );
+    }
+
+    #[test]
+    fn live_lookup_replaces_a_stale_cached_file_with_the_directory_stat_reports() {
+        let live = LiveDirectory::modeled(vec![vec![live_dir("docs")]]);
+        let fs = live_directory_fs(&live, true, true);
+        let stale = Node {
+            observed_at: Instant::now().checked_sub(TTL).unwrap(),
+            ..staged_file_node(100, "/docs")
+        };
+        insert_file_node(&fs, &stale);
+        fs.note_lookup(100);
+        fs.state.write().unwrap().handles.insert(
+            7,
+            FileHandleState {
+                node: stale.clone(),
+                writable: false,
+                readable: true,
+                staged: None,
+            },
+        );
+        let found = fs.ensure_child("/", "docs").unwrap().unwrap();
+        assert_eq!(found.kind, FileType::Directory);
+        assert_ne!(found.ino, 100, "a kind change gets a fresh inode");
+        assert_eq!(live.requests(), stats_of(&["/docs"]));
+        let state = fs.state.read().unwrap();
+        assert_eq!(state.paths.get("/docs"), Some(&found.ino));
+        assert_eq!(state.nodes[&100].kind, FileType::RegularFile, "the old inode stays a file");
+        assert_eq!(state.handles[&7].node.ino, 100, "the file handle is not moved");
+        assert_eq!(state.handles[&7].node.kind, FileType::RegularFile);
+    }
+
+    #[test]
+    fn live_lookup_keeps_staged_views_and_fresh_nodes_without_a_request() {
+        let live = LiveDirectory::modeled(vec![vec![live_file("report.txt"), live_file("fresh.txt")]]);
+        let fs = live_directory_fs(&live, true, true);
+        // An open handle's staged view is newer than anything the remote
+        // stat reports, even once the observation is stale.
+        let staged = Node {
+            size: 99,
+            version_id: Some(format!("{STAGED_VERSION_PREFIX}stage-1")),
+            observed_at: Instant::now().checked_sub(TTL).unwrap(),
+            ..staged_file_node(100, "/report.txt")
+        };
+        insert_file_node(&fs, &staged);
+        insert_staged_handle(&fs, 5, "stage-1");
+        insert_file_node(&fs, &staged_file_node(101, "/fresh.txt"));
+        // A file created here and still open is uncommitted, so the remote
+        // stat would not find it yet.
+        let created = Node {
+            size: 4,
+            version_id: None,
+            observed_at: Instant::now().checked_sub(TTL).unwrap(),
+            ..staged_file_node(102, "/new.txt")
+        };
+        insert_file_node(&fs, &created);
+        fs.state.write().unwrap().handles.insert(
+            6,
+            FileHandleState {
+                node: created.clone(),
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "stage-new".into(),
+                    recovery_path: None,
+                    current_version_id: None,
+                    dirty: true,
+                }),
+            },
+        );
+        // A committed file with unpublished edits on an open handle.
+        let edited = Node {
+            size: 12,
+            observed_at: Instant::now().checked_sub(TTL).unwrap(),
+            ..staged_file_node(103, "/edited.txt")
+        };
+        insert_file_node(&fs, &edited);
+        fs.state.write().unwrap().handles.insert(
+            8,
+            FileHandleState {
+                node: edited.clone(),
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "stage-edit".into(),
+                    recovery_path: None,
+                    current_version_id: None,
+                    dirty: true,
+                }),
+            },
+        );
+        let report = fs.ensure_child("/", "report.txt").unwrap().unwrap();
+        assert_eq!((report.ino, report.size), (100, 99));
+        assert_eq!(fs.ensure_child("/", "fresh.txt").unwrap().unwrap().ino, 101);
+        let new = fs.ensure_child("/", "new.txt").unwrap().unwrap();
+        assert_eq!((new.ino, new.size), (102, 4));
+        let edited = fs.ensure_child("/", "edited.txt").unwrap().unwrap();
+        assert_eq!((edited.ino, edited.size), (103, 12));
+        assert!(live.requests().is_empty());
+    }
+
+    #[test]
+    fn live_lookup_by_stat_serves_read_only_mounts_with_read_only_modes() {
+        let live = LiveDirectory::modeled(vec![vec![live_file("a.txt"), live_dir("docs")]]);
+        let fs = live_directory_fs(&live, true, false);
+        let file = fs.ensure_child("/", "a.txt").unwrap().unwrap();
+        let directory = fs.ensure_child("/", "docs").unwrap().unwrap();
+        assert!(file.read_only);
+        assert_eq!((file.mode, directory.mode), (0o400, 0o500));
+        assert_eq!(live.requests(), stats_of(&["/a.txt", "/docs"]));
+    }
+
+    #[test]
+    fn live_lookup_hides_entries_the_listing_hides_and_keeps_real_errors() {
+        let live = LiveDirectory::modeled(vec![vec![live_file("a.txt")]]);
+        // The live stat answers EINVAL for a symlink, hard-linked or special
+        // file and EACCES for a reserved staging name.
+        live.stat_error("/link", "EINVAL");
+        live.stat_error("/.agent-drive-live-staging-v1-0123", "EACCES");
+        live.stat_error("/broken", "EIO");
+        let fs = live_directory_fs(&live, true, true);
+        assert!(matches!(fs.ensure_child("/", "link"), Ok(None)));
+        assert_eq!(
+            fs.ensure_child("/", ".agent-drive-live-staging-v1-0123").err(),
+            Some(libc::EACCES)
+        );
+        assert_eq!(fs.ensure_child("/", "broken").err(), Some(libc::EIO));
+        assert!(matches!(fs.ensure_child("/", "back\\slash"), Ok(None)));
+        assert_eq!(
+            live.requests(),
+            stats_of(&["/link", "/.agent-drive-live-staging-v1-0123", "/broken"])
+        );
+        let state = fs.state.read().unwrap();
+        assert_eq!(state.paths.len(), 1, "only the root is mapped");
+    }
+
+    #[test]
+    fn diagnostic_text_escapes_controls_and_keeps_readable_text() {
+        assert_eq!(
+            diagnostic_text("/docs/Résumé — 東京 (v2) #1, [draft]'s.txt"),
+            "/docs/Résumé — 東京 (v2) #1, [draft]'s.txt"
+        );
+        assert_eq!(
+            diagnostic_text("a\u{0}b\u{1b}c\rd\ne\tf\u{7f}g\u{85}h\u{9b}i\u{202e}j\u{2066}k"),
+            "a\\u0000b\\u001bc\\rd\\ne\\tf\\u007fg\\u0085h\\u009bi\\u202ej\\u2066k"
+        );
+    }
+
+    #[test]
+    fn a_retained_recovery_path_stays_raw_while_its_diagnostic_is_one_escaped_line() {
+        let raw = "/tmp/Résumé — 東京/stage\u{1b}X\r\nagent-drive-mount: other\u{9b}\u{7f}.tmp";
+        let input = format!(
+            "{}\n",
+            serde_json::json!({ "id": 1, "ok": true, "recoveryPath": raw })
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(MAX_WRITE, &["closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/report.txt");
+        insert_file_node(&fs, &node);
+        fs.state.write().unwrap().handles.insert(
+            5,
+            FileHandleState {
+                node,
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "stage-9".into(),
+                    recovery_path: None,
+                    current_version_id: None,
+                    dirty: true,
+                }),
+            },
+        );
+
+        let returned = fs.close_handle_without_flush(5);
+        assert_eq!(returned.as_deref(), Some(raw), "the operation keeps the exact path");
+        let message = retained_recovery_message(returned.as_deref().unwrap());
+        assert_eq!(
+            message,
+            "agent-drive-mount: staged write retained for recovery at /tmp/Résumé — 東京/stage\\u001bX\\r\\nagent-drive-mount: other\\u009b\\u007f.tmp"
+        );
+        assert!(!message.chars().any(char::is_control));
     }
 
     #[test]

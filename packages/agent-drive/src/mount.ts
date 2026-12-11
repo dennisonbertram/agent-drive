@@ -79,6 +79,12 @@ export type MountCapabilities = {
   maxReadBytes: number;
   maxWriteBytes: number;
   ops: string[];
+  /**
+   * `stat` is a direct filesystem lookup of one name with a single kind, so
+   * the Linux helper looks names up with it instead of scanning listings.
+   * Only live workspaces set it; drive listings never do.
+   */
+  lookupByStat?: boolean;
 };
 
 type MountReader = {
@@ -207,6 +213,23 @@ function mountErrorDetails(error: unknown) {
   };
 }
 
+/**
+ * Show untrusted text, such as a remote path, on one terminal line: control
+ * characters and bidirectional overrides become visible escapes, as in the
+ * login messages.
+ */
+function terminalText(value: string) {
+  return value.replace(
+    /[\u0000-\u001f\u007f-\u009f\u{202A}-\u{202E}\u{2066}-\u{2069}]/gu,
+    (char) => {
+      if (char === '\n') return '\\n';
+      if (char === '\r') return '\\r';
+      if (char === '\t') return '\\t';
+      return `\\u${char.codePointAt(0)!.toString(16).padStart(4, '0')}`;
+    },
+  );
+}
+
 const STAGED_VERSION_PREFIX = 'staged:';
 
 function validVersion(value: unknown): value is string {
@@ -282,6 +305,12 @@ export async function createMountBridge(
     signal?: AbortSignal;
     capabilities?: MountCapabilities;
     writeback?: MountWriteback;
+    /**
+     * Leave startup recovery to `prepareWrites()`, so nothing is published
+     * before a writable helper is accepted. Until it succeeds the bridge
+     * answers only capabilities, stat, list and read.
+     */
+    deferRecovery?: boolean;
   } = {},
 ) {
   let activeReader: { key: string; reader: MountReader } | undefined;
@@ -324,7 +353,8 @@ export async function createMountBridge(
       writeAcknowledgement: capabilities.ops.includes('ackWrite'),
     });
   }
-  if (writeback) {
+  async function recoverStartup() {
+    if (!writeback) return;
     for (const result of await writeback.recover()) {
       if (!result || typeof result !== 'object') continue;
       const recovery = result as { path?: unknown; state?: unknown; recoveryPath?: unknown };
@@ -333,11 +363,14 @@ export async function createMountBridge(
         typeof recovery.recoveryPath === 'string'
       ) {
         process.stderr.write(
-          `Agent Drive mount recovery: ${recovery.state} for ${typeof recovery.path === 'string' && recovery.path ? recovery.path : '(unknown remote path)'}; local recovery file: ${recovery.recoveryPath}\n`,
+          `Agent Drive mount recovery: ${recovery.state} for ${typeof recovery.path === 'string' && recovery.path ? terminalText(recovery.path) : '(unknown remote path)'}; local recovery file: ${terminalText(recovery.recoveryPath)}\n`,
         );
       }
     }
   }
+  let recovered = options.deferRecovery !== true;
+  if (recovered) await recoverStartup();
+  let startupRecovery: Promise<void> | undefined;
 
   function canWrite(path: string) {
     if (!capabilities.write || capabilities.readOnly)
@@ -719,6 +752,8 @@ export async function createMountBridge(
             });
         };
         ensureRequestActive();
+        if (!recovered && !['capabilities', 'stat', 'list', 'read'].includes(request.op))
+          throw Object.assign(new Error('Startup recovery has not run.'), { code: 'EIO' });
         if (request.op === 'capabilities') return { id: request.id, ok: true, capabilities };
         const path = ['list', 'stat', 'read'].includes(request.op)
           ? requestPath(request)
@@ -1230,7 +1265,8 @@ export async function createMountBridge(
         input &&
         typeof input === 'object' &&
         'op' in input &&
-        ['mkdir', 'rmdir', 'unlink', 'rename'].includes(String(input.op));
+        typeof input.op === 'string' &&
+        ['mkdir', 'rmdir', 'unlink', 'rename'].includes(input.op);
       const progress = { mutationSubmitted: false };
       const canceled = (): MountResponse => ({
         id: requestId,
@@ -1241,8 +1277,8 @@ export async function createMountBridge(
           : {}),
       });
       if (requestSignal?.aborted) return Promise.resolve(canceled());
-      const op = input && typeof input === 'object' && 'op' in input ? String(input.op) : undefined;
-      const independentRead = ['capabilities', 'stat', 'list', 'read'].includes(op ?? '');
+      const op = helperRequestOp(input);
+      const independentRead = ['capabilities', 'stat', 'list', 'read'].includes(op);
       const independentClose = op === 'closeWrite';
       const bypassFlushWait = independentRead && activeFlushes > 0;
       const bypassGlobalQueue = bypassFlushWait || independentClose;
@@ -1302,6 +1338,25 @@ export async function createMountBridge(
           },
         );
       });
+    },
+    /**
+     * Run deferred startup recovery once, queued behind earlier requests so
+     * close() waits for it. A failure is final: recovery is never repeated.
+     */
+    prepareWrites(): Promise<void> {
+      startupRecovery ??= (() => {
+        const run = requestTail.then(async () => {
+          if (closed) throw Object.assign(new Error('Mount bridge is closed.'), { code: 'EIO' });
+          if (!recovered) await recoverStartup();
+          recovered = true;
+        });
+        requestTail = run.then(
+          () => undefined,
+          () => undefined,
+        );
+        return run;
+      })();
+      return startupRecovery;
     },
     async close() {
       if (closePromise) return closePromise;
@@ -1390,7 +1445,9 @@ function helperChecksReplies(request: unknown) {
 const PRE_HANDSHAKE_OPS = new Set(['capabilities', 'stat', 'list', 'read']);
 
 function helperRequestOp(request: unknown) {
-  return request && typeof request === 'object' && 'op' in request ? String(request.op) : '';
+  return request && typeof request === 'object' && 'op' in request && typeof request.op === 'string'
+    ? request.op
+    : '';
 }
 
 function helperRequestId(request: unknown): string | number {
@@ -1404,6 +1461,12 @@ export type LinuxMountExit = { code: number | null; signal: NodeJS.Signals | nul
 /** The request surface the native Linux helper consumes; mirrors `createMountBridge`'s `request`. */
 export type LinuxMountBridge = {
   request(input: unknown, requestSignal?: AbortSignal): Promise<MountResponse>;
+  /**
+   * Called after `request` accepts a writable session's capabilities request
+   * and before that reply is sent, on every such request; it must do its work
+   * only once.
+   */
+  prepareWrites?(): Promise<void>;
   close?(): Promise<void>;
 };
 
@@ -1426,6 +1489,8 @@ export async function runLinuxMount(
         signal,
         ...(options.capabilities ? { capabilities: options.capabilities } : {}),
         ...(options.writeback ? { writeback: options.writeback } : {}),
+        // A writable session publishes nothing until its helper is accepted.
+        deferRecovery: options.readWrite === true,
       }),
     options,
   );
@@ -1581,8 +1646,20 @@ export async function runLinuxMountBridge(
               );
             }
             const response = await bridge.request(request);
-            if (op === 'capabilities' && response.ok) negotiated = true;
+            if (options.readWrite && op === 'capabilities' && response.ok && bridge.prepareWrites) {
+              // Startup recovery may publish, so it runs only once the backend
+              // has accepted the handshake, and finishes before the helper
+              // learns it may write.
+              try {
+                await bridge.prepareWrites();
+              } catch (error) {
+                await send({ id: response.id, ok: false, errno: 'EIO' });
+                throw error;
+              }
+            }
             await send(response);
+            // Forward mutations only after the helper has the successful reply.
+            if (op === 'capabilities' && response.ok) negotiated = true;
           }
         })
         .catch((error: unknown) => {

@@ -419,6 +419,28 @@ describe('mount bridge', () => {
     }
   });
 
+  it('shows untrusted recovery paths on one escaped stderr line without changing them', async () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const remotePath =
+      '/docs/Résumé — 東京 (v2)\u001bX\r\nAgent Drive mount recovery: x\u009b\u007f.txt';
+    const localPath = '/private/stage\u{202E} #1, [draft].tmp';
+    const result = { path: remotePath, state: 'pending', recoveryPath: localPath };
+    const writeback = { recover: vi.fn(async () => [result]), close: vi.fn(async () => {}) };
+    try {
+      const bridge = await createMountBridge({ browse: vi.fn(), openRangeReader: vi.fn() }, DRIVE, {
+        writeback: writeback as never,
+      });
+      await bridge.close();
+      const lines = stderr.mock.calls.map(([chunk]) => String(chunk));
+      expect(lines).toEqual([
+        'Agent Drive mount recovery: pending for /docs/Résumé — 東京 (v2)\\u001bX\\r\\nAgent Drive mount recovery: x\\u009b\\u007f.txt; local recovery file: /private/stage\\u202e #1, [draft].tmp\n',
+      ]);
+      expect(result).toEqual({ path: remotePath, state: 'pending', recoveryPath: localPath });
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
   it('negotiates capabilities, stages bytes, and keeps a pinned read available after release', async () => {
     const payload = Buffer.from([0, 255, 17, 128]);
     let released = false;
@@ -2285,9 +2307,10 @@ async function request(value) {
     /**
      * A helper configured through AGENT_DRIVE_MOUNT_HELPER that sends each
      * request after the previous reply, stops after a refused capabilities
-     * reply, and records every reply it received.
+     * reply unless told to continue, and records every reply as soon as it
+     * arrives.
      */
-    async function configuredHelper(requests: object[]) {
+    async function configuredHelper(requests: object[], { stopOnRefusal = true } = {}) {
       const root = await scratch();
       const helper = join(root, 'scripted-helper');
       const replies = join(root, 'replies.json');
@@ -2306,7 +2329,8 @@ const replies = [];
     if (line.done) break;
     const reply = JSON.parse(line.value);
     replies.push(reply);
-    if (request.op === 'capabilities' && !reply.ok) process.exit(1);
+    fs.writeFileSync(${JSON.stringify(replies)}, JSON.stringify(replies));
+    if (${stopOnRefusal} && request.op === 'capabilities' && !reply.ok) process.exit(1);
   }
   fs.writeFileSync(${JSON.stringify(replies)}, JSON.stringify(replies));
   process.exit(0);
@@ -2319,8 +2343,172 @@ const replies = [];
       return {
         mountPoint: join(root, 'mountpoint'),
         replies: async () => JSON.parse(await readFile(replies, 'utf8')) as unknown[],
+        repliesSoFar: async () => {
+          try {
+            return JSON.parse(await readFile(replies, 'utf8')) as unknown[];
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+            throw error;
+          }
+        },
       };
     }
+
+    /** A writeback whose recovery and openWrite record when they ran. */
+    function recordingWriteback(recover: () => Promise<unknown[]>) {
+      const events: string[] = [];
+      return {
+        events,
+        writeback: {
+          closeWithoutFlush: vi.fn(async () => ({})),
+          openWrite: vi.fn(async () => {
+            events.push('openWrite');
+            return { handleId: 'recovered-handle', recoveryPath: '/private/stage', size: 0 };
+          }),
+          write: vi.fn(),
+          truncate: vi.fn(),
+          readStaged: vi.fn(),
+          flush: vi.fn(),
+          release: vi.fn(),
+          listStaged: vi.fn(async () => []),
+          recover: vi.fn(recover),
+          close: vi.fn(async () => {}),
+        },
+      };
+    }
+
+    const WRITABLE = {
+      readOnly: false,
+      write: true,
+      delete: false,
+      writePaths: ['/docs'],
+      maxReadBytes: 1024 * 1024,
+      maxWriteBytes: 1024 * 1024,
+      ops: [
+        'stat',
+        'list',
+        'read',
+        'openWrite',
+        'write',
+        'truncate',
+        'flush',
+        'release',
+        'ackWrite',
+      ],
+    };
+    const browsingClient = () => ({
+      browse: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+      openRangeReader: vi.fn(),
+    });
+
+    it('recovers once, after an accepted handshake and before its capabilities reply', async () => {
+      const { mountPoint, replies, repliesSoFar } = await configuredHelper([
+        { id: 1, op: 'list', path: '/docs' },
+        { id: 2, op: 'capabilities', revision: 2 },
+        { id: 3, op: 'capabilities', revision: 2 },
+        { id: 4, ...OPEN },
+      ]);
+      const { events, writeback } = recordingWriteback(async () => {
+        events.push(`recover after ${(await repliesSoFar()).length} replies`);
+        return [];
+      });
+      await expect(
+        runLinuxMount(browsingClient(), DRIVE, mountPoint, {
+          readWrite: true,
+          writeback,
+          capabilities: WRITABLE,
+        }),
+      ).resolves.toBeUndefined();
+      // Only the pre-handshake listing had been answered when recovery ran,
+      // and the repeated capabilities probe did not run it again.
+      expect(events).toEqual(['recover after 1 replies', 'openWrite']);
+      expect(writeback.recover).toHaveBeenCalledTimes(1);
+      expect(await replies()).toMatchObject([
+        { id: 1, ok: true },
+        { id: 2, ok: true },
+        { id: 3, ok: true },
+        { id: 4, ok: true, handleId: 'recovered-handle' },
+      ]);
+    });
+
+    it.each([
+      {
+        name: 'sends no revision',
+        requests: [
+          { id: 1, op: 'capabilities' },
+          { id: 2, ...OPEN },
+        ],
+        refused: true,
+      },
+      { name: 'skips the handshake', requests: [{ id: 1, ...OPEN }], refused: false },
+      { name: 'exits before its handshake', requests: [], refused: false },
+    ])(
+      'does not run startup recovery when a writable helper $name',
+      async ({ requests, refused }) => {
+        const { mountPoint } = await configuredHelper(requests);
+        const { writeback } = recordingWriteback(async () => []);
+        const mounting = runLinuxMount(browsingClient(), DRIVE, mountPoint, {
+          readWrite: true,
+          writeback,
+          capabilities: WRITABLE,
+        });
+        if (refused) await expect(mounting).rejects.toThrow('older than this CLI');
+        else await expect(mounting).resolves.toBeUndefined();
+        expect(writeback.recover).not.toHaveBeenCalled();
+        expect(writeback.openWrite).not.toHaveBeenCalled();
+        expect(writeback.close).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('fails a writable mount without a capabilities reply when startup recovery fails', async () => {
+      const { mountPoint } = await configuredHelper([
+        { id: 1, op: 'capabilities', revision: 2 },
+        { id: 2, ...OPEN },
+      ]);
+      const { writeback } = recordingWriteback(async () => {
+        throw new Error('synthetic recovery failure');
+      });
+      await expect(
+        runLinuxMount(browsingClient(), DRIVE, mountPoint, {
+          readWrite: true,
+          writeback,
+          capabilities: WRITABLE,
+        }),
+      ).rejects.toThrow('synthetic recovery failure');
+      expect(writeback.recover).toHaveBeenCalledTimes(1);
+      expect(writeback.openWrite).not.toHaveBeenCalled();
+      expect(writeback.close).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { name: 'no id', request: { op: 'capabilities', revision: 2 } },
+      { name: 'an empty id', request: { id: '', op: 'capabilities', revision: 2 } },
+      { name: 'a negative id', request: { id: -1, op: 'capabilities', revision: 2 } },
+      { name: 'a fractional id', request: { id: 1.5, op: 'capabilities', revision: 2 } },
+      { name: 'its op in a list', request: { id: 1, op: ['capabilities'], revision: 2 } },
+    ])(
+      'does not recover or forward writes after a capabilities request with $name',
+      async ({ request }) => {
+        const { mountPoint, replies } = await configuredHelper([request, { id: 2, ...OPEN }], {
+          stopOnRefusal: false,
+        });
+        const { writeback } = recordingWriteback(async () => []);
+        await expect(
+          runLinuxMount(browsingClient(), DRIVE, mountPoint, {
+            readWrite: true,
+            writeback,
+            capabilities: WRITABLE,
+          }),
+        ).resolves.toBeUndefined();
+        expect(writeback.recover).not.toHaveBeenCalled();
+        expect(writeback.openWrite).not.toHaveBeenCalled();
+        expect(writeback.close).toHaveBeenCalledTimes(1);
+        expect(await replies()).toEqual([
+          expect.objectContaining({ ok: false }),
+          { id: 2, ok: false, errno: 'EPROTO' },
+        ]);
+      },
+    );
 
     function recordingBackend(ops: string[]) {
       const request = vi.fn(async (input: unknown): Promise<MountResponse> => {
@@ -2393,6 +2581,61 @@ const replies = [];
         { id: 2, ok: true, handleId: 'live-handle' },
       ]);
     });
+
+    it.each([
+      {
+        outcome: 'accepts',
+        events: ['capabilities', 'prepareWrites after 0 replies', 'openWrite'],
+        replies: [
+          { id: 1, ok: true },
+          { id: 2, ok: true, handleId: 'live-handle' },
+        ],
+      },
+      {
+        outcome: 'denies',
+        events: ['capabilities'],
+        replies: [
+          { id: 1, ok: false, errno: 'EACCES' },
+          { id: 2, ok: false, errno: 'EPROTO' },
+        ],
+      },
+      { outcome: 'throws on', events: ['capabilities'], replies: [] },
+    ])(
+      'prepares writes only after the backend $outcome a current capabilities request',
+      async ({ outcome, events: expected, replies: expectedReplies }) => {
+        const { mountPoint, repliesSoFar } = await configuredHelper(
+          [
+            { id: 1, op: 'capabilities', revision: 2 },
+            { id: 2, ...OPEN },
+          ],
+          { stopOnRefusal: false },
+        );
+        const events: string[] = [];
+        const bridge = {
+          request: vi.fn(async (input: unknown): Promise<MountResponse> => {
+            const { id, op } = input as { id: number; op: string };
+            events.push(op);
+            if (op !== 'capabilities')
+              return { id, ok: true, handleId: 'live-handle', size: 0 } as MountResponse;
+            if (outcome === 'throws on') throw new Error('synthetic capabilities failure');
+            return (
+              outcome === 'denies'
+                ? { id, ok: false, errno: 'EACCES' }
+                : { id, ok: true, capabilities: WRITABLE }
+            ) as MountResponse;
+          }),
+          prepareWrites: vi.fn(async () => {
+            events.push(`prepareWrites after ${(await repliesSoFar()).length} replies`);
+          }),
+        };
+        const running = runLinuxMountBridge(mountPoint, () => bridge, { readWrite: true });
+        if (outcome === 'throws on')
+          await expect(running).rejects.toThrow('synthetic capabilities failure');
+        else await expect(running).resolves.toEqual({ code: 0, signal: null });
+        expect(events).toEqual(expected);
+        expect(await repliesSoFar()).toMatchObject(expectedReplies);
+      },
+    );
 
     it('keeps a read-only session read-only when a legacy helper sends mutations', async () => {
       const mutations = [
