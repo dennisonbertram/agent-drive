@@ -93,19 +93,21 @@ const LINK_SQL = `SELECT id, account_id, display_name, used_at,
 const ACCOUNT_SQL = `SELECT external_clerk_user_id, external_partner, external_partner_user_id,
                             deleting_at FROM accounts WHERE id = $1`;
 const OWN_SQL = 'SELECT id FROM accounts WHERE external_clerk_user_id = $1 AND id <> $2';
-// Empty (owner decision): no live files, no agent but the console's, no active key, Free plan
-// and no Stripe customer, subscription or checkout. Never a partner account or one being deleted.
+// Empty (owner decision): no drives (even empty or trash-only), no enrolled account keys, no agent
+// other than the console's, no active key, Free plan with no Stripe customer/subscription/checkout,
+// and no historical non-free billing periods. Never a partner account or one being deleted.
 const EMPTY_SQL = `
 SELECT a.deleting_at IS NULL AND a.external_partner IS NULL
-   AND NOT EXISTS (SELECT 1 FROM drives d JOIN files f ON f.drive_id = d.id
-                    WHERE d.account_id = a.id AND f.deleted_at IS NULL)
+   AND NOT EXISTS (SELECT 1 FROM drives d WHERE d.account_id = a.id)
+   AND NOT EXISTS (SELECT 1 FROM account_keys ak WHERE ak.account_id = a.id)
    AND NOT EXISTS (SELECT 1 FROM agents g WHERE g.account_id = a.id AND g.name <> '__console__')
    AND NOT EXISTS (SELECT 1 FROM api_keys k WHERE k.account_id = a.id AND k.revoked_at IS NULL)
    AND NOT EXISTS (SELECT 1 FROM billing_accounts b WHERE b.account_id = a.id
                     AND (b.plan <> 'free' OR b.stripe_customer_id IS NOT NULL
                          OR b.stripe_subscription_id IS NOT NULL
                          OR b.checkout_session_id IS NOT NULL
-                         OR b.checkout_idempotency_key IS NOT NULL)) AS empty
+                         OR b.checkout_idempotency_key IS NOT NULL))
+   AND NOT EXISTS (SELECT 1 FROM billing_periods p WHERE p.account_id = a.id AND p.plan <> 'free') AS empty
   FROM accounts a WHERE a.id = $1`;
 // Whether a non-empty login account ($1) can take the partner account's ($2) drive. The target must
 // have no partner drive of its own, not be deleting, and be on the plain Free plan with no Stripe
@@ -137,6 +139,10 @@ SELECT CASE
     OR EXISTS (SELECT 1 FROM account_key_slots WHERE account_id = s.id)
     OR EXISTS (SELECT 1 FROM drive_trace_inboxes WHERE account_id = s.id)
     OR EXISTS (SELECT 1 FROM drive_webhook_tokens WHERE account_id = s.id)
+    OR EXISTS (SELECT 1 FROM oauth_codes WHERE account_id = s.id)
+    OR EXISTS (SELECT 1 FROM mcp_drive_keys WHERE account_id = s.id)
+    OR EXISTS (SELECT 1 FROM mcp_recovery_keys WHERE account_id = s.id)
+    OR EXISTS (SELECT 1 FROM device_offers WHERE account_id = s.id)
     OR EXISTS (SELECT 1 FROM api_keys k WHERE k.account_id = s.id AND k.revoked_at IS NULL
                 AND (k.partner IS DISTINCT FROM s.external_partner
                      OR NOT k.drive_ids <@ ARRAY[s.partner_drive_id]
@@ -145,6 +151,7 @@ SELECT CASE
                 AND (b.plan <> 'free' OR b.stripe_customer_id IS NOT NULL
                      OR b.stripe_subscription_id IS NOT NULL OR b.checkout_session_id IS NOT NULL
                      OR b.checkout_idempotency_key IS NOT NULL))
+    OR EXISTS (SELECT 1 FROM billing_periods p WHERE p.account_id = s.id AND p.plan <> 'free')
     THEN 'unsupported'
   END AS refusal
   FROM accounts t, accounts s WHERE t.id = $1 AND s.id = $2`;

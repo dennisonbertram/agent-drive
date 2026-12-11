@@ -3349,12 +3349,20 @@ async function fileEndpoint(
       );
       if (!lockedDrive.rowCount) throw new ApiError('not_found', 'Drive not found.');
       await assertNoExplicitDirectoryAtFilePath(client, driveId, to);
+      const source = await client.query<{ id: string }>(
+        'SELECT id FROM files WHERE drive_id = $1 AND path = $2 AND deleted_at IS NULL FOR UPDATE',
+        [driveId, from],
+      );
+      const sourceFile = source.rows[0];
+      if (!sourceFile)
+        throw new ApiError('conflict', 'The source is missing or the destination exists.');
+      await assertNoLiveFileNamespaceCollision(client, driveId, to, sourceFile.id);
       const machine = await machineId(client, auth, request);
       const result = await client.query(
-        `UPDATE files SET path = $1 WHERE drive_id = $2 AND path = $3 AND deleted_at IS NULL
-         AND NOT EXISTS (SELECT 1 FROM files WHERE drive_id = $2 AND path = $1)
+        `UPDATE files SET path = $1 WHERE id = $2 AND drive_id = $3 AND deleted_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM files WHERE drive_id = $3 AND path = $1)
          RETURNING id, path, current_version_id`,
-        [to, driveId, from],
+        [to, sourceFile.id, driveId],
       );
       const file = result.rows[0] as Row | undefined;
       if (!file) throw new ApiError('conflict', 'The source is missing or the destination exists.');
@@ -3508,6 +3516,7 @@ async function derivedVersion(request: Request, auth: Auth, driveId: string, res
     if (restore && row.id === row.current_version_id) {
       // Restoring the current version is an undelete: no copy, no new version, no quota check.
       if (row.deleted_at) {
+        await assertNoLiveFileNamespaceCollision(client, driveId, destinationPath, null);
         await client.query('UPDATE files SET deleted_at = NULL WHERE id = $1', [row.file_id]);
         await client.query(
           `INSERT INTO file_events
@@ -3522,6 +3531,8 @@ async function derivedVersion(request: Request, auth: Auth, driveId: string, res
       );
       return { undeleted: current.rows[0] as Row };
     }
+    if (!restore || row.deleted_at)
+      await assertNoLiveFileNamespaceCollision(client, driveId, destinationPath, null);
     await enforceWriteBudget(client, auth.accountId, {
       bytes: BigInt(row.ciphertext_size),
       reserveOnly,
