@@ -66,6 +66,21 @@ jobs:
             exit 1
           fi
 
+          cli_version=$(node -p "require('./packages/agent-drive/package.json').version")
+          npm_ready=false
+          for i in $(seq 1 12); do
+            if npm view "@dennisonbertram/agent-drive@${cli_version}" dist.integrity --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+              npm_ready=true
+              break
+            fi
+            echo "Waiting for @dennisonbertram/agent-drive@${cli_version} on npm ($i/12)..."
+            sleep 10
+          done
+          if [ "$npm_ready" != "true" ]; then
+            echo "Refusing to promote: @dennisonbertram/agent-drive@${cli_version} is not yet available on npm." >&2
+            exit 1
+          fi
+
           git push origin "$main_sha:refs/heads/prod"
           echo "Promoted origin/prod to $main_sha."
           echo "promoted=true" >> "$GITHUB_OUTPUT"
