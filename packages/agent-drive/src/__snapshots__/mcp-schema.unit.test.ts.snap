@@ -13,6 +13,7 @@ exports[`MCP tool contract > keeps the hosted tool list stable, with key locking
   "put_many",
   "recent",
   "recovery_code",
+  "recovery_kit",
   "restore",
   "search",
   "share",

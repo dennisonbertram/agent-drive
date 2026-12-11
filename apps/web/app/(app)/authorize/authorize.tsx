@@ -5,6 +5,7 @@ import '../../styles/authorize.css';
 
 import { useEffect, useState } from 'react';
 import { generateDriveKey } from '../../../../../packages/agent-drive/src/crypto.ts';
+import { recoveryKit } from '../../../../../packages/agent-drive/src/recovery-kit.ts';
 import { driveKeyFromPastedText, driveKeyFromRecoveryText } from '@/src/console/recovery-file';
 import { verifyDriveKey } from '@/src/device/verify-key';
 
@@ -151,19 +152,8 @@ export default function Authorize({ query, email }: { query: string; email: stri
     );
 
   if (kit) {
-    const file = JSON.stringify(
-      { format: 'agent-drive-key-v1', driveId: kit.driveId, key: kit.key },
-      null,
-      2,
-    );
-    const note = [
-      'Agent Drive recovery kit',
-      `Drive: ${kit.driveName}`,
-      `Drive ID: ${kit.driveId}`,
-      `Key: ${kit.key}`,
-      '',
-      'Anyone with this key and access to your account can open the drive. Keep it private.',
-    ].join('\n');
+    const { file: recoveryFile, note } = recoveryKit(kit);
+    const file = JSON.stringify(recoveryFile, null, 2);
     return (
       <section className="panel connect-card">
         <span className="connect-tag">
@@ -172,9 +162,10 @@ export default function Authorize({ query, email }: { query: string; email: stri
         </span>
         <h1>Save your recovery kit</h1>
         <p>
-          This is the key to your new drive. Save it now: Agent Drive cannot show it again after
-          this page. <bdi>{request.clientName}</bdi> does not need it. You need it to open the drive
-          yourself.
+          This is the key to your new drive. You need it to open the drive yourself, so save it now.
+          This page does not show it again, but <bdi>{request.clientName}</bdi> can fetch it while
+          connected, for example to email it to you. Revoking its access does not take back a key it
+          already has.
         </p>
         <dl className="connect-facts recovery-kit">
           <div className="connect-fact">
@@ -250,7 +241,8 @@ export default function Authorize({ query, email }: { query: string; email: stri
       </h1>
       {email && <p className="connect-account">Signed in as {email}</p>}
       <p className="connect-summary">
-        It will be able to read, write, delete and share files in one drive.
+        It will be able to read, write, delete and share files in one drive, and fetch that drive’s
+        key. Revoking its access later does not take back a key it already has.
       </p>
       <dl className="connect-facts authorize-target">
         <div className="connect-fact">

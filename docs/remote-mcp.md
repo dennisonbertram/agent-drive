@@ -32,7 +32,7 @@ The assistant gets one drive with the `read`, `write`, `delete` and `share` scop
 - To upload many text files, the assistant uses `put_many`: up to 100 files and 3 MiB of text per call, each written like `put`, with per-file results. For a large folder on a machine with a shell, `agent-drive backup <dir>` is faster.
 - `get` returns printable UTF-8 text up to 64 KiB. Use the CLI or the console for larger or binary files.
 - `driveId` is optional everywhere and defaults to the connected drive.
-- Two tools exist only here: `recovery_code` and `unlock` (see [Recovery code](#recovery-code)).
+- Three tools exist only here: `recovery_code`, `unlock` and `recovery_kit` (see [Recovery code](#recovery-code)).
 - The `account` tool shows the plan, subscription status, each allowance with current usage, and links to the billing page. Upgrades and payment happen only on the website; the assistant sends you to the billing page and cannot change the plan or take payment. When a write is refused for a plan limit, the error names the limit and gives the same link.
 
 Requests count against your plan's operations, storage and rate limits like any other agent's, and appear under the assistant's name in the console's activity log.
@@ -44,6 +44,7 @@ Each connection holds its own lock on the drive key. A connection approved witho
 - **`recovery_code`** returns the assistant's recovery code for the drive, while the drive is unlocked. The server's instructions tell the assistant to save it once, with the drive ID, in its own memory. Calling again, from any connection of the same assistant, returns the same code, so a second connection or a malicious file cannot replace a saved code.
 - **`unlock`** takes that code and unlocks the current connection. Through the service, a code works only together with a valid sign-in for the same account and drive. Keep it secret anyway: with a copy of Agent Drive's database and server secret, the code alone would open the drive.
 - If the assistant has lost its code, reconnect and enter the drive key or recovery file on the approval page. To make a new code, revoke the assistant (console, Agents), reconnect with the key, and let it call `recovery_code` again.
+- **`recovery_kit`** returns the drive's recovery kit, the same one the approval page shows for a new drive: drive name, drive ID, the drive key, and the recovery file contents. Ask the assistant for it to save the key, or to email it to you with its own email tool. Agent Drive sends no email and stores or logs nothing from the kit; the activity log only records that a kit was exported. It works only while the connection is unlocked. Anyone holding the key can read the drive, and unlike a connection, a key cannot be revoked.
 
 ## What the service can read
 
