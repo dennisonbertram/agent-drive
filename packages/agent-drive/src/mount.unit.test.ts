@@ -99,6 +99,7 @@ describe('mount bridge', () => {
             size: 5,
             mtimeMs: Date.parse('2026-01-02T03:04:05.000Z'),
             versionId: VERSION,
+            fileId: '33333333-3333-4333-8333-333333333333',
           },
         ],
         nextCursor: 'next-page',
@@ -2132,6 +2133,7 @@ describe('mount bridge', () => {
           size: 2,
           mtimeMs: Date.parse(target.createdAt),
           versionId: VERSION,
+          fileId: '33333333-3333-4333-8333-333333333333',
         },
       });
       expect(client.browse).toHaveBeenNthCalledWith(1, DRIVE, { folder: '/' });

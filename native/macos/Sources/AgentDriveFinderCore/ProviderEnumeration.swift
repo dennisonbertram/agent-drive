@@ -3,6 +3,7 @@ import Foundation
 
 public enum ProviderEnumerationState {
     public static let initialSyncAnchor = Data("initial".utf8)
+    public static let defaultMaxPages = 4_096
 
     public static func cursor(for page: NSFileProviderPage) throws -> String? {
         if page == (NSFileProviderPage.initialPageSortedByName as NSFileProviderPage) ||
@@ -21,5 +22,340 @@ public enum ProviderEnumerationState {
 
     public static func isCurrent(_ received: NSFileProviderSyncAnchor, expected: Data) -> Bool {
         received.rawValue == expected
+    }
+}
+
+private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+private struct PendingEnumerationPass {
+    var items: [String: FileProviderItem] = [:]
+    var seenCursors: Set<String> = []
+    var expectedCursor: String?
+    var pageCount: Int = 0
+}
+
+public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable {
+    private let path: String?
+    private let connectionState: ProviderConnectionState
+    private let identityStore: ItemIdentityStore
+    private let maxPages: Int
+    private let lock = NSLock()
+    private var publishedSnapshot: [String: FileProviderItem] = [:]
+    private var publishedAnchor: Data = ProviderEnumerationState.initialSyncAnchor
+    private var pendingPass: PendingEnumerationPass?
+    private var activeTasks: [UUID: Task<Void, Never>] = [:]
+    private var isInvalidated = false
+
+    public init(
+        path: String?,
+        connectionState: ProviderConnectionState,
+        identityStore: ItemIdentityStore,
+        maxPages: Int = ProviderEnumerationState.defaultMaxPages
+    ) {
+        self.path = path
+        self.connectionState = connectionState
+        self.identityStore = identityStore
+        self.maxPages = max(1, maxPages)
+    }
+
+    /// Exposed for regression tests verifying that partial/failed enumerations do not mutate published state.
+    public var currentPublishedSnapshot: [String: FileProviderItem] {
+        lock.withLock { publishedSnapshot }
+    }
+
+    public var currentPublishedAnchorData: Data {
+        lock.withLock { publishedAnchor }
+    }
+
+    public func invalidate() {
+        let tasksToCancel: [Task<Void, Never>] = lock.withLock {
+            isInvalidated = true
+            pendingPass = nil
+            let tasks = Array(activeTasks.values)
+            activeTasks.removeAll()
+            return tasks
+        }
+        for task in tasksToCancel {
+            task.cancel()
+        }
+    }
+
+    public func enumerateItems(
+        for observer: NSFileProviderEnumerationObserver,
+        startingAt page: NSFileProviderPage
+    ) {
+        guard let path else {
+            observer.didEnumerate([])
+            observer.finishEnumerating(upTo: nil)
+            return
+        }
+        let cursor: String?
+        do {
+            cursor = try ProviderEnumerationState.cursor(for: page)
+        } catch {
+            observer.finishEnumeratingWithError(
+                NSError(
+                    domain: NSFileProviderErrorDomain,
+                    code: NSFileProviderError.pageExpired.rawValue
+                )
+            )
+            return
+        }
+
+        let startError: NSError? = lock.withLock {
+            if isInvalidated {
+                return NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+            }
+            if cursor == nil {
+                pendingPass = PendingEnumerationPass()
+                return nil
+            }
+            guard let pass = pendingPass, pass.expectedCursor == cursor else {
+                pendingPass = nil
+                return NSError(
+                    domain: NSFileProviderErrorDomain,
+                    code: NSFileProviderError.pageExpired.rawValue
+                )
+            }
+            if pass.pageCount >= maxPages {
+                pendingPass = nil
+                return providerError(BridgeClientError.malformedResponse)
+            }
+            return nil
+        }
+        if let startError {
+            observer.finishEnumeratingWithError(startError)
+            return
+        }
+
+        let taskId = UUID()
+        let observerBox = UncheckedSendableBox(value: observer)
+        let task = Task { [weak self] in
+            let observer = observerBox.value
+            guard let self else { return }
+            defer {
+                self.lock.withLock { _ = self.activeTasks.removeValue(forKey: taskId) }
+            }
+            do {
+                try Task.checkCancellation()
+                let (result, capabilities) = try await self.connectionState.withSession { session in
+                    let pageResult = try await session.bridge.list(path: path, cursor: cursor)
+                    return (pageResult, session.capabilities)
+                }
+                try Task.checkCancellation()
+
+                var batchToRecord: [(path: String, entry: BridgeEntry)] = []
+                let items = result.entries.map { entry -> FileProviderItem in
+                    let childPath = path == "/" ? "/\(entry.name)" : "\(path)/\(entry.name)"
+                    batchToRecord.append((childPath, entry))
+                    return FileProviderItem(path: childPath, entry: entry, capabilities: capabilities)
+                }
+                await self.identityStore.recordBatch(batchToRecord)
+
+                enum PageOutcome {
+                    case cancelled
+                    case failed(NSError)
+                    case continueNext(NSFileProviderPage)
+                    case finished
+                }
+
+                let outcome: PageOutcome = self.lock.withLock {
+                    guard !self.isInvalidated else { return .cancelled }
+                    guard var pass = self.pendingPass else {
+                        return .failed(NSError(
+                            domain: NSFileProviderErrorDomain,
+                            code: NSFileProviderError.pageExpired.rawValue
+                        ))
+                    }
+                    pass.pageCount += 1
+                    if pass.pageCount > self.maxPages {
+                        self.pendingPass = nil
+                        return .failed(providerError(BridgeClientError.malformedResponse))
+                    }
+                    for item in items {
+                        pass.items[item.itemIdentifier.rawValue] = item
+                    }
+                    if let nextCursor = result.nextCursor {
+                        if nextCursor == cursor || !pass.seenCursors.insert(nextCursor).inserted {
+                            self.pendingPass = nil
+                            return .failed(providerError(BridgeClientError.malformedResponse))
+                        }
+                        if pass.pageCount >= self.maxPages {
+                            self.pendingPass = nil
+                            return .failed(providerError(BridgeClientError.malformedResponse))
+                        }
+                        pass.expectedCursor = nextCursor
+                        self.pendingPass = pass
+                        return .continueNext(NSFileProviderPage(rawValue: Data(nextCursor.utf8)))
+                    } else {
+                        // Final page succeeded: atomically publish completed snapshot + new anchor.
+                        self.publishedSnapshot = pass.items
+                        self.publishedAnchor = Data(UUID().uuidString.utf8)
+                        self.pendingPass = nil
+                        return .finished
+                    }
+                }
+
+                switch outcome {
+                case .cancelled:
+                    observer.finishEnumeratingWithError(
+                        NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+                    )
+                case .failed(let error):
+                    observer.finishEnumeratingWithError(error)
+                case .continueNext(let nextPage):
+                    observer.didEnumerate(items)
+                    observer.finishEnumerating(upTo: nextPage)
+                case .finished:
+                    observer.didEnumerate(items)
+                    observer.finishEnumerating(upTo: nil)
+                }
+            } catch {
+                self.lock.withLock { self.pendingPass = nil }
+                observer.finishEnumeratingWithError(providerError(error))
+            }
+        }
+
+        let shouldCancel: Bool = lock.withLock {
+            if isInvalidated { return true }
+            activeTasks[taskId] = task
+            return false
+        }
+        if shouldCancel {
+            task.cancel()
+        }
+    }
+
+    public func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
+        let value = lock.withLock { publishedAnchor }
+        completionHandler(NSFileProviderSyncAnchor(rawValue: value))
+    }
+
+    public func enumerateChanges(
+        for observer: NSFileProviderChangeObserver,
+        from anchor: NSFileProviderSyncAnchor
+    ) {
+        let (invalidated, knownAnchor) = lock.withLock { (isInvalidated, publishedAnchor) }
+        guard !invalidated else {
+            observer.finishEnumeratingWithError(
+                NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+            )
+            return
+        }
+        guard ProviderEnumerationState.isCurrent(anchor, expected: knownAnchor) else {
+            observer.finishEnumeratingWithError(
+                NSError(
+                    domain: NSFileProviderErrorDomain,
+                    code: NSFileProviderError.syncAnchorExpired.rawValue
+                )
+            )
+            return
+        }
+        guard let path else {
+            let nextAnchor: Data = lock.withLock {
+                let value = Data(UUID().uuidString.utf8)
+                publishedAnchor = value
+                return value
+            }
+            observer.finishEnumeratingChanges(
+                upTo: NSFileProviderSyncAnchor(rawValue: nextAnchor),
+                moreComing: false
+            )
+            return
+        }
+
+        let taskId = UUID()
+        let observerBox = UncheckedSendableBox(value: observer)
+        let task = Task { [weak self] in
+            let observer = observerBox.value
+            guard let self else { return }
+            defer {
+                self.lock.withLock { _ = self.activeTasks.removeValue(forKey: taskId) }
+            }
+            do {
+                try Task.checkCancellation()
+                let (candidate, batchToRecord) = try await self.connectionState.withSession { session in
+                    var cursor: String?
+                    var seenCursors: Set<String> = []
+                    var pageCount = 0
+                    var items: [String: FileProviderItem] = [:]
+                    var batch: [(path: String, entry: BridgeEntry)] = []
+
+                    repeat {
+                        try Task.checkCancellation()
+                        pageCount += 1
+                        guard pageCount <= self.maxPages else {
+                            throw BridgeClientError.malformedResponse
+                        }
+                        let page = try await session.bridge.list(path: path, cursor: cursor)
+                        for entry in page.entries {
+                            let childPath = path == "/" ? "/\(entry.name)" : "\(path)/\(entry.name)"
+                            batch.append((childPath, entry))
+                            let item = FileProviderItem(
+                                path: childPath,
+                                entry: entry,
+                                capabilities: session.capabilities
+                            )
+                            items[item.itemIdentifier.rawValue] = item
+                        }
+                        if let nextCursor = page.nextCursor {
+                            guard nextCursor != cursor, seenCursors.insert(nextCursor).inserted else {
+                                throw BridgeClientError.malformedResponse
+                            }
+                            cursor = nextCursor
+                        } else {
+                            cursor = nil
+                        }
+                    } while cursor != nil
+
+                    return (items, batch)
+                }
+
+                try Task.checkCancellation()
+                await self.identityStore.recordBatch(batchToRecord)
+
+                let published: (old: [String: FileProviderItem], newAnchor: Data)? = self.lock.withLock {
+                    guard !self.isInvalidated else { return nil }
+                    let previous = self.publishedSnapshot
+                    let nextAnchor = Data(UUID().uuidString.utf8)
+                    self.publishedSnapshot = candidate
+                    self.publishedAnchor = nextAnchor
+                    return (previous, nextAnchor)
+                }
+
+                guard let published else {
+                    observer.finishEnumeratingWithError(
+                        NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+                    )
+                    return
+                }
+
+                let updates = candidate.compactMap { key, value in
+                    published.old[key]?.itemVersion == value.itemVersion ? nil : value
+                }
+                let removed = published.old.keys
+                    .filter { candidate[$0] == nil }
+                    .map(NSFileProviderItemIdentifier.init(rawValue:))
+                if !updates.isEmpty { observer.didUpdate(updates) }
+                if !removed.isEmpty { observer.didDeleteItems(withIdentifiers: removed) }
+                observer.finishEnumeratingChanges(
+                    upTo: NSFileProviderSyncAnchor(rawValue: published.newAnchor),
+                    moreComing: false
+                )
+            } catch {
+                observer.finishEnumeratingWithError(providerError(error))
+            }
+        }
+
+        let shouldCancel: Bool = lock.withLock {
+            if isInvalidated { return true }
+            activeTasks[taskId] = task
+            return false
+        }
+        if shouldCancel {
+            task.cancel()
+        }
     }
 }

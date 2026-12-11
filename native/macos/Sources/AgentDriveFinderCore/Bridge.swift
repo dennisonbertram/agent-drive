@@ -1,6 +1,6 @@
 import Foundation
 
-public enum BridgeClientError: Error, Equatable {
+public enum BridgeClientError: Error, Equatable, Sendable {
     case invalidConnection
     case invalidPath
     case invalidRead
@@ -16,7 +16,7 @@ public enum BridgeClientError: Error, Equatable {
     }
 }
 
-public struct RPCFailure: Equatable, Error {
+public struct RPCFailure: Equatable, Error, Sendable {
     public let errno: String
     public let recoveryPath: String?
     public let currentVersionId: String?
@@ -40,7 +40,7 @@ public struct RPCFailure: Equatable, Error {
     public var outcomeIsUnknown: Bool { mutationOutcome == "unknown" }
 }
 
-public struct MountConnection: CustomStringConvertible, Equatable {
+public struct MountConnection: CustomStringConvertible, Equatable, Sendable {
     public let driveId: String
     public let port: Int
     public let token: String
@@ -64,7 +64,7 @@ public struct MountConnection: CustomStringConvertible, Equatable {
     }
 }
 
-public struct ItemPath: Equatable {
+public struct ItemPath: Equatable, Sendable {
     public let path: String
     public static let rootIdentifier = "root"
 
@@ -85,6 +85,37 @@ public struct ItemPath: Equatable {
         "p:" + Data(path.utf8).base64URLString
     }
 
+    public static func fileIdentifier(for fileId: String) -> String {
+        "f:" + fileId.lowercased()
+    }
+
+    public static func directoryIdentifier(for path: String) -> String {
+        "d:" + Data(path.utf8).base64URLString
+    }
+
+    public static func stableFileId(from identifier: String) -> String? {
+        guard identifier.hasPrefix("f:") else { return nil }
+        let raw = String(identifier.dropFirst(2))
+        guard let uuid = UUID(uuidString: raw), uuid.uuidString.lowercased() == raw else {
+            return nil
+        }
+        return raw
+    }
+
+    public static func directoryPath(from identifier: String) -> String? {
+        guard identifier.hasPrefix("d:"),
+              let data = Data(base64URL: String(identifier.dropFirst(2))),
+              let value = String(data: data, encoding: .utf8),
+              Self.isCanonical(value), value != "/",
+              Self.directoryIdentifier(for: value) == identifier
+        else { return nil }
+        return value
+    }
+
+    public static func isLegacyPathIdentifier(_ identifier: String) -> Bool {
+        identifier.hasPrefix("p:")
+    }
+
     public static func parentPath(for path: String) -> String {
         guard path != "/" else { return "/" }
         let parent = (path as NSString).deletingLastPathComponent
@@ -101,13 +132,14 @@ public struct ItemPath: Equatable {
     }
 }
 
-public struct BridgeEntry: Decodable, Equatable {
+public struct BridgeEntry: Decodable, Equatable, Sendable {
     public let name: String
     public let kind: String
     public let size: Int64
     public let mtimeMs: Int64
     public let versionId: String?
     public let readOnly: Bool?
+    public let fileId: String?
 
     public init(
         name: String,
@@ -115,7 +147,8 @@ public struct BridgeEntry: Decodable, Equatable {
         size: Int64,
         mtimeMs: Int64,
         versionId: String?,
-        readOnly: Bool? = nil
+        readOnly: Bool? = nil,
+        fileId: String? = nil
     ) {
         self.name = name
         self.kind = kind
@@ -123,20 +156,27 @@ public struct BridgeEntry: Decodable, Equatable {
         self.mtimeMs = mtimeMs
         self.versionId = versionId
         self.readOnly = readOnly
+        self.fileId = fileId
     }
 
     public var isDirectory: Bool { kind == "directory" }
+
+    public var stableFileId: String? {
+        guard let fileId, let uuid = UUID(uuidString: fileId) else { return nil }
+        return uuid.uuidString.lowercased()
+    }
 
     public func validate() throws {
         guard !name.isEmpty, name != ".", name != "..", !name.contains("/"),
               !name.contains("\\"), !name.contains("\0"), size >= 0,
               kind == "file" || kind == "directory",
-              (kind == "directory" || (versionId?.isEmpty == false))
+              (kind == "directory" || (versionId?.isEmpty == false)),
+              fileId.map({ UUID(uuidString: $0) != nil }) ?? true
         else { throw BridgeClientError.malformedResponse }
     }
 }
 
-public struct BridgePage: Decodable, Equatable {
+public struct BridgePage: Decodable, Equatable, Sendable {
     public let entries: [BridgeEntry]
     public let nextCursor: String?
 
@@ -149,7 +189,7 @@ public struct BridgePage: Decodable, Equatable {
 }
 
 /// An aligned, bounded remote byte range and its offset in the full file.
-public struct AlignedByteRange: Equatable {
+public struct AlignedByteRange: Equatable, Sendable {
     public let offset: Int64
     public let length: Int64
 
@@ -183,7 +223,7 @@ public struct AlignedByteRange: Equatable {
     }
 }
 
-public struct MountCapabilities: Decodable, Equatable {
+public struct MountCapabilities: Decodable, Equatable, Sendable {
     public let readOnly: Bool
     public let write: Bool
     public let delete: Bool
@@ -256,13 +296,49 @@ public struct MountCapabilities: Decodable, Equatable {
     }
 }
 
-public struct DriveBridge {
-    private let connection: MountConnection
-    private let session: URLSession
+private final class LoopbackRedirectRefusalDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
 
-    public init(connection: MountConnection, session: URLSession = .shared) {
+public struct DriveBridge: Sendable {
+    private let connection: MountConnection
+    internal let session: URLSession
+
+    public static func makeEphemeralSessionConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.httpAdditionalHeaders = nil
+        configuration.waitsForConnectivity = false
+        return configuration
+    }
+
+    public static func makeOwnedSession(
+        configuration: URLSessionConfiguration = makeEphemeralSessionConfiguration()
+    ) -> URLSession {
+        URLSession(
+            configuration: configuration,
+            delegate: LoopbackRedirectRefusalDelegate(),
+            delegateQueue: nil
+        )
+    }
+
+    public static let defaultSession: URLSession = makeOwnedSession()
+
+    public init(connection: MountConnection, session: URLSession? = nil) {
         self.connection = connection
-        self.session = session
+        self.session = session ?? Self.defaultSession
     }
 
     public func list(path: String, cursor: String? = nil) async throws -> BridgePage {
@@ -371,11 +447,20 @@ public struct DriveBridge {
         return (data, response.eof)
     }
 
-    public func finalizeWrite(handleId: String) async throws -> FlushResult {
+    public func finalizeWrite(handleId: String, operationId: String? = nil) async throws -> FlushResult {
         guard validHandle(handleId) else { throw BridgeClientError.invalidRead }
+        let requestedOperationId: String
+        if let operationId {
+            guard let uuid = UUID(uuidString: operationId) else {
+                throw BridgeClientError.invalidRead
+            }
+            requestedOperationId = uuid.uuidString.lowercased()
+        } else {
+            requestedOperationId = UUID().uuidString.lowercased()
+        }
+        try Task.checkCancellation()
         let deadline = Date().addingTimeInterval(12 * 60)
         let admissionDeadline = Date().addingTimeInterval(60)
-        let requestedOperationId = UUID().uuidString.lowercased()
         var payload: Data
         var admissionDelay: UInt64 = 50_000_000
         var retriedUncertainStart = false
@@ -386,6 +471,13 @@ public struct DriveBridge {
                 )
                 break
             } catch {
+                if error is CancellationError {
+                    throw BridgeClientError.remoteFailure(RPCFailure(
+                        errno: "ECANCELED",
+                        mutationOutcome: "unknown",
+                        operationId: requestedOperationId
+                    ))
+                }
                 if case BridgeClientError.remoteFailure(let failure) = error,
                    failure.errno == "EBUSY", failure.mutationOutcome == "notSubmitted" {
                     let confirmedNotSubmitted = BridgeClientError.remoteFailure(RPCFailure(
@@ -399,19 +491,34 @@ public struct DriveBridge {
                     do {
                         try await Task.sleep(nanoseconds: admissionDelay)
                     } catch {
-                        throw confirmedNotSubmitted
+                        throw BridgeClientError.remoteFailure(RPCFailure(
+                            errno: "ECANCELED",
+                            recoveryPath: failure.recoveryPath,
+                            currentVersionId: failure.currentVersionId,
+                            mutationOutcome: "notSubmitted",
+                            operationId: requestedOperationId
+                        ))
+                    }
+                    if Task.isCancelled {
+                        throw BridgeClientError.remoteFailure(RPCFailure(
+                            errno: "ECANCELED",
+                            recoveryPath: failure.recoveryPath,
+                            currentVersionId: failure.currentVersionId,
+                            mutationOutcome: "notSubmitted",
+                            operationId: requestedOperationId
+                        ))
                     }
                     admissionDelay = min(admissionDelay * 2, 2_000_000_000)
                     continue
                 }
-                guard !retriedUncertainStart,
+                guard !retriedUncertainStart, !Task.isCancelled,
                       let bridgeError = error as? BridgeClientError,
                       bridgeError == .unavailable || bridgeError == .malformedResponse
                     else { throw uncertainFlush(error, operationId: requestedOperationId) }
                 retriedUncertainStart = true
             }
         }
-        var response: FlushResponse
+        let response: FlushResponse
         do {
             response = try JSONDecoder().decode(FlushResponse.self, from: payload)
         } catch {
@@ -421,55 +528,112 @@ public struct DriveBridge {
             guard let operationId = response.operationId, UUID(uuidString: operationId) != nil else {
                 throw uncertainFlush(BridgeClientError.malformedResponse, operationId: requestedOperationId)
             }
-            var delay: UInt64 = 50_000_000
-            while Date() < deadline {
-                do {
-                    payload = try await request(
-                        op: "flushStatus", handleId: handleId, operationId: operationId
-                    )
-                } catch {
-                    if let bridgeError = error as? BridgeClientError,
-                       bridgeError == .unavailable || bridgeError == .malformedResponse {
-                        do {
-                            try await Task.sleep(nanoseconds: delay)
-                        } catch {
-                            throw uncertainFlush(error, operationId: operationId)
-                        }
-                        delay = min(delay * 2, 5_000_000_000)
-                        continue
-                    }
-                    throw uncertainFlush(error, operationId: operationId)
-                }
-                do {
-                    response = try JSONDecoder().decode(FlushResponse.self, from: payload)
-                } catch {
-                    throw uncertainFlush(error, operationId: operationId)
-                }
-                if response.pending != true { break }
-                do {
-                    try await Task.sleep(nanoseconds: delay)
-                } catch {
-                    throw uncertainFlush(error, operationId: operationId)
-                }
-                delay = min(delay * 2, 5_000_000_000)
-            }
-            if response.pending == true || response.version == nil {
+            return try await pollFlushStatus(
+                handleId: handleId,
+                operationId: operationId,
+                deadline: deadline
+            )
+        }
+        return try validateFlushResponse(response, fallbackOperationId: requestedOperationId)
+    }
+
+    public func flushStatus(handleId: String, operationId: String) async throws -> FlushResult {
+        guard validHandle(handleId), let uuid = UUID(uuidString: operationId) else {
+            throw BridgeClientError.invalidRead
+        }
+        let normalizedId = uuid.uuidString.lowercased()
+        try Task.checkCancellation()
+        return try await pollFlushStatus(
+            handleId: handleId,
+            operationId: normalizedId,
+            deadline: Date().addingTimeInterval(12 * 60)
+        )
+    }
+
+    private func pollFlushStatus(
+        handleId: String,
+        operationId: String,
+        deadline: Date
+    ) async throws -> FlushResult {
+        var delay: UInt64 = 50_000_000
+        var lastResponse: FlushResponse?
+        while Date() < deadline {
+            if Task.isCancelled {
                 throw BridgeClientError.remoteFailure(RPCFailure(
-                    errno: "ETIMEDOUT", mutationOutcome: "unknown", operationId: response.operationId
+                    errno: "ECANCELED", mutationOutcome: "unknown", operationId: operationId
                 ))
             }
+            let payload: Data
+            do {
+                payload = try await request(
+                    op: "flushStatus", handleId: handleId, operationId: operationId
+                )
+            } catch {
+                if error is CancellationError {
+                    throw BridgeClientError.remoteFailure(RPCFailure(
+                        errno: "ECANCELED", mutationOutcome: "unknown", operationId: operationId
+                    ))
+                }
+                if let bridgeError = error as? BridgeClientError,
+                   bridgeError == .unavailable || bridgeError == .malformedResponse {
+                    do {
+                        try await Task.sleep(nanoseconds: delay)
+                    } catch {
+                        throw BridgeClientError.remoteFailure(RPCFailure(
+                            errno: "ECANCELED", mutationOutcome: "unknown", operationId: operationId
+                        ))
+                    }
+                    delay = min(delay * 2, 5_000_000_000)
+                    continue
+                }
+                throw uncertainFlush(error, operationId: operationId)
+            }
+            let response: FlushResponse
+            do {
+                response = try JSONDecoder().decode(FlushResponse.self, from: payload)
+            } catch {
+                throw uncertainFlush(error, operationId: operationId)
+            }
+            lastResponse = response
+            if response.pending != true {
+                return try validateFlushResponse(response, fallbackOperationId: operationId)
+            }
+            do {
+                try await Task.sleep(nanoseconds: delay)
+            } catch {
+                throw BridgeClientError.remoteFailure(RPCFailure(
+                    errno: "ECANCELED", mutationOutcome: "unknown", operationId: operationId
+                ))
+            }
+            delay = min(delay * 2, 5_000_000_000)
         }
+        throw BridgeClientError.remoteFailure(RPCFailure(
+            errno: "ETIMEDOUT",
+            mutationOutcome: "unknown",
+            operationId: lastResponse?.operationId ?? operationId
+        ))
+    }
+
+    private func validateFlushResponse(
+        _ response: FlushResponse,
+        fallbackOperationId: String
+    ) throws -> FlushResult {
         guard let version = response.version else {
             throw uncertainFlush(
                 BridgeClientError.malformedResponse,
-                operationId: response.operationId ?? requestedOperationId
+                operationId: response.operationId ?? fallbackOperationId
             )
         }
         guard !version.id.isEmpty, version.id.utf8.count <= 512,
               version.id.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
               version.path.hasPrefix("/"), version.path.utf8.count <= 4_096,
               version.path.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })
-        else { throw uncertainFlush(BridgeClientError.malformedResponse, operationId: response.operationId ?? requestedOperationId) }
+        else {
+            throw uncertainFlush(
+                BridgeClientError.malformedResponse,
+                operationId: response.operationId ?? fallbackOperationId
+            )
+        }
         return try FlushResult(version: version.id, recoveryPath: response.recoveryPath).validated()
     }
 
@@ -504,16 +668,22 @@ public struct DriveBridge {
         _ = try await request(op: "release", handleId: handleId)
     }
 
-    public func closeWrite(handleId: String) async throws {
+    @discardableResult
+    public func closeWrite(handleId: String) async throws -> CloseWriteResult {
         guard validHandle(handleId) else { throw BridgeClientError.invalidRead }
+        try Task.checkCancellation()
+        let payload: Data
         do {
-            _ = try await request(op: "closeWrite", handleId: handleId)
+            payload = try await request(op: "closeWrite", handleId: handleId)
         } catch {
+            if error is CancellationError { throw error }
             guard let bridgeError = error as? BridgeClientError,
                   bridgeError == .unavailable || bridgeError == .malformedResponse
             else { throw error }
-            _ = try await request(op: "closeWrite", handleId: handleId)
+            try Task.checkCancellation()
+            payload = try await request(op: "closeWrite", handleId: handleId)
         }
+        return try JSONDecoder().decode(CloseWriteResult.self, from: payload).validated()
     }
 
     public func mkdir(path: String) async throws {
@@ -595,15 +765,25 @@ public struct DriveBridge {
         }
         let data: Data
         let response: URLResponse
+        try Task.checkCancellation()
         do {
             (data, response) = try await session.data(for: request)
         } catch {
+            if error is CancellationError || Task.isCancelled {
+                throw CancellationError()
+            }
+            if let urlError = error as? URLError, urlError.code == .cancelled {
+                throw CancellationError()
+            }
             throw BridgeClientError.unavailable
         }
         guard let http = response as? HTTPURLResponse else {
             throw BridgeClientError.malformedResponse
         }
         guard http.statusCode == 200 else {
+            if (300...399).contains(http.statusCode) {
+                throw BridgeClientError.rejected
+            }
             throw http.statusCode == 401 || http.statusCode == 403
                 ? BridgeClientError.rejected : BridgeClientError.unavailable
         }
@@ -715,7 +895,7 @@ private struct CapabilitiesResponse: Decodable { let capabilities: MountCapabili
 private struct EntryResponse: Decodable { let entry: BridgeEntry }
 private struct RenameResponse: Decodable { let entry: RenameResult }
 private struct DataResponse: Decodable { let data: String }
-public struct OpenWriteResult: Decodable, Equatable {
+public struct OpenWriteResult: Decodable, Equatable, Sendable {
     public let handleId: String
     public let recoveryPath: String
     public let size: Int64
@@ -739,7 +919,24 @@ private struct FlushResponse: Decodable {
     let pending: Bool?
     let operationId: String?
 }
-public struct FlushResult: Decodable, Equatable {
+public struct CloseWriteResult: Decodable, Equatable, Sendable {
+    public let recoveryPath: String?
+
+    public init(recoveryPath: String? = nil) {
+        self.recoveryPath = recoveryPath
+    }
+
+    fileprivate func validated() throws -> Self {
+        guard recoveryPath.map({
+            $0.hasPrefix("/") && $0.utf8.count <= 4_096 &&
+                $0.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })
+        }) ?? true
+        else { throw BridgeClientError.malformedResponse }
+        return self
+    }
+}
+
+public struct FlushResult: Decodable, Equatable, Sendable {
     public let version: String
     public let recoveryPath: String?
     fileprivate func validated() throws -> Self {
@@ -752,7 +949,7 @@ public struct FlushResult: Decodable, Equatable {
         return self
     }
 }
-public struct RenameResult: Decodable, Equatable {
+public struct RenameResult: Decodable, Equatable, Sendable {
     public let id: String
     public let path: String
     public let versionId: String

@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-public struct MountDescriptor: Codable, Equatable, CustomStringConvertible {
+public struct MountDescriptor: Codable, Equatable, CustomStringConvertible, Sendable {
     public let driveId: String
     public let endpoint: String
     public let token: String
@@ -31,7 +31,7 @@ public struct MountDescriptor: Codable, Equatable, CustomStringConvertible {
 }
 
 /// Stores only the loopback endpoint and short-lived bearer shared with the File Provider process.
-public struct ConnectionStore {
+public struct ConnectionStore: Sendable {
     public let directory: URL
 
     public init(directory: URL) throws {
@@ -92,9 +92,10 @@ public struct ConnectionStore {
         var isOpen = true
         do {
             try writeAll(bytes, to: fd)
-            guard fsync(fd) == 0 else { throw BridgeClientError.rejected }
-            guard close(fd) == 0 else { throw BridgeClientError.rejected }
+            let syncResult = fsync(fd)
             isOpen = false
+            let closeResult = close(fd)
+            guard syncResult == 0, closeResult == 0 else { throw BridgeClientError.rejected }
             guard rename(temporary.path, target.path) == 0 else { throw BridgeClientError.rejected }
         } catch {
             if isOpen { _ = close(fd) }

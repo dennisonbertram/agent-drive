@@ -375,7 +375,8 @@ final class BridgeTests: XCTestCase {
             session: MockURLProtocol.makeSession()
         )
 
-        try await client.closeWrite(handleId: "stage-to-preserve")
+        let closed = try await client.closeWrite(handleId: "stage-to-preserve")
+        XCTAssertEqual(closed.recoveryPath, "/tmp/recovery.txt")
     }
 
     func testCloseWriteRetriesAnUncertainResponseForTheSameHandle() async throws {
@@ -394,7 +395,8 @@ final class BridgeTests: XCTestCase {
             session: MockURLProtocol.makeSession()
         )
 
-        try await client.closeWrite(handleId: "stage-to-preserve")
+        let closed = try await client.closeWrite(handleId: "stage-to-preserve")
+        XCTAssertNil(closed.recoveryPath)
 
         XCTAssertEqual(attempts.values, [1, 2])
     }

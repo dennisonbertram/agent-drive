@@ -1,0 +1,1258 @@
+import Darwin
+import FileProvider
+import Foundation
+import XCTest
+@testable import AgentDriveFinderCore
+
+final class ProviderLifecycleAndStableIDTests: XCTestCase {
+    private let driveId = "d1ed8a9e-82e0-4f68-900e-50737a5a6b40"
+    private let fileIdA = "11111111-1111-4111-8111-111111111111"
+    private let version1 = "22222222-2222-4222-8222-222222222222"
+    private let version2 = "33333333-3333-4333-8333-333333333333"
+    private let session1Id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    private let session2Id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+    private static func fullCapabilitiesJSON() -> [String: Any] {
+        [
+            "readOnly": false,
+            "write": true,
+            "delete": true,
+            "writePaths": [],
+            "maxReadBytes": 1_048_576,
+            "maxWriteBytes": 1_048_576,
+            "ops": [
+                "list", "stat", "read", "openWrite", "write", "truncate",
+                "finalizeWrite", "flushStatus", "closeWrite", "mkdir",
+                "unlink", "rmdir", "rename",
+            ],
+        ]
+    }
+
+    override func tearDown() {
+        LifecycleStubURLProtocol.handler = nil
+        super.tearDown()
+    }
+
+    // MARK: - 1. Connection & Capability State Actor
+
+    func testConnectionStateRecoversFromFirstCapabilityFailureAndHelperRestart() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+
+        let conn1 = try MountConnection(driveId: driveId, port: 41001, token: "token-1")
+        let desc1 = try MountDescriptor(connection: conn1, sessionId: session1Id)
+        let session1 = try store.startSession(desc1)
+
+        let capabilityCalls = ThreadSafeBox<[String]>([])
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
+            if sent["op"] as? String == "capabilities" {
+                let count = capabilityCalls.modify { list -> Int in
+                    list.append(auth)
+                    return list.count
+                }
+                // First capability call fails; second succeeds.
+                if count == 1 {
+                    throw URLError(.cannotConnectToHost)
+                }
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "capabilities": Self.fullCapabilitiesJSON()]
+                )
+            }
+            // Simulate helper restart rejecting old token on stat.
+            if auth == "Bearer token-1", sent["op"] as? String == "stat" {
+                return (
+                    HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!,
+                    Data()
+                )
+            }
+            return try LifecycleStubURLProtocol.jsonResponse(
+                url: request.url!,
+                json: [
+                    "id": id,
+                    "ok": true,
+                    "entry": [
+                        "name": "a.txt",
+                        "kind": "file",
+                        "size": 5,
+                        "mtimeMs": 1_700_000_000_000,
+                        "versionId": self.version1,
+                        "fileId": self.fileIdA,
+                    ],
+                ]
+            )
+        }
+
+        let state = ProviderConnectionState(
+            store: store,
+            driveId: driveId,
+            session: LifecycleStubURLProtocol.makeSession()
+        )
+
+        // First capability fetch fails and is evicted (not cached).
+        do {
+            _ = try await state.activeSession()
+            XCTFail("Expected first capability fetch to fail")
+        } catch let error as BridgeClientError {
+            XCTAssertEqual(error, .unavailable)
+        }
+        let cachedAfterFailure = await state.currentCachedCapabilities
+        XCTAssertNil(cachedAfterFailure)
+
+        // Second capability fetch succeeds and caches for session 1.
+        let active1 = try await state.activeSession()
+        XCTAssertEqual(active1.descriptor.sessionId, session1Id)
+        let active1Cached = try await state.activeSession()
+        XCTAssertEqual(active1Cached.descriptor.sessionId, session1Id)
+        XCTAssertEqual(capabilityCalls.value, ["Bearer token-1", "Bearer token-1"])
+
+        // Helper restarts with a new port, token, and sessionId.
+        try session1.close()
+        let conn2 = try MountConnection(driveId: driveId, port: 41002, token: "token-2")
+        let desc2 = try MountDescriptor(connection: conn2, sessionId: session2Id)
+        let session2 = try store.startSession(desc2)
+        defer { try? session2.close() }
+
+        // Next operation automatically reloads descriptor and fetches fresh capabilities.
+        let entry = try await state.withSession { session in
+            try await session.bridge.stat(path: "/a.txt")
+        }
+        XCTAssertEqual(entry.stableFileId, fileIdA)
+        let currentDesc = await state.currentDescriptor
+        XCTAssertEqual(currentDesc?.sessionId, session2Id)
+        XCTAssertEqual(capabilityCalls.value, ["Bearer token-1", "Bearer token-1", "Bearer token-2"])
+    }
+
+    func testInvalidateCancelsInFlightCapabilityFetchWithoutStalePublication() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41003, token: "token-1")
+        let desc = try MountDescriptor(connection: conn, sessionId: session1Id)
+        let mountSession = try store.startSession(desc)
+        defer { try? mountSession.close() }
+
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            entered.signal()
+            _ = release.wait(timeout: .now() + 2)
+            return try LifecycleStubURLProtocol.jsonResponse(
+                url: request.url!,
+                json: ["id": id, "ok": true, "capabilities": Self.fullCapabilitiesJSON()]
+            )
+        }
+
+        let state = ProviderConnectionState(
+            store: store,
+            driveId: driveId,
+            session: LifecycleStubURLProtocol.makeSession()
+        )
+
+        let fetchTask = Task {
+            try await state.activeSession()
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+
+        await state.invalidate()
+        release.signal()
+
+        do {
+            _ = try await fetchTask.value
+            XCTFail("Expected invalidated fetch to fail")
+        } catch {
+            // Either CancellationError or BridgeClientError.unavailable is expected.
+            XCTAssertTrue(error is CancellationError || (error as? BridgeClientError) == .unavailable)
+        }
+        let invalidated = await state.isInvalidated
+        let cached = await state.currentCachedCapabilities
+        XCTAssertTrue(invalidated)
+        XCTAssertNil(cached, "Late callback after invalidate must not publish capabilities")
+    }
+
+    // MARK: - 2. Stable File Provider IDs, Rename/Reparent, Restart, and Legacy Transition
+
+    func testStableFileIdPreservedAcrossRenameReparentAndExtensionRestart() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41004, token: "token-1")
+        let desc = try MountDescriptor(connection: conn, sessionId: session1Id)
+        let mountSession = try store.startSession(desc)
+        defer { try? mountSession.close() }
+
+        let fileState = ThreadSafeBox<(path: String, version: String)>((path: "/work/old.txt", version: version1))
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            let op = try XCTUnwrap(sent["op"] as? String)
+            switch op {
+            case "capabilities":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "capabilities": Self.fullCapabilitiesJSON()]
+                )
+            case "list":
+                let listPath = sent["path"] as? String
+                let current = fileState.value
+                var entries: [[String: Any]] = []
+                if listPath == "/" {
+                    entries.append(["name": "work", "kind": "directory", "size": 0, "mtimeMs": 10])
+                    entries.append(["name": "archive", "kind": "directory", "size": 0, "mtimeMs": 10])
+                } else if listPath == ItemPath.parentPath(for: current.path) {
+                    entries.append([
+                        "name": (current.path as NSString).lastPathComponent,
+                        "kind": "file",
+                        "size": 12,
+                        "mtimeMs": 20,
+                        "versionId": current.version,
+                        "fileId": self.fileIdA,
+                    ])
+                }
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "entries": entries, "nextCursor": NSNull()]
+                )
+            case "stat":
+                let path = sent["path"] as? String
+                let current = fileState.value
+                if path == current.path {
+                    return try LifecycleStubURLProtocol.jsonResponse(
+                        url: request.url!,
+                        json: [
+                            "id": id,
+                            "ok": true,
+                            "entry": [
+                                "name": (current.path as NSString).lastPathComponent,
+                                "kind": "file",
+                                "size": 12,
+                                "mtimeMs": 20,
+                                "versionId": current.version,
+                                "fileId": self.fileIdA,
+                            ],
+                        ]
+                    )
+                }
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": false, "errno": "ENOENT"]
+                )
+            case "rename":
+                let dest = try XCTUnwrap(sent["destinationPath"] as? String)
+                fileState.set((path: dest, version: self.version2))
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: [
+                        "id": id,
+                        "ok": true,
+                        "entry": ["id": self.fileIdA, "path": dest, "versionId": self.version2],
+                    ]
+                )
+            default:
+                throw BridgeClientError.malformedResponse
+            }
+        }
+
+        let indexURL = dir.appendingPathComponent("item-index-\(driveId).json")
+        let state1 = ProviderConnectionState(
+            store: store,
+            driveId: driveId,
+            session: LifecycleStubURLProtocol.makeSession()
+        )
+        let identity1 = ItemIdentityStore(storageURL: indexURL)
+        let core1 = ProviderCore(
+            connectionState: state1,
+            identityStore: identity1,
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir }
+        )
+
+        // Enumerate /work to discover /work/old.txt with stable fileId.
+        let workDirId = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/work"))
+        let enumerator = try core1.enumerator(for: workDirId)
+        let initialItems = try await enumerateAll(enumerator)
+        XCTAssertEqual(initialItems.count, 1)
+        let originalItem = try XCTUnwrap(initialItems.first)
+        XCTAssertEqual(originalItem.itemIdentifier.rawValue, "f:\(fileIdA)")
+        XCTAssertEqual(originalItem.parentItemIdentifier, workDirId)
+        XCTAssertTrue(originalItem.capabilities.contains(.allowsRenaming))
+        XCTAssertTrue(originalItem.capabilities.contains(.allowsReparenting))
+
+        // Rename + reparent /work/old.txt -> /archive/renamed.txt.
+        let archiveDirId = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/archive"))
+        let (renamedItem, _) = try await core1.modifyItem(
+            identifier: originalItem.itemIdentifier,
+            parentIdentifier: archiveDirId,
+            filename: "renamed.txt",
+            baseVersion: originalItem.itemVersion,
+            changedFields: [.filename, .parentItemIdentifier],
+            contents: nil,
+            progress: Progress(totalUnitCount: 1)
+        )
+        XCTAssertEqual(renamedItem.itemIdentifier, originalItem.itemIdentifier, "Identifier must stay stable across rename/reparent")
+        XCTAssertEqual(renamedItem.parentItemIdentifier, archiveDirId)
+        XCTAssertEqual(renamedItem.filename, "renamed.txt")
+
+        // Simulate extension restart: fresh ProviderConnectionState + ItemIdentityStore reading persisted index.
+        let state2 = ProviderConnectionState(
+            store: store,
+            driveId: driveId,
+            session: LifecycleStubURLProtocol.makeSession()
+        )
+        let identity2 = ItemIdentityStore(storageURL: indexURL)
+        let core2 = ProviderCore(
+            connectionState: state2,
+            identityStore: identity2,
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir }
+        )
+        let lookedUpAfterRestart = try await core2.item(for: originalItem.itemIdentifier)
+        XCTAssertEqual(lookedUpAfterRestart.itemIdentifier, originalItem.itemIdentifier)
+        XCTAssertEqual(lookedUpAfterRestart.filename, "renamed.txt")
+        XCTAssertEqual(lookedUpAfterRestart.parentItemIdentifier, archiveDirId)
+
+        // Simulate extension restart with NO persisted index (cold cache) — bounded BFS resolves stable ID!
+        let identityCold = ItemIdentityStore(storageURL: nil)
+        let coreCold = ProviderCore(
+            connectionState: state2,
+            identityStore: identityCold,
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir }
+        )
+        let lookedUpCold = try await coreCold.item(for: originalItem.itemIdentifier)
+        XCTAssertEqual(lookedUpCold.itemIdentifier, originalItem.itemIdentifier)
+        XCTAssertEqual(lookedUpCold.filename, "renamed.txt")
+    }
+
+    func testLegacyPathIdentifierSignalsReenumerationAndNeverTreatsAsDifferentItem() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41005, token: "token-1")
+        let desc = try MountDescriptor(connection: conn, sessionId: session1Id)
+        let mountSession = try store.startSession(desc)
+        defer { try? mountSession.close() }
+
+        let sendFileId = ThreadSafeBox<Bool>(true)
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            if sent["op"] as? String == "capabilities" {
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "capabilities": Self.fullCapabilitiesJSON()]
+                )
+            }
+            var entry: [String: Any] = [
+                "name": "doc.txt",
+                "kind": "file",
+                "size": 4,
+                "mtimeMs": 100,
+                "versionId": self.version1,
+            ]
+            if sendFileId.value {
+                entry["fileId"] = self.fileIdA
+            }
+            return try LifecycleStubURLProtocol.jsonResponse(
+                url: request.url!,
+                json: ["id": id, "ok": true, "entry": entry]
+            )
+        }
+
+        let legacySignals = ThreadSafeBox<Int>(0)
+        let state = ProviderConnectionState(
+            store: store,
+            driveId: driveId,
+            session: LifecycleStubURLProtocol.makeSession()
+        )
+        let identity = ItemIdentityStore(
+            storageURL: nil,
+            onLegacyIdentifierEncountered: { legacySignals.modify { $0 += 1 } }
+        )
+        let core = ProviderCore(
+            connectionState: state,
+            identityStore: identity,
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir },
+            onLegacyIdentifierEncountered: { legacySignals.modify { $0 += 1 } }
+        )
+
+        let legacyId = NSFileProviderItemIdentifier(ItemPath.identifier(for: "/doc.txt"))
+
+        // When bridge provides stable fileId, legacy p: identifier triggers re-enumeration and returns ENOENT.
+        do {
+            _ = try await core.item(for: legacyId)
+            XCTFail("Expected legacy identifier to force re-enumeration via ENOENT")
+        } catch let error as BridgeClientError {
+            XCTAssertEqual(error, .remote("ENOENT"))
+        }
+        XCTAssertEqual(legacySignals.value, 1)
+
+        // When an older bridge omits fileId, compatibility window resolves item WITHOUT rename/reparent capabilities.
+        sendFileId.set(false)
+        let compatItem = try await core.item(for: legacyId)
+        XCTAssertFalse(compatItem.capabilities.contains(.allowsRenaming))
+        XCTAssertFalse(compatItem.capabilities.contains(.allowsReparenting))
+
+        // Enforce gate in modifyItem: rename is rejected when no stable fileId exists.
+        do {
+            _ = try await core.modifyItem(
+                identifier: legacyId,
+                parentIdentifier: .rootContainer,
+                filename: "doc-renamed.txt",
+                baseVersion: compatItem.itemVersion,
+                changedFields: [.filename],
+                contents: nil,
+                progress: Progress(totalUnitCount: 1)
+            )
+            XCTFail("Expected rename without stable fileId to be rejected")
+        } catch let error as BridgeClientError {
+            XCTAssertEqual(error, .rejected)
+        }
+    }
+
+    // MARK: - 3. Coherent Enumeration Snapshots, Anchors, and Restart Recovery
+
+    func testMultiPageEnumerationFailureDoesNotPublishPartialSnapshotOrAdvanceAnchor() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41006, token: "token-1")
+        let desc = try MountDescriptor(connection: conn, sessionId: session1Id)
+        let mountSession = try store.startSession(desc)
+        defer { try? mountSession.close() }
+
+        let failPage2 = ThreadSafeBox<Bool>(true)
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            if sent["op"] as? String == "capabilities" {
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "capabilities": Self.fullCapabilitiesJSON()]
+                )
+            }
+            let cursor = sent["cursor"] as? String
+            if cursor == nil {
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: [
+                        "id": id,
+                        "ok": true,
+                        "entries": [[
+                            "name": "page1.txt",
+                            "kind": "file",
+                            "size": 1,
+                            "mtimeMs": 1,
+                            "versionId": self.version1,
+                            "fileId": self.fileIdA,
+                        ]],
+                        "nextCursor": "cursor-2",
+                    ]
+                )
+            }
+            if failPage2.value {
+                throw URLError(.networkConnectionLost)
+            }
+            return try LifecycleStubURLProtocol.jsonResponse(
+                url: request.url!,
+                json: [
+                    "id": id,
+                    "ok": true,
+                    "entries": [[
+                        "name": "page2.txt",
+                        "kind": "file",
+                        "size": 2,
+                        "mtimeMs": 2,
+                        "versionId": self.version2,
+                        "fileId": "44444444-4444-4444-8444-444444444444",
+                    ]],
+                    "nextCursor": NSNull(),
+                ]
+            )
+        }
+
+        let state = ProviderConnectionState(
+            store: store,
+            driveId: driveId,
+            session: LifecycleStubURLProtocol.makeSession()
+        )
+        let enumerator = ProviderDirectoryEnumerator(
+            path: "/",
+            connectionState: state,
+            identityStore: ItemIdentityStore()
+        )
+        let initialAnchor = enumerator.currentPublishedAnchorData
+        XCTAssertEqual(initialAnchor, ProviderEnumerationState.initialSyncAnchor)
+
+        // Page 1 succeeds, page 2 fails -> published snapshot & anchor MUST remain untouched!
+        do {
+            _ = try await enumerateAll(enumerator)
+            XCTFail("Expected page 2 failure")
+        } catch {
+            XCTAssertTrue(enumerator.currentPublishedSnapshot.isEmpty, "Partial page 1 must not mutate published snapshot")
+            XCTAssertEqual(enumerator.currentPublishedAnchorData, initialAnchor, "Failed enumeration must not advance anchor")
+        }
+
+        // Now page 2 succeeds -> atomic publication of both items and a fresh anchor.
+        failPage2.set(false)
+        let items = try await enumerateAll(enumerator)
+        XCTAssertEqual(items.count, 2)
+        XCTAssertEqual(enumerator.currentPublishedSnapshot.count, 2)
+        let publishedAnchor = enumerator.currentPublishedAnchorData
+        XCTAssertNotEqual(publishedAnchor, initialAnchor)
+
+        // Simulate restart: new enumerator receives old anchor -> returns syncAnchorExpired (-1002),
+        // then recovers via full enumeration.
+        let restartedEnumerator = ProviderDirectoryEnumerator(
+            path: "/",
+            connectionState: state,
+            identityStore: ItemIdentityStore()
+        )
+        let changeResult = await enumerateChanges(
+            restartedEnumerator,
+            from: NSFileProviderSyncAnchor(rawValue: publishedAnchor)
+        )
+        XCTAssertEqual((changeResult.error as NSError?)?.domain, NSFileProviderErrorDomain)
+        XCTAssertEqual((changeResult.error as NSError?)?.code, NSFileProviderError.syncAnchorExpired.rawValue)
+
+        let recoveredItems = try await enumerateAll(restartedEnumerator)
+        XCTAssertEqual(recoveredItems.count, 2)
+        let recoveredAnchor = restartedEnumerator.currentPublishedAnchorData
+        let followUpChanges = await enumerateChanges(
+            restartedEnumerator,
+            from: NSFileProviderSyncAnchor(rawValue: recoveredAnchor)
+        )
+        XCTAssertNil(followUpChanges.error)
+    }
+
+    // MARK: - 4. Cursor Cycles in All Three Loops
+
+    func testCursorCyclesFailOnceInItemEnumerationChangeEnumerationAndRecursiveDelete() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41007, token: "token-1")
+        let desc = try MountDescriptor(connection: conn, sessionId: session1Id)
+        let mountSession = try store.startSession(desc)
+        defer { try? mountSession.close() }
+
+        let listCalls = ThreadSafeBox<Int>(0)
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            if sent["op"] as? String == "capabilities" {
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "capabilities": Self.fullCapabilitiesJSON()]
+                )
+            }
+            if sent["op"] as? String == "list" {
+                listCalls.modify { $0 += 1 }
+                // Cyclic cursor: nil -> "c1" -> "c1"
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "entries": [], "nextCursor": "c1"]
+                )
+            }
+            return try LifecycleStubURLProtocol.jsonResponse(
+                url: request.url!,
+                json: ["id": id, "ok": true]
+            )
+        }
+
+        let state = ProviderConnectionState(
+            store: store,
+            driveId: driveId,
+            session: LifecycleStubURLProtocol.makeSession()
+        )
+        let identity = ItemIdentityStore()
+        let enumerator = ProviderDirectoryEnumerator(
+            path: "/",
+            connectionState: state,
+            identityStore: identity,
+            maxPages: 16
+        )
+
+        // 1. Item enumeration cycle fails promptly (on page 2 when "c1" repeats).
+        do {
+            _ = try await enumerateAll(enumerator)
+            XCTFail("Expected cursor cycle to fail in enumerateItems")
+        } catch {
+            XCTAssertEqual(listCalls.value, 2)
+        }
+
+        // 2. Change enumeration cycle fails promptly.
+        listCalls.set(0)
+        let changeResult = await enumerateChanges(
+            enumerator,
+            from: NSFileProviderSyncAnchor(rawValue: enumerator.currentPublishedAnchorData)
+        )
+        XCTAssertNotNil(changeResult.error)
+        XCTAssertEqual(listCalls.value, 2)
+
+        // 3. Recursive removal cycle fails promptly.
+        listCalls.set(0)
+        let core = ProviderCore(
+            connectionState: state,
+            identityStore: identity,
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir },
+            maxPages: 16
+        )
+        let bridge = DriveBridge(connection: conn, session: LifecycleStubURLProtocol.makeSession())
+        do {
+            try await core.removeRecursively(path: "/dir", client: bridge, maxPages: 16)
+            XCTFail("Expected cursor cycle to fail in removeRecursively")
+        } catch let error as BridgeClientError {
+            XCTAssertEqual(error, .malformedResponse)
+            XCTAssertEqual(listCalls.value, 2)
+        }
+    }
+
+    // MARK: - 5. Cancellation in Recursive Delete
+
+    func testCancellationBeforeAndAfterOneRecursiveChildPreventsLaterDeletes() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41008, token: "token-1")
+        let desc = try MountDescriptor(connection: conn, sessionId: session1Id)
+        let mountSession = try store.startSession(desc)
+        defer { try? mountSession.close() }
+
+        let deletedPaths = ThreadSafeBox<[String]>([])
+        let cancelHandle = ThreadSafeBox<Task<Void, Error>?>(nil)
+
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            let op = try XCTUnwrap(sent["op"] as? String)
+            switch op {
+            case "list":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: [
+                        "id": id,
+                        "ok": true,
+                        "entries": [
+                            ["name": "first.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": self.version1, "fileId": self.fileIdA],
+                            ["name": "second.txt", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": self.version2, "fileId": "44444444-4444-4444-8444-444444444444"],
+                        ],
+                        "nextCursor": NSNull(),
+                    ]
+                )
+            case "unlink", "rmdir":
+                let path = try XCTUnwrap(sent["path"] as? String)
+                deletedPaths.modify { $0.append("\(op):\(path)") }
+                if path == "/dir/first.txt" {
+                    cancelHandle.value?.cancel()
+                }
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true]
+                )
+            default:
+                throw BridgeClientError.malformedResponse
+            }
+        }
+
+        let state = ProviderConnectionState(
+            store: store,
+            driveId: driveId,
+            session: LifecycleStubURLProtocol.makeSession()
+        )
+        let core = ProviderCore(
+            connectionState: state,
+            identityStore: ItemIdentityStore(),
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir }
+        )
+        let bridge = DriveBridge(connection: conn, session: LifecycleStubURLProtocol.makeSession())
+
+        // Case A: Cancelled before starting -> zero destructive RPCs.
+        let preCancelled = Task {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            try await core.removeRecursively(path: "/dir", client: bridge)
+        }
+        preCancelled.cancel()
+        do {
+            try await preCancelled.value
+            XCTFail("Expected CancellationError")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+            let mapped = providerError(error, context: .mutation)
+            XCTAssertEqual(mapped.domain, NSCocoaErrorDomain)
+            XCTAssertEqual(mapped.code, NSUserCancelledError)
+            XCTAssertTrue(deletedPaths.value.isEmpty)
+        }
+
+        // Case B: Cancelled after first child is unlinked -> second child and rmdir are NOT executed.
+        let task = Task {
+            try await core.removeRecursively(path: "/dir", client: bridge)
+        }
+        cancelHandle.set(task)
+        do {
+            try await task.value
+            XCTFail("Expected CancellationError after first child")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+            let mapped = providerError(error, context: .mutation)
+            XCTAssertEqual(mapped.domain, NSCocoaErrorDomain)
+            XCTAssertEqual(mapped.code, NSUserCancelledError)
+            XCTAssertEqual(deletedPaths.value, ["unlink:/dir/first.txt"])
+        }
+    }
+
+    // MARK: - 6. Cancellation During Finalize / Status Polling & Reconciliation by Operation ID
+
+    func testCancellationDuringFinalizeDoesNotRetryAndReconcilesByOperationId() async throws {
+        let conn = try MountConnection(driveId: driveId, port: 41009, token: "token-1")
+        let finalizeCalls = ThreadSafeBox<Int>(0)
+        let seenOperationId = ThreadSafeBox<String?>(nil)
+        let enteredFinalize = DispatchSemaphore(value: 0)
+        let allowFinalizeReturn = DispatchSemaphore(value: 0)
+
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            let op = try XCTUnwrap(sent["op"] as? String)
+            if op == "finalizeWrite" {
+                finalizeCalls.modify { $0 += 1 }
+                seenOperationId.set(sent["operationId"] as? String)
+                enteredFinalize.signal()
+                _ = allowFinalizeReturn.wait(timeout: .now() + 2)
+                throw URLError(.cancelled)
+            }
+            if op == "flushStatus" {
+                XCTAssertEqual(sent["operationId"] as? String, seenOperationId.value)
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: [
+                        "id": id,
+                        "ok": true,
+                        "version": ["id": self.version2, "path": "/work/file.txt"],
+                    ]
+                )
+            }
+            throw BridgeClientError.malformedResponse
+        }
+
+        let bridge = DriveBridge(connection: conn, session: LifecycleStubURLProtocol.makeSession())
+        let task = Task {
+            try await bridge.finalizeWrite(handleId: "stage-ambiguous")
+        }
+        XCTAssertEqual(enteredFinalize.wait(timeout: .now() + 2), .success)
+        task.cancel()
+        allowFinalizeReturn.signal()
+
+        var ambiguousOpId: String?
+        do {
+            _ = try await task.value
+            XCTFail("Expected ambiguous cancellation failure")
+        } catch BridgeClientError.remoteFailure(let failure) {
+            XCTAssertEqual(failure.errno, "ECANCELED")
+            XCTAssertEqual(failure.mutationOutcome, "unknown")
+            XCTAssertNotNil(failure.operationId)
+            ambiguousOpId = failure.operationId
+        }
+        // Must NOT have issued a retry!
+        XCTAssertEqual(finalizeCalls.value, 1)
+
+        // Reconcile the ambiguous submitted operation by operationId.
+        let reconciled = try await bridge.flushStatus(
+            handleId: "stage-ambiguous",
+            operationId: try XCTUnwrap(ambiguousOpId)
+        )
+        XCTAssertEqual(reconciled.version, version2)
+    }
+
+    // MARK: - 7. Recovery Path Preservation on Close & Conflict Flow
+
+    func testUnsubmittedStageClosePreservesRecoveryPathAndConflictErrorIsDiscoverable() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41010, token: "token-1")
+        let desc = try MountDescriptor(connection: conn, sessionId: session1Id)
+        let mountSession = try store.startSession(desc)
+        defer { try? mountSession.close() }
+
+        let sourceFile = dir.appendingPathComponent("local.txt")
+        try Data("hello".utf8).write(to: sourceFile)
+
+        let mode = ThreadSafeBox<String>("cancelBeforeFlush")
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            let op = try XCTUnwrap(sent["op"] as? String)
+            switch op {
+            case "capabilities":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "capabilities": Self.fullCapabilitiesJSON()]
+                )
+            case "openWrite":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: [
+                        "id": id,
+                        "ok": true,
+                        "handleId": "stage-rec",
+                        "recoveryPath": "/tmp/initial-recovery.txt",
+                        "size": 0,
+                    ]
+                )
+            case "truncate":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "size": 5]
+                )
+            case "write":
+                if mode.value == "cancelBeforeFlush" {
+                    return try LifecycleStubURLProtocol.jsonResponse(
+                        url: request.url!,
+                        json: ["id": id, "ok": false, "errno": "EIO"]
+                    )
+                }
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "bytesWritten": 5]
+                )
+            case "closeWrite":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "recoveryPath": "/tmp/closed-recovery.txt"]
+                )
+            case "finalizeWrite":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: [
+                        "id": id,
+                        "ok": false,
+                        "errno": "ESTALE",
+                        "recoveryPath": "/tmp/conflict-recovery.txt",
+                        "currentVersionId": self.version2,
+                    ]
+                )
+            default:
+                throw BridgeClientError.malformedResponse
+            }
+        }
+
+        let refreshedParents = ThreadSafeBox<[NSFileProviderItemIdentifier]>([])
+        let state = ProviderConnectionState(
+            store: store,
+            driveId: driveId,
+            session: LifecycleStubURLProtocol.makeSession()
+        )
+        let core = ProviderCore(
+            connectionState: state,
+            identityStore: ItemIdentityStore(),
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir },
+            onConflictRefresh: { parent in refreshedParents.modify { $0.append(parent) } }
+        )
+
+        // Case A: Unsubmitted stage fails during write -> closeWrite returns recoveryPath and it is preserved!
+        do {
+            _ = try await core.createItem(
+                parentIdentifier: .rootContainer,
+                filename: "local.txt",
+                isDirectory: false,
+                contents: sourceFile,
+                fields: [.contents],
+                progress: Progress(totalUnitCount: 5)
+            )
+            XCTFail("Expected write failure")
+        } catch BridgeClientError.remoteFailure(let failure) {
+            XCTAssertEqual(failure.recoveryPath, "/tmp/closed-recovery.txt")
+        }
+
+        // Case B: ESTALE conflict on finalizeWrite -> cannotSynchronize (-2005) + discoverable recoveryPath + parent refresh.
+        mode.set("conflict")
+        do {
+            _ = try await core.createItem(
+                parentIdentifier: .rootContainer,
+                filename: "local.txt",
+                isDirectory: false,
+                contents: sourceFile,
+                fields: [.contents],
+                progress: Progress(totalUnitCount: 5)
+            )
+            XCTFail("Expected ESTALE conflict")
+        } catch {
+            let mapped = providerError(error, context: .mutation)
+            XCTAssertEqual(mapped.domain, NSFileProviderErrorDomain)
+            XCTAssertEqual(mapped.code, NSFileProviderError.cannotSynchronize.rawValue)
+            XCTAssertEqual(mapped.userInfo[NSFilePathErrorKey] as? String, "/tmp/conflict-recovery.txt")
+            XCTAssertEqual(mapped.userInfo["AgentDriveRecoveryPath"] as? String, "/tmp/conflict-recovery.txt")
+            XCTAssertEqual(mapped.userInfo["AgentDriveCurrentVersionId"] as? String, version2)
+            XCTAssertNotNil(mapped.userInfo[NSLocalizedRecoverySuggestionErrorKey])
+            XCTAssertEqual(refreshedParents.value, [.rootContainer])
+        }
+    }
+
+    // MARK: - 8. Injected fsync Failure Closes FD Exactly Once in Both Fetch Paths
+
+    func testFsyncFailureClosesFileDescriptorExactlyOnceInFullAndPartialFetch() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41011, token: "token-1")
+        let desc = try MountDescriptor(connection: conn, sessionId: session1Id)
+        let mountSession = try store.startSession(desc)
+        defer { try? mountSession.close() }
+
+        let payload = Data("abcdefgh".utf8)
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            switch sent["op"] as? String {
+            case "capabilities":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "capabilities": Self.fullCapabilitiesJSON()]
+                )
+            case "stat":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: [
+                        "id": id,
+                        "ok": true,
+                        "entry": [
+                            "name": "data.bin",
+                            "kind": "file",
+                            "size": payload.count,
+                            "mtimeMs": 100,
+                            "versionId": self.version1,
+                            "fileId": self.fileIdA,
+                        ],
+                    ]
+                )
+            case "read":
+                let offset = sent["offset"] as? Int ?? 0
+                let size = sent["size"] as? Int ?? payload.count
+                let slice = payload.subdata(in: offset..<min(payload.count, offset + size))
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "data": slice.base64EncodedString()]
+                )
+            default:
+                throw BridgeClientError.malformedResponse
+            }
+        }
+
+        let closeCounts = ThreadSafeBox<[Int32: Int]>([:])
+        let failingFsyncOps = FileDescriptorOps(
+            fsync: { _ in
+                errno = EIO
+                return -1
+            },
+            close: { fd in
+                closeCounts.modify { counts in counts[fd, default: 0] += 1 }
+                return Darwin.close(fd)
+            }
+        )
+
+        let state = ProviderConnectionState(
+            store: store,
+            driveId: driveId,
+            session: LifecycleStubURLProtocol.makeSession()
+        )
+        let identity = ItemIdentityStore()
+        await identity.record(
+            path: "/data.bin",
+            entry: BridgeEntry(
+                name: "data.bin",
+                kind: "file",
+                size: Int64(payload.count),
+                mtimeMs: 100,
+                versionId: version1,
+                fileId: fileIdA
+            )
+        )
+        let core = ProviderCore(
+            connectionState: state,
+            identityStore: identity,
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir },
+            fdOps: failingFsyncOps
+        )
+        let itemId = NSFileProviderItemIdentifier(ItemPath.fileIdentifier(for: fileIdA))
+
+        // Full fetch path
+        do {
+            _ = try await core.fetchContents(for: itemId, version: nil, progress: Progress())
+            XCTFail("Expected fsync failure on full fetch")
+        } catch let error as BridgeClientError {
+            XCTAssertEqual(error, .unavailable)
+        }
+        XCTAssertEqual(closeCounts.value.count, 1)
+        XCTAssertEqual(closeCounts.value.values.first, 1, "Full fetch must close FD exactly once when fsync fails")
+
+        // Partial fetch path
+        closeCounts.set([:])
+        let itemVersion = NSFileProviderItemVersion(
+            contentVersion: Data(version1.utf8),
+            metadataVersion: Data("m".utf8)
+        )
+        do {
+            _ = try await core.fetchPartialContents(
+                for: itemId,
+                version: itemVersion,
+                minimalRange: NSRange(location: 0, length: 4),
+                aligningTo: 4,
+                progress: Progress()
+            )
+            XCTFail("Expected fsync failure on partial fetch")
+        } catch let error as BridgeClientError {
+            XCTAssertEqual(error, .unavailable)
+        }
+        XCTAssertEqual(closeCounts.value.count, 1)
+        XCTAssertEqual(closeCounts.value.values.first, 1, "Partial fetch must close FD exactly once when fsync fails")
+    }
+
+    // MARK: - 9. Owned Ephemeral URLSession & Redirect Refusal
+
+    func testDriveBridgeDefaultsToOwnedEphemeralSessionAndRefusesRedirects() async throws {
+        let conn = try MountConnection(driveId: driveId, port: 41012, token: "token-secret")
+        let defaultBridge = DriveBridge(connection: conn)
+
+        XCTAssertTrue(defaultBridge.session !== URLSession.shared, "Production DriveBridge must not use URLSession.shared")
+        XCTAssertNil(defaultBridge.session.configuration.urlCache)
+        XCTAssertNil(defaultBridge.session.configuration.httpCookieStorage)
+        XCTAssertFalse(defaultBridge.session.configuration.httpShouldSetCookies)
+        XCTAssertNil(defaultBridge.session.configuration.urlCredentialStorage)
+
+        // Verify redirect refusal against a real loopback HTTP server using DriveBridge's default owned session.
+        let (port, acceptCount, serverTask) = try startOneShotRedirectServer()
+        defer { serverTask.cancel() }
+
+        let redirectConn = try MountConnection(driveId: driveId, port: port, token: "token-secret")
+        let bridge = DriveBridge(connection: redirectConn)
+        do {
+            _ = try await bridge.capabilities()
+            XCTFail("Expected HTTP redirect to be refused")
+        } catch let error as BridgeClientError {
+            XCTAssertEqual(error, .rejected)
+        }
+        XCTAssertEqual(acceptCount.value, 1, "Redirect target must never be requested")
+    }
+
+    private func startOneShotRedirectServer() throws -> (Int, ThreadSafeBox<Int>, Task<Void, Never>) {
+        let serverFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(serverFD, 0)
+        var reuse: Int32 = 1
+        setsockopt(serverFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(serverFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0, Darwin.listen(serverFD, 4) == 0 else {
+            _ = Darwin.close(serverFD)
+            throw BridgeClientError.unavailable
+        }
+
+        var boundAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameResult = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(serverFD, $0, &addrLen)
+            }
+        }
+        guard nameResult == 0 else {
+            _ = Darwin.close(serverFD)
+            throw BridgeClientError.unavailable
+        }
+        let port = Int(UInt16(bigEndian: boundAddr.sin_port))
+        let acceptCount = ThreadSafeBox<Int>(0)
+
+        let task = Task.detached {
+            defer { _ = Darwin.close(serverFD) }
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.accept(serverFD, $0, &clientLen)
+                }
+            }
+            guard clientFD >= 0 else { return }
+            defer { _ = Darwin.close(clientFD) }
+            acceptCount.modify { $0 += 1 }
+            var buffer = [UInt8](repeating: 0, count: 4_096)
+            _ = Darwin.read(clientFD, &buffer, buffer.count)
+            let response = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(port)/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            _ = response.withCString { ptr in
+                Darwin.write(clientFD, ptr, strlen(ptr))
+            }
+        }
+        return (port, acceptCount, task)
+    }
+
+    // MARK: - Helpers
+
+    private func makeTempDir() -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ad-pr7-test-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    private func enumerateAll(_ enumerator: NSFileProviderEnumerator) async throws -> [FileProviderItem] {
+        var collected: [FileProviderItem] = []
+        var nextPage: NSFileProviderPage? = NSFileProviderPage.initialPageSortedByName as NSFileProviderPage
+        while let page = nextPage {
+            let result = await withCheckedContinuation { (continuation: CheckedContinuation<(items: [FileProviderItem], next: NSFileProviderPage?, error: Error?), Never>) in
+                let observer = CollectingEnumerationObserver(continuation: continuation)
+                enumerator.enumerateItems(for: observer, startingAt: page)
+            }
+            if let error = result.error { throw error }
+            collected.append(contentsOf: result.items)
+            nextPage = result.next
+        }
+        return collected
+    }
+
+    private func enumerateChanges(
+        _ enumerator: NSFileProviderEnumerator,
+        from anchor: NSFileProviderSyncAnchor
+    ) async -> (updated: [FileProviderItem], deleted: [NSFileProviderItemIdentifier], nextAnchor: NSFileProviderSyncAnchor?, error: Error?) {
+        await withCheckedContinuation { continuation in
+            let observer = CollectingChangeObserver(continuation: continuation)
+            enumerator.enumerateChanges!(for: observer, from: anchor)
+        }
+    }
+}
+
+private final class CollectingEnumerationObserver: NSObject, NSFileProviderEnumerationObserver {
+    private let continuation: CheckedContinuation<(items: [FileProviderItem], next: NSFileProviderPage?, error: Error?), Never>
+    private var items: [FileProviderItem] = []
+
+    init(continuation: CheckedContinuation<(items: [FileProviderItem], next: NSFileProviderPage?, error: Error?), Never>) {
+        self.continuation = continuation
+    }
+
+    func didEnumerate(_ updatedItems: [NSFileProviderItemProtocol]) {
+        items.append(contentsOf: updatedItems.compactMap { $0 as? FileProviderItem })
+    }
+
+    func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
+        continuation.resume(returning: (items, nextPage, nil))
+    }
+
+    func finishEnumeratingWithError(_ error: Error) {
+        continuation.resume(returning: (items, nil, error))
+    }
+}
+
+private final class CollectingChangeObserver: NSObject, NSFileProviderChangeObserver {
+    private let continuation: CheckedContinuation<(updated: [FileProviderItem], deleted: [NSFileProviderItemIdentifier], nextAnchor: NSFileProviderSyncAnchor?, error: Error?), Never>
+    private var updated: [FileProviderItem] = []
+    private var deleted: [NSFileProviderItemIdentifier] = []
+
+    init(continuation: CheckedContinuation<(updated: [FileProviderItem], deleted: [NSFileProviderItemIdentifier], nextAnchor: NSFileProviderSyncAnchor?, error: Error?), Never>) {
+        self.continuation = continuation
+    }
+
+    func didUpdate(_ updatedItems: [NSFileProviderItemProtocol]) {
+        updated.append(contentsOf: updatedItems.compactMap { $0 as? FileProviderItem })
+    }
+
+    func didDeleteItems(withIdentifiers deletedItemIdentifiers: [NSFileProviderItemIdentifier]) {
+        deleted.append(contentsOf: deletedItemIdentifiers)
+    }
+
+    func finishEnumeratingChanges(upTo anchor: NSFileProviderSyncAnchor, moreComing: Bool) {
+        continuation.resume(returning: (updated, deleted, anchor, nil))
+    }
+
+    func finishEnumeratingWithError(_ error: Error) {
+        continuation.resume(returning: (updated, deleted, nil, error))
+    }
+}
+
+private final class ThreadSafeBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value
+    init(_ value: Value) { self.storage = value }
+    var value: Value { lock.withLock { storage } }
+    func set(_ value: Value) { lock.withLock { storage = value } }
+    @discardableResult
+    func modify<T>(_ body: (inout Value) -> T) -> T {
+        lock.withLock { body(&storage) }
+    }
+}
+
+private final class LifecycleStubURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        do {
+            let (response, data) = try XCTUnwrap(Self.handler)(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+
+    static func makeSession() -> URLSession {
+        let config = DriveBridge.makeEphemeralSessionConfiguration()
+        config.protocolClasses = [LifecycleStubURLProtocol.self]
+        return DriveBridge.makeOwnedSession(configuration: config)
+    }
+
+    static func jsonResponse(url: URL, json: [String: Any]) throws -> (HTTPURLResponse, Data) {
+        let data = try JSONSerialization.data(withJSONObject: json)
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        return (response, data)
+    }
+
+    static func decodeJSON(_ request: URLRequest) throws -> [String: Any] {
+        let data = bodyData(request) ?? Data()
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    static func bodyData(_ request: URLRequest) -> Data? {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4_096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count <= 0 { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+}
+
+
