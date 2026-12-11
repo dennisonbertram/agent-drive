@@ -19,6 +19,7 @@ function makeHealthyFetch() {
     if (pathname === '/docs/quickstart') return okResponse('<html>agent-drive</html>');
     if (pathname === '/pricing') return okResponse('<html>Free</html>');
     if (pathname === '/llms.txt') return okResponse('# agent-drive');
+    if (pathname === '/api/health') return okResponse({ ok: true, db: 'ok' }, 200, true);
     if (pathname === '/.well-known/oauth-protected-resource')
       return okResponse({ resource: 'https://agentdrive.xyz/mcp' }, 200, true);
     if (pathname === '/.well-known/oauth-authorization-server')
@@ -65,7 +66,22 @@ describe('canary-smoke', () => {
     });
     expect(result.passed).toBe(true);
     expect(result.authenticated).toBe(false);
-    expect(result.checks.length).toBeGreaterThanOrEqual(9);
+    expect(result.checks.length).toBeGreaterThanOrEqual(10);
+  });
+
+  it('fails closed when /api/health returns 503', async () => {
+    const base = makeHealthyFetch();
+    await expect(
+      runCanary({
+        url: 'https://agentdrive.xyz',
+        credentials: '',
+        fetchImpl: async (url: string) => {
+          if (new URL(url).pathname === '/api/health')
+            return okResponse({ ok: false, db: 'error' }, 503, true);
+          return base(url);
+        },
+      }),
+    ).rejects.toThrow(/\/api\/health/);
   });
 
   it('fails closed when requireAuth is true and credentials are missing', async () => {

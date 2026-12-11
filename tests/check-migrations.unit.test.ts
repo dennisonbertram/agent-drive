@@ -29,6 +29,7 @@ describe('check-migrations', () => {
 
     const acked = `-- allow-destructive-migration: legacy column unused since v0.5\n${sql}`;
     expect(checkMigrationSql('0035_drop_col.sql', acked)).toEqual([]);
+    expect(checkMigrationSql('0035_drop_col.sql', acked, { strictAdditive: true })).toHaveLength(1);
   });
 
   it('ignores DDL keywords inside SQL comments', () => {

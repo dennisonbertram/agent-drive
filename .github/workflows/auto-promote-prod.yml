@@ -22,17 +22,23 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
 
-      - name: Check migration gate and fast-forward prod
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Check migration gate, apply safe additive migrations, and fast-forward prod
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
         run: |
           set -euo pipefail
           git fetch origin main prod
@@ -51,19 +57,41 @@ jobs:
             exit 1
           fi
 
-          migrations=$(git diff --name-only "$prod_sha..$main_sha" -- 'apps/web/drizzle/*.sql' || true)
-          if [ -n "$migrations" ]; then
-            echo "Pending SQL migrations detected; pausing auto-promotion:"
-            echo "$migrations"
-            run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          notify_blocked() {
+            local reason="$1"
+            local migrations="$2"
+            local run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            local existing
             existing=$(gh issue list --state open --search "[deploy-blocked] in:title" --json number --jq '.[0].number // empty')
-            body=$(printf "Auto-promotion from \`main\` (\`%s\`) to \`prod\` (\`%s\`) paused because unapplied SQL migrations are present:\n\n\`\`\`\n%s\n\`\`\`\n\nApply migrations first via \`release-web.yml\` (\`run_migrations=true\`) or \`pnpm --filter @agent-drive/web db:migrate\`, then re-run Auto-promote.\n\nRun: %s" "${main_sha:0:7}" "${prod_sha:0:7}" "$migrations" "$run_url")
+            local body
+            body=$(printf "Auto-promotion from \`main\` (\`%s\`) to \`prod\` (\`%s\`) paused: %s\n\n\`\`\`\n%s\n\`\`\`\n\nApply migrations via \`release-web.yml\` (\`run_migrations=true\`) or \`pnpm --filter @agent-drive/web db:migrate\`, then re-run Auto-promote.\n\nRun: %s" "${main_sha:0:7}" "${prod_sha:0:7}" "$reason" "$migrations" "$run_url")
             if [ -n "$existing" ]; then
               gh issue comment "$existing" --body "$body"
             else
               gh issue create --title "[deploy-blocked] Unapplied Drizzle migrations pending before prod promotion" --body "$body"
             fi
+            if [ -n "${ALERT_WEBHOOK_URL:-}" ]; then
+              payload=$(node -e 'console.log(JSON.stringify({ text: `[deploy-blocked] Agent Drive prod promotion paused (${process.argv[1]}): ${process.argv[2]}` }))' "$reason" "$run_url")
+              curl -fsS -X POST -H 'Content-Type: application/json' -d "$payload" "$ALERT_WEBHOOK_URL" || true
+            fi
             exit 1
+          }
+
+          migrations=$(git diff --name-only "$prod_sha..$main_sha" -- 'apps/web/drizzle/*.sql' || true)
+          if [ -n "$migrations" ]; then
+            echo "Pending SQL migrations detected:"
+            echo "$migrations"
+            # shellcheck disable=SC2086
+            if ! node scripts/check-migrations.mjs --strict-additive $migrations; then
+              notify_blocked "destructive or non-lock-safe migration requires human approval" "$migrations"
+            fi
+            if [ -z "${DATABASE_URL:-}" ]; then
+              notify_blocked "additive migrations are safe to apply, but DATABASE_URL secret is not configured" "$migrations"
+            fi
+            echo "All pending migrations are strictly additive and lock-safe; applying via db:migrate..."
+            corepack enable
+            pnpm install --frozen-lockfile
+            pnpm --filter @agent-drive/web db:migrate
           fi
 
           cli_version=$(node -p "require('./packages/agent-drive/package.json').version")
@@ -112,11 +140,6 @@ jobs:
           echo "Timed out waiting for Vercel deployment status for ${sha:0:7}" >&2
           exit 1
 
-      - uses: actions/setup-node@v4
-        if: steps.gate.outputs.promoted == 'true'
-        with:
-          node-version-file: .nvmrc
-
       - name: Build CLI for authenticated canary (only when credentials are configured)
         if: steps.gate.outputs.promoted == 'true'
         env:
@@ -127,11 +150,27 @@ jobs:
             pnpm install --frozen-lockfile
             pnpm --filter @dennisonbertram/agent-drive build
           else
-            echo "No AGENT_DRIVE_CANARY_CREDENTIALS configured; running public/auth-boundary canary without npm install."
+            echo "No AGENT_DRIVE_CANARY_CREDENTIALS configured; running public/health/auth-boundary canary without npm install."
           fi
 
-      - name: Run post-promotion production canary
+      - name: Run post-promotion production canary (with auto-rollback if Vercel token is set)
         if: steps.gate.outputs.promoted == 'true'
         env:
           AGENT_DRIVE_CANARY_CREDENTIALS: ${{ secrets.AGENT_DRIVE_CANARY_CREDENTIALS }}
-        run: node scripts/canary-smoke.mjs --url https://agentdrive.xyz
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+        run: |
+          if ! node scripts/canary-smoke.mjs --url https://agentdrive.xyz --require-health; then
+            run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            if [ -n "${VERCEL_TOKEN:-}" ] && [ -n "${VERCEL_ORG_ID:-}" ] && [ -n "${VERCEL_PROJECT_ID:-}" ]; then
+              echo "Post-promotion canary failed; rolling back Vercel production deployment..." >&2
+              npx --yes vercel@latest rollback --yes --token="$VERCEL_TOKEN" || true
+            fi
+            if [ -n "${ALERT_WEBHOOK_URL:-}" ]; then
+              payload=$(node -e 'console.log(JSON.stringify({ text: `[prod-incident] Post-promotion canary failed for Agent Drive: ${process.argv[1]}` }))' "$run_url")
+              curl -fsS -X POST -H 'Content-Type: application/json' -d "$payload" "$ALERT_WEBHOOK_URL" || true
+            fi
+            exit 1
+          fi

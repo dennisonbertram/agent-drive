@@ -49,6 +49,7 @@ jobs:
         if: steps.canary.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
         run: |
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           existing=$(gh issue list --state open --search "[prod-incident] in:title" --json number --jq '.[0].number // empty')
@@ -57,6 +58,10 @@ jobs:
             gh issue comment "$existing" --body "$body"
           else
             gh issue create --title "[prod-incident] Production canary failed" --body "$body"
+          fi
+          if [ -n "${ALERT_WEBHOOK_URL:-}" ]; then
+            payload=$(node -e 'console.log(JSON.stringify({ text: `[prod-incident] Agent Drive production canary failed: ${process.argv[1]}` }))' "$run_url")
+            curl -fsS -X POST -H 'Content-Type: application/json' -d "$payload" "$ALERT_WEBHOOK_URL" || true
           fi
           exit 1
 

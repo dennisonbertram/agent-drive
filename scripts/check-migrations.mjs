@@ -13,9 +13,10 @@ function stripSqlComments(sql) {
   return sql.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/--[^\n]*/g, ' ');
 }
 
-export function checkMigrationSql(filename, sql) {
+export function checkMigrationSql(filename, sql, { strictAdditive = false } = {}) {
   const errors = [];
-  const allowDestructive = /--\s*allow-destructive-migration\s*:\s*\S+/i.test(sql);
+  const allowDestructive =
+    !strictAdditive && /--\s*allow-destructive-migration\s*:\s*\S+/i.test(sql);
   const body = stripSqlComments(sql);
 
   const destructivePatterns = [
@@ -63,10 +64,14 @@ export function checkMigrationsDir(dir = defaultDir, enforceFrom = ENFORCE_FROM_
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const cliFiles = process.argv.slice(2);
+  const rawArgs = process.argv.slice(2);
+  const strictAdditive = rawArgs.includes('--strict-additive');
+  const cliFiles = rawArgs.filter((arg) => arg !== '--strict-additive');
   const errors =
     cliFiles.length > 0
-      ? cliFiles.flatMap((file) => checkMigrationSql(basename(file), readFileSync(file, 'utf8')))
+      ? cliFiles.flatMap((file) =>
+          checkMigrationSql(basename(file), readFileSync(file, 'utf8'), { strictAdditive }),
+        )
       : checkMigrationsDir();
   if (errors.length > 0) {
     for (const err of errors) console.error(err);
