@@ -12,6 +12,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
+import { existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { webcrypto } from 'node:crypto';
@@ -1874,6 +1875,31 @@ describe('downloadShareToFile publication', () => {
     expect(await readdir(dir)).toEqual(['out.txt']);
   });
 
+  it.runIf(process.platform !== 'win32')(
+    'warns before copying plaintext into a file the filesystem leaves readable by others',
+    async () => {
+      const { url, ciphertext } = await fixture('permissive mount');
+      okShareFetch(ciphertext);
+      refuseHardLinks();
+      const dir = await tempDir();
+      const out = join(dir, 'out.txt');
+      // Stands in for a FAT/exFAT mount whose mask overrides the requested 0600.
+      fileHandleHooks.afterOpen = async (path) => {
+        if (basename(path) === 'out.txt') await chmod(path, 0o644);
+      };
+      const warnings: { message: string; size: number }[] = [];
+      await downloadShareToFile(url, out, {
+        onWarning: (message) => {
+          warnings.push({ message, size: existsSync(out) ? statSync(out).size : -1 });
+        },
+      });
+      expect(await readFile(out, 'utf8')).toBe('permissive mount');
+      expect(warnings).toEqual([
+        { message: expect.stringMatching(/could not be made private .*mode 0644/u), size: 0 },
+      ]);
+    },
+  );
+
   it('never replaces a destination created during a copy-mode download', async () => {
     const { url, ciphertext } = await fixture('copy race');
     okShareFetch(ciphertext);
@@ -1954,7 +1980,9 @@ describe('downloadShareToFile publication', () => {
       refuseHardLinks();
       const dir = await tempDir();
       const { execFileSync } = await import('node:child_process');
-      execFileSync('/bin/chmod', ['+a', 'everyone allow read,file_inherit', dir]);
+      execFileSync('/bin/chmod', ['+a', 'everyone allow read,file_inherit', dir], {
+        env: { PATH: '/usr/bin:/bin' } as unknown as NodeJS.ProcessEnv,
+      });
       await expect(downloadShareToFile(url, join(dir, 'out.txt'))).rejects.toThrow(
         /grants access to another principal/u,
       );

@@ -1439,6 +1439,12 @@ export async function downloadShareToFile(
           await assertParentUnchanged();
           if (process.platform === 'darwin')
             await assertDarwinFilePrivate(parentReal, basename(destinationPath));
+          // A FAT/exFAT or network mount can ignore the requested 0600 and apply its own mask.
+          // Windows modes do not reflect DACLs (checked above), so the check is POSIX-only.
+          if (process.platform !== 'win32' && (entry.mode & 0o077n) !== 0n)
+            (options.onWarning ?? defaultWarn)(
+              `Warning: ${outputPath} could not be made private to you (mode ${(entry.mode & 0o777n).toString(8).padStart(4, '0')}, the folder's filesystem ignores file permissions); other local users may be able to read the downloaded file.`,
+            );
         },
         options.signal,
       );

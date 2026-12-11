@@ -498,8 +498,9 @@ function parseDarwinAcls(stdout: string): DarwinAce[] {
   const aces: DarwinAce[] = [];
   for (const line of lines) {
     if (DARWIN_LISTING_HEADER.test(line)) continue;
-    const named = /^\d+:\s+(user|group):(.+?)\s+(allow|deny)\s+(.+)$/u.exec(line);
-    const everyone = /^\d+:\s+everyone\s+(allow|deny)\s+(.+)$/u.exec(line);
+    // Inherited entries carry an `inherited` marker between the principal and the action.
+    const named = /^\d+:\s+(user|group):(.+?)\s+(?:inherited\s+)?(allow|deny)\s+(.+)$/u.exec(line);
+    const everyone = /^\d+:\s+everyone\s+(?:inherited\s+)?(allow|deny)\s+(.+)$/u.exec(line);
     if (!named && !everyone)
       throw new Error(`Unrecognized ACL entry in directory listing: ${line.slice(0, 120)}`);
     const principal = named ? `${named[1]}:${named[2]}` : 'everyone';
@@ -552,7 +553,8 @@ export async function assertDarwinFilePrivate(
   options: Pick<EnsurePrivateDirectoryOptions, 'run'> = {},
 ) {
   const run = options.run ?? defaultRunner;
-  const listing = await run('/bin/ls', ['-le', '--', name], minimalAclEnvironment(), {
+  // -q prints non-graphic filename bytes (e.g. a newline) as `?`, keeping the header one line.
+  const listing = await run('/bin/ls', ['-leq', '--', name], minimalAclEnvironment(), {
     cwd: directory,
   });
   const username = userInfo().username;

@@ -1,8 +1,9 @@
 import { chmod, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  assertDarwinFilePrivate,
   assertPosixTrustedDirectory,
   assertTrustedStagingParent,
   ensurePrivateDirectory,
@@ -395,6 +396,35 @@ describe('assertTrustedStagingParent macOS', () => {
     expect(lsCalls[0]?.options?.cwd).toBe(dir);
     for (const call of lsCalls) expect(call.args).toEqual(['-led', '.']);
   });
+});
+
+describe('assertDarwinFilePrivate', () => {
+  const fileListing = (aces: string) =>
+    fakeAclRunner(() => ({
+      stdout: `-rw-------+ 1 user  staff  0 Jan  1 00:00 out.txt\n${aces}`,
+    })).run;
+
+  it('accepts inherited grants to the current user and rejects them for others', async () => {
+    // macOS prints `inherited` between the principal and the action.
+    const me = userInfo().username;
+    await assertDarwinFilePrivate('/tmp', 'out.txt', {
+      run: fileListing(` 0: user:${me} inherited allow read\n`),
+    });
+    await expect(
+      assertDarwinFilePrivate('/tmp', 'out.txt', {
+        run: fileListing(' 0: group:everyone inherited allow read\n'),
+      }),
+    ).rejects.toThrow(/another principal: .*\(group:everyone\)$/u);
+  });
+
+  it.runIf(process.platform === 'darwin')(
+    'reads the ACL of a real file whose name contains a newline',
+    async () => {
+      const dir = await tempDir();
+      await writeFile(join(dir, 'a\nb'), '');
+      await assertDarwinFilePrivate(dir, 'a\nb');
+    },
+  );
 });
 
 describe('assertTrustedStagingParent POSIX', () => {
