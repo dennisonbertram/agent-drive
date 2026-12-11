@@ -205,14 +205,14 @@ async function ensureWindowsPrivateDirectory(
     );
   }
   const script = [
-    '$p = $env:AGENT_DRIVE_ACL_TARGET',
-    '$acl = Get-Acl -LiteralPath $p',
+    '$p = $env:AGENT_DRIVE_ACL_TARGET;',
+    '$acl = Get-Acl -LiteralPath $p;',
     'foreach ($ace in $acl.Access) {',
-    '  $id = $ace.IdentityReference.Value',
-    '  try { $id = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}',
+    '  $id = $ace.IdentityReference.Value;',
+    '  try { $id = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {};',
     "  '{0}|{1}|{2}|{3}' -f $id, $ace.AccessControlType, $ace.IsInherited, $ace.FileSystemRights",
     '}',
-  ].join('\n');
+  ].join(' ');
   const listing = await run(
     join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-Command', script],
@@ -354,22 +354,22 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
   const env = aclEnvironment(path);
   const sid = await currentUserSid(run, env);
   const script = [
-    '$p = $env:AGENT_DRIVE_ACL_TARGET',
+    '$p = $env:AGENT_DRIVE_ACL_TARGET;',
     'while ($p) {',
-    '  $acl = Get-Acl -LiteralPath $p',
-    "  $owner = ''",
-    '  try { $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch {}',
-    "  'DIR|{0}|{1}|{2}' -f $p, $owner, $acl.AreAccessRulesProtected",
+    '  $acl = Get-Acl -LiteralPath $p;',
+    "  $owner = '';",
+    '  try { $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch {};',
+    "  'DIR|{0}|{1}|{2}' -f $p, $owner, $acl.AreAccessRulesProtected;",
     '  foreach ($ace in $acl.Access) {',
-    '    $id = $ace.IdentityReference.Value',
-    '    try { $id = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}',
+    '    $id = $ace.IdentityReference.Value;',
+    '    try { $id = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {};',
     "    'ACE|{0}|{1}|{2}|{3}|{4}|{5}' -f $p, $id, $ace.AccessControlType, [int]$ace.FileSystemRights, [int]$ace.InheritanceFlags, [int]$ace.PropagationFlags",
-    '  }',
-    '  $parent = Split-Path $p -Parent',
-    '  if (-not $parent -or $parent -eq $p) { break }',
+    '  };',
+    '  $parent = Split-Path $p -Parent;',
+    '  if (-not $parent -or $parent -eq $p) { break };',
     '  $p = $parent',
     '}',
-  ].join('\n');
+  ].join(' ');
   const listing = await run(
     join(system32Directory(env), 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-Command', script],
