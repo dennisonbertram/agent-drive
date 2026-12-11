@@ -39,6 +39,7 @@ Never invoke a global `prettier`, `eslint`, `tsc`, or `vitest` — always go thr
 - `pnpm preflight` — runs `pnpm format`, checks for stray untracked screenshots/UX dumps, and runs `pnpm check:fast`. Run this before opening or updating any PR.
 - `pnpm smoke:canary --url https://agentdrive.xyz` — headless production/candidate canary (public routes, embedded docs, OAuth/MCP discovery, 401 auth boundaries, plus encrypted CLI round-trip when `AGENT_DRIVE_CANARY_CREDENTIALS` is set).
 - `pnpm hooks:install` — configures `core.hooksPath = .githooks` (checks Prettier on staged files before commit).
+- `pnpm worktree:gc` — safely removes clean worktrees already merged into `origin/main` (use `--dry-run` to preview; dirty and unmerged worktrees are never touched).
 - `pnpm services:up` — starts local Postgres + MinIO via Docker Compose (required for `test:integration`, `test:mcp`, `test:e2e`).
 - `pnpm test:integration` / `pnpm test:mcp` / `pnpm test:e2e` — integration, MCP, and Playwright suites. Prefer running a single targeted test file during iteration (`pnpm exec vitest run --config vitest.unit.config.ts <path>`).
 - `pnpm build` — builds all workspace packages sequentially (`--workspace-concurrency=1`).
@@ -62,12 +63,12 @@ Check these before pushing — they represent the most common review findings in
 
 ## Releases & deployment
 
-- **Web production**: Vercel deploys the `prod` branch (`apps/web/vercel.json` has `deploymentEnabled: { "**": false, "prod": true }`). Ship by merging a green PR to `main`, then either running the gated `.github/workflows/release-web.yml` workflow (candidate deploy → `smoke:canary` → promote → post-promote canary with auto-rollback) or fast-forwarding `origin/prod` + running `pnpm smoke:canary --url https://agentdrive.xyz`.
+- **Web production**: Vercel deploys the `prod` branch (`apps/web/vercel.json` has `deploymentEnabled: { "**": false, "prod": true }`). When `Regression checks` passes on `main`, `.github/workflows/auto-promote-prod.yml` automatically fast-forwards `origin/prod` (pausing and opening a `[deploy-blocked]` issue if unapplied Drizzle SQL migrations are pending), waits for Vercel, and runs `smoke:canary`. For gated deploys with migrations or auto-rollback, use `.github/workflows/release-web.yml`.
 - **Production watchdog**: `.github/workflows/watchdog.yml` runs `smoke:canary` against `https://agentdrive.xyz` every 30 minutes, opens/updates a `[prod-incident]` GitHub issue on failure, and auto-closes it on recovery.
 - **CLI npm release**: Bump `packages/agent-drive/package.json` + `CHANGELOG.md`, merge to `main`, and push a `cli-vX.Y.Z` tag. `.github/workflows/release-cli.yml` builds both Linux `musl` FUSE binaries and publishes with npm OIDC provenance.
 - **Database migrations**: New migrations (`0034+`) are linted by `pnpm check:migrations` for `lock_timeout` and destructive DDL. Apply against production via `release-web.yml` (`run_migrations=true`) or `pnpm --filter @agent-drive/web db:migrate` from a trusted operator environment (see `docs/deployment.md`).
 
 ## Worktree & artifact hygiene
 
-- Remove feature/review worktrees (`git worktree remove <path>`) as soon as their branch merges. Do not leave stale worktrees accumulating in the parent directory.
+- Remove feature/review worktrees (`git worktree remove <path>` or `pnpm worktree:gc`) as soon as their branch merges. Do not leave stale worktrees accumulating in the parent directory.
 - Never commit screenshots, screen recordings, Playwright reports, or UX-walker/visual-review dumps (`docs/ux-*/`, `docs/design/shots/`, root `*.png`). Store review evidence outside git (e.g. CI artifacts or Agent Drive).

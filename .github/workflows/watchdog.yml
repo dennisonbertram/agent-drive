@@ -20,16 +20,21 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11.24.0
-          run_install: false
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @dennisonbertram/agent-drive build
+
+      - name: Build CLI for authenticated canary (only when credentials are configured)
+        env:
+          AGENT_DRIVE_CANARY_CREDENTIALS: ${{ secrets.AGENT_DRIVE_CANARY_CREDENTIALS }}
+        run: |
+          if [ -n "${AGENT_DRIVE_CANARY_CREDENTIALS:-}" ]; then
+            corepack enable
+            pnpm install --frozen-lockfile
+            pnpm --filter @dennisonbertram/agent-drive build
+          else
+            echo "No AGENT_DRIVE_CANARY_CREDENTIALS configured; running public/auth-boundary canary without npm install."
+          fi
 
       - name: Run production canary
         id: canary

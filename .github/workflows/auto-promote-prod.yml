@@ -1,0 +1,122 @@
+name: Auto-promote main to prod
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ['Regression checks']
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: auto-promote-prod
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: promote main to prod
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Check migration gate and fast-forward prod
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch origin main prod
+          main_sha=$(git rev-parse origin/main)
+          prod_sha=$(git rev-parse origin/prod)
+          echo "main_sha=$main_sha" >> "$GITHUB_OUTPUT"
+
+          if [ "$main_sha" = "$prod_sha" ]; then
+            echo "prod is already up to date with main ($main_sha)."
+            echo "promoted=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! git merge-base --is-ancestor "$prod_sha" "$main_sha"; then
+            echo "Refusing to promote: origin/prod ($prod_sha) is not an ancestor of origin/main ($main_sha)." >&2
+            exit 1
+          fi
+
+          migrations=$(git diff --name-only "$prod_sha..$main_sha" -- 'apps/web/drizzle/*.sql' || true)
+          if [ -n "$migrations" ]; then
+            echo "Pending SQL migrations detected; pausing auto-promotion:"
+            echo "$migrations"
+            run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            existing=$(gh issue list --state open --search "[deploy-blocked] in:title" --json number --jq '.[0].number // empty')
+            body=$(printf "Auto-promotion from \`main\` (\`%s\`) to \`prod\` (\`%s\`) paused because unapplied SQL migrations are present:\n\n\`\`\`\n%s\n\`\`\`\n\nApply migrations first via \`release-web.yml\` (\`run_migrations=true\`) or \`pnpm --filter @agent-drive/web db:migrate\`, then re-run Auto-promote.\n\nRun: %s" "${main_sha:0:7}" "${prod_sha:0:7}" "$migrations" "$run_url")
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --body "$body"
+            else
+              gh issue create --title "[deploy-blocked] Unapplied Drizzle migrations pending before prod promotion" --body "$body"
+            fi
+            exit 1
+          fi
+
+          git push origin "$main_sha:refs/heads/prod"
+          echo "Promoted origin/prod to $main_sha."
+          echo "promoted=true" >> "$GITHUB_OUTPUT"
+
+          existing=$(gh issue list --state open --search "[deploy-blocked] in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue close "$existing" --comment "Auto-promotion succeeded at \`${main_sha:0:7}\`."
+          fi
+
+      - name: Wait for Vercel production deployment
+        if: steps.gate.outputs.promoted == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="${{ steps.gate.outputs.main_sha }}"
+          for i in $(seq 1 20); do
+            state=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/status" --jq '[.statuses[] | select(.context == "Vercel")] | .[0].state // "pending"')
+            echo "Check $i/20: Vercel status for ${sha:0:7} = $state"
+            if [ "$state" = "success" ]; then
+              exit 0
+            fi
+            if [ "$state" = "failure" ] || [ "$state" = "error" ]; then
+              echo "Vercel deployment failed for ${sha:0:7}" >&2
+              exit 1
+            fi
+            sleep 15
+          done
+          echo "Timed out waiting for Vercel deployment status for ${sha:0:7}" >&2
+          exit 1
+
+      - uses: actions/setup-node@v4
+        if: steps.gate.outputs.promoted == 'true'
+        with:
+          node-version-file: .nvmrc
+
+      - name: Build CLI for authenticated canary (only when credentials are configured)
+        if: steps.gate.outputs.promoted == 'true'
+        env:
+          AGENT_DRIVE_CANARY_CREDENTIALS: ${{ secrets.AGENT_DRIVE_CANARY_CREDENTIALS }}
+        run: |
+          if [ -n "${AGENT_DRIVE_CANARY_CREDENTIALS:-}" ]; then
+            corepack enable
+            pnpm install --frozen-lockfile
+            pnpm --filter @dennisonbertram/agent-drive build
+          else
+            echo "No AGENT_DRIVE_CANARY_CREDENTIALS configured; running public/auth-boundary canary without npm install."
+          fi
+
+      - name: Run post-promotion production canary
+        if: steps.gate.outputs.promoted == 'true'
+        env:
+          AGENT_DRIVE_CANARY_CREDENTIALS: ${{ secrets.AGENT_DRIVE_CANARY_CREDENTIALS }}
+        run: node scripts/canary-smoke.mjs --url https://agentdrive.xyz
