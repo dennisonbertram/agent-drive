@@ -454,6 +454,8 @@ describe('safeRelativeDestination Windows path matrix', () => {
     ['reserved COM port', '/com1/log.txt', '/'],
     ['reserved LPT port', '/dir/lpt9.dat', '/'],
     ['reserved name with trailing dot', '/con ./x', '/'],
+    ['dots-only segment', '/.../x', '/'],
+    ['spaces-only segment', '/   /x', '/'],
   ])('rejects %s', (_label, remotePath, prefix) => {
     expect(() => safeRelativeDestination(root, remotePath, prefix, win32Ops)).toThrow(
       /unsafe|escap|Refusing/iu,

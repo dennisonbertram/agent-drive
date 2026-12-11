@@ -62,7 +62,7 @@ function errorMessage(error: AgentDriveApiError, origin: string) {
   return apiErrors[error.code] ?? 'Agent Drive request failed.';
 }
 
-function errorBody(error: unknown, origin: string, locked?: string) {
+function errorBody(error: unknown, origin: string, locked?: string, remote = false) {
   if (error instanceof AgentDriveApiError)
     return {
       code: error.code,
@@ -81,7 +81,8 @@ function errorBody(error: unknown, origin: string, locked?: string) {
   if (error instanceof McpInputError) return { code: 'invalid_input', message: error.message };
   // Local filesystem refusals are caller-fixable input problems, not server faults:
   // an existing download target maps to the same structured code as bad arguments.
-  if ((error as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') {
+  // Hosted (/mcp) callers have no local filesystem tools, so never expose EEXIST details there.
+  if (!remote && (error as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') {
     return {
       code: 'invalid_input',
       message: error instanceof Error ? error.message : 'The path already exists.',
@@ -90,10 +91,13 @@ function errorBody(error: unknown, origin: string, locked?: string) {
   return { code: 'operation_failed', message: 'The operation failed.' };
 }
 
-function failure(error: unknown, origin: string, locked?: string) {
+function failure(error: unknown, origin: string, locked?: string, remote = false) {
   return {
     content: [
-      { type: 'text' as const, text: JSON.stringify({ error: errorBody(error, origin, locked) }) },
+      {
+        type: 'text' as const,
+        text: JSON.stringify({ error: errorBody(error, origin, locked, remote) }),
+      },
     ],
     isError: true,
   };
@@ -104,11 +108,12 @@ async function safelyAt(
   action: () => Promise<unknown>,
   untrusted = true,
   locked?: string,
+  remote = false,
 ) {
   try {
     return response(await action(), untrusted);
   } catch (error) {
-    return failure(error, origin, locked);
+    return failure(error, origin, locked, remote);
   }
 }
 
@@ -251,7 +256,7 @@ export function createMcpServer(
     { instructions: keys ? INSTRUCTIONS + KEY_INSTRUCTIONS : INSTRUCTIONS },
   );
   const safely = (action: () => Promise<unknown>, untrusted = true) =>
-    safelyAt(client.apiOrigin, action, untrusted, keys ? LOCKED : undefined);
+    safelyAt(client.apiOrigin, action, untrusted, keys ? LOCKED : undefined, remote);
   server.registerTool(
     'whoami',
     {
@@ -494,7 +499,7 @@ export function createMcpServer(
             // A locked hosted connection fails the whole call, exactly like put.
             if (error instanceof DriveCryptoError && error.code === 'missing_drive_key')
               throw error;
-            failed.push({ path, error: errorBody(error, client.apiOrigin) });
+            failed.push({ path, error: errorBody(error, client.apiOrigin, undefined, remote) });
             if (!(error instanceof AgentDriveApiError && FILE_ERRORS.has(error.code))) break;
           }
         }

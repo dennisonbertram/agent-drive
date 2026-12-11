@@ -403,6 +403,37 @@ process.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, proto
     expect(await readFile(join(occupied, 'keep.txt'), 'utf8')).toBe('keep');
   }, 20_000);
 
+  it('resolves relative symlink targets against the symlink dirname', async () => {
+    const directory = await fixture();
+    const actualPath = join(directory, 'finder-root');
+    const subdir = join(directory, 'nested');
+    await mkdir(actualPath);
+    await mkdir(subdir);
+    const relativeAlias = join(subdir, 'matching-relative');
+    await symlink('../finder-root', relativeAlias);
+    const helper = await writeHelper(
+      directory,
+      `
+let input = '';
+await new Promise((resolve) => process.stdin.once('data', (chunk) => {
+  input += chunk.toString();
+  resolve(JSON.parse(input.slice(0, input.indexOf('\\n'))));
+}));
+${waitForSignal}
+process.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, protocolVersion: 2 }) + '\\n');
+`,
+    );
+    vi.stubEnv('AGENT_DRIVE_FINDER_HELPER', helper);
+
+    const handle = await startMacMount({
+      driveId: 'synthetic-drive',
+      requestedMountpoint: relativeAlias,
+      dispatch: async () => ({}),
+    });
+    await handle.close();
+    expect(await readlink(relativeAlias)).toBe('../finder-root');
+  }, 20_000);
+
   it('does not remove a requested path that replaced its owned alias during shutdown', async () => {
     const directory = await fixture();
     const actualPath = join(directory, 'finder-root');

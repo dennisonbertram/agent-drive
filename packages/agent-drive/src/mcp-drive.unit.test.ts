@@ -45,8 +45,9 @@ async function callTool(
   clientValue: AgentDriveClient,
   name: string,
   args: Record<string, unknown>,
+  options?: Parameters<typeof createMcpServer>[2],
 ) {
-  const server = createMcpServer(clientValue);
+  const server = createMcpServer(clientValue, undefined, options);
   const client = new Client({ name: 'stream-test', version: '1.0.0' });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(b);
@@ -301,6 +302,24 @@ describe('MCP streaming file tools', () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+
+  it('does not expose local-filesystem EEXIST details to hosted MCP callers', async () => {
+    const stub = {
+      list: async () => {
+        throw Object.assign(new Error("EEXIST: file already exists, open '/srv/secret/file'"), {
+          code: 'EEXIST',
+        });
+      },
+    } as unknown as AgentDriveClient;
+    const result = await callTool(stub, 'list', { driveId: 'd' }, { remote: true });
+    expect(result.isError).toBe(true);
+    const body = JSON.parse(result.content[0]!.text) as {
+      error: { code: string; message: string };
+    };
+    expect(body.error.code).toBe('operation_failed');
+    expect(body.error.message).toBe('The operation failed.');
+    expect(body.error.message).not.toContain('/srv/secret');
   });
 });
 

@@ -65,7 +65,7 @@ const WINDOWS_RESERVED_SEGMENT = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu;
 
 function forbiddenWindowsSegment(part: string): boolean {
   const trimmed = part.replace(/[. ]+$/u, '');
-  if (trimmed.includes(':')) return true;
+  if (!trimmed || trimmed.includes(':')) return true;
   // Windows reserves the device name with ANY extension: 'con.txt', 'lpt9.dat',
   // and 'con .txt' all name the same device as 'con'/'lpt9'.
   const base = (trimmed.split('.', 1)[0] ?? '').replace(/[. ]+$/u, '');

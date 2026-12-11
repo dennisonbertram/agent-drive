@@ -16,6 +16,7 @@ import {
   resolveDriveKey,
   resolveLoginApiUrl,
   resolveDriveId,
+  withSqliteFileLock,
   writeConfig,
 } from './config.js';
 
@@ -694,6 +695,30 @@ describe('private CLI configuration', () => {
 
     await expect(pendingWrite).resolves.toEqual({ backupsCleared: false });
     await expect(readConfig()).resolves.toMatchObject({ apiKey: 'after-legacy-writer' });
+  });
+
+  it('releases both SQLite and legacy marker locks when work throws', async () => {
+    const directory = await isolatedConfig();
+    const lockDb = join(directory, 'custom.lock.sqlite');
+    const legacyLock = join(directory, 'custom.lock');
+    await expect(
+      withSqliteFileLock(
+        lockDb,
+        async () => {
+          expect((await stat(legacyLock)).isFile()).toBe(true);
+          throw new Error('boom inside lock');
+        },
+        { owner: 'custom', legacyLockPath: legacyLock },
+      ),
+    ).rejects.toThrow('boom inside lock');
+    await expect(stat(legacyLock)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(
+      withSqliteFileLock(lockDb, async () => 'acquired', {
+        owner: 'custom',
+        legacyLockPath: legacyLock,
+      }),
+    ).resolves.toBe('acquired');
+    await expect(stat(legacyLock)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('preserves an existing config parent mode while keeping the file private', async () => {
