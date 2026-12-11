@@ -294,6 +294,51 @@ describe('import', () => {
     expect(config.driveKeyOrigins?.[IA]).toBe('https://bundle-b.test');
   });
 
+  it('does not let a stale fallback origin overwrite a binding saved mid-import', async () => {
+    const { key: d1Key } = await setup();
+    const bundleKey = generateDriveKey();
+    const bundleText = encodeBundle({
+      v: 1,
+      apiUrl: 'https://bundle-b.test/api',
+      apiKey: 'bundle-token',
+      driveKeys: { [E1]: bundleKey },
+      // No origin record: this import can only offer its own apiUrl as the binding.
+      driveKeyOrigins: {},
+    });
+    // importCredentials reads the config, computes origins, then queues its locked write.
+    // The concurrent writeConfig below is invoked while the import is still inside its
+    // pre-read, so it lands first under the same write lock: it saves the SAME key bytes
+    // for E1 already bound to https://a.test. The stale fallback must yield to that
+    // verified binding — deterministically, because same-process writers serialize on the
+    // config lock tail registered synchronously at each writeConfig call.
+    const importPromise = importCredentials(bundleText, 'file');
+    const rejection = expect(importPromise).rejects.toThrow(
+      /changed while the bundle was being imported/u,
+    );
+    await writeConfig({
+      apiUrl: 'https://a.test/api',
+      apiKey: 'a-token',
+      driveKeys: { [D1]: d1Key, [E1]: bundleKey },
+      driveKeyOrigins: { [D1]: 'https://x.test', [E1]: 'https://a.test' },
+      driveKeySources: { [D1]: 'generated', [E1]: 'bundle' },
+    });
+    await rejection;
+    // The aborted write left the verified binding untouched.
+    expect((await readConfig()).driveKeyOrigins?.[E1]).toBe('https://a.test');
+    // Retrying re-reads the config: the same key bytes now match the saved binding, so the
+    // import completes idempotently without rebinding the drive to the bundle's API.
+    await expect(importCredentials(bundleText, 'file')).resolves.toMatchObject({
+      kind: 'bundle',
+      driveIds: [E1],
+    });
+    const config = await readConfig();
+    expect(config.driveKeyOrigins?.[E1]).toBe('https://a.test');
+    expect(await resolveDriveKey(E1, 'https://a.test/api', undefined, config)).toBe(bundleKey);
+    expect(
+      await resolveDriveKey(E1, 'https://bundle-b.test/api', undefined, config),
+    ).toBeUndefined();
+  });
+
   it('imports a console recovery file and records where the key came from', async () => {
     const { dir } = await setup();
     const key = generateDriveKey();

@@ -127,11 +127,23 @@ export async function readConfig(): Promise<AgentDriveConfig> {
   // config belongs to. Once writeConfig marks the record complete, a missing entry is an
   // explicit "unbound" state: a later apiUrl — e.g. one an imported credentials bundle just
   // saved — must never back-fill an origin the key was never proven to belong to.
+  // Even without the marker, a missing entry is deliberate when the key carries recorded
+  // provenance: driveKeySources is written by the same origins-aware flows that bind keys,
+  // so a sourced key without an origin was left unbound on purpose, while a sourceless key
+  // predates tracking and keeps the legacy apiUrl binding. Lookups go through
+  // driveRecordEntry so an origin or source recorded under another spelling of the same
+  // drive id still counts — and conflicting case variants fail closed.
   const legacyOrigin = typeof record.apiUrl === 'string' ? originOf(record.apiUrl) : undefined;
   const keys = (record.driveKeys ?? {}) as Record<string, string>;
   const origins = { ...(record.driveKeyOrigins as Record<string, string> | undefined) };
+  const sources = (record.driveKeySources ?? {}) as Record<string, DriveKeySource>;
   if (legacyOrigin && record.driveKeyOriginsComplete !== true)
-    for (const id of Object.keys(keys)) if (origins[id] === undefined) origins[id] = legacyOrigin;
+    for (const id of Object.keys(keys))
+      if (
+        driveRecordEntry(origins, id) === undefined &&
+        driveRecordEntry(sources, id) === undefined
+      )
+        origins[id] = legacyOrigin;
   return {
     ...(typeof record.apiUrl === 'string' ? { apiUrl: record.apiUrl } : {}),
     ...(typeof record.apiKey === 'string' ? { apiKey: record.apiKey } : {}),

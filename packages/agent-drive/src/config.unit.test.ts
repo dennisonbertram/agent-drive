@@ -187,6 +187,91 @@ describe('private CLI configuration', () => {
     ).toBeUndefined();
   });
 
+  it('keeps a sourced key without an origin unbound while migrating a sourceless one', async () => {
+    await isolatedConfig();
+    const bound = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const deliberate = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const legacy = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    // A file written after provenance tracking but before the completeness marker: the
+    // sourced key was recorded by an origins-aware writer that chose not to bind it, so a
+    // missing origin is deliberate — while the sourceless key predates tracking and still
+    // belongs to the saved apiUrl.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        driveKeys: {
+          [bound]: generateDriveKey(),
+          [deliberate]: generateDriveKey(),
+          [legacy]: generateDriveKey(),
+        },
+        driveKeyOrigins: { [bound]: 'https://x.test' },
+        driveKeySources: { [bound]: 'grant', [deliberate]: 'generated' },
+      }),
+    );
+    const config = await readConfig();
+    expect(config.driveKeyOrigins?.[bound]).toBe('https://x.test');
+    expect(config.driveKeyOrigins?.[deliberate]).toBeUndefined();
+    expect(config.driveKeyOrigins?.[legacy]).toBe('https://x.test');
+  });
+
+  it('keeps every sourced key unbound when the origin record is empty', async () => {
+    await isolatedConfig();
+    const first = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const second = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    // An empty origins map next to tracked keys can only come from an origins-aware writer
+    // that bound nothing on purpose — never back-fill it from a later apiUrl.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://bundle-b.test/api',
+        driveKeys: { [first]: generateDriveKey(), [second]: generateDriveKey() },
+        driveKeyOrigins: {},
+        driveKeySources: { [first]: 'bundle', [second]: 'generated' },
+      }),
+    );
+    const config = await readConfig();
+    expect(config.driveKeyOrigins?.[first]).toBeUndefined();
+    expect(config.driveKeyOrigins?.[second]).toBeUndefined();
+  });
+
+  it('reuses a lowercase origin entry for an uppercase drive-key spelling', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    // Drive ids are case-insensitive: the verified origin recorded under the lowercase
+    // spelling already binds this key, so the migration must not add a conflicting
+    // apiUrl-derived entry under the uppercase spelling.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        driveKeys: { [upper]: generateDriveKey() },
+        driveKeyOrigins: { [lower]: 'https://verified.test' },
+      }),
+    );
+    const config = await readConfig();
+    expect(config.driveKeyOrigins).toEqual({ [lower]: 'https://verified.test' });
+    expect(driveRecordEntry(config.driveKeyOrigins, upper)).toBe('https://verified.test');
+  });
+
+  it('fails closed on conflicting case-variant origins instead of back-filling', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    // Two spellings of one drive id carrying DIFFERENT origins is ambiguous: the migration
+    // must neither pick a spelling nor invent the apiUrl binding — it fails closed.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        driveKeys: { [lower]: generateDriveKey() },
+        driveKeyOrigins: { [upper]: 'https://a.test', [lower]: 'https://b.test' },
+      }),
+    );
+    await expect(readConfig()).rejects.toThrow(/case variants/u);
+  });
+
   it('drops imported drive-key origins that arrive without their key', async () => {
     await isolatedConfig();
     const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';

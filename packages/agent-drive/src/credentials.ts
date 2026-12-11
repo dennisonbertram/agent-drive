@@ -638,6 +638,7 @@ export async function importCredentials(text: string, method: 'file' | 'stdout',
   const savedKeys = canonicalizeDriveRecord(saved.driveKeys ?? {});
   const savedOrigins = canonicalizeDriveRecord(saved.driveKeyOrigins ?? {});
   const preservedFromSaved = new Set<string>();
+  const fallbackOriginIds = new Set<string>();
   const driveKeyOrigins: Record<string, string> = {};
   for (const [id, key] of Object.entries(bundle.driveKeys)) {
     const explicit = bundle.driveKeyOrigins[id];
@@ -648,6 +649,7 @@ export async function importCredentials(text: string, method: 'file' | 'stdout',
       preservedFromSaved.add(id);
     } else {
       driveKeyOrigins[id] = bundleApiOrigin;
+      fallbackOriginIds.add(id);
     }
   }
   await writeConfig(
@@ -664,14 +666,20 @@ export async function importCredentials(text: string, method: 'file' | 'stdout',
       ),
     },
     {
-      // The saved bindings above were read before the write lock: if another writer changed
-      // the key or origin they rely on, abort rather than persist a stale binding.
+      // Every binding above was decided against the pre-lock read: if another writer changed
+      // a key or origin it relies on, abort rather than persist a stale binding. A fallback
+      // origin is the weakest claim — it must also yield when the same key bytes have since
+      // been bound under the lock, so a racing import's verified origin is never overwritten.
       guard: (current) => {
-        if (preservedFromSaved.size === 0) return;
         const currentKeys = canonicalizeDriveRecord(current.driveKeys ?? {});
         const currentOrigins = canonicalizeDriveRecord(current.driveKeyOrigins ?? {});
         for (const id of preservedFromSaved)
           if (currentKeys[id] !== savedKeys[id] || currentOrigins[id] !== savedOrigins[id])
+            throw new Error(
+              'Agent Drive configuration changed while the bundle was being imported; retry the import.',
+            );
+        for (const id of fallbackOriginIds)
+          if (currentKeys[id] === bundle.driveKeys[id] && currentOrigins[id] !== undefined)
             throw new Error(
               'Agent Drive configuration changed while the bundle was being imported; retry the import.',
             );
