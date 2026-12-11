@@ -1496,6 +1496,7 @@ async function run(command: string, raw: string[]) {
     process.on('SIGINT', onSigint);
     process.on('SIGTERM', onSigterm);
     const signal = controller.signal;
+    let diagnostic: string | undefined;
     try {
       if (outputPath === '-') {
         await downloadShareToStream(shareUrl, process.stdout, { apiUrl, signal });
@@ -1516,12 +1517,26 @@ async function run(command: string, raw: string[]) {
       // The interrupt itself needs no message; anything else — a cleanup report naming
       // leftover plaintext or a marker — is still shown. The exit status stays conventional.
       if (error !== signal.reason)
-        process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+        diagnostic = `${error instanceof Error ? error.message : String(error)}\n`;
     } finally {
       process.off('SIGINT', onSigint);
       process.off('SIGTERM', onSigterm);
     }
-    if (interruptedBy) process.exitCode = interruptedBy === 'SIGINT' ? 130 : 143;
+    if (interruptedBy) {
+      const status = interruptedBy === 'SIGINT' ? 130 : 143;
+      process.exitCode = status;
+      // Interrupted `--output -` whose reader stopped draining: the download has already
+      // cleaned up, but its last stdout write stays queued and would keep Node alive forever.
+      // Nothing else of this command is pending, so exit now — after the diagnostic (if any)
+      // has been handed to the OS, so exiting cannot truncate it.
+      if (outputPath === '-' && process.stdout.writableLength > 0) {
+        const pending = diagnostic;
+        if (pending !== undefined)
+          await new Promise<void>((resolve) => process.stderr.write(pending, () => resolve()));
+        process.exit(status);
+      }
+      if (diagnostic !== undefined) process.stderr.write(diagnostic);
+    }
     return;
   }
   // Validate command name, subcommand, options, positionals, paths, and numeric values BEFORE
