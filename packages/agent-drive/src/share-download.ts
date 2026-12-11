@@ -511,32 +511,6 @@ export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTra
           },
           ...(isIP(hostname) ? {} : { servername: hostname }),
         };
-        const req = request(url, options as RequestOptions, (incoming) => {
-          attemptDone = true;
-          res = incoming;
-          // Belt for the web-stream adapter: an 'error' with no listener would crash the
-          // process if the consumer already walked away; toWeb still receives every event.
-          incoming.on('error', () => undefined);
-          incoming.once('close', releaseAbort);
-          const status = incoming.statusCode ?? 0;
-          if (status >= 300 && status < 400) {
-            // Destroy rather than drain: a redirect body is unbounded and is never used, so
-            // resuming it would download attacker-controlled bytes for no reason.
-            incoming.destroy();
-            settle(() =>
-              rejectPromise(new Error('Share download URL redirected; refusing to follow.')),
-            );
-            return;
-          }
-          settle(() =>
-            resolvePromise({
-              ok: status >= 200 && status < 300,
-              status,
-              body: Readable.toWeb(incoming) as unknown as ReadableStream<Uint8Array>,
-            }),
-          );
-        });
-        currentReq = req;
         // A request that dies before any response is a connect-level failure: fall back to
         // the next validated answer, bounded by the answer count. Once a response arrived
         // the exchange is settled and later socket errors belong to the body stream.
@@ -555,21 +529,54 @@ export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTra
           settle(() => rejectPromise(error));
           releaseAbort();
         };
-        req.on('error', (error) => failAttempt(error as Error));
-        req.on('close', () => {
-          // failAttempt owns attemptDone; a request that closes before any response is a
-          // connect-level failure eligible for fallback.
-          if (attemptDone || res !== undefined || settled) return;
-          failAttempt(new Error('Share download connection closed before a response.'));
-        });
-        // The shared listener was registered once for the whole exchange; an already-
-        // aborted signal still destroys this attempt's request, whose 'error'/'close'
-        // then settles the rejection through failAttempt.
-        if (signal?.aborted) {
-          req.destroy(abortReason(signal));
-          return;
+        // request() and the listener/end setup can throw synchronously; route that through
+        // the same attempt-failure path so the next validated answer is tried and the
+        // shared abort listener stays owned by the exchange.
+        try {
+          const req = request(url, options as RequestOptions, (incoming) => {
+            attemptDone = true;
+            res = incoming;
+            // Belt for the web-stream adapter: an 'error' with no listener would crash the
+            // process if the consumer already walked away; toWeb still receives every event.
+            incoming.on('error', () => undefined);
+            incoming.once('close', releaseAbort);
+            const status = incoming.statusCode ?? 0;
+            if (status >= 300 && status < 400) {
+              // Destroy rather than drain: a redirect body is unbounded and is never used,
+              // so resuming it would download attacker-controlled bytes for no reason.
+              incoming.destroy();
+              settle(() =>
+                rejectPromise(new Error('Share download URL redirected; refusing to follow.')),
+              );
+              return;
+            }
+            settle(() =>
+              resolvePromise({
+                ok: status >= 200 && status < 300,
+                status,
+                body: Readable.toWeb(incoming) as unknown as ReadableStream<Uint8Array>,
+              }),
+            );
+          });
+          currentReq = req;
+          req.on('error', (error) => failAttempt(error as Error));
+          req.on('close', () => {
+            // failAttempt owns attemptDone; a request that closes before any response is a
+            // connect-level failure eligible for fallback.
+            if (attemptDone || res !== undefined || settled) return;
+            failAttempt(new Error('Share download connection closed before a response.'));
+          });
+          // The shared listener was registered once for the whole exchange; an already-
+          // aborted signal still destroys this attempt's request, whose 'error'/'close'
+          // then settles the rejection through failAttempt.
+          if (signal?.aborted) {
+            req.destroy(abortReason(signal));
+            return;
+          }
+          req.end();
+        } catch (error) {
+          failAttempt(error as Error);
         }
-        req.end();
       };
       if (abortSig && onAbort) abortSig.addEventListener('abort', onAbort, { once: true });
       attempt(0);
@@ -655,11 +662,14 @@ function originTrusted(origin: string, apiUrl: string | undefined): boolean {
   return isLoopbackHttpOrigin(trustedApiOrigin) && isLoopbackHttpOrigin(origin);
 }
 
-// Returns whether the share origin is trusted. Throws when an untrusted share origin is not
-// HTTPS — a plaintext share link to anywhere else is a downgrade the configured API never
-// authorized.
+// The share METADATA source must be the configured API origin itself — an exact match,
+// with no loopback-peer exemption: a configured loopback API must not make an
+// attacker-chosen loopback port a trusted metadata source. The loopback-http peer
+// exemption in originTrusted applies only to the ciphertext destination, and only after
+// this metadata exchange already succeeded against the trusted API origin.
 function shareOriginTrust(parsed: ParsedShareUrl, apiUrl: string | undefined): boolean {
-  const trusted = originTrusted(parsed.origin, apiUrl);
+  const trustedApiOrigin = trustedApiOriginFor(apiUrl);
+  const trusted = trustedApiOrigin !== undefined && parsed.origin === trustedApiOrigin;
   if (!trusted && new URL(parsed.origin).protocol !== 'https:')
     throw new Error('Share download URL must use HTTPS.');
   return trusted;

@@ -17,6 +17,7 @@ export type PrivateDirectoryCommandRunner = (
   command: string,
   args: readonly string[],
   env: NodeJS.ProcessEnv,
+  options?: { cwd?: string },
 ) => Promise<PrivateDirectoryAclResult>;
 
 export type EnsurePrivateDirectoryOptions = {
@@ -53,7 +54,7 @@ function minimalAclEnvironment(): NodeJS.ProcessEnv {
   return env as NodeJS.ProcessEnv;
 }
 
-const defaultRunner: PrivateDirectoryCommandRunner = (command, args, env) =>
+const defaultRunner: PrivateDirectoryCommandRunner = (command, args, env, options) =>
   new Promise((resolvePromise, rejectPromise) => {
     execFile(
       command,
@@ -64,6 +65,7 @@ const defaultRunner: PrivateDirectoryCommandRunner = (command, args, env) =>
         maxBuffer: ACL_COMMAND_MAX_BUFFER,
         windowsHide: true,
         encoding: 'utf8',
+        ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
       },
       (error, stdout, stderr) => {
         if (error) {
@@ -246,17 +248,17 @@ const TRUSTED_PARENT_SIDS = new Set(['S-1-5-18', 'S-1-5-32-544']);
 // creator, an unknown principal, so it stays untrusted for applicable ACEs.
 const CREATOR_OWNER_SID = 'S-1-3-0';
 
-// Reads the owner and DACL of the path AND every ancestor, and requires each directory's
-// owner plus every write-capable Allow ACE — whether it applies to the directory itself or
-// propagates to children a staging directory would inherit — to name the current user,
-// SYSTEM, or Administrators (CREATOR OWNER additionally counts on inherited rights, where
-// it resolves to this process's user). The whole chain matters: an untrusted-writable
-// ancestor lets another user rename the staging parent itself, redirecting every path
-// resolved beneath it. The owner check matters because an owner holds implicit
-// WRITE_DAC/WRITE_OWNER rights that never appear as ACEs — an untrusted owner could
-// otherwise loosen the DACL after this check and then rename staging entries. Deny ACEs
-// cannot grant anything and are ignored. An empty or unparseable listing fails closed —
-// an unreadable or NULL DACL cannot be proven safe.
+// Reads the owner, DACL protection flag, and DACL of the path AND every ancestor, and
+// requires each directory's owner plus every write-capable Allow ACE — whether it applies
+// to the directory itself or can still propagate to a staging directory — to name the
+// current user, SYSTEM, or Administrators (CREATOR OWNER additionally counts on inherited
+// rights, where it resolves to this process's user). The whole chain matters: an
+// untrusted-writable ancestor lets another user rename the staging parent itself,
+// redirecting every path resolved beneath it. The owner check matters because an owner
+// holds implicit WRITE_DAC/WRITE_OWNER rights that never appear as ACEs — an untrusted
+// owner could otherwise loosen the DACL after this check and then rename staging entries.
+// Deny ACEs cannot grant anything and are ignored. An empty or unparseable listing fails
+// closed — an unreadable or NULL DACL cannot be proven safe.
 async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCommandRunner) {
   const env = aclEnvironment(path);
   const sid = await currentUserSid(run, env);
@@ -266,7 +268,7 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
     '  $acl = Get-Acl -LiteralPath $p',
     "  $owner = ''",
     '  try { $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch {}',
-    "  'DIR|{0}|{1}' -f $p, $owner",
+    "  'DIR|{0}|{1}|{2}' -f $p, $owner, $acl.AreAccessRulesProtected",
     '  foreach ($ace in $acl.Access) {',
     '    $id = $ace.IdentityReference.Value',
     '    try { $id = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}',
@@ -305,13 +307,26 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
     applicable: boolean;
     inheritable: boolean;
   };
-  const entries = new Map<string, { owner: string | undefined; aces: Ace[] }>();
+  // AreAccessRulesProtected records whether the directory's DACL inherits ACEs from its
+  // parent. A protected directory cuts the chain: no ACE above it can reach the leaf, so
+  // only ACEs on the protected directory and below can still propagate to staging. A
+  // missing or unrecognized flag parses as unprotected — the strict direction, since it
+  // keeps every ancestor ACE in scope.
+  const entries = new Map<string, { owner: string | undefined; protected: boolean; aces: Ace[] }>();
   for (const line of lines) {
     const parts = line.split('|');
     if (parts[0] === 'DIR' && parts[1] !== undefined) {
-      entries.set(parts[1], { owner: parts[2] || undefined, aces: [] });
+      entries.set(parts[1], {
+        owner: parts[2] || undefined,
+        protected: parts[3] === 'True',
+        aces: [],
+      });
     } else if (parts[0] === 'ACE' && parts[1] !== undefined) {
-      const entry = entries.get(parts[1]) ?? { owner: undefined, aces: [] };
+      const entry = entries.get(parts[1]) ?? {
+        owner: undefined,
+        protected: false,
+        aces: [],
+      };
       const inheritance = Number.parseInt(parts[5] ?? '', 10);
       const propagation = Number.parseInt(parts[6] ?? '', 10);
       entry.aces.push({
@@ -336,6 +351,11 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
   const leaf = lines.find((line) => line.startsWith('DIR|'))?.split('|')[1];
   if (leaf !== path || entries.size === 0)
     throw new Error(`Staging parent DACL could not be verified: ${path}`);
+  // Walking leaf → root, inheritanceBlocked flips once a protected DACL is passed: every
+  // ACE above it is cut off from the leaf and can never reach a staging directory. ACEs
+  // applicable to an ancestor itself are still checked — a protected DACL does not stop
+  // someone from renaming that ancestor.
+  let inheritanceBlocked = false;
   for (const [dir, entry] of entries) {
     if (!trusted(entry.owner) || entry.aces.length === 0)
       throw new Error(`Staging parent DACL could not be verified: ${dir}`);
@@ -351,16 +371,18 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
       // inherit-only Everyone/full-control entry would expose plaintext the moment the
       // directory is created — before any icacls reset can run. CREATOR OWNER is the one
       // principal trusted on inherited rights alone (it resolves to this process's user on
-      // the staging directory itself).
+      // the staging directory itself). A child-inheritable ACE only matters while the
+      // inheritance path from its directory down to the leaf is unbroken.
       if (ace.applicable && !trusted(ace.id))
         throw new Error(
           `Refusing to stage plaintext in a shared writable directory: ${dir} (${ace.id})`,
         );
-      if (!ace.applicable && ace.inheritable && !trustedForChildren(ace.id))
+      if (!inheritanceBlocked && !ace.applicable && ace.inheritable && !trustedForChildren(ace.id))
         throw new Error(
           `Refusing to stage plaintext in a shared writable directory: ${dir} (${ace.id})`,
         );
     }
+    if (entry.protected) inheritanceBlocked = true;
   }
 }
 
@@ -437,7 +459,11 @@ function parseDarwinAcls(stdout: string): DarwinAce[] {
 }
 
 async function readDarwinAces(dir: string, run: PrivateDirectoryCommandRunner) {
-  const listing = await run('/bin/ls', ['-led', dir], minimalAclEnvironment());
+  // `ls -led .` with the directory as the child's cwd: the listing header then carries the
+  // fixed operand "." instead of the raw pathname, so a newline (or any byte) in the
+  // directory name cannot split the header line and break the proof parser. The parsed
+  // fields — mode, link count, owner, ACE lines — are identical to a path-form listing.
+  const listing = await run('/bin/ls', ['-led', '.'], minimalAclEnvironment(), { cwd: dir });
   return parseDarwinAcls(listing.stdout);
 }
 

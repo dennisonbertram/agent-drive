@@ -118,6 +118,20 @@ describe('private CLI configuration', () => {
     expect(Object.keys(config.keyBackup ?? {})).toEqual([lower]);
   });
 
+  it('keeps a key with no recorded origin unbound when apiUrl is written later', async () => {
+    await isolatedConfig();
+    const driveId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const key = generateDriveKey();
+    // A legacy file: a drive key, no origins field, no apiUrl — nothing proves which API
+    // the key belongs to, so it must stay unbound even after an apiUrl appears.
+    await writeFile(configPath(), JSON.stringify({ driveKeys: { [driveId]: key } }));
+    await writeConfig({ apiUrl: 'https://new.test/api' });
+    const config = await readConfig();
+    expect(config.apiUrl).toBe('https://new.test/api');
+    expect(config.driveKeys?.[driveId]).toBe(key);
+    expect(config.driveKeyOrigins?.[driveId]).toBeUndefined();
+  });
+
   it('drops imported drive-key origins that arrive without their key', async () => {
     await isolatedConfig();
     const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';

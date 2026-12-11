@@ -340,6 +340,53 @@ describe('share download URL policy', () => {
     expect(calls.filter((c) => !c.url.includes('/api/shares/'))).toHaveLength(0);
   });
 
+  it('requires the share metadata source to exact-match the configured API origin', async () => {
+    const { fileKey, ciphertext } = await fixture('port mismatch');
+    // A configured loopback API must not make ANY loopback port a trusted metadata
+    // source: only the API's own origin is. A share link naming another loopback port is
+    // untrusted, and plaintext HTTP to it is refused before any egress.
+    const shareUrl = `http://127.0.0.1:9999/s/${SHARE_ID}#k=${fileKey}`;
+    const calls = stubFetch(() => {
+      throw new Error('metadata fetch must not run for an untrusted share origin');
+    });
+    const dir = await tempDir();
+    await expect(
+      downloadShareToFile(shareUrl, join(dir, 'out.txt'), {
+        apiUrl: 'http://127.0.0.1:3100/api',
+      }),
+    ).rejects.toThrow(/HTTPS/u);
+    expect(calls).toHaveLength(0);
+    // The same mismatch over HTTPS stays untrusted: metadata rides the pinned transport
+    // with NO private-address exemption, and the loopback ciphertext destination is
+    // refused pre-egress — the cross-port exception belongs to storage only, and only
+    // behind a trusted metadata source.
+    const httpsShareUrl = `https://127.0.0.1:9999/s/${SHARE_ID}#k=${fileKey}`;
+    const seen: Array<{ href: string; allowPrivate?: boolean }> = [];
+    const transport: CipherTransport = async (target, _signal, options) => {
+      seen.push({
+        href: target.href,
+        ...(options?.allowPrivateAddresses !== undefined
+          ? { allowPrivate: options.allowPrivateAddresses }
+          : {}),
+      });
+      return {
+        ok: true,
+        status: 200,
+        body: json(200, metadataBody(ciphertext.length, 'https://127.0.0.1:9999/dl?sig=1')).body,
+      };
+    };
+    stubFetch(() => {
+      throw new Error('plain fetch must not carry an untrusted share origin');
+    });
+    await expect(
+      downloadShareToFile(httpsShareUrl, join(dir, 'out2.txt'), {
+        apiUrl: 'http://127.0.0.1:3100/api',
+        cipherTransport: transport,
+      }),
+    ).rejects.toThrow(/public HTTPS origin/u);
+    expect(seen).toEqual([{ href: 'https://127.0.0.1:9999/api/shares/abcdefghijklmnopqrstuv' }]);
+  });
+
   it.each([
     ['plaintext downgrade', 'http://storage.public-cdn.io/bucket/object'],
     ['loopback downgrade', 'http://127.0.0.1:9000/bucket/object'],
@@ -1151,6 +1198,55 @@ describe('pinned cipher transport', () => {
     expect(fake.calls[0]!.options.servername).toBe('storage.public-cdn.io');
     fake.respond(fakeResponse(200, new Uint8Array([9])));
     await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
+  });
+
+  it('routes a synchronous request() throw through fallback to the next answer', async () => {
+    const fake = fakeRequest();
+    let constructions = 0;
+    const request = ((url: unknown, options: unknown, callback?: unknown) => {
+      constructions += 1;
+      if (constructions === 1) throw new Error('construction failed');
+      return fake.request(url as never, options as never, callback as never);
+    }) as NonNullable<CipherTransportDeps['request']>;
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf(
+        { address: '93.184.216.34', family: 4 },
+        { address: '93.184.216.35', family: 4 },
+      ),
+      request,
+    });
+    const controller = new AbortController();
+    const pending = transport(cipherUrl, controller.signal);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    // The first answer's request() threw before returning a request: the same
+    // attempt-failure path moved to the second validated answer — no re-resolution, no
+    // leaked listener — and the exchange still completes normally.
+    expect(constructions).toBe(2);
+    expect(pinnedOf(fake.calls[0]!.options)).toEqual([[null, '93.184.216.35', 4]]);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(1);
+    fake.respond(fakeResponse(200, new Uint8Array([4])));
+    await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
+  });
+
+  it('exhausts fallback and releases the abort listener when every request() throws', async () => {
+    const controller = new AbortController();
+    let constructions = 0;
+    const request = (() => {
+      constructions += 1;
+      throw new Error(`sync failure ${constructions}`);
+    }) as NonNullable<CipherTransportDeps['request']>;
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf(
+        { address: '93.184.216.34', family: 4 },
+        { address: '93.184.216.35', family: 4 },
+      ),
+      request,
+    });
+    // Both validated answers were attempted through the failure path — the synchronous
+    // throw never escaped the exchange — and settling released the abort listener.
+    await expect(transport(cipherUrl, controller.signal)).rejects.toThrow(/sync failure 2/u);
+    expect(constructions).toBe(2);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
   });
 });
 

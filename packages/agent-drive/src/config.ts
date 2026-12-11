@@ -113,10 +113,15 @@ export async function readConfig(): Promise<AgentDriveConfig> {
   }
   // One-time migration: a key saved before origins were recorded belongs to the saved apiUrl's
   // origin. It is persisted by the next writeConfig, which merges what readConfig returns.
+  // The migration applies ONLY to a file written before origins were tracked at all — when
+  // the driveKeyOrigins field is absent entirely. Once the field exists (even empty), a
+  // missing entry is an explicit "unbound" state: a later apiUrl — e.g. one an imported
+  // credentials bundle just saved — must never back-fill an origin the key was never proven
+  // to belong to.
   const legacyOrigin = typeof record.apiUrl === 'string' ? originOf(record.apiUrl) : undefined;
   const keys = (record.driveKeys ?? {}) as Record<string, string>;
   const origins = { ...(record.driveKeyOrigins as Record<string, string> | undefined) };
-  if (legacyOrigin)
+  if (legacyOrigin && record.driveKeyOrigins === undefined)
     for (const id of Object.keys(keys)) if (origins[id] === undefined) origins[id] = legacyOrigin;
   return {
     ...(typeof record.apiUrl === 'string' ? { apiUrl: record.apiUrl } : {}),
@@ -166,11 +171,11 @@ export type WriteConfigOptions = {
 // incoming write the incoming value wins.
 const DRIVE_ID_KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
-function canonicalizeDriveRecord<T>(record: Record<string, T>): Record<string, T>;
-function canonicalizeDriveRecord<T>(
+export function canonicalizeDriveRecord<T>(record: Record<string, T>): Record<string, T>;
+export function canonicalizeDriveRecord<T>(
   record: Record<string, T> | undefined,
 ): Record<string, T> | undefined;
-function canonicalizeDriveRecord<T>(record: Record<string, T> | undefined) {
+export function canonicalizeDriveRecord<T>(record: Record<string, T> | undefined) {
   if (record === undefined) return undefined;
   const out: Record<string, T> = {};
   for (const [id, value] of Object.entries(record)) {
@@ -192,7 +197,7 @@ function canonicalizeDriveRecord<T>(record: Record<string, T> | undefined) {
   return out;
 }
 
-function canonicalizeDriveRecords(config: AgentDriveConfig): AgentDriveConfig {
+export function canonicalizeDriveRecords(config: AgentDriveConfig): AgentDriveConfig {
   const out: AgentDriveConfig = { ...config };
   if (config.driveKeys !== undefined) out.driveKeys = canonicalizeDriveRecord(config.driveKeys);
   if (config.driveKeyOrigins !== undefined)
@@ -307,7 +312,14 @@ async function writeConfigUnlocked(
       ...(savedRecords.driveKeys || incomingRecords.driveKeys
         ? { driveKeys: mergedDriveKeys }
         : {}),
-      ...(savedRecords.driveKeyOrigins || incomingRecords.driveKeyOrigins
+      // The origins field is emitted whenever drive keys are tracked — even when every key
+      // is deliberately unbound ({}) — so the file records that origins-aware writes have
+      // run. readConfig's legacy migration only fires when the field is ABSENT; persisting
+      // the marker is what keeps an unbound key unbound across a later apiUrl change.
+      ...(savedRecords.driveKeys ||
+      incomingRecords.driveKeys ||
+      savedRecords.driveKeyOrigins ||
+      incomingRecords.driveKeyOrigins
         ? {
             driveKeyOrigins: {
               ...savedRecords.driveKeyOrigins,

@@ -23,14 +23,19 @@ async function tempDir() {
 
 const WINDOWS_SID = 'S-1-5-21-1004336348-1177238915-682003330-1001';
 
-type RecordedCall = { command: string; args: readonly string[]; env: NodeJS.ProcessEnv };
+type RecordedCall = {
+  command: string;
+  args: readonly string[];
+  env: NodeJS.ProcessEnv;
+  options?: { cwd?: string };
+};
 
 function fakeAclRunner(
   handler: (call: RecordedCall) => { stdout?: string; stderr?: string } | Error,
 ) {
   const calls: RecordedCall[] = [];
-  const run: PrivateDirectoryCommandRunner = async (command, args, env) => {
-    const call = { command, args, env };
+  const run: PrivateDirectoryCommandRunner = async (command, args, env, options) => {
+    const call = { command, args, env, ...(options === undefined ? {} : { options }) };
     calls.push(call);
     const result = handler(call);
     if (result instanceof Error) throw result;
@@ -260,7 +265,10 @@ describe('ensurePrivateDirectory macOS', () => {
     const chmodCall = calls.find((c) => c.command === '/bin/chmod');
     expect(chmodCall?.args).toEqual(['-N', target]);
     const lsCall = calls.find((c) => c.command === '/bin/ls');
-    expect(lsCall?.args).toEqual(['-led', target]);
+    // `ls -led .` runs with the target as the child's cwd, so the listing header carries
+    // the fixed name "." — a pathname with a newline (or any byte) can never split it.
+    expect(lsCall?.args).toEqual(['-led', '.']);
+    expect(lsCall?.options?.cwd).toBe(target);
   });
 
   it('fails closed when an ACL survives chmod -N', async () => {
@@ -366,6 +374,27 @@ describe('assertTrustedStagingParent macOS', () => {
       /Unrecognized directory listing/u,
     );
   });
+
+  it('reads ACLs for a directory whose name contains a newline', async () => {
+    // `ls -led` runs with "." as the operand and the directory as the child's cwd, so the
+    // listing header can never carry the raw pathname. Echoing the operand into the header
+    // reproduces what ls prints: the pre-fix path form would split the header at the
+    // newline and fail the parser; the cwd form prints the fixed ".".
+    const dir = await mkdtemp(join(tmpdir(), 'agent-drive-privdir-\n'));
+    dirs.push(dir);
+    const { calls, run } = fakeAclRunner((call) => {
+      if (call.command !== '/bin/ls') return { stdout: '' };
+      return {
+        stdout: `drwx------  2 user  staff  64 Jan  1 00:00 ${call.args.at(-1)}\n`,
+      };
+    });
+    await assertTrustedStagingParent(dir, { platform: 'darwin', run });
+    const lsCalls = calls.filter((c) => c.command === '/bin/ls');
+    expect(lsCalls.length).toBeGreaterThan(0);
+    expect(lsCalls[0]?.args).toEqual(['-led', '.']);
+    expect(lsCalls[0]?.options?.cwd).toBe(dir);
+    for (const call of lsCalls) expect(call.args).toEqual(['-led', '.']);
+  });
 });
 
 describe('assertTrustedStagingParent POSIX', () => {
@@ -440,16 +469,20 @@ describe('assertTrustedStagingParent Windows', () => {
   const FULL = '2032127';
   const READ_ONLY = '1179817';
 
-  // The chain script emits "DIR|<path>|<ownerSid>" then
-  // "ACE|<path>|<sid>|<type>|<rights>|<inheritance>|<propagation>" per directory, leaf first.
-  // The first level's dir must equal the path under test. ACE entries may be written as the
-  // short "sid|type|rights" form (defaults to inheritance=3, propagation=0 — applies to the
-  // directory itself) or the full five-field form to exercise flag handling.
-  function chainFixture(levels: { dir: string; owner: string; aces: string }[]) {
+  // The chain script emits "DIR|<path>|<ownerSid>|<AreAccessRulesProtected>" then
+  // "ACE|<path>|<sid>|<type>|<rights>|<inheritance>|<propagation>" per directory, leaf
+  // first. The first level's dir must equal the path under test. ACE entries may be
+  // written as the short "sid|type|rights" form (defaults to inheritance=3, propagation=0
+  // — applies to the directory itself) or the full five-field form to exercise flag
+  // handling. `protected` marks a DACL that does not inherit from its parent, which cuts
+  // off every ACE above it.
+  function chainFixture(
+    levels: { dir: string; owner: string; aces: string; protected?: boolean }[],
+  ) {
     return levels
       .map(
         (level) =>
-          `DIR|${level.dir}|${level.owner}\r\n` +
+          `DIR|${level.dir}|${level.owner}|${level.protected === true ? 'True' : 'False'}\r\n` +
           level.aces
             .split('\n')
             .filter(Boolean)
@@ -645,5 +678,90 @@ describe('assertTrustedStagingParent Windows', () => {
     await expect(assertTrustedStagingParent(dir, { platform: 'win32', run })).rejects.toThrow(
       /shared writable/u,
     );
+  });
+
+  it('does not reject a distant inherit-only ACE a protected descendant blocks', async () => {
+    const dir = await tempDir();
+    const middle = join(dir, '..');
+    const grandparent = join(dir, '..', '..');
+    const { run } = windowsRunner({
+      aceLines: chainFixture([
+        { dir, owner: WINDOWS_SID, aces: `${WINDOWS_SID}|Allow|${FULL}` },
+        // A protected DACL never inherited the grandparent's ACEs, so they cannot reach
+        // the leaf — and therefore cannot reach a staging directory created beneath it.
+        { dir: middle, owner: 'S-1-5-18', protected: true, aces: 'S-1-5-18|Allow|2032127' },
+        {
+          dir: grandparent,
+          owner: 'S-1-5-18',
+          aces: `S-1-5-18|Allow|2032127\nS-1-1-0|Allow|2032127|3|2`,
+        },
+      ]),
+    });
+    await assertTrustedStagingParent(dir, { platform: 'win32', run });
+  });
+
+  it('still rejects the same distant inherit-only ACE when descendants inherit', async () => {
+    const dir = await tempDir();
+    const middle = join(dir, '..');
+    const grandparent = join(dir, '..', '..');
+    const { run } = windowsRunner({
+      aceLines: chainFixture([
+        { dir, owner: WINDOWS_SID, aces: `${WINDOWS_SID}|Allow|${FULL}` },
+        { dir: middle, owner: 'S-1-5-18', aces: 'S-1-5-18|Allow|2032127' },
+        {
+          dir: grandparent,
+          owner: 'S-1-5-18',
+          aces: `S-1-5-18|Allow|2032127\nS-1-1-0|Allow|2032127|3|2`,
+        },
+      ]),
+    });
+    await expect(assertTrustedStagingParent(dir, { platform: 'win32', run })).rejects.toThrow(
+      /shared writable/u,
+    );
+  });
+
+  it('still rejects an inherit-only untrusted ACE on the protected directory itself', async () => {
+    const dir = await tempDir();
+    const middle = join(dir, '..');
+    const { run } = windowsRunner({
+      aceLines: chainFixture([
+        { dir, owner: WINDOWS_SID, aces: `${WINDOWS_SID}|Allow|${FULL}` },
+        // Protection blocks ACEs inherited FROM above; the protected directory's own
+        // explicit ACEs still sit on its DACL and still propagate to the leaf.
+        {
+          dir: middle,
+          owner: 'S-1-5-18',
+          protected: true,
+          aces: `S-1-5-18|Allow|2032127\nS-1-1-0|Allow|2032127|3|2`,
+        },
+      ]),
+    });
+    await expect(assertTrustedStagingParent(dir, { platform: 'win32', run })).rejects.toThrow(
+      /shared writable/u,
+    );
+  });
+
+  it('a protected leaf blocks every inherited ACE from its ancestors', async () => {
+    const dir = await tempDir();
+    const middle = join(dir, '..');
+    const grandparent = join(dir, '..', '..');
+    const { run } = windowsRunner({
+      aceLines: chainFixture([
+        // The leaf's own DACL is protected: nothing above it was ever inherited, so only
+        // the leaf's explicit ACEs — all trusted here — can reach a staging directory.
+        { dir, owner: WINDOWS_SID, protected: true, aces: `${WINDOWS_SID}|Allow|${FULL}` },
+        {
+          dir: middle,
+          owner: 'S-1-5-18',
+          aces: `S-1-5-18|Allow|2032127\nS-1-1-0|Allow|2032127|3|2`,
+        },
+        {
+          dir: grandparent,
+          owner: 'S-1-5-18',
+          aces: `S-1-5-18|Allow|2032127\nS-1-1-0|Allow|2032127|3|2`,
+        },
+      ]),
+    });
+    await assertTrustedStagingParent(dir, { platform: 'win32', run });
   });
 });

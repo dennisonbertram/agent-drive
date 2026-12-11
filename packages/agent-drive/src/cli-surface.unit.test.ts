@@ -358,6 +358,43 @@ describe('P0/P1/P2 CLI surface area', () => {
     expect(unflagged.exitCode).not.toBe(0);
   });
 
+  it('share get honors AGENT_DRIVE_API_URL without reading local credentials', async () => {
+    const driveKey = generateDriveKey();
+    const enc = await encryptFile(new TextEncoder().encode('env share\n'), driveKey);
+    const fileKey = await unwrapFileKey(enc.wrappedKey, driveKey);
+    const shareUrl = `https://x.test/s/${SHARE_ID}#k=${fileKey}`;
+    // An explicit AGENT_DRIVE_API_URL is an origin override exactly like --api: it must
+    // drive share trust policy BEFORE config or credential loading, so a malformed
+    // unrelated bundle cannot block public retrieval. With no override the same bundle
+    // must still fail closed through the normal resolution path.
+    const respond = (path: string) => {
+      if (path === `/api/shares/${SHARE_ID}`) {
+        return {
+          name: 'hello.txt',
+          ciphertextSize: enc.ciphertext.byteLength,
+          expiresAt: '2099-01-01T00:00:00Z',
+          downloadUrl: 'https://storage.public-cdn.io/blob',
+        };
+      }
+      return new Response(enc.ciphertext, { status: 200 });
+    };
+    const env = {
+      AGENT_DRIVE_CREDENTIALS: 'adcred1.not-a-real-bundle',
+      AGENT_DRIVE_API_URL: 'https://api.test/api',
+    };
+    const overridden = await runCli(['share', 'get', shareUrl], respond, {
+      withConfig: false,
+      env,
+    });
+    expect(overridden.exitCode).toBe(0);
+    expect(overridden.out).toBe('env share\n');
+    const unoverridden = await runCli(['share', 'get', shareUrl], respond, {
+      withConfig: false,
+      env: { AGENT_DRIVE_CREDENTIALS: 'adcred1.not-a-real-bundle' },
+    });
+    expect(unoverridden.exitCode).not.toBe(0);
+  });
+
   it('supports pull / get -r (with --dry-run and --overwrite) and rm -r (with --dry-run)', async () => {
     const driveKey = generateDriveKey();
     const enc1 = await encryptFile(new TextEncoder().encode('one'), driveKey);

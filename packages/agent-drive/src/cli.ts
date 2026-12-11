@@ -1470,9 +1470,13 @@ async function run(command: string, raw: string[]) {
     // The effective configured API — flag, env, saved config, credentials bundle — is the
     // only origin share downloads may treat as trusted; resolving it here keeps loopback
     // development working without making the share link's own origin self-authorizing. An
-    // explicit --api is used directly: share download is a public operation and malformed
-    // unrelated local credentials must never block it.
-    const apiUrl = args.values.api || (await loadConfig()).apiUrl || DEFAULT_API_URL;
+    // explicit --api or AGENT_DRIVE_API_URL is used directly: share download is a public
+    // operation and malformed unrelated local credentials must never block it.
+    const apiUrl =
+      args.values.api ||
+      process.env.AGENT_DRIVE_API_URL ||
+      (await loadConfig()).apiUrl ||
+      DEFAULT_API_URL;
     if (outputPath === '-') {
       await downloadShareToStream(shareUrl, process.stdout, { apiUrl });
       return;
