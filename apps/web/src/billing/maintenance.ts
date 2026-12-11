@@ -5,10 +5,9 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import { createHash, randomUUID } from 'node:crypto';
-import type { PoolClient } from 'pg';
 import { billingSummary, recordTransfer } from './ledger';
 import { parseS3Transfer } from './s3-log';
-import { getPool, withTransaction } from '../db/client';
+import { getPool } from '../db/client';
 import {
   emailConfigured,
   meterDeliveryConfigured,
@@ -16,6 +15,7 @@ import {
   sendMeterReport,
 } from './providers';
 import { billingOrigin } from './policy';
+import { isVerifiedConsoleEmail } from '../console/identity';
 
 const limit = 100;
 const maxLogLineBytes = 1024 * 1024;
@@ -96,14 +96,57 @@ async function ownsMeterClaim(claim: MeterClaim) {
   return !!result.rowCount;
 }
 
-async function ownsNotificationClaim(client: PoolClient, claim: NotificationClaim) {
-  const result = await client.query(
+async function ownsNotificationClaim(claim: NotificationClaim) {
+  const result = await getPool().query(
     `SELECT 1 FROM billing_notifications
       WHERE id=$1 AND lease_until=$2::timestamptz AND lease_until > clock_timestamp()
         AND sent_at IS NULL AND first_attempt_at > clock_timestamp()-interval '24 hours'`,
     [claim.id, claim.lease_until],
   );
   return !!result.rowCount;
+}
+
+async function cancelClaimedNotification(claim: NotificationClaim) {
+  await getPool().query(
+    `DELETE FROM billing_notifications
+      WHERE id=$1 AND lease_until=$2::timestamptz AND lease_until > clock_timestamp()
+        AND sent_at IS NULL AND first_attempt_at > clock_timestamp()-interval '24 hours'`,
+    [claim.id, claim.lease_until],
+  );
+}
+
+async function defaultIsAlertRecipientVerified(input: {
+  accountId: string;
+  clerkUserId: string | null;
+  email: string;
+}): Promise<boolean> {
+  if (!input.clerkUserId) return false;
+  const billing = await getPool().query<{
+    alert_email: string | null;
+    alert_email_verified_at: Date | null;
+  }>('SELECT alert_email, alert_email_verified_at FROM billing_accounts WHERE account_id = $1', [
+    input.accountId,
+  ]);
+  const row = billing.rows[0];
+  if (
+    !row ||
+    !row.alert_email ||
+    row.alert_email_verified_at === null ||
+    row.alert_email.trim().toLowerCase() !== input.email.trim().toLowerCase()
+  ) {
+    return false;
+  }
+  const verified = await isVerifiedConsoleEmail(input.clerkUserId, input.email);
+  if (!verified) {
+    await getPool().query(
+      `UPDATE billing_accounts
+          SET alert_email_verified_at = NULL
+        WHERE account_id = $1 AND lower(alert_email) = lower($2)`,
+      [input.accountId, input.email],
+    );
+    return false;
+  }
+  return true;
 }
 
 function logsClient() {
@@ -661,6 +704,11 @@ export type MaintenanceProviders = {
   emailConfigured: () => boolean;
   sendMeterReport: typeof sendMeterReport;
   sendBillingEmail: typeof sendBillingEmail;
+  isAlertRecipientVerified?: (input: {
+    accountId: string;
+    clerkUserId: string | null;
+    email: string;
+  }) => Promise<boolean>;
 };
 
 const defaultProviders: MaintenanceProviders = {
@@ -668,6 +716,7 @@ const defaultProviders: MaintenanceProviders = {
   emailConfigured,
   sendMeterReport,
   sendBillingEmail,
+  isAlertRecipientVerified: defaultIsAlertRecipientVerified,
 };
 
 export async function drainOutboxes(providers: MaintenanceProviders = defaultProviders) {
@@ -762,51 +811,89 @@ export async function drainOutboxes(providers: MaintenanceProviders = defaultPro
          ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 100)
      RETURNING id, lease_until::text AS lease_until, account_id, email, threshold_cents`,
     );
+    const verifyRecipient = providers.isAlertRecipientVerified ?? defaultIsAlertRecipientVerified;
     for (const row of notifications.rows) {
-      await withTransaction(async (client) => {
-        const account = await client.query(
-          'SELECT id FROM accounts WHERE id=$1 AND deleting_at IS NULL FOR UPDATE',
-          [row.account_id],
+      // Resend provider state machine (no DB transaction held across network I/O):
+      // 1. Claimed above under atomic UPDATE ... FOR UPDATE SKIP LOCKED with 1h lease.
+      // 2. Revalidate account deletion state, lease ownership, and verified recipient outside any tx.
+      // 3. Send via Resend with stable idempotencyKey (`billing-notification/${row.id}`).
+      // 4. Conditionally finalize (sent_at or lease release + last_error) only if lease fence holds.
+      if (!(await ownsNotificationClaim(row))) continue;
+      const account = await getPool().query<{
+        id: string;
+        deleting_at: Date | null;
+        external_clerk_user_id: string | null;
+      }>('SELECT id, deleting_at, external_clerk_user_id FROM accounts WHERE id=$1', [
+        row.account_id,
+      ]);
+      if (!account.rowCount || account.rows[0]!.deleting_at) {
+        await cancelClaimedNotification(row);
+        continue;
+      }
+      let recipientVerified: boolean;
+      try {
+        recipientVerified = await verifyRecipient({
+          accountId: row.account_id,
+          clerkUserId: account.rows[0]!.external_clerk_user_id,
+          email: row.email,
+        });
+      } catch (error) {
+        await getPool().query(
+          `UPDATE billing_notifications SET lease_until=NULL, last_error=$3
+            WHERE id=$1 AND lease_until=$2::timestamptz AND lease_until > clock_timestamp()
+              AND sent_at IS NULL AND first_attempt_at > clock_timestamp()-interval '24 hours'`,
+          [
+            row.id,
+            row.lease_until,
+            error instanceof Error
+              ? `${error.name}: Recipient verification failed.`
+              : 'Recipient verification failed.',
+          ],
         );
-        if (!account.rowCount) {
-          await client.query(
-            `DELETE FROM billing_notifications
-              WHERE id=$1 AND lease_until=$2::timestamptz AND lease_until > clock_timestamp()
-                AND sent_at IS NULL AND first_attempt_at > clock_timestamp()-interval '24 hours'`,
-            [row.id, row.lease_until],
-          );
-          return;
-        }
-        if (!(await ownsNotificationClaim(client, row))) return;
-        try {
-          await providers.sendBillingEmail({
-            idempotencyKey: `billing-notification/${row.id}`,
-            to: row.email,
-            subject: 'Agent Drive billing threshold reached',
-            text: `Your Agent Drive billing threshold of ${row.threshold_cents} cents was reached. Review billing at ${billingOrigin()}/console/billing.`,
-          });
-          await client.query(
-            `UPDATE billing_notifications
-                SET sent_at=clock_timestamp(), lease_until=NULL, last_error=NULL
-              WHERE id=$1 AND lease_until=$2::timestamptz AND lease_until > clock_timestamp()
-                AND sent_at IS NULL AND first_attempt_at > clock_timestamp()-interval '24 hours'`,
-            [row.id, row.lease_until],
-          );
-        } catch (error) {
-          await client.query(
-            `UPDATE billing_notifications SET lease_until=NULL, last_error=$3
-              WHERE id=$1 AND lease_until=$2::timestamptz AND lease_until > clock_timestamp()
-                AND sent_at IS NULL AND first_attempt_at > clock_timestamp()-interval '24 hours'`,
-            [
-              row.id,
-              row.lease_until,
-              error instanceof Error
-                ? `${error.name}: Resend delivery failed.`
-                : 'Resend delivery failed.',
-            ],
-          );
-        }
-      });
+        continue;
+      }
+      if (!recipientVerified) {
+        await cancelClaimedNotification(row);
+        continue;
+      }
+      // Final pre-send revalidation of account state and lease ownership (no tx held during HTTP).
+      const preSendAccount = await getPool().query<{ deleting_at: Date | null }>(
+        'SELECT deleting_at FROM accounts WHERE id=$1',
+        [row.account_id],
+      );
+      if (!preSendAccount.rowCount || preSendAccount.rows[0]!.deleting_at) {
+        await cancelClaimedNotification(row);
+        continue;
+      }
+      if (!(await ownsNotificationClaim(row))) continue;
+      try {
+        await providers.sendBillingEmail({
+          idempotencyKey: `billing-notification/${row.id}`,
+          to: row.email,
+          subject: 'Agent Drive billing threshold reached',
+          text: `Your Agent Drive billing threshold of ${row.threshold_cents} cents was reached. Review billing at ${billingOrigin()}/console/billing.`,
+        });
+        await getPool().query(
+          `UPDATE billing_notifications
+              SET sent_at=clock_timestamp(), lease_until=NULL, last_error=NULL
+            WHERE id=$1 AND lease_until=$2::timestamptz AND lease_until > clock_timestamp()
+              AND sent_at IS NULL AND first_attempt_at > clock_timestamp()-interval '24 hours'`,
+          [row.id, row.lease_until],
+        );
+      } catch (error) {
+        await getPool().query(
+          `UPDATE billing_notifications SET lease_until=NULL, last_error=$3
+            WHERE id=$1 AND lease_until=$2::timestamptz AND lease_until > clock_timestamp()
+              AND sent_at IS NULL AND first_attempt_at > clock_timestamp()-interval '24 hours'`,
+          [
+            row.id,
+            row.lease_until,
+            error instanceof Error
+              ? `${error.name}: Resend delivery failed.`
+              : 'Resend delivery failed.',
+          ],
+        );
+      }
     }
   }
 }

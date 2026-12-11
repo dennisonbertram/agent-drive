@@ -23,10 +23,18 @@ type BillingAccount = {
   stripe_subscription_id: string | null;
   subscription_status: string | null;
   stripe_event_created: string;
+  stripe_event_id: string | null;
   spend_cap_cents: string | null;
   alert_threshold_cents: string | null;
   alert_email: string | null;
+  alert_email_verified_at: Date | null;
   storage_limit_bytes: string | null;
+  tier_change_idempotency_key: string | null;
+  tier_change_target_plan: 'developer' | 'team' | null;
+  tier_change_subscription_id: string | null;
+  tier_change_revision: string;
+  tier_change_lease_until: Date | null;
+  tier_change_created_at: Date | null;
 };
 type BillingPeriod = {
   account_id: string;
@@ -477,6 +485,16 @@ export async function enforceShareRateLimit(client: PoolClient, accountId: strin
   }
 }
 
+export const MAX_BILLING_NOTIFICATIONS_PER_PERIOD = 5;
+
+export class EgressAttributionRetryableError extends Error {
+  readonly retryable = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'EgressAttributionRetryableError';
+  }
+}
+
 export type Transfer = {
   bucket: string;
   requestId: string;
@@ -484,50 +502,101 @@ export type Transfer = {
   bytes: bigint;
   occurredAt: Date;
 };
-export async function recordTransfer(transfer: Transfer) {
+
+export type RecordTransferOptions = {
+  maxAttempts?: number;
+  beforeLock?: (candidateAccountId: string, attempt: number) => Promise<void>;
+};
+
+export async function recordTransfer(transfer: Transfer, options: RecordTransferOptions = {}) {
   if (transfer.bytes < 0n || !Number.isFinite(transfer.occurredAt.getTime()))
     throw new Error('Invalid transfer.');
   if (transfer.bucket !== process.env.S3_BUCKET) return;
-  await withTransaction(async (client) => {
-    const objectKeyHash = createHash('sha256').update(transfer.objectKey).digest('hex');
-    const findOwner = async () => {
-      const live = await client.query<{
-        account_id: string;
-        agent_id: string | null;
-        drive_id: string | null;
-      }>(
-        'SELECT d.account_id, v.agent_id, v.drive_id FROM versions v JOIN drives d ON d.id = v.drive_id WHERE v.object_key = $1',
-        [transfer.objectKey],
+  const maxAttempts = options.maxAttempts ?? 5;
+  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {
+    throw new RangeError('maxAttempts must be a positive integer.');
+  }
+  const objectKeyHash = createHash('sha256').update(transfer.objectKey).digest('hex');
+  const eventId = `${transfer.bucket}:${transfer.requestId}`;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const outcome = await withTransaction(async (client) => {
+      const findOwner = async () => {
+        const live = await client.query<{
+          account_id: string;
+          agent_id: string | null;
+          drive_id: string | null;
+        }>(
+          'SELECT d.account_id, v.agent_id, v.drive_id FROM versions v JOIN drives d ON d.id = v.drive_id WHERE v.object_key = $1',
+          [transfer.objectKey],
+        );
+        if (live.rows[0]) return { ...live.rows[0], retained: false };
+        const retained = await client.query<{ account_id: string; agent_id: string | null }>(
+          'SELECT account_id, agent_id FROM billing_egress_attributions WHERE object_key_hash=$1',
+          [objectKeyHash],
+        );
+        return retained.rows[0]
+          ? { ...retained.rows[0], drive_id: null, retained: true }
+          : undefined;
+      };
+      const candidate = await findOwner();
+      if (!candidate) return 'unattributed' as const;
+      if (options.beforeLock) await options.beforeLock(candidate.account_id, attempt);
+      const exists = await client.query<{ id: string }>(
+        'SELECT id FROM accounts WHERE id = $1 FOR UPDATE',
+        [candidate.account_id],
       );
-      if (live.rows[0]) return { ...live.rows[0], retained: false };
-      const retained = await client.query<{ account_id: string; agent_id: string | null }>(
-        'SELECT account_id, agent_id FROM billing_egress_attributions WHERE object_key_hash=$1',
-        [objectKeyHash],
+      if (!exists.rowCount) {
+        // Source account disappeared (e.g., partner claim merge committed between lookup and lock).
+        // Abort this attempt and retry so the new owner can be resolved and locked.
+        return 'retry' as const;
+      }
+      await client.query(
+        'INSERT INTO billing_accounts (account_id) VALUES ($1) ON CONFLICT DO NOTHING',
+        [candidate.account_id],
       );
-      return retained.rows[0] ? { ...retained.rows[0], drive_id: null, retained: true } : undefined;
-    };
-    const candidate = await findOwner();
-    if (!candidate) return;
-    await lockBillingAccount(client, candidate.account_id, { allowDeleting: true });
-    // Re-read after the account lock. A drive purge may have committed between
-    // the first lookup and lock acquisition; it commits the hash mapping and
-    // version deletion together, so this resolves to the retained attribution.
-    const owner = await findOwner();
-    if (!owner || owner.account_id !== candidate.account_id) return;
-    await client.query(
-      `INSERT INTO billing_egress_events (id,account_id,agent_id,drive_id,object_key,bytes_sent,occurred_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`,
-      [
-        `${transfer.bucket}:${transfer.requestId}`,
-        owner.account_id,
-        owner.agent_id,
-        owner.drive_id,
-        owner.retained ? 'deleted' : transfer.objectKey,
-        transfer.bytes.toString(),
-        transfer.occurredAt,
-      ],
-    );
-  });
+      await client.query(
+        'SELECT account_id FROM billing_accounts WHERE account_id = $1 FOR UPDATE',
+        [candidate.account_id],
+      );
+      // Re-read after locking the candidate's billing account. A drive purge or partner claim
+      // merge may have committed between the first lookup and lock acquisition.
+      const owner = await findOwner();
+      if (!owner || owner.account_id !== candidate.account_id) {
+        return 'retry' as const;
+      }
+      const inserted = await client.query<{ id: string }>(
+        `INSERT INTO billing_egress_events (id,account_id,agent_id,drive_id,object_key,bytes_sent,occurred_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING RETURNING id`,
+        [
+          eventId,
+          owner.account_id,
+          owner.agent_id,
+          owner.drive_id,
+          owner.retained ? 'deleted' : transfer.objectKey,
+          transfer.bytes.toString(),
+          transfer.occurredAt,
+        ],
+      );
+      if (inserted.rowCount === 0) {
+        const existing = await client.query<{ bytes_sent: string }>(
+          'SELECT bytes_sent::text AS bytes_sent FROM billing_egress_events WHERE id = $1',
+          [eventId],
+        );
+        if (existing.rows[0] && existing.rows[0].bytes_sent !== transfer.bytes.toString()) {
+          throw new Error(
+            `Egress transfer conflict for ${eventId}: recorded ${existing.rows[0].bytes_sent} bytes, got ${transfer.bytes.toString()}.`,
+          );
+        }
+      }
+      return 'recorded' as const;
+    });
+    if (outcome === 'recorded' || outcome === 'unattributed') return;
+  }
+
+  throw new EgressAttributionRetryableError(
+    `Egress attribution for ${eventId} did not stabilize after ${maxAttempts} attempts due to concurrent owner changes.`,
+  );
 }
 
 export async function queueBillingDeliveries(
@@ -559,22 +628,156 @@ export async function queueBillingDeliveries(
   if (
     options.notify !== false &&
     state.account.alert_email &&
+    state.account.alert_email_verified_at !== null &&
     state.account.alert_threshold_cents !== null &&
+    quote.totalCents > 0n &&
     quote.totalCents >= BigInt(state.account.alert_threshold_cents)
   ) {
-    await client.query(
-      `INSERT INTO billing_notifications (id,account_id,period_start,threshold_cents,email)
-       VALUES ($1,$2,$3,$4,$5) ON CONFLICT (account_id,period_start,threshold_cents) DO NOTHING`,
-      [
-        randomUUID(),
-        state.account.account_id,
-        state.start,
-        state.account.alert_threshold_cents,
-        state.account.alert_email,
-      ],
+    const countResult = await client.query<{ count: number }>(
+      'SELECT count(*)::int AS count FROM billing_notifications WHERE account_id = $1 AND period_start = $2',
+      [state.account.account_id, state.start],
     );
+    if (countResult.rows[0]!.count < MAX_BILLING_NOTIFICATIONS_PER_PERIOD) {
+      await client.query(
+        `INSERT INTO billing_notifications (id,account_id,period_start,threshold_cents,email)
+         VALUES ($1,$2,$3,$4,$5) ON CONFLICT (account_id,period_start,threshold_cents) DO NOTHING`,
+        [
+          randomUUID(),
+          state.account.account_id,
+          state.start,
+          state.account.alert_threshold_cents,
+          state.account.alert_email,
+        ],
+      );
+    }
   }
   return quote;
+}
+
+/**
+ * Pure read-only billing snapshot for GET /api/v1/usage.
+ * Takes no row locks (no FOR UPDATE), creates/updates no billing_accounts or billing_periods
+ * rows, queues no meter reports or notifications, and writes no statement.
+ */
+export async function readOnlyBillingSnapshot(accountId: string, periodStart?: Date) {
+  const pool = getPool();
+  const accountResult = await pool.query<{ id: string; deleting_at: Date | null }>(
+    'SELECT id, deleting_at FROM accounts WHERE id = $1',
+    [accountId],
+  );
+  if (!accountResult.rowCount) throw new ApiError('not_found', 'Account not found.');
+  if (accountResult.rows[0]!.deleting_at) {
+    throw new ApiError('conflict', 'The account is being deleted.');
+  }
+  const billingResult = await pool.query<{
+    plan: PlanName;
+    subscription_status: string | null;
+    storage_limit_bytes: string | null;
+  }>(
+    'SELECT plan, subscription_status, storage_limit_bytes FROM billing_accounts WHERE account_id = $1',
+    [accountId],
+  );
+  const accountPlan: PlanName = billingResult.rows[0]?.plan ?? 'free';
+  const subscriptionStatus = billingResult.rows[0]?.subscription_status ?? null;
+  const storageLimitBytes =
+    billingResult.rows[0]?.storage_limit_bytes == null
+      ? null
+      : BigInt(billingResult.rows[0].storage_limit_bytes);
+
+  const clock = await pool.query<{ now: Date }>('SELECT now() AS now');
+  const now = clock.rows[0]!.now;
+  const { start, end } = monthBounds(periodStart ?? now);
+  const currentMonth = monthBounds(now).start.getTime() === start.getTime();
+
+  const [currentResult, periodResult] = await Promise.all([
+    pool.query<{
+      drives: string;
+      storage: string;
+      operations: string;
+      egress: string;
+    }>(
+      `SELECT (SELECT count(*) FROM drives WHERE account_id = $1 AND created_at < $3)::text AS drives,
+         (SELECT COALESCE(sum(v.ciphertext_size),0) FROM versions v JOIN drives d ON d.id = v.drive_id WHERE d.account_id = $1 AND v.created_at < $3)::text AS storage,
+         (SELECT count(*) FROM audit_events WHERE account_id = $1 AND created_at >= $2 AND created_at < $3 AND outcome = 'success' AND action <> 'drive.rename.replay')::text AS operations,
+         (SELECT COALESCE(sum(bytes_sent),0) FROM billing_egress_events WHERE account_id = $1 AND occurred_at >= $2 AND occurred_at < $3)::text AS egress`,
+      [accountId, start, end],
+    ),
+    pool.query<BillingPeriod>(
+      'SELECT * FROM billing_periods WHERE account_id = $1 AND period_start = $2',
+      [accountId, start],
+    ),
+  ]);
+
+  const row = currentResult.rows[0]!;
+  const current: Usage = {
+    drives: BigInt(row.drives),
+    storageBytes: BigInt(row.storage),
+    operations: BigInt(row.operations),
+    egressBytes: BigInt(row.egress),
+  };
+
+  const existingPeriod = periodResult.rows[0];
+  let effectivePlan: PlanName = existingPeriod ? existingPeriod.plan : accountPlan;
+  let effectiveRates: Rates | null = existingPeriod
+    ? decodeRates(existingPeriod.rates)
+    : billingRates();
+  const peakDrives = existingPeriod
+    ? max(BigInt(existingPeriod.peak_drives), current.drives)
+    : current.drives;
+  const peakStorageBytes = existingPeriod
+    ? max(BigInt(existingPeriod.peak_storage_bytes), current.storageBytes)
+    : current.storageBytes;
+  const authorizedEgressBytes = existingPeriod ? existingPeriod.authorized_egress_bytes : '0';
+  let baselineCents = existingPeriod ? BigInt(existingPeriod.baseline_cents) : 0n;
+  let earnedCents = existingPeriod ? BigInt(existingPeriod.earned_cents) : 0n;
+  let baseCents = existingPeriod
+    ? BigInt(existingPeriod.base_cents)
+    : BigInt(PLANS[accountPlan].baseCents);
+
+  const peak: Usage = {
+    ...current,
+    drives: peakDrives,
+    storageBytes: peakStorageBytes,
+  };
+
+  if (existingPeriod && currentMonth && existingPeriod.plan !== accountPlan) {
+    earnedCents = accruedOverage(
+      quoteUsage(existingPeriod.plan, peak, decodeRates(existingPeriod.rates), storageLimitBytes)
+        .overageCents,
+      baselineCents,
+      earnedCents,
+    );
+    effectiveRates = billingRates();
+    baselineCents = quoteUsage(accountPlan, peak, effectiveRates, storageLimitBytes).overageCents;
+    effectivePlan = accountPlan;
+    baseCents = max(baseCents, BigInt(PLANS[accountPlan].baseCents));
+  }
+
+  const rawQuote = quoteUsage(effectivePlan, peak, effectiveRates, storageLimitBytes);
+  const overageCents = accruedOverage(rawQuote.overageCents, baselineCents, earnedCents);
+  const totalCents = baseCents + overageCents;
+
+  return {
+    plan: effectivePlan,
+    subscriptionStatus,
+    periodStart: start.toISOString(),
+    periodEnd: end.toISOString(),
+    storageBytes: current.storageBytes.toString(),
+    peakStorageBytes: peakStorageBytes.toString(),
+    drives: current.drives.toString(),
+    egressBytes: current.egressBytes.toString(),
+    authorizedEgressBytes,
+    operations: current.operations.toString(),
+    totalCents: totalCents.toString(),
+    overageCents: overageCents.toString(),
+    overageConfigured: effectiveRates !== null,
+    limits: Object.fromEntries(
+      Object.entries(planLimits(effectivePlan, storageLimitBytes)).map(([key, value]) => [
+        key,
+        String(value),
+      ]),
+    ),
+  };
 }
 
 export async function billingSummary(accountId: string, periodStart?: Date) {

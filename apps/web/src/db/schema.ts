@@ -461,11 +461,14 @@ export const uploadIntents = pgTable(
     committedVersionId: uuid('committed_version_id').references(() => versions.id, {
       onDelete: 'set null',
     }),
+    cleanupLeaseOwner: uuid('cleanup_lease_owner'),
+    cleanupLeaseUntil: timestamp('cleanup_lease_until', { withTimezone: true, mode: 'date' }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (table) => [
     uniqueIndex('upload_intents_staging_key_unique').on(table.stagingKey),
     index('upload_intents_drive_created_idx').on(table.driveId, table.createdAt),
+    index('upload_intents_cleanup_idx').on(table.expiresAt, table.cleanupLeaseUntil),
     check(
       'upload_intents_conditional_mode_check',
       sql`${table.conditionalMode} IN ('unconditional', 'create', 'version')`,
@@ -490,6 +493,10 @@ export const auditEvents = pgTable(
   },
   (table) => [
     index('audit_events_account_created_idx').on(table.accountId, table.createdAt),
+    // Note: audit_events_api_key_created_idx (api_key_id, created_at) WHERE api_key_id IS NOT NULL
+    // is built out-of-transaction via `ensureAuditEventsApiKeyIndex` (CREATE INDEX CONCURRENTLY)
+    // in `apps/web/src/db/concurrent-index.ts` so transactional Drizzle migrations never block
+    // live audit_events writes.
     check('audit_events_outcome_check', sql`${table.outcome} IN ('pending', 'success', 'failure')`),
   ],
 );
@@ -570,6 +577,10 @@ export const billingAccounts = pgTable(
     spendCapCents: bigint('spend_cap_cents', { mode: 'bigint' }),
     alertThresholdCents: bigint('alert_threshold_cents', { mode: 'bigint' }),
     alertEmail: text('alert_email'),
+    alertEmailVerifiedAt: timestamp('alert_email_verified_at', {
+      withTimezone: true,
+      mode: 'date',
+    }),
     storageLimitBytes: bigint('storage_limit_bytes', { mode: 'bigint' }),
     stripeEventCreated: bigint('stripe_event_created', { mode: 'bigint' })
       .notNull()
@@ -578,11 +589,26 @@ export const billingAccounts = pgTable(
     checkoutIdempotencyKey: text('checkout_idempotency_key'),
     checkoutSessionId: text('checkout_session_id'),
     checkoutCreatedAt: timestamp('checkout_created_at', { withTimezone: true, mode: 'date' }),
+    tierChangeIdempotencyKey: text('tier_change_idempotency_key'),
+    tierChangeTargetPlan: text('tier_change_target_plan'),
+    tierChangeSubscriptionId: text('tier_change_subscription_id'),
+    tierChangeRevision: bigint('tier_change_revision', { mode: 'bigint' })
+      .notNull()
+      .default(sql`0`),
+    tierChangeLeaseUntil: timestamp('tier_change_lease_until', {
+      withTimezone: true,
+      mode: 'date',
+    }),
+    tierChangeCreatedAt: timestamp('tier_change_created_at', { withTimezone: true, mode: 'date' }),
   },
   (table) => [
     uniqueIndex('billing_accounts_stripe_customer_unique').on(table.stripeCustomerId),
     uniqueIndex('billing_accounts_stripe_subscription_unique').on(table.stripeSubscriptionId),
     check('billing_accounts_plan_check', sql`${table.plan} IN ('free', 'developer', 'team')`),
+    check(
+      'billing_accounts_tier_change_plan_check',
+      sql`${table.tierChangeTargetPlan} IS NULL OR ${table.tierChangeTargetPlan} IN ('developer', 'team')`,
+    ),
     check(
       'billing_accounts_spend_cap_nonnegative',
       sql`${table.spendCapCents} IS NULL OR ${table.spendCapCents} >= 0`,

@@ -73,7 +73,9 @@ import {
   enforceWriteBudget,
   lockBillingAccount,
   queueBillingDeliveries,
+  readOnlyBillingSnapshot,
 } from '../billing/ledger';
+import { isVerifiedConsoleEmail } from '../console/identity';
 import {
   checkoutConfigured,
   createCheckout,
@@ -653,6 +655,7 @@ function decodeModifiedCursor(cursor: string | undefined) {
 // ancestors visible after the files that first created those ancestors have been deleted.
 async function listChildren(
   url: URL,
+  accountId: string,
   driveId: string,
   p: string,
   sort: ListSort,
@@ -668,7 +671,7 @@ async function listChildren(
   if (decoded && decoded.bind !== bind)
     throw new ApiError('validation_error', 'cursor is invalid.');
   const params: unknown[] = [driveId, `${escapeLikeLiteral(base)}%`, base];
-  const filters = appendFileFilters(url, params, true);
+  const filters = appendFileFilters(url, params, true, accountId);
   let outer = '';
   if (decoded) {
     if (sort === 'modified') {
@@ -890,7 +893,12 @@ async function removeDirectory(request: Request, auth: Auth, driveId: string) {
   return response(removed);
 }
 
-export function appendFileFilters(url: URL, params: unknown[], includeQuery: boolean) {
+export function appendFileFilters(
+  url: URL,
+  params: unknown[],
+  includeQuery: boolean,
+  accountId?: string,
+) {
   const clauses: string[] = [];
   const q = includeQuery ? queryValue(url, 'q', 128) : null;
   if (q) {
@@ -910,8 +918,13 @@ export function appendFileFilters(url: URL, params: unknown[], includeQuery: boo
     clauses.push(`v.agent_id = $${params.length}`);
   }
   if (machine) {
-    params.push(machine);
-    clauses.push(`v.machine_id IN (SELECT id FROM machines WHERE name = $${params.length})`);
+    if (!accountId) {
+      throw new ApiError('internal_error', 'Account scope is required for machine filtering.');
+    }
+    params.push(accountId, machine);
+    clauses.push(
+      `v.machine_id IN (SELECT id FROM machines WHERE account_id = $${params.length - 1} AND name = $${params.length})`,
+    );
   }
   if (user) {
     params.push(user);
@@ -1269,24 +1282,24 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
       }
       allowedDriveIds = [driveId];
     }
-    const billing = await billingSummary(auth.accountId);
+    const billing = await readOnlyBillingSnapshot(auth.accountId);
     const observedEgressConfigured = egressMeteringConfigured();
     const driveParams: unknown[] = [auth.accountId, billing.periodStart, billing.periodEnd];
-    const driveFilter =
-      allowedDriveIds === null
-        ? ''
-        : `AND d.id = ANY($${driveParams.push(allowedDriveIds)}::uuid[])`;
+    const driveIdParam =
+      allowedDriveIds === null ? null : `$${driveParams.push(allowedDriveIds)}::uuid[]`;
+    const driveFilter = driveIdParam ? `AND d.id = ANY(${driveIdParam})` : '';
+    const ownedDriveFilter = driveIdParam ? `AND owned.id = ANY(${driveIdParam})` : '';
     const driveUsage = await getPool().query(
       `WITH version_usage AS (
          SELECT v.drive_id, COALESCE(SUM(v.ciphertext_size), 0)::bigint AS storage_bytes,
                 COUNT(*)::int AS versions
            FROM versions v JOIN drives owned ON owned.id = v.drive_id
-          WHERE owned.account_id = $1
+          WHERE owned.account_id = $1 ${ownedDriveFilter}
           GROUP BY v.drive_id
        ), live_usage AS (
          SELECT f.drive_id, COUNT(*)::int AS live_files
            FROM files f JOIN drives owned ON owned.id = f.drive_id
-          WHERE owned.account_id = $1 AND f.deleted_at IS NULL
+          WHERE owned.account_id = $1 AND f.deleted_at IS NULL ${ownedDriveFilter}
           GROUP BY f.drive_id
        )
        SELECT d.id, d.name, d.quota_bytes, d.deleting_at IS NOT NULL AS deleting,
@@ -2138,22 +2151,84 @@ async function consoleEndpoint(
     };
     const spendCapCents = parseCents(body.spendCapCents, 'spendCapCents');
     const alertThresholdCents = parseCents(body.alertThresholdCents, 'alertThresholdCents');
-    const alertEmail =
+    const alertEmailRaw =
       body.alertEmail === null
         ? null
         : stringField(body, 'alertEmail', { required: true, max: 254 });
+    const alertEmail = alertEmailRaw ? alertEmailRaw.trim().toLowerCase() : null;
     if (alertEmail && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/u.test(alertEmail))
       throw new ApiError('validation_error', 'alertEmail must be a valid email address.');
     if (alertThresholdCents !== null && !alertEmail)
       throw new ApiError('validation_error', 'alertEmail is required with alertThresholdCents.');
+    let alertEmailVerified = false;
+    if (alertEmail) {
+      alertEmailVerified = auth.userId
+        ? await isVerifiedConsoleEmail(auth.userId, alertEmail)
+        : false;
+      if (!alertEmailVerified) {
+        // Allow resubmitting an unchanged legacy unverified alertEmail (e.g. when the billing UI
+        // form only edits spendCapCents), keeping alert_email_verified_at NULL so alerts never
+        // queue or deliver to it. Reject any new or changed unverified address.
+        const existing = await getPool().query<{
+          alert_email: string | null;
+          alert_email_verified_at: Date | null;
+        }>(
+          'SELECT alert_email, alert_email_verified_at FROM billing_accounts WHERE account_id = $1',
+          [auth.accountId],
+        );
+        const row = existing.rows[0];
+        const unchangedLegacyUnverified =
+          !!row &&
+          row.alert_email !== null &&
+          row.alert_email.trim().toLowerCase() === alertEmail &&
+          row.alert_email_verified_at === null;
+        if (!unchangedLegacyUnverified) {
+          throw new ApiError(
+            'validation_error',
+            'alertEmail must be a verified email address on your account.',
+          );
+        }
+      }
+    }
     await withTransaction(async (client) => {
-      await lockBillingAccount(client, auth.accountId);
+      const billing = await lockBillingAccount(client, auth.accountId);
+      if (alertEmail && !alertEmailVerified) {
+        const stillUnchangedLegacy =
+          billing.alert_email !== null &&
+          billing.alert_email.trim().toLowerCase() === alertEmail &&
+          billing.alert_email_verified_at === null;
+        if (!stillUnchangedLegacy) {
+          throw new ApiError(
+            'validation_error',
+            'alertEmail must be a verified email address on your account.',
+          );
+        }
+      }
       await client.query(
         `UPDATE billing_accounts
-            SET spend_cap_cents = $2, alert_threshold_cents = $3, alert_email = $4
+            SET spend_cap_cents = $2,
+                alert_threshold_cents = $3,
+                alert_email = $4,
+                alert_email_verified_at = CASE WHEN $5::boolean THEN now() ELSE NULL END
           WHERE account_id = $1`,
-        [auth.accountId, spendCapCents, alertThresholdCents, alertEmail],
+        [auth.accountId, spendCapCents, alertThresholdCents, alertEmail, alertEmailVerified],
       );
+      if (alertEmail === null || !alertEmailVerified) {
+        await client.query(
+          `DELETE FROM billing_notifications
+            WHERE account_id = $1 AND sent_at IS NULL
+              AND (lease_until IS NULL OR lease_until <= clock_timestamp())`,
+          [auth.accountId],
+        );
+      } else {
+        await client.query(
+          `DELETE FROM billing_notifications
+            WHERE account_id = $1 AND sent_at IS NULL
+              AND lower(email) <> lower($2)
+              AND (lease_until IS NULL OR lease_until <= clock_timestamp())`,
+          [auth.accountId, alertEmail],
+        );
+      }
     });
     return response({ ...(await billingSummary(auth.accountId)), ...billingFlags() });
   }
@@ -3154,12 +3229,12 @@ async function fileEndpoint(
     const p = prefix(url.searchParams.get('prefix'));
     const sort = listSort(url.searchParams.get('sort'));
     if (listDelimiter(url.searchParams.get('delimiter')))
-      return response(await listChildren(url, driveId, p, sort, limit, cursor));
+      return response(await listChildren(url, auth.accountId, driveId, p, sort, limit, cursor));
     const decoded =
       sort === 'modified' ? decodeModifiedCursor(cursor) : decodeCursor(cursor, 'path');
     const params: unknown[] = [driveId, `${escapeLikeLiteral(p)}%`];
     let clause = `f.drive_id = $1 AND f.deleted_at IS NULL AND f.path LIKE $2 ESCAPE '\\'`;
-    clause += appendFileFilters(url, params, true);
+    clause += appendFileFilters(url, params, true, auth.accountId);
     if (decoded) {
       params.push(decoded.value, decoded.id);
       clause +=
@@ -3312,7 +3387,7 @@ async function fileEndpoint(
     need(auth, 'read', driveId);
     const params: unknown[] = [driveId];
     let where = 'f.drive_id = $1 AND f.deleted_at IS NULL';
-    where += appendFileFilters(url, params, true);
+    where += appendFileFilters(url, params, true, auth.accountId);
     const { limit, cursor } = page(url);
     const decoded = decodeCursor(cursor, 'path');
     if (decoded) {

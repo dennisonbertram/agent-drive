@@ -54,6 +54,9 @@ then apply the checked-in migrations using `pnpm --filter @agent-drive/web db:mi
 trusted operator environment. Back up and review migrations first; builds do not run migrations.
 Migration 0015 (`file_events.seq`) takes a brief lock on `file_events` while it numbers existing rows:
 run it in a quiet window. It fails fast after 5 seconds if blocked and is safe to retry.
+After applying migration 0036, build the concurrent `audit_events (api_key_id, created_at)` index
+out-of-transaction with `pnpm --filter @agent-drive/web db:index:audit-key` (uses `CREATE INDEX CONCURRENTLY`,
+a bounded `lock_timeout`, and automatic recovery if an interrupted build left an invalid index).
 
 Add dedicated Clerk publishable/secret keys, storage configuration, and `AGENT_DRIVE_PUBLIC_URL`
 as a trusted HTTPS origin to the Vercel environment. Configure Clerk redirect/origin/provider

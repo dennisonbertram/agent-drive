@@ -69,6 +69,7 @@ it('drains batches once, isolates failures, retries the same id, and pauses expi
       attemptedNotifications.push(id);
       if (emailFailures.delete(id)) throw new Error('synthetic Resend outage');
     },
+    isAlertRecipientVerified: async () => true,
   };
 
   await drainOutboxes(providers);
@@ -163,6 +164,7 @@ it('does not finalize replaced meter leases or send items stolen from its claime
       emailConfigured: () => true,
       sendMeterReport,
       sendBillingEmail: async () => undefined,
+      isAlertRecipientVerified: async () => true,
     });
   const successId = (await insertMeters('cus_stale_success_fixture', 1))[0]!;
   await drainWith(async () => {
@@ -249,6 +251,7 @@ it('does not finalize replaced notification leases after provider success or fai
       emailConfigured: () => true,
       sendMeterReport: async () => undefined,
       sendBillingEmail,
+      isAlertRecipientVerified: async () => true,
     });
   const successId = await insertNotification('success');
   await drainWith(async () => {
