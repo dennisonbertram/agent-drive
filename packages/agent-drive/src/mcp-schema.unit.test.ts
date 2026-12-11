@@ -39,7 +39,14 @@ describe('MCP tool contract', () => {
     const server = createMcpServer(
       new AgentDriveClient({ apiUrl: 'http://127.0.0.1:3000', apiKey: 'schema-test' }),
       (driveId) => driveId ?? '11111111-1111-4111-8111-111111111111',
-      { remote: true, keys: { unlock: async () => false, recoveryCode: async () => null } },
+      {
+        remote: true,
+        keys: {
+          unlock: async () => false,
+          recoveryCode: async () => null,
+          recoveryKit: async () => null,
+        },
+      },
     );
     const client = new Client({ name: 'agent-drive-schema-test', version: '1.0.0' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -48,7 +55,7 @@ describe('MCP tool contract', () => {
       await client.connect(clientTransport);
       const names = (await client.listTools()).tools.map((tool) => tool.name).sort();
       expect(names).toEqual(
-        expect.arrayContaining(['account', 'put_many', 'recovery_code', 'unlock']),
+        expect.arrayContaining(['account', 'put_many', 'recovery_code', 'recovery_kit', 'unlock']),
       );
       expect(names).toMatchSnapshot();
       expect(client.getInstructions()).toMatch(/recovery_code.*unlock/su);

@@ -1,15 +1,18 @@
 // The server-only entry: no config, credential or sealing code, so nothing reads local disk or env.
 import {
+  AgentDriveApiError,
   AgentDriveClient,
   serveRemoteMcp,
   type FetchLike,
 } from '@dennisonbertram/agent-drive/mcp-server';
 import { billingOrigin } from '../billing/policy';
+import { ApiError } from './errors';
 import { handleApiRequest } from './handler';
 import {
   authenticateMcp,
   issueRecoveryCode,
   mcpSecret,
+  recoveryKitFor,
   unlockWithRecoveryCode,
   protectedResourceMetadata,
   authorizationServerMetadata,
@@ -95,6 +98,23 @@ export async function handleMcpRequest(request: Request): Promise<Response> {
   const response = await serveRemoteMcp(request, client, (driveId) => driveId ?? caller.driveId, {
     unlock: (code) => unlockWithRecoveryCode(caller, code),
     recoveryCode: () => issueRecoveryCode(caller),
+    recoveryKit: async () => {
+      const kit = await recoveryKitFor(caller).catch((error: unknown) => {
+        // The rate limiter throws the API's own error; the tool reports API errors by code.
+        if (error instanceof ApiError)
+          throw new AgentDriveApiError(error.code, error.status, error.message, {
+            retryAfter: error.details.retryAfter,
+          });
+        throw error;
+      });
+      if (kit === 'denied')
+        throw new AgentDriveApiError(
+          'permission_denied',
+          403,
+          'Only a connection with full access to this drive can export its key.',
+        );
+      return kit;
+    },
   });
   return withHeaders(response, { ...MCP_CORS, 'Cache-Control': 'no-store' });
 }

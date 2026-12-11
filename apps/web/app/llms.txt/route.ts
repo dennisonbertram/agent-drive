@@ -37,6 +37,8 @@ MCP server URL: ${origin}/mcp (Streamable HTTP, OAuth sign-in)
 
 Remote tools differ from local ones: no download tool, put takes text only (up to 3 MiB), and get
 returns UTF-8 text up to 64 KiB. The human can revoke access in the console under API keys.
+If the human asks for the drive key, call recovery_kit and save it or email it to them with your
+own email tool. Anyone holding the key can read the drive; never post it anywhere else.
 Details: ${origin}/docs/remote-mcp
 
 ## Connect with the CLI
