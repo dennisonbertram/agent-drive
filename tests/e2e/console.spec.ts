@@ -1076,9 +1076,21 @@ test('console files: browse folders like a drive', async ({ page, context, baseU
     await expect(rows).toHaveCount(2);
     await page.reload();
     await expect(rows).toHaveCount(2);
+    // Back after a reload makes the Next router fetch the route again. Hold that fetch: the
+    // list must still follow a folder click made while it is outstanding.
+    const routeFetch = (url: URL) => url.searchParams.has('_rsc');
+    let held = 0;
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    await page.route(routeFetch, async (route) => {
+      held += 1;
+      await released;
+      await route.continue();
+    });
     await page.goBack();
     await expect(rows).toHaveCount(1);
     await expect(crumbNav.locator('[aria-current="page"]')).toHaveText('inbox');
+    await expect.poll(() => held).toBeGreaterThan(0);
     const rootList = page.waitForResponse((response) => {
       const url = new URL(response.url());
       return (
@@ -1092,6 +1104,16 @@ test('console files: browse folders like a drive', async ({ page, context, baseU
     const rootListResponse = await rootList;
     expect(rootListResponse.ok()).toBe(true);
     await expect(rows).toHaveCount(7);
+    // The late answer is for /inbox. The router answers it by loading the document again,
+    // which must still show the root.
+    const reloaded = page.waitForEvent('load', { timeout: 30_000 });
+    release();
+    await reloaded;
+    await page.unroute(routeFetch);
+    await expect(page).not.toHaveURL(/path=/);
+    await expect(rows).toHaveCount(7);
+    await expect(crumbNav.getByRole('link', { name: 'All files' })).toHaveCount(0);
+    await expect(crumbNav).not.toContainText('inbox');
 
     // A file and a folder share a name; the folder opens, and the Unicode name survives reload.
     await page.getByRole('link', { name: 'reports', exact: true }).click();
