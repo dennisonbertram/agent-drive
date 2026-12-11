@@ -312,36 +312,39 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
                             }
                         } while cursor != nil
 
-                        // Reconcile stable-ID items that disappeared from this directory:
-                        // if a file moved to another directory, report it as an update with its
-                        // new parent instead of deleting the global file identifier.
+                        // Reconcile stable-ID items that disappeared from this directory using
+                        // only the local identity cache (never trigger a full-drive BFS scan on
+                        // deletions): if a file's cached path is now in another directory, confirm
+                        // via a single stat and emit an update instead of deleting its global ID.
                         var relocated: [FileProviderItem] = []
                         var deletions: [NSFileProviderItemIdentifier] = []
                         for missingKey in previousSnapshot.keys where items[missingKey] == nil {
                             let missingIdentifier = NSFileProviderItemIdentifier(rawValue: missingKey)
-                            guard ItemPath.stableFileId(from: missingKey) != nil else {
+                            guard let fileId = ItemPath.stableFileId(from: missingKey) else {
                                 deletions.append(missingIdentifier)
                                 continue
                             }
-                            do {
-                                let resolved = try await self.identityStore.resolve(
-                                    identifier: missingIdentifier,
-                                    bridge: session.bridge,
-                                    maxPages: self.maxPages
-                                )
-                                if let resolvedEntry = resolved.entry,
-                                   ItemPath.parentPath(for: resolved.path) != path {
-                                    relocated.append(FileProviderItem(
-                                        path: resolved.path,
-                                        entry: resolvedEntry,
-                                        capabilities: session.capabilities
-                                    ))
-                                } else {
-                                    deletions.append(missingIdentifier)
+                            if let cachedPath = await self.identityStore.cachedPath(forFileId: fileId),
+                               ItemPath.parentPath(for: cachedPath) != path {
+                                do {
+                                    let relocatedEntry = try await session.bridge.stat(path: cachedPath)
+                                    if !relocatedEntry.isDirectory, relocatedEntry.stableFileId == fileId {
+                                        relocated.append(FileProviderItem(
+                                            path: cachedPath,
+                                            entry: relocatedEntry,
+                                            capabilities: session.capabilities
+                                        ))
+                                        continue
+                                    }
+                                } catch {
+                                    if error is CancellationError { throw error }
+                                    if let bridgeError = error as? BridgeClientError,
+                                       bridgeError == .unavailable || bridgeError == .rejected {
+                                        throw bridgeError
+                                    }
                                 }
-                            } catch BridgeClientError.remote("ENOENT") {
-                                deletions.append(missingIdentifier)
                             }
+                            deletions.append(missingIdentifier)
                         }
 
                         return (items, batch, relocated, deletions)

@@ -1437,6 +1437,83 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         )
     }
 
+    func testBulkDeletionInFolderDoesNotScanDriveDuringChangeEnumeration() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41016, token: "token-1")
+        let desc = try MountDescriptor(connection: conn, sessionId: session1Id)
+        let mountSession = try store.startSession(desc)
+        defer { try? mountSession.close() }
+
+        let fileIdB = "44444444-4444-4444-8444-444444444444"
+        let fileIdC = "55555555-5555-4555-8555-555555555555"
+        let deleted = ThreadSafeBox<Bool>(false)
+        let listedPaths = ThreadSafeBox<[String]>([])
+
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            let op = try XCTUnwrap(sent["op"] as? String)
+            switch op {
+            case "capabilities":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "capabilities": Self.fullCapabilitiesJSON()]
+                )
+            case "list":
+                let listPath = try XCTUnwrap(sent["path"] as? String)
+                listedPaths.modify { $0.append(listPath) }
+                let entries: [[String: Any]]
+                if listPath == "/work", !deleted.value {
+                    entries = [
+                        ["name": "a.txt", "kind": "file", "size": 1, "mtimeMs": 10, "versionId": self.version1, "fileId": self.fileIdA],
+                        ["name": "b.txt", "kind": "file", "size": 1, "mtimeMs": 10, "versionId": self.version1, "fileId": fileIdB],
+                        ["name": "c.txt", "kind": "file", "size": 1, "mtimeMs": 10, "versionId": self.version1, "fileId": fileIdC],
+                    ]
+                } else {
+                    entries = []
+                }
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "entries": entries, "nextCursor": NSNull()]
+                )
+            default:
+                throw BridgeClientError.malformedResponse
+            }
+        }
+
+        let state = ProviderConnectionState(
+            store: store,
+            driveId: driveId,
+            session: LifecycleStubURLProtocol.makeSession()
+        )
+        let identity = ItemIdentityStore()
+        let core = ProviderCore(
+            connectionState: state,
+            identityStore: identity,
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir }
+        )
+
+        let workDirId = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/work"))
+        let enumerator = try core.enumerator(for: workDirId)
+        let initialItems = try await enumerateAll(enumerator)
+        XCTAssertEqual(initialItems.count, 3)
+        let anchorBeforeDelete = NSFileProviderSyncAnchor(rawValue: enumerator.currentPublishedAnchorData)
+
+        // All 3 files deleted remotely; enumerateChanges must ONLY list "/work" (zero root/BFS scans).
+        deleted.set(true)
+        listedPaths.set([])
+        let changes = await enumerateChanges(enumerator, from: anchorBeforeDelete)
+        XCTAssertNil(changes.error)
+        XCTAssertEqual(listedPaths.value, ["/work"], "Bulk deletion must not trigger full-drive BFS scans")
+        XCTAssertEqual(
+            Set(changes.deleted.map(\.rawValue)),
+            Set(["f:\(fileIdA)", "f:\(fileIdB)", "f:\(fileIdC)"])
+        )
+    }
+
     // MARK: - Helpers
 
     private func makeTempDir() -> URL {
