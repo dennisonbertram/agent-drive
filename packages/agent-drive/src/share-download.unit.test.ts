@@ -14,7 +14,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { webcrypto } from 'node:crypto';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, getEventListeners } from 'node:events';
 import { Readable, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { seal } from './crypto-format.js';
@@ -124,6 +124,14 @@ const publicationHooks = vi.hoisted(() => ({
     | undefined,
 }));
 
+// Lets a test wrap the payload FileHandle (e.g. spy on close) in the window right after
+// open() returns it. Inert unless a test arms it.
+const fileHandleHooks = vi.hoisted(() => ({
+  afterOpen: undefined as
+    | ((path: string, handle: { close: () => Promise<void> }) => void | Promise<void>)
+    | undefined,
+}));
+
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
@@ -136,6 +144,15 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       await actual.link(existingPath, newPath);
       await publicationHooks.afterLink?.(String(newPath));
     }) as typeof actual.link,
+    open: (async (
+      path: Parameters<typeof actual.open>[0],
+      flags?: Parameters<typeof actual.open>[1],
+      mode?: Parameters<typeof actual.open>[2],
+    ) => {
+      const handle = await actual.open(path, flags, mode);
+      await fileHandleHooks.afterOpen?.(String(path), handle);
+      return handle;
+    }) as typeof actual.open,
   };
 });
 
@@ -148,6 +165,7 @@ afterEach(async () => {
   privateDirectoryHooks.afterEnsure = undefined;
   publicationHooks.afterLink = undefined;
   publicationHooks.beforeLink = undefined;
+  fileHandleHooks.afterOpen = undefined;
   await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
 
@@ -506,6 +524,120 @@ describe('share download URL policy', () => {
       'https://api.agentdrive.io/bucket/object?sig=1',
     ]);
   });
+
+  it('never lets an untrusted share inherit the configured loopback API private access', async () => {
+    const { fileKey, ciphertext } = await fixture('ssrf attempt');
+    // The configured API is loopback HTTP, which makes loopback destinations trusted — but
+    // ONLY through a trusted share source. A remote HTTPS share is untrusted, so its
+    // server-supplied ciphertext URL must not reach a private destination via that
+    // exemption: plaintext HTTP to anywhere is refused before any egress.
+    const shareUrl = `https://untrusted-cdn.io/s/${SHARE_ID}#k=${fileKey}`;
+    const calls = okShareFetch(ciphertext, {
+      downloadUrl: 'http://127.0.0.1:9999/internal-admin',
+    });
+    const dir = await tempDir();
+    await expect(
+      downloadShareToFile(shareUrl, join(dir, 'out.txt'), {
+        apiUrl: 'http://127.0.0.1:3100/api',
+      }),
+    ).rejects.toThrow(/HTTPS/u);
+    expect(calls.filter((c) => !c.url.includes('/api/shares/'))).toHaveLength(0);
+  });
+
+  it('pins private HTTPS resolution only when share source and API origin are both trusted', async () => {
+    const { fileKey, ciphertext } = await fixture('private pinned');
+    // The configured API itself lives on a private HTTPS origin: the share on that same
+    // origin is trusted, so both hops may resolve private addresses — still DNS-pinned,
+    // with the original hostname carried for SNI/Host.
+    const shareUrl = `https://192.168.1.10:8443/s/${SHARE_ID}#k=${fileKey}`;
+    const seen: Array<{ href: string; allowPrivate?: boolean }> = [];
+    const transport: CipherTransport = async (target, _signal, options) => {
+      seen.push({
+        href: target.href,
+        ...(options?.allowPrivateAddresses !== undefined
+          ? { allowPrivate: options.allowPrivateAddresses }
+          : {}),
+      });
+      if (target.pathname.includes('/api/shares/'))
+        return {
+          ok: true,
+          status: 200,
+          body: json(200, metadataBody(ciphertext.length, 'https://192.168.1.10:8443/dl?sig=1'))
+            .body,
+        };
+      return { ok: true, status: 200, body: new Response(ciphertext).body };
+    };
+    stubFetch(() => {
+      throw new Error('plain fetch must not carry HTTPS requests');
+    });
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    await downloadShareToFile(shareUrl, out, {
+      apiUrl: 'https://192.168.1.10:8443/api',
+      cipherTransport: transport,
+    });
+    expect(await readFile(out, 'utf8')).toBe('private pinned');
+    expect(seen).toEqual([
+      {
+        href: 'https://192.168.1.10:8443/api/shares/abcdefghijklmnopqrstuv',
+        allowPrivate: true,
+      },
+      { href: 'https://192.168.1.10:8443/dl?sig=1', allowPrivate: true },
+    ]);
+  });
+
+  it('rejects a private HTTPS ciphertext URL supplied by an untrusted share', async () => {
+    const { fileKey, ciphertext } = await fixture('untrusted private');
+    // Same private destination as the trusted case, but the share source is untrusted:
+    // the API's private-HTTPS exception must not leak to it.
+    const shareUrl = `https://untrusted-cdn.io/s/${SHARE_ID}#k=${fileKey}`;
+    const seen: string[] = [];
+    const transport: CipherTransport = async (target) => {
+      seen.push(target.href);
+      if (target.pathname.includes('/api/shares/'))
+        return {
+          ok: true,
+          status: 200,
+          body: json(200, metadataBody(ciphertext.length, 'https://192.168.1.10:8443/dl?sig=1'))
+            .body,
+        };
+      return { ok: true, status: 200, body: new Response(ciphertext).body };
+    };
+    const dir = await tempDir();
+    await expect(
+      downloadShareToFile(shareUrl, join(dir, 'out.txt'), { cipherTransport: transport }),
+    ).rejects.toThrow(/public HTTPS origin/u);
+    // Only the metadata hop ran; the private ciphertext destination was refused pre-egress.
+    expect(seen).toEqual(['https://untrusted-cdn.io/api/shares/abcdefghijklmnopqrstuv']);
+  });
+
+  it.each([204, 205])(
+    'cancels the discarded transport body on a %i metadata status',
+    async (status) => {
+      const { fileKey, ciphertext } = await fixture('bodyless');
+      const shareUrl = `https://x.test/s/${SHARE_ID}#k=${fileKey}`;
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{}'));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const transport: CipherTransport = async (target) => {
+        if (target.pathname.includes('/api/shares/')) return { ok: true, status, body };
+        return { ok: true, status: 200, body: new Response(ciphertext).body };
+      };
+      const dir = await tempDir();
+      // The null-body status rebuilds the reply without the stream: the transport body
+      // must be cancelled, not dropped.
+      await expect(
+        downloadShareToFile(shareUrl, join(dir, 'out.txt'), { cipherTransport: transport }),
+      ).rejects.toThrow(/incomplete share metadata/u);
+      expect(cancelled).toBe(true);
+    },
+  );
 });
 
 describe('pinned cipher transport', () => {
@@ -941,6 +1073,85 @@ describe('pinned cipher transport', () => {
     expect(fake.calls).toHaveLength(4);
     expect(lookups).toBe(1);
   });
+
+  it('keeps exactly one abort listener across fallback attempts', async () => {
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf(
+        { address: '93.184.216.34', family: 4 },
+        { address: '93.184.216.35', family: 4 },
+        { address: '93.184.216.36', family: 4 },
+      ),
+      request: fake.request,
+    });
+    const controller = new AbortController();
+    const pending = transport(cipherUrl, controller.signal);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(1);
+    fake.reqs[0]!.emit('error', new Error('ECONNREFUSED'));
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(2));
+    // The fallback attempt must reuse the exchange's single listener — a per-attempt
+    // registration would stack a second one on the caller's signal.
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(1);
+    const reqError = vi.fn();
+    fake.reqs[1]!.on('error', reqError);
+    controller.abort();
+    await expect(pending).rejects.toThrow(/abort/iu);
+    // The shared listener destroyed the in-flight fallback request, and ownership was
+    // released once the exchange settled.
+    expect(reqError).toHaveBeenCalled();
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
+  it('interleaves address families so IPv4 is not starved behind IPv6 failures', async () => {
+    const fake = fakeRequest();
+    let lookups = 0;
+    const transport = createCipherTransport({
+      lookupAll: async () => {
+        lookups += 1;
+        // Resolver order puts three IPv6 answers before the only IPv4 — all validated
+        // public, so attempt order is the only thing deciding which gets dialed first.
+        return [
+          { address: '2606:4700:4700::1', family: 6 },
+          { address: '2606:4700:4700::2', family: 6 },
+          { address: '2606:4700:4700::3', family: 6 },
+          { address: '93.184.216.34', family: 4 },
+        ];
+      },
+      request: fake.request,
+    });
+    const pending = transport(cipherUrl, undefined);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    expect(pinnedOf(fake.calls[0]!.options)).toEqual([[null, '2606:4700:4700::1', 6]]);
+    fake.reqs[0]!.emit('error', new Error('v6 unreachable'));
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(2));
+    // Family interleaving — not raw resolver order — makes the IPv4 answer the second
+    // attempt, so a working IPv4 is never queued behind every IPv6 failure.
+    expect(pinnedOf(fake.calls[1]!.options)).toEqual([[null, '93.184.216.34', 4]]);
+    fake.respond(fakeResponse(200, new Uint8Array([5])));
+    await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
+    expect(lookups).toBe(1);
+  });
+
+  it('accepts private answers only when the caller proves a trusted destination', async () => {
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf({ address: '10.0.0.1', family: 4 }),
+      request: fake.request,
+    });
+    // Without the trusted-destination option every resolved address must be public —
+    // an untrusted share can never reach this exception.
+    await expect(transport(cipherUrl, undefined)).rejects.toThrow(/non-public address/u);
+    expect(fake.calls).toHaveLength(0);
+    // With it, the pinned lookup still supplies exactly the resolved private address and
+    // the original hostname still drives SNI/Host.
+    const pending = transport(cipherUrl, undefined, { allowPrivateAddresses: true });
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    expect(pinnedOf(fake.calls[0]!.options)).toEqual([[null, '10.0.0.1', 4]]);
+    expect(fake.calls[0]!.options.servername).toBe('storage.public-cdn.io');
+    fake.respond(fakeResponse(200, new Uint8Array([9])));
+    await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
+  });
 });
 
 describe('downloadShareToFile publication', () => {
@@ -1106,26 +1317,49 @@ describe('downloadShareToFile publication', () => {
     expect(payload.byteLength).toBe(0);
   });
 
-  it('routes the ciphertext request through an injected cipher transport', async () => {
+  it('routes server-supplied requests through an injected cipher transport', async () => {
     const { url, ciphertext } = await fixture('via transport');
-    const calls = okShareFetch(ciphertext);
-    const seen: string[] = [];
-    const transport: CipherTransport = async (cipherUrl) => {
-      seen.push(cipherUrl.href);
+    const seen: Array<{ href: string; allowPrivate?: boolean }> = [];
+    const transport: CipherTransport = async (target, _signal, options) => {
+      seen.push({
+        href: target.href,
+        ...(options?.allowPrivateAddresses !== undefined
+          ? { allowPrivate: options.allowPrivateAddresses }
+          : {}),
+      });
+      if (target.pathname.includes('/api/shares/'))
+        return {
+          ok: true,
+          status: 200,
+          body: json(
+            200,
+            metadataBody(
+              ciphertext.length,
+              'https://storage.public-cdn.io/bucket/object?X-Amz-Signature=abc',
+            ),
+          ).body,
+        };
       return { ok: true, status: 200, body: new Response(ciphertext).body };
     };
     const dir = await tempDir();
     const out = join(dir, 'out.txt');
-    // The configured API origin makes the share origin trusted, so only the distinct
-    // ciphertext origin needs the pinned transport.
+    // The configured API origin makes the share origin trusted, but trust exempts private
+    // access only — both HTTPS hops are still DNS-pinned through the transport.
     await downloadShareToFile(url, out, {
       apiUrl: 'https://x.test/api',
       cipherTransport: transport,
     });
     expect(await readFile(out, 'utf8')).toBe('via transport');
-    expect(seen).toEqual(['https://storage.public-cdn.io/bucket/object?X-Amz-Signature=abc']);
-    // Only the share metadata request went through fetch; ciphertext stayed on the transport.
-    expect(calls.filter((c) => !c.url.includes('/api/shares/'))).toHaveLength(0);
+    expect(seen).toEqual([
+      {
+        href: 'https://x.test/api/shares/abcdefghijklmnopqrstuv',
+        allowPrivate: true,
+      },
+      {
+        href: 'https://storage.public-cdn.io/bucket/object?X-Amz-Signature=abc',
+        allowPrivate: undefined,
+      },
+    ]);
   });
 
   it('never removes a foreign destination when the published inode does not match', async () => {
@@ -1149,6 +1383,40 @@ describe('downloadShareToFile publication', () => {
     // Whatever sits at the destination is not ours to remove: the foreign file survives intact.
     expect(await readFile(out, 'utf8')).toBe('foreign content');
     expect((await readdir(dir)).filter((n) => n.includes('agent-drive-share'))).toHaveLength(0);
+  });
+
+  it('closes the payload handle when publication verification and staging cleanup both fail', async () => {
+    const { url, ciphertext } = await fixture('handle close');
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    okShareFetch(ciphertext);
+    let closes = 0;
+    fileHandleHooks.afterOpen = async (path, handle) => {
+      if (!path.endsWith('payload.bin')) return;
+      const original = handle.close.bind(handle);
+      handle.close = (async () => {
+        closes += 1;
+        await original();
+      }) as typeof handle.close;
+    };
+    publicationHooks.afterLink = async (newPath) => {
+      if (!newPath.endsWith('out.txt')) return;
+      // Two simultaneous failures: the published destination is swapped so the inode check
+      // throws AFTER commit, and the parent is locked read-only so staging removal fails —
+      // the cleanup-failure report must not bypass the payload handle's close.
+      const foreign = join(dir, 'foreign.txt');
+      await writeFile(foreign, 'foreign content');
+      await rename(foreign, newPath);
+      await chmod(dir, 0o555);
+    };
+    try {
+      await expect(downloadShareToFile(url, out)).rejects.toThrow(/could not be fully removed/u);
+    } finally {
+      publicationHooks.afterLink = undefined;
+      fileHandleHooks.afterOpen = undefined;
+      await chmod(dir, 0o755);
+    }
+    expect(closes).toBe(1);
   });
 
   it('does not scrub the published inode when a watcher moves the destination before verification', async () => {

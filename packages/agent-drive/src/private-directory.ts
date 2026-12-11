@@ -240,14 +240,23 @@ const FS_READ_ONLY_MASK =
 // Administrators. The current user's SID is trusted in addition to these.
 const TRUSTED_PARENT_SIDS = new Set(['S-1-5-18', 'S-1-5-32-544']);
 
+// CREATOR OWNER (S-1-3-0) is trusted only for rights a CHILD inherits: on the staging
+// directory it resolves to this process's user — the directory's creator — so it cannot
+// expose plaintext to anyone else. On the parent itself it would name the PARENT's
+// creator, an unknown principal, so it stays untrusted for applicable ACEs.
+const CREATOR_OWNER_SID = 'S-1-3-0';
+
 // Reads the owner and DACL of the path AND every ancestor, and requires each directory's
-// owner plus every write-capable Allow ACE to name the current user, SYSTEM, or
-// Administrators. The whole chain matters: an untrusted-writable ancestor lets another user
-// rename the staging parent itself, redirecting every path resolved beneath it. The owner
-// check matters because an owner holds implicit WRITE_DAC/WRITE_OWNER rights that never
-// appear as ACEs — an untrusted owner could otherwise loosen the DACL after this check and
-// then rename staging entries. Deny ACEs cannot grant anything and are ignored. An empty or
-// unparseable listing fails closed — an unreadable or NULL DACL cannot be proven safe.
+// owner plus every write-capable Allow ACE — whether it applies to the directory itself or
+// propagates to children a staging directory would inherit — to name the current user,
+// SYSTEM, or Administrators (CREATOR OWNER additionally counts on inherited rights, where
+// it resolves to this process's user). The whole chain matters: an untrusted-writable
+// ancestor lets another user rename the staging parent itself, redirecting every path
+// resolved beneath it. The owner check matters because an owner holds implicit
+// WRITE_DAC/WRITE_OWNER rights that never appear as ACEs — an untrusted owner could
+// otherwise loosen the DACL after this check and then rename staging entries. Deny ACEs
+// cannot grant anything and are ignored. An empty or unparseable listing fails closed —
+// an unreadable or NULL DACL cannot be proven safe.
 async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCommandRunner) {
   const env = aclEnvironment(path);
   const sid = await currentUserSid(run, env);
@@ -280,14 +289,21 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
   // InheritanceFlags/PropagationFlags travel with every ACE. An ACE applies to this directory
   // object itself unless its PropagationFlags carry InheritOnly (2) — the classic
   // "(OI)(CI)(IO)" CREATOR OWNER entry, which governs children only and cannot grant write
-  // access to THIS directory's entries. Only a proven inherit-only ACE is excluded; when the
-  // flags cannot be parsed the ACE is assumed applicable, so evaluation stays fail closed.
+  // access to THIS directory's entries. An ACE propagates to child objects whenever
+  // InheritanceFlags carry ObjectInherit (1) or ContainerInherit (2) — including inherit-
+  // only entries, which is exactly how a staging directory would inherit an Everyone/
+  // full-control grant before any icacls reset runs. Only a proven flag set is trusted;
+  // when flags cannot be parsed the ACE is assumed applicable AND inheritable, so
+  // evaluation stays fail closed.
+  const OBJECT_INHERIT = 1;
+  const CONTAINER_INHERIT = 2;
   const INHERIT_ONLY = 2;
   type Ace = {
     id: string | undefined;
     type: string | undefined;
     rightsRaw: string | undefined;
     applicable: boolean;
+    inheritable: boolean;
   };
   const entries = new Map<string, { owner: string | undefined; aces: Ace[] }>();
   for (const line of lines) {
@@ -305,12 +321,16 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
         applicable:
           !(Number.isFinite(inheritance) && Number.isFinite(propagation)) ||
           (propagation & INHERIT_ONLY) === 0,
+        inheritable:
+          !Number.isFinite(inheritance) ||
+          (inheritance & (OBJECT_INHERIT | CONTAINER_INHERIT)) !== 0,
       });
       entries.set(parts[1], entry);
     }
   }
   const trusted = (id: string | undefined) =>
     id !== undefined && (id === sid || TRUSTED_PARENT_SIDS.has(id));
+  const trustedForChildren = (id: string | undefined) => trusted(id) || id === CREATOR_OWNER_SID;
   // The leaf directory must be the first record — anything less means the script did not
   // cover the path itself and the chain cannot be proven.
   const leaf = lines.find((line) => line.startsWith('DIR|'))?.split('|')[1];
@@ -320,13 +340,23 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
     if (!trusted(entry.owner) || entry.aces.length === 0)
       throw new Error(`Staging parent DACL could not be verified: ${dir}`);
     for (const ace of entry.aces) {
-      // Inherit-only ACEs govern child objects, not this directory: they cannot grant write
-      // access to this directory's entries and are excluded. Deny ACEs cannot grant anything.
-      if (!ace.applicable || ace.type !== 'Allow') continue;
+      // Deny ACEs cannot grant anything. Read-only Allow ACEs cannot tamper with entries.
+      if (ace.type !== 'Allow') continue;
       const rights = Number.parseInt(ace.rightsRaw ?? '', 10);
       if (!Number.isFinite(rights))
         throw new Error(`Staging parent DACL could not be verified: ${dir} (${ace.rightsRaw})`);
-      if ((rights & ~FS_READ_ONLY_MASK) !== 0 && !trusted(ace.id))
+      if ((rights & ~FS_READ_ONLY_MASK) === 0) continue;
+      // An untrusted write grant is dangerous whether it applies to THIS directory or only
+      // propagates to children: a staging directory inherits child-targeted ACEs, so an
+      // inherit-only Everyone/full-control entry would expose plaintext the moment the
+      // directory is created — before any icacls reset can run. CREATOR OWNER is the one
+      // principal trusted on inherited rights alone (it resolves to this process's user on
+      // the staging directory itself).
+      if (ace.applicable && !trusted(ace.id))
+        throw new Error(
+          `Refusing to stage plaintext in a shared writable directory: ${dir} (${ace.id})`,
+        );
+      if (!ace.applicable && ace.inheritable && !trustedForChildren(ace.id))
         throw new Error(
           `Refusing to stage plaintext in a shared writable directory: ${dir} (${ace.id})`,
         );
@@ -368,23 +398,30 @@ const DARWIN_DANGEROUS_ACL_RIGHTS = new Set([
 
 type DarwinAce = { principal: string; allow: boolean; rights: string[] };
 
+// The directory's own `ls -l` entry line: a mode string (type char + 9 permission chars,
+// with the optional @/+ extended-attribute marker), the link count, owner, group, size,
+// date, and name. `ls -led` on a directory always emits it first.
+const DARWIN_LISTING_HEADER = /^d[rwxstST-]{9}[+@]?\s+\d+\s/u;
+
 // Parses `ls -le` output: the directory's own entry line followed by indented ACE lines of
 // the form `<n>: user:<name> allow <rights>` / `<n>: group:<name> deny <rights>` /
-// `<n>: everyone allow <rights>`.
+// `<n>: everyone allow <rights>`. The listing must contain the directory header and every
+// other line must parse as an ACE — empty or unrecognized output fails closed rather than
+// reporting a verified "zero ACLs" read-back.
 function parseDarwinAcls(stdout: string): DarwinAce[] {
+  const lines = stdout
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+  if (!lines.some((line) => DARWIN_LISTING_HEADER.test(line)))
+    throw new Error('Unrecognized directory listing: missing directory entry header');
   const aces: DarwinAce[] = [];
-  for (const line of stdout.split(/\r?\n/u)) {
-    const trimmed = line.trim();
-    if (trimmed === '') continue;
-    const named = /^\d+:\s+(user|group):(.+?)\s+(allow|deny)\s+(.+)$/u.exec(trimmed);
-    const everyone = /^\d+:\s+everyone\s+(allow|deny)\s+(.+)$/u.exec(trimmed);
-    if (!named && !everyone) {
-      // A numbered entry in neither known ACE form is unrecognized ACL output: fail closed
-      // rather than silently ignoring an ACE this parser does not understand.
-      if (/^\d+:/u.test(trimmed))
-        throw new Error(`Unrecognized ACL entry in directory listing: ${trimmed.slice(0, 120)}`);
-      continue;
-    }
+  for (const line of lines) {
+    if (DARWIN_LISTING_HEADER.test(line)) continue;
+    const named = /^\d+:\s+(user|group):(.+?)\s+(allow|deny)\s+(.+)$/u.exec(line);
+    const everyone = /^\d+:\s+everyone\s+(allow|deny)\s+(.+)$/u.exec(line);
+    if (!named && !everyone)
+      throw new Error(`Unrecognized ACL entry in directory listing: ${line.slice(0, 120)}`);
     const principal = named ? `${named[1]}:${named[2]}` : 'everyone';
     const action = named ? named[3] : everyone![1];
     const rightsText = named ? named[4] : everyone![2];

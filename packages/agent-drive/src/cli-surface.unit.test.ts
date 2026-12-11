@@ -88,7 +88,11 @@ async function runCli(
     search: string,
     rawUrl: string,
   ) => unknown = () => ({}),
-  options: { withConfig?: boolean; driveKey?: string } = { withConfig: true },
+  options: {
+    withConfig?: boolean;
+    driveKey?: string;
+    env?: Record<string, string>;
+  } = { withConfig: true },
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'agent-drive-surface-'));
   dirs.push(dir);
@@ -98,6 +102,7 @@ async function runCli(
   vi.stubEnv('AGENT_DRIVE_API_URL', '');
   vi.stubEnv('AGENT_DRIVE_API_KEY', '');
   vi.stubEnv('AGENT_DRIVE_KEY', '');
+  for (const [key, value] of Object.entries(options.env ?? {})) vi.stubEnv(key, value);
   if (options.withConfig !== false) {
     await writeConfig({
       apiUrl: 'https://x.test/api',
@@ -314,6 +319,43 @@ describe('P0/P1/P2 CLI surface area', () => {
     );
     expect(sgFile.exitCode).toBe(0);
     expect(await readFile(tmpOut, 'utf8')).toBe('hello shared world\n');
+  });
+
+  it('share get --api retrieves a public share without reading local credentials', async () => {
+    const driveKey = generateDriveKey();
+    const enc = await encryptFile(new TextEncoder().encode('public share\n'), driveKey);
+    const fileKey = await unwrapFileKey(enc.wrappedKey, driveKey);
+    const shareUrl = `https://x.test/s/${SHARE_ID}#k=${fileKey}`;
+    // A malformed credentials bundle would make loadConfig throw; an explicit --api must
+    // drive share trust policy BEFORE any config or credential loading, so public
+    // retrieval still succeeds. Without the flag the same bundle must fail closed.
+    const respond = (path: string) => {
+      if (path === `/api/shares/${SHARE_ID}`) {
+        return {
+          name: 'hello.txt',
+          ciphertextSize: enc.ciphertext.byteLength,
+          expiresAt: '2099-01-01T00:00:00Z',
+          downloadUrl: 'https://storage.public-cdn.io/blob',
+        };
+      }
+      return new Response(enc.ciphertext, { status: 200 });
+    };
+    const env = { AGENT_DRIVE_CREDENTIALS: 'adcred1.not-a-real-bundle' };
+    const flagged = await runCli(
+      ['share', 'get', shareUrl, '--api', 'https://api.test/api'],
+      respond,
+      {
+        withConfig: false,
+        env,
+      },
+    );
+    expect(flagged.exitCode).toBe(0);
+    expect(flagged.out).toBe('public share\n');
+    const unflagged = await runCli(['share', 'get', shareUrl], respond, {
+      withConfig: false,
+      env,
+    });
+    expect(unflagged.exitCode).not.toBe(0);
   });
 
   it('supports pull / get -r (with --dry-run and --overwrite) and rm -r (with --dry-run)', async () => {

@@ -287,6 +287,29 @@ describe('ensurePrivateDirectory macOS', () => {
       /Unrecognized ACL entry/u,
     );
   });
+
+  it('fails closed on empty or headerless ls output instead of reporting zero ACEs', async () => {
+    const dir = await tempDir();
+    const target = join(dir, 'staging');
+    for (const stdout of ['', 'total 0\n', 'not a directory listing\n']) {
+      const { run } = darwinRunner(stdout);
+      // An empty or unrecognized read-back is not a verified "no ACLs" result.
+      await expect(ensurePrivateDirectory(target, { platform: 'darwin', run })).rejects.toThrow(
+        /Unrecognized directory listing/u,
+      );
+    }
+  });
+
+  it('fails closed on an unrecognized line alongside a valid header', async () => {
+    const dir = await tempDir();
+    const target = join(dir, 'staging');
+    const { run } = darwinRunner(
+      `drwx------@ 3 user  staff  96 Jan  1 00:00 ${target}\n` + 'unexpected trailing output\n',
+    );
+    await expect(ensurePrivateDirectory(target, { platform: 'darwin', run })).rejects.toThrow(
+      /Unrecognized ACL entry/u,
+    );
+  });
 });
 
 describe('assertTrustedStagingParent macOS', () => {
@@ -333,16 +356,31 @@ describe('assertTrustedStagingParent macOS', () => {
       /Unrecognized ACL entry/u,
     );
   });
+
+  it('rejects empty or headerless ls output instead of reporting zero ACEs', async () => {
+    const dir = await tempDir();
+    const { run } = darwinAclRunner('');
+    // Every ancestor's ACL read-back goes through the same parser: an empty listing is not
+    // a verified "no ACEs" result and must fail closed.
+    await expect(assertTrustedStagingParent(dir, { platform: 'darwin', run })).rejects.toThrow(
+      /Unrecognized directory listing/u,
+    );
+  });
 });
 
 describe('assertTrustedStagingParent POSIX', () => {
+  // These tests exercise the POSIX uid/mode chain only: an explicit non-darwin platform keeps
+  // the Darwin ACL runner out of the path even when the suite runs on macOS, where the
+  // host default would otherwise add `ls -le` read-backs for every ancestor.
+  const posix = { platform: 'linux' as const };
+
   it('accepts an owner-only parent', async () => {
     const dir = await tempDir();
-    await assertTrustedStagingParent(dir);
+    await assertTrustedStagingParent(dir, posix);
     const open = join(dir, 'open');
     await mkdir(open);
     await chmod(open, 0o755);
-    await assertTrustedStagingParent(open);
+    await assertTrustedStagingParent(open, posix);
   });
 
   it('rejects a world-writable non-sticky parent', async () => {
@@ -350,7 +388,7 @@ describe('assertTrustedStagingParent POSIX', () => {
     const shared = join(dir, 'shared');
     await mkdir(shared);
     await chmod(shared, 0o777);
-    await expect(assertTrustedStagingParent(shared)).rejects.toThrow(/shared writable/u);
+    await expect(assertTrustedStagingParent(shared, posix)).rejects.toThrow(/shared writable/u);
   });
 
   it('rejects a group-writable non-sticky parent', async () => {
@@ -358,7 +396,7 @@ describe('assertTrustedStagingParent POSIX', () => {
     const shared = join(dir, 'shared');
     await mkdir(shared);
     await chmod(shared, 0o770);
-    await expect(assertTrustedStagingParent(shared)).rejects.toThrow(/shared writable/u);
+    await expect(assertTrustedStagingParent(shared, posix)).rejects.toThrow(/shared writable/u);
   });
 
   it('accepts a sticky shared parent owned by the current user', async () => {
@@ -366,7 +404,7 @@ describe('assertTrustedStagingParent POSIX', () => {
     const shared = join(dir, 'shared');
     await mkdir(shared);
     await chmod(shared, 0o1777);
-    await assertTrustedStagingParent(shared);
+    await assertTrustedStagingParent(shared, posix);
   });
 
   it('rejects a trusted directory nested under a shared-writable ancestor', async () => {
@@ -378,7 +416,22 @@ describe('assertTrustedStagingParent POSIX', () => {
     await mkdir(privateChild);
     await chmod(privateChild, 0o700);
     // The leaf is owner-only, but the shared ancestor can rename it — the whole chain fails.
-    await expect(assertTrustedStagingParent(privateChild)).rejects.toThrow(/shared writable/u);
+    await expect(assertTrustedStagingParent(privateChild, posix)).rejects.toThrow(
+      /shared writable/u,
+    );
+  });
+
+  it('never invokes the command runner for ACL reads on POSIX platforms', async () => {
+    const dir = await tempDir();
+    let invoked = 0;
+    const run: PrivateDirectoryCommandRunner = async () => {
+      invoked += 1;
+      return { stdout: '', stderr: '' };
+    };
+    // POSIX trust is proven by stat() ownership/mode alone: no ls/icacls/powershell runner
+    // call may happen for any directory in the chain.
+    await assertTrustedStagingParent(dir, { platform: 'linux', run });
+    expect(invoked).toBe(0);
   });
 });
 
@@ -492,11 +545,11 @@ describe('assertTrustedStagingParent Windows', () => {
     );
   });
 
-  it('ignores inherit-only ACEs that govern children, not the directory itself', async () => {
+  it('ignores inherit-only ACEs that cannot expose the staging directory', async () => {
     const dir = await tempDir();
-    // CREATOR OWNER-style entries carry (OI)(CI)(IO): propagation=2 means they apply only to
-    // child objects, so even an untrusted-principal write ACE of that shape cannot grant
-    // write access to THIS directory's entries.
+    // CREATOR OWNER (OI)(CI)(IO) resolves to this process's user on the staging directory
+    // itself, and a read-only Everyone grant cannot tamper with entries — neither can
+    // expose plaintext, so both are ignored.
     const { run } = windowsRunner({
       aceLines: chainFixture([
         {
@@ -505,12 +558,55 @@ describe('assertTrustedStagingParent Windows', () => {
           aces: [
             `${WINDOWS_SID}|Allow|${FULL}`,
             'S-1-3-0|Allow|2032127|3|2', // CREATOR OWNER, inherit-only
-            'S-1-1-0|Allow|2032127|3|2', // Everyone, inherit-only
+            `S-1-1-0|Allow|${READ_ONLY}|3|2`, // Everyone, inherit-only, read-only
           ].join('\n'),
         },
       ]),
     });
     await assertTrustedStagingParent(dir, { platform: 'win32', run });
+  });
+
+  it('rejects an inherit-only untrusted write ACE children would inherit', async () => {
+    const dir = await tempDir();
+    // An (OI)(CI)(IO) Everyone/full-control entry does not apply to THIS directory, but a
+    // staging directory created beneath it inherits the grant before any icacls reset can
+    // run — a plaintext exposure window. Inheritable untrusted write rights must reject.
+    const { run } = windowsRunner({
+      aceLines: chainFixture([
+        {
+          dir,
+          owner: WINDOWS_SID,
+          aces: [
+            `${WINDOWS_SID}|Allow|${FULL}`,
+            'S-1-1-0|Allow|2032127|3|2', // Everyone, inherit-only, full control
+          ].join('\n'),
+        },
+      ]),
+    });
+    await expect(assertTrustedStagingParent(dir, { platform: 'win32', run })).rejects.toThrow(
+      /shared writable/u,
+    );
+  });
+
+  it('rejects an inherit-only CREATOR GROUP write ACE children would inherit', async () => {
+    const dir = await tempDir();
+    // CREATOR GROUP (S-1-3-1) names the staging creator's primary group — potentially other
+    // users — so unlike CREATOR OWNER it is not trusted on inherited rights.
+    const { run } = windowsRunner({
+      aceLines: chainFixture([
+        {
+          dir,
+          owner: WINDOWS_SID,
+          aces: [
+            `${WINDOWS_SID}|Allow|${FULL}`,
+            'S-1-3-1|Allow|2032127|3|2', // CREATOR GROUP, inherit-only, full control
+          ].join('\n'),
+        },
+      ]),
+    });
+    await expect(assertTrustedStagingParent(dir, { platform: 'win32', run })).rejects.toThrow(
+      /shared writable/u,
+    );
   });
 
   it('still rejects an applicable untrusted write ACE alongside inherit-only ones', async () => {

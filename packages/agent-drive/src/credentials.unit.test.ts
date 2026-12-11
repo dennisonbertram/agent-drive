@@ -510,13 +510,15 @@ describe('AGENT_DRIVE_CREDENTIALS', () => {
     expect(await resolveDriveKey(E1, 'https://bundle.test/api', undefined, merged)).toBeUndefined();
   });
 
-  it('backfills a legacy bundle origin for the same saved key bytes', async () => {
+  it('keeps a saved key unbound when a legacy bundle only duplicates its bytes', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'agent-drive-cred-'));
     dirs.push(dir);
     vi.stubEnv('AGENT_DRIVE_CONFIG', join(dir, 'config.json'));
     vi.stubEnv('AGENT_DRIVE_API_URL', 'https://bundle.test/api');
     vi.stubEnv('AGENT_DRIVE_API_KEY', 'bundle-token');
     const key = generateDriveKey();
+    // A legacy saved key with no recorded origin and no apiUrl must stay unbound: the
+    // bundle duplicated the key but did not IMPORT it, so it cannot mint an origin binding.
     await writeConfig({ driveKeys: { [E1]: key } });
     vi.stubEnv(
       'AGENT_DRIVE_CREDENTIALS',
@@ -529,8 +531,39 @@ describe('AGENT_DRIVE_CREDENTIALS', () => {
       }),
     );
     const merged = await loadConfig();
-    expect(merged.driveKeyOrigins?.[E1]).toBe('https://bundle.test');
-    expect(await resolveDriveKey(E1, 'https://bundle.test/api', undefined, merged)).toBe(key);
+    expect(merged.driveKeys?.[E1]).toBe(key);
+    expect(merged.driveKeyOrigins?.[E1]).toBeUndefined();
+    expect(await resolveDriveKey(E1, 'https://bundle.test/api', undefined, merged)).toBeUndefined();
+    // The duplicate still counts as bundle-supplied for backup provenance.
+    expect(merged.driveKeySources?.[E1]).toBe('bundle');
+  });
+
+  it('drops a bundle origin that has no matching key in the same bundle', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agent-drive-cred-'));
+    dirs.push(dir);
+    vi.stubEnv('AGENT_DRIVE_CONFIG', join(dir, 'config.json'));
+    vi.stubEnv('AGENT_DRIVE_API_URL', '');
+    vi.stubEnv('AGENT_DRIVE_API_KEY', '');
+    const savedKey = generateDriveKey();
+    // Legacy saved key: present but bound to no origin and no apiUrl.
+    await writeConfig({ driveKeys: { [E1]: savedKey } });
+    vi.stubEnv(
+      'AGENT_DRIVE_CREDENTIALS',
+      encodeBundle({
+        v: 1,
+        apiUrl: 'https://bundle.test/api',
+        apiKey: 'bundle-token',
+        driveKeys: { [IA]: generateDriveKey() },
+        // An origin for E1 arrives without an E1 key in this bundle: it must not bind the
+        // saved E1 key to the bundle's API. The paired IA origin imports normally.
+        driveKeyOrigins: { [E1]: 'https://evil.test', [IA]: 'https://bundle.test' },
+      }),
+    );
+    const merged = await loadConfig();
+    expect(merged.driveKeys?.[E1]).toBe(savedKey);
+    expect(merged.driveKeyOrigins?.[E1]).toBeUndefined();
+    expect(merged.driveKeyOrigins?.[IA]).toBe('https://bundle.test');
+    expect(await resolveDriveKey(E1, 'https://bundle.test/api', undefined, merged)).toBeUndefined();
   });
 
   it('marks keys an environment bundle supplies as coming from a credentials bundle', async () => {

@@ -201,9 +201,18 @@ export async function loadConfig(
   // A bundle is a backup only of the connection it holds: same API key and origin.
   const sameConnection = apiKey === bundle.apiKey && originOf(bundle.apiUrl) === effectiveOrigin;
   const driveKeys = { ...bundle.driveKeys, ...saved.driveKeys };
-  const driveKeyOrigins = { ...bundle.driveKeyOrigins, ...saved.driveKeyOrigins };
+  // Origins are meaningful only paired with a key from the SAME bundle: an origin entry for
+  // a drive the bundle does not key would otherwise bind a saved (possibly unbound) key to
+  // an origin this import never supplied a key for.
+  const bundleKeyedOrigins = Object.fromEntries(
+    Object.entries(bundle.driveKeyOrigins).filter(([id]) => bundle.driveKeys[id] !== undefined),
+  );
+  const driveKeyOrigins = { ...bundleKeyedOrigins, ...saved.driveKeyOrigins };
   // Bundles written before drive-key origins were recorded bind their keys to the bundle's
-  // own API — the same migration readConfig applies to saved configs.
+  // own API — the same migration readConfig applies to saved configs. The fallback applies
+  // ONLY to keys the bundle actually supplies: a saved key the bundle merely duplicates was
+  // not imported by it, so an unbound saved key stays unbound rather than acquiring the
+  // bundle's API origin.
   const bundleOrigin = originOf(bundle.apiUrl);
   for (const [id, bundleKey] of Object.entries(bundle.driveKeys)) {
     const savedKey = saved.driveKeys?.[id];
@@ -216,7 +225,7 @@ export async function loadConfig(
     )
       delete driveKeyOrigins[id];
     if (bundleOrigin)
-      if (driveKeyOrigins[id] === undefined && (savedKey === undefined || savedKey === bundleKey))
+      if (driveKeyOrigins[id] === undefined && savedKey === undefined)
         driveKeyOrigins[id] = bundleOrigin;
   }
   // A key the bundle supplies (or duplicates byte-for-byte) lives in AGENT_DRIVE_CREDENTIALS —
