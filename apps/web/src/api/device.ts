@@ -14,8 +14,10 @@ import {
   jsonBody,
   objectBody,
   readBoundedBodyBytes,
+  sealedSlotField,
   secureTransportAllowed,
   stringField,
+  trustedClientAddress,
   uuid,
   writePaths,
 } from './validation';
@@ -26,7 +28,6 @@ const DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
 const CODE_ALPHABET = 'BCDFGHJKLMNPQRSTVWXZ';
 const USER_CODE_PATTERN = /^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$/u;
 const PUBLIC_KEY_PATTERN = /^[A-Za-z0-9_-]{87}$/u;
-const BASE64URL = /^[A-Za-z0-9_-]{1,4096}$/u;
 const EXPIRES_IN_SECONDS = 600;
 const STARTS_PER_HOUR = 20;
 const USER_SCOPES = new Set(['read', 'write', 'delete', 'share', 'delegate']);
@@ -238,6 +239,42 @@ async function exchangeDeviceCode(deviceCode: string, origin: string): Promise<I
           [row.account_id, row.drive_ids],
         );
         const driveIds = drives.rows.map((drive) => drive.id as string);
+        // Sealed keys are returned only for the live drive_ids actually issued; a
+        // drive that started deleting after approval must not leak its sealed key —
+        // the CLI requires sealed_drive_keys to be a strict subset of drive_ids.
+        // The stored map key is the exact AAD identity the agent sealed under, so
+        // only an exact match to the canonical drive id may be re-emitted: a
+        // case variant binds the ciphertext to a different AAD and can never
+        // unseal under the canonical id. Rows persisted before key
+        // canonicalization or hand-edited may hold such entries; each emitted
+        // value is also revalidated, and bad stored state must fail closed
+        // rather than issue an unusable token.
+        const approvedSealed = (row.sealed_drive_keys ?? {}) as Record<string, unknown>;
+        const storedKeyVariants = new Set(
+          Object.keys(approvedSealed).map((key) => key.toLowerCase()),
+        );
+        const denyStoredSeal = async () => {
+          await client.query("UPDATE device_authorizations SET status = 'denied' WHERE id = $1", [
+            row.id,
+          ]);
+          return new OAuthError(
+            'access_denied',
+            'The stored sealed key is invalid; run agent-drive login again.',
+          );
+        };
+        const liveSealedKeys: Record<string, unknown> = {};
+        for (const id of driveIds) {
+          const stored = approvedSealed[id];
+          if (stored === undefined) {
+            if (storedKeyVariants.has(id)) return denyStoredSeal();
+            continue;
+          }
+          try {
+            liveSealedKeys[id] = sealedSlotField(stored);
+          } catch {
+            return denyStoredSeal();
+          }
+        }
         const label = row.machine ? `${row.client_name} on ${row.machine}` : row.client_name;
         // An approved offer is revalidated against the key that made it, which may have been revoked
         // or narrowed since approval. Nothing is issued then.
@@ -323,7 +360,7 @@ async function exchangeDeviceCode(deviceCode: string, origin: string): Promise<I
             agent_name: agent.rows[0].name,
             drive_ids: driveIds,
             new_drive_id: driveIds.includes(row.new_drive_id) ? row.new_drive_id : null,
-            sealed_drive_keys: row.sealed_drive_keys ?? {},
+            sealed_drive_keys: liveSealedKeys,
           },
         };
       },
@@ -393,7 +430,7 @@ function field(body: Record<string, unknown>, name: string, max: number, require
 }
 
 function clientIp(request: Request) {
-  return request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
+  return trustedClientAddress(request.headers);
 }
 
 async function recordAudit(action: string, status: number, errorCode: string | null) {
@@ -402,6 +439,47 @@ async function recordAudit(action: string, status: number, errorCode: string | n
      VALUES ($1, $2, $3, $4, $5, $6)`,
     [null, null, action, status >= 400 ? 'failure' : 'success', errorCode, status],
   );
+}
+
+// Unreserved anonymous failures and rate-limit rejections get a safe structured
+// log instead of one audit_events row per request. Only action, status, and the
+// error code are logged — never tokens, device codes, or request bodies.
+function logUnaudited(action: string, status: number, errorCode: string | null) {
+  console.warn(
+    JSON.stringify({ event: 'oauth.unaudited', action, status, errorCode: errorCode ?? null }),
+  );
+}
+
+// Per-source-IP burst guard for POST /api/oauth/token, ahead of body parsing so
+// malformed or hostile grant floods are refused cheaply. Independent of the
+// per-device polling slow_down, which stays inside exchangeDeviceCode. The
+// partner_rate_limits row key is a hash of the trusted client address, never the
+// raw header value. The window is fixed at one minute anchored at the first
+// request — no minute-boundary burst. Expired buckets for dead keys are
+// reclaimed by the bounded cron cleanup (cleanupPartnerRateLimits), never by a
+// table scan on this hot path; an expired bucket for a returning key is reset
+// by the upsert below.
+async function enforceTokenRateLimit(request: Request) {
+  const raw = process.env.OAUTH_TOKEN_REQUESTS_PER_MINUTE ?? '600';
+  if (!/^\d{1,5}$/u.test(raw) || Number(raw) < 1 || Number(raw) > 10000)
+    throw new OAuthError('server_error', 'The token rate limit is not configured correctly.', 500);
+  const limit = Number(raw);
+  const partner = `oauth-token:${sha256(clientIp(request))}`;
+  const { rows } = await getPool().query<{ requests: number; retry_after: number }>(
+    `INSERT INTO partner_rate_limits (partner, window_start, requests)
+       VALUES ($1, now(), 1)
+     ON CONFLICT (partner) DO UPDATE SET
+       window_start = CASE
+         WHEN partner_rate_limits.window_start <= now() - interval '1 minute' THEN now()
+         ELSE partner_rate_limits.window_start END,
+       requests = CASE
+         WHEN partner_rate_limits.window_start <= now() - interval '1 minute' THEN 1
+         ELSE LEAST(partner_rate_limits.requests + 1,10001) END
+     RETURNING requests,
+       GREATEST(1,CEIL(EXTRACT(EPOCH FROM (window_start + interval '1 minute' - now()))))::int AS retry_after`,
+    [partner],
+  );
+  if (rows[0]!.requests > limit) throw new OAuthError('slow_down', undefined, 429);
 }
 
 // CORS preflight for the remote MCP endpoints (register, token); 404 when remote MCP is off.
@@ -437,6 +515,9 @@ export async function handleOAuthRequest(request: Request): Promise<Response> {
     if (action === 'unknown' || request.method !== 'POST')
       throw new OAuthError('invalid_request', 'Endpoint not found.', 404);
     const origin = billingOrigin();
+    // The per-IP burst guard runs before the body is parsed or either grant is
+    // dispatched; it covers device_code and authorization_code alike.
+    if (endpoint === 'token') await enforceTokenRateLimit(request);
     const body = await publicBody(request);
     if (action === 'device.authorize') {
       const publicKey = field(body, 'public_key', 128, true)!;
@@ -478,8 +559,16 @@ export async function handleOAuthRequest(request: Request): Promise<Response> {
       oauth.status,
     );
   }
+  // Only successful public issuance (device authorize, client register) earns an
+  // audit row here; grant exchanges write their own receipt inside the
+  // transaction (`audited`). Anonymous failures and rate-limit rejections are
+  // logged instead of persisted — one row per request would be unbounded.
   try {
-    if (!audited) await recordAudit(action, output.status, errorCode);
+    if (!audited) {
+      if (output.status < 400 && (action === 'device.authorize' || action === 'oauth.register'))
+        await recordAudit(action, output.status, errorCode);
+      else logUnaudited(action, output.status, errorCode);
+    }
   } catch {
     output = reply({ error: 'server_error' }, 500);
   }
@@ -496,7 +585,10 @@ function userCodeFrom(value: string | undefined) {
   return code;
 }
 
-const pendingRequest = `user_code = $1 AND status = 'pending' AND expires_at > now()`;
+// clock_timestamp(), not now(): the approve transaction can wait on row locks
+// past the request's expiry, and the pending check must judge the wall clock
+// after the lock is granted, not the transaction's start time.
+const pendingRequest = `user_code = $1 AND status = 'pending' AND expires_at > clock_timestamp()`;
 
 const DEFAULTS_KEYS = new Set(['delegate', 'offerRevision', 'deviceVerification']);
 
@@ -548,18 +640,24 @@ function approvalInput(body: Record<string, unknown>) {
     body.agentId === undefined
       ? undefined
       : uuid(typeof body.agentId === 'string' ? body.agentId : undefined, 'agentId');
-  let sealed: Record<string, unknown> = {};
+  const sealed: Record<string, unknown> = {};
   if (body.sealedDriveKeys !== undefined) {
-    sealed = objectBody(body.sealedDriveKeys);
-    for (const [id, value] of Object.entries(sealed)) {
-      if (!drives.includes(id))
-        throw new ApiError('validation_error', 'sealedDriveKeys must only name driveIds.');
-      const sealedKey = objectBody(value);
-      for (const part of ['epk', 'iv', 'ct']) {
-        const text = sealedKey[part];
-        if (typeof text !== 'string' || !BASE64URL.test(text))
-          throw new ApiError('validation_error', `sealedDriveKeys.${id}.${part} is invalid.`);
-      }
+    const submitted = objectBody(body.sealedDriveKeys);
+    // The sealed blob binds the exact drive id string as AES-GCM AAD, and
+    // Postgres returns drive ids in canonical lowercase form. A noncanonical
+    // map key can never unseal under the id the token later emits, so it is
+    // rejected here rather than silently stored lowercased — the client must
+    // canonicalize the id before it seals.
+    const canonicalDrives = new Set(drives.map((id) => id.toLowerCase()));
+    for (const [id, value] of Object.entries(submitted)) {
+      if (id !== id.toLowerCase() || !canonicalDrives.has(id))
+        throw new ApiError(
+          'validation_error',
+          'sealedDriveKeys must only name canonical lowercase driveIds.',
+        );
+      if (Object.hasOwn(sealed, id))
+        throw new ApiError('validation_error', 'sealedDriveKeys names a drive twice.');
+      sealed[id] = sealedSlotField(value);
     }
   }
   return {
@@ -646,20 +744,27 @@ async function approve(
   input: ReturnType<typeof approvalInput>,
 ) {
   await lockBillingAccount(client, accountId);
-  const found = await client.query(
-    `SELECT id, client_name, machine, requested_drive_ids, previous_api_key_id, public_key
-      FROM device_authorizations
+  // Canonical lock order everywhere: billing account -> agent -> request row ->
+  // key rows. The agent must be locked before the request row, so the request is
+  // first located without a lock for its stable owner fields (client_name,
+  // public_key never change while pending), then re-read FOR UPDATE below.
+  // The peek fixes the exact candidate id: "newest pending" is re-evaluated
+  // under the lock, so a second newest-pending scan could silently approve a
+  // different request — and a different identity — than the one whose key the
+  // human verified.
+  const peek = await client.query(
+    `SELECT id, client_name, public_key FROM device_authorizations
       WHERE ${pendingRequest}
-      ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+      ORDER BY created_at DESC LIMIT 1`,
     [code],
   );
-  const row = found.rows[0];
-  if (!row) throw new ApiError('not_found', 'Device request not found.');
+  const candidate = peek.rows[0];
+  if (!candidate) throw new ApiError('not_found', 'Device request not found.');
 
   // Recipient binding: the typed code is the human's commitment to the requesting device's
   // public key, carried through the terminal rather than the service. A request whose stored
   // key does not match is not the one the human verified — refuse before granting anything.
-  if (input.deviceVerification !== (await verificationCode(row.public_key)))
+  if (input.deviceVerification !== (await verificationCode(candidate.public_key)))
     throw new ApiError(
       'conflict',
       'The verification code does not match this device request; check the code the agent printed.',
@@ -686,10 +791,31 @@ async function approve(
       await client.query(
         `INSERT INTO agents (account_id, name) VALUES ($1, $2)
          ON CONFLICT (account_id, name) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
-        [accountId, row.client_name],
+        [accountId, candidate.client_name],
       )
     ).rows[0].id as string;
   }
+  // Lock and re-read the exact peeked row: if it was decided or expired since
+  // the peek, refuse rather than fall through to a different pending request.
+  const found = await client.query(
+    `SELECT id, client_name, machine, requested_drive_ids, previous_api_key_id, public_key,
+            expires_at
+      FROM device_authorizations
+      WHERE id = $2 AND ${pendingRequest}
+      FOR UPDATE`,
+    [code, candidate.id],
+  );
+  const row = found.rows[0];
+  if (!row) throw new ApiError('not_found', 'Device request not found.');
+  // The expiry inside the lock qual is evaluated before the row lock is
+  // granted; a request that expires while this transaction waits must still be
+  // refused, so judge the wall clock again now that the lock is held — the same
+  // post-lock clock_timestamp() check the OAuth code path uses.
+  const fresh = await client.query<{ expired: boolean }>(
+    'SELECT $1::timestamptz <= clock_timestamp() AS expired',
+    [row.expires_at],
+  );
+  if (fresh.rows[0]!.expired) throw new ApiError('not_found', 'Device request not found.');
   let drives = input.drives;
   let newDriveName = input.newDriveName;
   let scopes = input.scopes;
@@ -720,7 +846,10 @@ async function approve(
     drives = [offer.drive_id];
     scopes = input.delegate ? [...offer.scopes, 'delegate'] : offer.scopes;
     paths = offer.write_paths;
-    sealed = { [offer.drive_id]: offer.sealed_key };
+    // Offers written before the strict validator may hold malformed sealed keys;
+    // revalidate at this consumption boundary so bad persisted state fails closed
+    // (the transaction rolls back and the request stays pending for a retry).
+    sealed = { [offer.drive_id]: sealedSlotField(offer.sealed_key) };
     offerId = offer.id;
   } else if (input.isDefaults) {
     // Defaults (contract v2.1): reconnect with proof, else create one named for the agent.
@@ -881,15 +1010,11 @@ export async function bearerDeviceEndpoint(
       throw new ApiError('validation_error', 'scopes must be a non-empty list of valid scopes.');
     const scopes = [...new Set(body.scopes as string[])];
     const paths = writePaths(body);
-    const sealedKey = objectBody(body.sealedDriveKey);
-    for (const part of ['epk', 'iv', 'ct']) {
-      const text = sealedKey[part];
-      if (typeof text !== 'string' || !BASE64URL.test(text))
-        throw new ApiError('validation_error', `sealedDriveKey.${part} is invalid.`);
-    }
+    const sealedKey = sealedSlotField(body.sealedDriveKey);
     assertDelegation(auth, { driveIds: [driveId], scopes, writePaths: paths });
     const revision = await withTransaction(async (client) => {
-      // Lock order everywhere: account, then request. Approve and exchange take the same order.
+      // Canonical lock order is account -> agent -> request -> keys; this path
+      // locks the account then the request and touches no agent rows.
       await lockBillingAccount(client, auth.accountId);
       const pending = await client.query(
         `SELECT id FROM device_authorizations WHERE ${pendingRequest}
@@ -1014,11 +1139,17 @@ async function consoleDeviceAction(
     return reply({ status: 'approved', ...receipt });
   }
   if (parts.length === 3 && parts[2] === 'deny' && request.method === 'POST') {
-    const denied = await getPool().query(
-      `UPDATE device_authorizations SET status = 'denied', account_id = $2, decided_at = now()
-        WHERE ${pendingRequest}`,
-      [code, accountId],
-    );
+    // Canonical lock order is account -> request row, same as approve. The
+    // account lock also serializes the FK check the UPDATE performs on
+    // account_id, so deny cannot deadlock against an in-flight approval.
+    const denied = await withTransaction(async (client) => {
+      await lockBillingAccount(client, accountId);
+      return client.query(
+        `UPDATE device_authorizations SET status = 'denied', account_id = $2, decided_at = now()
+          WHERE ${pendingRequest}`,
+        [code, accountId],
+      );
+    });
     if (!denied.rowCount) throw new ApiError('not_found', 'Device request not found.');
     return reply({ status: 'denied' });
   }

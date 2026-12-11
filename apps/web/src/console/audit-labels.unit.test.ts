@@ -59,3 +59,11 @@ describe('mounted file actions', () => {
     expect(auditLabel(action)).not.toBe('Other request'),
   );
 });
+
+describe('unaudited pseudo-actions', () => {
+  it('labels the structured-log fallback events', () => {
+    // oauth.unaudited is emitted from device.ts, outside the handler.ts scan.
+    expect(auditLabel('request.unaudited')).toBe('Request could not be recorded');
+    expect(auditLabel('oauth.unaudited')).toBe('Assistant sign-in could not be recorded');
+  });
+});

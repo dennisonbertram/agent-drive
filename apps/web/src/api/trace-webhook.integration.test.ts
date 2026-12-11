@@ -591,4 +591,53 @@ describe('openrouter webhook ingest', () => {
     }
     expect((await counts(f)).objects).toBe(0);
   });
+
+  it('rate limits authenticated webhook bursts per token and drive before reading the body', async () => {
+    vi.stubEnv('OPENROUTER_WEBHOOK_REQUESTS_PER_MINUTE', '2');
+    try {
+      const f = await fixture();
+      const viaRoute = (pull?: (controller: ReadableStreamDefaultController) => void, target = f) =>
+        POST(
+          new Request(`https://agent-drive.test/api/webhooks/openrouter/${target.driveId}`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${target.token}`,
+              'content-type': 'application/json',
+            },
+            body: pull
+              ? (new ReadableStream({ pull }, { highWaterMark: 0 }) as unknown as BodyInit)
+              : JSON.stringify(withTime()),
+            ...(pull ? { duplex: 'half' } : {}),
+          } as RequestInit),
+          { params: Promise.resolve({ driveId: target.driveId }) },
+        );
+      expect((await viaRoute()).status).toBe(201);
+      expect((await viaRoute()).status).toBe(201);
+      // An invalid chunk that closes: if the route ever reads the body the
+      // request fails fast instead of hanging on an open stream.
+      const pull = vi.fn((controller: ReadableStreamDefaultController) => {
+        controller.enqueue(new TextEncoder().encode('{'));
+        controller.close();
+      });
+      const limited = await viaRoute(pull);
+      expect(limited.status).toBe(429);
+      expect(limited.headers.get('retry-after')).toBeTruthy();
+      expect(pull).not.toHaveBeenCalled();
+      // The stored count is untouched by the rejected burst request.
+      expect((await counts(f)).versions).toBe(2);
+
+      // A different token on a different drive has its own bucket.
+      const other = await fixture();
+      expect((await viaRoute(undefined, other)).status).toBe(201);
+
+      // Resetting the window restores service for the limited token.
+      await pool.query(
+        `UPDATE partner_rate_limits SET window_start = now() - interval '2 minutes'
+          WHERE partner LIKE 'webhook:%'`,
+      );
+      expect((await viaRoute()).status).toBe(201);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

@@ -55,6 +55,123 @@ trusted operator environment. Back up and review migrations first; builds do not
 Migration 0015 (`file_events.seq`) takes a brief lock on `file_events` while it numbers existing rows:
 run it in a quiet window. It fails fast after 5 seconds if blocked and is safe to retry.
 
+Migration `0036_deletion_irreversible_checkpoint` adds a nullable `irreversible_started_at`
+column to `deletion_jobs` and creates `partner_rate_limit_cleanup_cursors` (the durable
+keyset position for bounded `partner_rate_limits` hygiene; rows are created lazily by the
+worker, with no backfill and no index on the hot table). Neither change backfills or
+rewrites existing rows. Workers on the previous release ignore the
+column and skip the irreversible-phase rechecks it enables, so apply it under a rollout
+gate: pause the `job=cleanup` maintenance cron (or otherwise stop deletion workers), wait
+longer than the 10-minute job lease TTL, confirm no `deletion_jobs` row still has a live
+`lease_until`, then apply the migration and deploy the new code together. Do not rewrite
+or backfill existing rows; NULL means the job predates the checkpoint.
+
+The lease check alone is not sufficient: a worker on the previous release can remove an
+account or drive row and then crash before its final completion transaction commits,
+leaving an incomplete job whose target no longer exists. The new code fails closed on
+that state, so detect it before migrating. Run this read-only query against the database
+and expect **zero rows**:
+
+```sql
+SELECT j.id, j.kind, j.target_id, j.account_id, j.requested_at, j.last_error
+  FROM deletion_jobs j
+ WHERE j.completed_at IS NULL
+   AND (
+     (j.kind = 'account'
+      AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = j.target_id))
+     OR (j.kind = 'drive'
+         AND NOT EXISTS (SELECT 1 FROM drives d WHERE d.id = j.target_id)
+         AND NOT EXISTS (
+           SELECT 1 FROM deletion_jobs done
+             LEFT JOIN accounts gone ON gone.id = done.target_id
+            WHERE done.kind = 'account' AND done.target_id = j.account_id
+              AND done.account_id = j.account_id
+              AND done.completed_at IS NOT NULL AND gone.id IS NULL))
+   )
+ ORDER BY j.requested_at;
+```
+
+It flags only unexplained cases: an account job whose account row is already gone (the
+final transaction writes `completed_at` atomically with the removal, so this should be
+impossible), and a drive job whose drive row vanished without the owning account purge's
+completed evidence — the only cascade the new code accepts as an explanation. Drive rows
+cascaded away by a completed account purge are expected and are not flagged, and neither
+are incomplete jobs whose target rows still exist: those retry normally after deploy.
+
+If the query returns **any** rows, the `0036` migration stays blocked — do not apply it
+and do not deploy the new deletion workers until the result is zero. Do not mark the
+jobs complete automatically either: the missing target means the database side of the
+deletion is unverified, and an automatic update would assert a deletion that may never
+have happened. For each row, reconcile by hand:
+
+1. For each flagged job, enumerate the storage prefixes involved
+   (`objects/<account_id>/` and `staging/<account_id>/` for account jobs,
+   `objects/<account_id>/<drive_id>/` and `staging/<account_id>/<drive_id>/` for
+   drive jobs). Do **not** delete a whole prefix: a partner claim merge moves a
+   drive into another account without rewriting its object keys, so objects
+   under `objects/<old-account>/<drive>/…` can still be live files of a drive
+   the surviving account owns, and `versions.object_key` /
+   `upload_intents.staging_key` keep exact references to them.
+
+   For an account job the prefix set is not limited to the account's own id.
+   Drives transferred **into** the missing account by partner claim merges keep
+   their committed objects under `objects/<former-owner>/<drive_id>/…` and
+   pending uploads under `staging/<former-owner>/<drive_id>/…`, where
+   `<former-owner>` is a different — also deleted — account id. Because the
+   account and its drive rows are already gone, those historical prefixes
+   cannot be re-derived from live tables: enumerate them only from
+   backup/history evidence (a pre-deletion database backup, claim/merge audit
+   records, or provider-side inventory). If that evidence is unavailable,
+   keep the job blocked — do not guess at former-owner prefixes and never
+   treat an unverified prefix list as complete. Every candidate key, from any
+   prefix, still needs the per-object proof below before deletion.
+
+   The same applies to a flagged **drive** job. A partner claim merge moves a
+   drive between accounts without rewriting its object keys, so the missing
+   drive's committed objects can sit under
+   `objects/<former-owner>/<drive_id>/…` and pending uploads under
+   `staging/<former-owner>/<drive_id>/…` — prefixes outside the job's own
+   `objects/<account_id>/<drive_id>/` and `staging/<account_id>/<drive_id>/`
+   pair. Because the drive row is already gone, those historical prefixes
+   cannot be re-derived from live tables either: enumerate them only from
+   backup/history evidence (a pre-deletion database backup, claim/merge audit
+   records, or provider-side inventory). If that evidence is unavailable,
+   keep the job blocked — do not guess at former-owner prefixes, do not
+   assume the account's own prefix pair is complete, and never treat an
+   unverified prefix list as complete. There is no automated reconciliation
+   for this: every candidate key still needs the per-object proof below
+   before deletion.
+
+   List the bucket
+   versions under each prefix (read-only), then prove every candidate object
+   unreferenced before deleting it through the normal object-deletion path:
+
+   ```sql
+   SELECT EXISTS (SELECT 1 FROM versions WHERE object_key = '<key>')
+       OR EXISTS (SELECT 1 FROM upload_intents
+                   WHERE staging_key = '<key>' AND committed_version_id IS NULL)
+          AS still_referenced;
+   ```
+
+   Delete only keys whose `still_referenced` is false, one at a time, through
+   the normal deletion path — never a prefix-wide or scripted bulk delete. If
+   the query returns true for any key, preserve the object bytes and reconcile
+   the metadata/ownership first (for example a drive transferred by a partner
+   claim still owns them); do not delete live data to satisfy the checklist.
+
+2. Check `deletion_billing_receipts`, `billing_meter_reports`, and
+   `billing_notifications` for the account to confirm billing was finalized or is
+   still owed; resolve pending deliveries through the billing runbook first.
+3. Only after steps 1 and 2 are independently verified clean for that specific job,
+   an operator may retire it with an explicit per-row update, for example
+   `UPDATE deletion_jobs SET completed_at = now(), lease_until = NULL, last_error = NULL
+WHERE id = '<job id>' AND completed_at IS NULL;`. This is a manual, one-job-at-a-time
+   reconciliation step — never a batch update, script, or migration step, and never a
+   substitute for the storage and billing checks. Re-run the readiness query after each
+   retirement; the migration gate reopens only at zero rows. If verification shows the
+   target was not actually deleted (for example the row vanished through an unrelated
+   bug), stop and investigate before touching `deletion_jobs`.
+
 Add dedicated Clerk publishable/secret keys, storage configuration, and `AGENT_DRIVE_PUBLIC_URL`
 as a trusted HTTPS origin to the Vercel environment. Configure Clerk redirect/origin/provider
 settings for each domain being tested. Never set `AGENT_DRIVE_TEST_AUTH` in a hosted deployment.
@@ -164,10 +281,28 @@ does not run the maintenance jobs.
 
 Deletion first denies new application access, waits at least the presigned-upload grace period,
 then purges objects and metadata. Direct S3 links/in-flight requests cannot be recalled instantly.
-Post-completion prefix sweeps continue for 24 hours after `completed_at` (alongside staging
-lifecycle rules) to remove late uploads without re-sweeping historical deletions indefinitely.
-Minimal deletion IDs and hashed revoked identity records remain for cleanup and stale-session
-protection.
+Post-completion prefix sweeps continue until 24 hours after `irreversible_started_at` (or
+`completed_at` for jobs that predate that column), alongside staging lifecycle rules, to
+remove late uploads. A job becomes terminal only after a clean sweep whose scan _began_ at or
+after that cutoff: a clean sweep stamps `clean_sweep_started_at` (and `last_swept_at`) with
+its scan start — for a scan resumed from a saved `deletion_s3_progress` cursor, or a prefix
+finished by an earlier claim of the same pass, the time that scan first began — so a scan
+started before the cutoff keeps the job eligible and the next sweep rescans from the head.
+Jobs swept by earlier releases have `clean_sweep_started_at` NULL and a `last_swept_at` that is
+a finish time; for those the worker uses `last_attempt_at` (that sweep's claim) as the start,
+and only when it is not later than `last_swept_at`; otherwise the job is swept once more. No
+backfill is needed. Within one pass, a prefix that finishes keeps a finished marker until every
+prefix of the job is done, and the job's progress rows are then cleared together under the
+exact live claim, so prefixes needing several invocations cannot restart out of phase. For both account and drive jobs `completed_at` is
+durable: a non-empty or failed sweep never re-enters the active purge queue — the job keeps
+retrying through the completed-job sweep queue instead, because its target row is gone and
+the sweep is the only reclamation path. Claiming a completed job marks it dirty
+(`last_error = 'Deletion cleanup is retryable.'`) in the same statement that takes its
+lease, so a worker that dies mid-sweep still leaves the job eligible beyond the cutoff;
+a sweep that comes
+back empty clears the marker and stamps `last_swept_at`, the durable terminal checkpoint
+after which the job is no longer selected. Minimal deletion IDs and hashed revoked identity
+records remain for cleanup and stale-session protection.
 
 Account deletion reports known usage, drains pending metering, closes open Checkout Sessions,
 and cancels subscriptions before final metadata removal. Ambiguous Checkout/meter delivery or
@@ -175,6 +310,18 @@ provider failures require retry/reconciliation, not a false success. External in
 records, backups, and access logs have separate retention. Delayed storage logs mean a final
 invoice cannot be promised to contain every late transfer. Never manually drop a blocked job
 or its billing rows merely to make the console show completion.
+
+The billing drain inside account deletion (`drainOutboxes`) is global — it submits every
+account's pending Stripe meter reports and Resend notifications, not only the deleting account's
+— and it runs outside any database transaction. This PR retains that inherited global drain as
+temporary behavior. PR8 acceptance criterion: scope the deletion drain to the target account
+where the billing primitives permit, and keep every provider network call (Stripe, Resend,
+Clerk, S3) outside database transactions.
+
+PR8 acceptance criterion: evaluate a concurrent or indexed `partner_rate_limits` cleanup only
+from actual production query-plan and backlog evidence — for example, a demonstrated scan or
+starvation pattern under real traffic. PR2 deliberately ships bounded primary-key-range
+pagination with no new index; do not add one without that evidence.
 
 ### Reconciling blocked billing before account erasure
 

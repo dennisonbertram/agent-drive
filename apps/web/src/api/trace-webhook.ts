@@ -122,6 +122,45 @@ async function authenticate(driveId: string, headers: Headers) {
 
 export type WebhookAuth = Awaited<ReturnType<typeof authenticate>>;
 
+/**
+ * Per-token+drive burst guard, enforced after authorization and before the
+ * request body is read or buffered. The partner_rate_limits key is a hash of the
+ * token's stored hash and canonical drive id — never the raw credential. The
+ * window is fixed at one minute anchored at the first request (no minute-
+ * boundary burst). Expired buckets for dead keys are reclaimed by the bounded
+ * cron cleanup (cleanupPartnerRateLimits), never by a table scan on this hot
+ * path; an expired bucket for a returning key is reset by the upsert below.
+ */
+export async function enforceOpenRouterBurstLimit(input: { driveId: string; auth: WebhookAuth }) {
+  const raw = process.env.OPENROUTER_WEBHOOK_REQUESTS_PER_MINUTE ?? '120';
+  if (!/^\d{1,5}$/u.test(raw) || Number(raw) < 1 || Number(raw) > 10000)
+    throw new ApiError('internal_error', 'The webhook rate limit is not configured correctly.');
+  const partner = `webhook:${createHash('sha256')
+    .update(`${input.auth.token_hash}:${input.auth.drive_id}`)
+    .digest('hex')}`;
+  const { rows } = await getPool().query<{ requests: number; retry_after: number }>(
+    `INSERT INTO partner_rate_limits (partner, window_start, requests)
+       VALUES ($1, now(), 1)
+     ON CONFLICT (partner) DO UPDATE SET
+       window_start = CASE
+         WHEN partner_rate_limits.window_start <= now() - interval '1 minute' THEN now()
+         ELSE partner_rate_limits.window_start END,
+       requests = CASE
+         WHEN partner_rate_limits.window_start <= now() - interval '1 minute' THEN 1
+         ELSE LEAST(partner_rate_limits.requests + 1,10001) END
+     RETURNING requests,
+       GREATEST(1,CEIL(EXTRACT(EPOCH FROM (window_start + interval '1 minute' - now()))))::int AS retry_after`,
+    [partner],
+  );
+  if (rows[0]!.requests > Number(raw))
+    throw new ApiError(
+      'rate_limited',
+      'This webhook has reached its request limit. Retry shortly.',
+      429,
+      { retryAfter: rows[0]!.retry_after },
+    );
+}
+
 /** HTTPS, drive id and token checks. The route runs this before it reads the body. */
 export async function authorizeOpenRouterWebhook(input: {
   url: URL;

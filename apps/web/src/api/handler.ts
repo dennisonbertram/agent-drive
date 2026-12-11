@@ -64,7 +64,6 @@ import { bearerDeviceEndpoint, consoleDeviceEndpoint } from './device';
 import { consoleOAuthEndpoint } from './oauth';
 import {
   authorizeDownload,
-  billingState,
   billingSummary,
   enforceConsoleRateLimit,
   enforceKeyRateLimit,
@@ -72,7 +71,6 @@ import {
   enforceShareRateLimit,
   enforceWriteBudget,
   lockBillingAccount,
-  queueBillingDeliveries,
 } from '../billing/ledger';
 import {
   checkoutConfigured,
@@ -526,6 +524,19 @@ export function actionFor(method: string, parts: string[], bearer = false) {
   if (parts.length === 3 && parts[0] === 'drives')
     return actions[`${method}:${parts[2]}`] ?? 'unknown';
   return 'unknown';
+}
+
+// Safe server log for unauthenticated, unreserved failures: action, status, and
+// error code only — never headers, tokens, or request bodies.
+function logUnaudited(context: RequestContext) {
+  console.warn(
+    JSON.stringify({
+      event: 'request.unaudited',
+      action: context.action,
+      status: context.status,
+      errorCode: context.errorCode ?? null,
+    }),
+  );
 }
 
 async function audit(
@@ -2007,8 +2018,10 @@ async function consoleEndpoint(
           ['drive', driveId, auth.accountId],
         );
         if (retry.rows[0]) return deletionJobOutput(retry.rows[0]);
-        const state = await billingState(client, auth.accountId);
-        await queueBillingDeliveries(client, state);
+        // No billingState/queueBillingDeliveries here: the purge's final
+        // transaction queues usage deliveries atomically with the drive
+        // removal. Queueing them now would leave a pending report a billing
+        // worker could dispatch during the drive's cancellable grace period.
         const drive = await client.query(
           'SELECT id, name FROM drives WHERE id = $1 AND account_id = $2 FOR UPDATE',
           [driveId, auth.accountId],
@@ -2063,8 +2076,11 @@ async function consoleEndpoint(
         );
         if (existing.rows[0]) return deletionJobOutput(existing.rows[0]);
         await lockBillingAccount(client, auth.accountId);
-        const state = await billingState(client, auth.accountId);
-        await queueBillingDeliveries(client, state);
+        // No billingState/queueBillingDeliveries here: the worker queues all
+        // deletion-triggered usage reports inside markAccountIrreversible's
+        // short transaction, atomically with the irreversible marker. A
+        // delivery committed now would be dispatchable while the job is
+        // still cancellable.
         await client.query(
           'UPDATE accounts SET deleting_at = COALESCE(deleting_at, now()) WHERE id = $1',
           [auth.accountId],
@@ -3828,7 +3844,12 @@ async function handleRequest(request: Request, mode: RequestMode) {
     context.errorCode = mapped.code;
   }
   try {
-    await audit(context);
+    // Unauthenticated failures that never reserved a metering row must not write
+    // one audit_events row per request; they get a safe structured log instead.
+    // A reserved pending row (context.auditId) is always finalized, and every
+    // authenticated outcome — including rate-limit rejections — keeps its row.
+    if (context.auth || context.auditId) await audit(context);
+    else logUnaudited(context);
   } catch {
     return responseForError(
       new ApiError('internal_error', 'The audit record could not be written.'),

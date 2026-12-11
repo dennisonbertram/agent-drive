@@ -685,6 +685,16 @@ export const partnerRateLimits = pgTable(
   (table) => [check('partner_rate_limits_requests_positive', sql`${table.requests} > 0`)],
 );
 
+// Durable keyset position for the bounded partner_rate_limits hygiene pass: one
+// row per limiter namespace ('oauth-token:', 'webhook:'), advanced
+// transactionally so fresh head-of-namespace buckets cannot starve stale ones
+// behind them across maintenance invocations. Lazily created; no backfill.
+export const partnerRateLimitCleanupCursors = pgTable('partner_rate_limit_cleanup_cursors', {
+  namespace: text('namespace').primaryKey(),
+  cursor: text('cursor').notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+});
+
 // Single-use links a partner hands its user so they can attach the partner-created account to a
 // Clerk login (/claim/<token>). Only the SHA-256 of the token is stored.
 export const partnerClaimLinks = pgTable(
@@ -949,6 +959,16 @@ export const deletionJobs = pgTable(
     completedAt: timestamp('completed_at', { withTimezone: true, mode: 'date' }),
     billingClosedAt: timestamp('billing_closed_at', { withTimezone: true, mode: 'date' }),
     identityDeletedAt: timestamp('identity_deleted_at', { withTimezone: true, mode: 'date' }),
+    irreversibleStartedAt: timestamp('irreversible_started_at', {
+      withTimezone: true,
+      mode: 'date',
+    }),
+    // Start of the scan behind the last clean completed-job sweep. NULL for
+    // sweeps recorded by older releases, which stamped only a finish time.
+    cleanSweepStartedAt: timestamp('clean_sweep_started_at', {
+      withTimezone: true,
+      mode: 'date',
+    }),
     lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true, mode: 'date' }),
     lastSweptAt: timestamp('last_swept_at', { withTimezone: true, mode: 'date' }),
     lastError: text('last_error'),
@@ -972,6 +992,35 @@ export const deletionBillingReceipts = pgTable(
       columns: [table.accountId, table.periodStart],
       name: 'deletion_billing_receipts_pk',
     }),
+  ],
+);
+
+// Durable per-job/per-prefix S3 listing position for deletion purges that skip
+// foreign-referenced (preserved) keys: preserved entries are filtered by set
+// membership rather than consumed, so a prefix with more preserved entries
+// than one pass's scan budget would restart at the head on every invocation.
+// The service's marker pair is committed under the job's exact live lease after
+// each fully processed page whose marker entry survived (else the page's input
+// pair is kept and replayed); replayed deletes are idempotent. finished_at marks the
+// prefix exhausted for the current logical pass; the job's rows are cleared
+// together once every prefix is finished. Lazily created; no backfill.
+export const deletionS3Progress = pgTable(
+  'deletion_s3_progress',
+  {
+    jobId: uuid('job_id')
+      .notNull()
+      .references(() => deletionJobs.id, { onDelete: 'cascade' }),
+    prefix: text('prefix').notNull(),
+    mode: text('mode').notNull(),
+    keyMarker: text('key_marker'),
+    versionIdMarker: text('version_id_marker'),
+    continuationToken: text('continuation_token'),
+    scanStartedAt: timestamp('scan_started_at', { withTimezone: true, mode: 'date' }).notNull(),
+    finishedAt: timestamp('finished_at', { withTimezone: true, mode: 'date' }),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.jobId, table.prefix], name: 'deletion_s3_progress_pk' }),
   ],
 );
 
