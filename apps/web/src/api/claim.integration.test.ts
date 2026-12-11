@@ -374,19 +374,11 @@ describe('claim confirm', () => {
     expect(deleting.rows[0]?.deleting_at).not.toBeNull();
   });
 
-  it('replaces an empty console account: detaches the login from it and deletes nothing', async () => {
+  it('replaces a truly empty console account: detaches the login from it and deletes nothing', async () => {
     const link = await claimLink(newPartnerUser());
     const userId = newClerkUser();
     const emptyId = await consoleAccount(userId);
-    // An empty drive, a trashed file and a revoked key still count as empty.
-    const drive = await pool.query<{ id: string }>(
-      "INSERT INTO drives (account_id, name) VALUES ($1, 'scratch') RETURNING id",
-      [emptyId],
-    );
-    await pool.query(
-      "INSERT INTO files (drive_id, path, deleted_at) VALUES ($1, '/old.txt', now())",
-      [drive.rows[0]!.id],
-    );
+    // Only a revoked key (with no drives, no enrolled vault, and no paid history) still counts as empty.
     await pool.query(
       `INSERT INTO api_keys (account_id, agent_id, label, token_hash, scopes, revoked_at)
        SELECT $1, id, 'old', $2, ARRAY['read'], now() FROM agents WHERE account_id = $1`,
@@ -401,11 +393,11 @@ describe('claim confirm', () => {
     expect((await owner(link.accountId)).external_clerk_user_id).toBe(userId);
     const detached = await pool.query(
       `SELECT a.external_clerk_user_id,
-              (SELECT count(*)::int FROM drives WHERE account_id = a.id) AS drives
+              (SELECT count(*)::int FROM api_keys WHERE account_id = a.id) AS keys
          FROM accounts a WHERE a.id = $1`,
       [emptyId],
     );
-    expect(detached.rows[0]).toEqual({ external_clerk_user_id: null, drives: 1 });
+    expect(detached.rows[0]).toEqual({ external_clerk_user_id: null, keys: 1 });
     expect(await auditRows(emptyId, 'partner.account.claim.replace')).toEqual([
       { user_id: userId, outcome: 'success', http_status: 200 },
     ]);
@@ -419,6 +411,33 @@ describe('claim confirm', () => {
   });
 
   const notEmpty: [string, (accountId: string) => Promise<unknown>][] = [
+    [
+      'an empty drive',
+      (accountId) =>
+        pool.query("INSERT INTO drives (account_id, name) VALUES ($1, 'scratch')", [accountId]),
+    ],
+    [
+      'a trash-only drive',
+      async (accountId) => {
+        const drive = await pool.query<{ id: string }>(
+          "INSERT INTO drives (account_id, name) VALUES ($1, 'trash-only') RETURNING id",
+          [accountId],
+        );
+        await pool.query(
+          "INSERT INTO files (drive_id, path, deleted_at) VALUES ($1, '/old.txt', now())",
+          [drive.rows[0]!.id],
+        );
+      },
+    ],
+    [
+      'an enrolled vault (account_keys)',
+      (accountId) =>
+        pool.query(
+          `INSERT INTO account_keys (id, account_id, format, public_key, wrapped_private_key, kdf_name, kdf_iterations, kdf_salt)
+           VALUES ($1, $2, 1, 'pub', 'wrapped', 'PBKDF2-SHA256', 600000, 'salt')`,
+          [randomUUID(), accountId],
+        ),
+    ],
     [
       'a live file',
       async (accountId) => {
@@ -874,6 +893,121 @@ describe('claim merge into a login with its own files', () => {
     });
     expect(await ok.json()).toEqual({ state: 'claimed' });
   });
+
+  it('refuses an account with only a historical paid period instead of replacing it', async () => {
+    const link = await claimLink(newPartnerUser());
+    const userId = newClerkUser();
+    const ownId = await consoleAccount(userId);
+    await pool.query(
+      "INSERT INTO billing_periods (account_id, period_start, plan) VALUES ($1, '2026-01-01T00:00:00Z', 'developer')",
+      [ownId],
+    );
+
+    expect(await claimPreview(link.token, userId)).toEqual({
+      state: 'has_own',
+      user_id: userId,
+      reason: 'paid',
+    });
+    expect(await confirmClaim(link.token, userId)).toEqual({
+      state: 'has_own',
+      reason: 'paid',
+    });
+    expect((await owner(ownId)).external_clerk_user_id).toBe(userId);
+  });
+
+  it('recomputes EMPTY_SQL at confirm time when state is added after preview', async () => {
+    const link = await claimLink(newPartnerUser());
+    const userId = newClerkUser();
+    const ownId = await consoleAccount(userId);
+
+    const preview = await claimPreview(link.token, userId);
+    expect(preview).toMatchObject({
+      state: 'ready',
+      replaces_empty: true,
+      operation: 'replace',
+      target_account_id: ownId,
+    });
+
+    // User creates an empty drive before confirming: replace must NOT proceed.
+    await pool.query("INSERT INTO drives (account_id, name) VALUES ($1, 'added-after-preview')", [
+      ownId,
+    ]);
+    expect(
+      await confirmClaim(link.token, userId, {
+        operation: preview.operation!,
+        target: preview.target_account_id!,
+      }),
+    ).toEqual({ state: 'changed' });
+    expect((await owner(ownId)).external_clerk_user_id).toBe(userId);
+    expect(await exists(link.accountId)).toBe(true);
+  });
+
+  for (const [label, seedSource] of [
+    [
+      'oauth_codes',
+      async (sourceId: string, driveId: string) => {
+        const agent = await pool.query<{ id: string }>(
+          'SELECT id FROM agents WHERE account_id = $1 LIMIT 1',
+          [sourceId],
+        );
+        const client = await pool.query<{ id: string }>(
+          `INSERT INTO oauth_clients (client_name, redirect_uris, ip_hash)
+           VALUES ('mcp-client', ARRAY['https://client.example/cb'], $1) RETURNING id`,
+          [sha(randomUUID())],
+        );
+        await pool.query(
+          `INSERT INTO oauth_codes (code_hash, client_id, account_id, agent_id, drive_id, redirect_uri, code_challenge, expires_at)
+           VALUES ($1, $2, $3, $4, $5, 'https://client.example/cb', 'challenge', now() + interval '5 minutes')`,
+          [sha(randomUUID()), client.rows[0]!.id, sourceId, agent.rows[0]!.id, driveId],
+        );
+      },
+    ],
+    [
+      'mcp_drive_keys',
+      async (sourceId: string, driveId: string) => {
+        await pool.query(
+          `INSERT INTO mcp_drive_keys (drive_id, account_id, wrapped) VALUES ($1, $2, 'wrapped')`,
+          [driveId, sourceId],
+        );
+      },
+    ],
+    [
+      'mcp_recovery_keys',
+      async (sourceId: string, driveId: string) => {
+        const agent = await pool.query<{ id: string }>(
+          'SELECT id FROM agents WHERE account_id = $1 LIMIT 1',
+          [sourceId],
+        );
+        await pool.query(
+          `INSERT INTO mcp_recovery_keys (drive_id, account_id, agent_id, salt, wrapped)
+           VALUES ($1, $2, $3, 'salt', 'wrapped')`,
+          [driveId, sourceId, agent.rows[0]!.id],
+        );
+      },
+    ],
+  ] as const) {
+    it(`refuses merge with unsupported when source holds ${label} and preserves all rows`, async () => {
+      const partnerUserId = newPartnerUser();
+      const first = await provision(partnerUserId);
+      expect(first.status).toBe(200);
+      const link = await claimLink(partnerUserId);
+      await seedSource(first.body.account_id, first.body.drive_id);
+
+      const userId = newClerkUser();
+      await target(userId);
+
+      expect(await claimPreview(link.token, userId)).toEqual({
+        state: 'has_own',
+        user_id: userId,
+        reason: 'unsupported',
+      });
+      expect(await confirmClaim(link.token, userId)).toEqual({
+        state: 'has_own',
+        reason: 'unsupported',
+      });
+      expect(await exists(first.body.account_id)).toBe(true);
+    });
+  }
 
   it('answers yours to an overlapping second confirm of the same merge', async () => {
     const link = await claimLink(newPartnerUser());
