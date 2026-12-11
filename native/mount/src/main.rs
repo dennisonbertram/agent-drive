@@ -1,4 +1,4 @@
-use agent_drive_mount::{Bridge, DriveFs, check_mountpoint};
+use agent_drive_mount::{Bridge, DriveFs, check_mountpoint, diagnostic_text};
 use fuser::{Config, MountOption};
 use std::{
     io::{BufReader, BufWriter},
@@ -21,7 +21,7 @@ extern "C" fn record_shutdown_signal(signal: libc::c_int) {
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("agent-drive-mount: {error}");
+        eprintln!("agent-drive-mount: {}", diagnostic_text(&error.to_string()));
         std::process::exit(1);
     }
 }
@@ -319,7 +319,11 @@ fn install_shutdown_handlers() -> std::io::Result<()> {
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = record_shutdown_signal as _;
-        action.sa_flags = 0;
+        // SA_RESTART lets in-flight bridge reads/writes complete across the
+        // signal so shutdown can preserve and close staged writes without
+        // corrupting the bridge protocol; teardown intentionally closes
+        // without flushing.
+        action.sa_flags = libc::SA_RESTART;
         libc::sigemptyset(&mut action.sa_mask);
         for signal in [libc::SIGINT, libc::SIGTERM] {
             if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {

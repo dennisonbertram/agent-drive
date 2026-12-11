@@ -21,6 +21,55 @@ import type { AgentDriveClient, PutStreamOptions, Version } from './client.js';
 import * as config from './config.js';
 import { createMountWriteback, MountWritebackConflictError } from './mount-writeback.js';
 
+// Arms a one-shot failure for the journal record persisted after a staged
+// mutation: the record carrying pendingMutation still writes, the clean
+// record that follows it does not. Tests set the key to a session's
+// handleId; the mock consumes it on the first matching write.
+const JOURNAL_FAIL_KEY = '__agentDriveTestFailJournalPersist__';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  const openFile = actual.open as unknown as (
+    ...args: unknown[]
+  ) => Promise<Awaited<ReturnType<typeof actual.open>>>;
+  return {
+    ...actual,
+    open: async (...args: unknown[]) => {
+      const handle = await openFile(...args);
+      const target = args[0];
+      if (typeof target !== 'string' || !target.endsWith('.tmp')) return handle;
+      if (typeof (globalThis as Record<string, unknown>)[JOURNAL_FAIL_KEY] !== 'string')
+        return handle;
+      return new Proxy(handle, {
+        get(object, property) {
+          if (property === 'writeFile') {
+            return async (data: unknown, options?: unknown) => {
+              let record: { id?: unknown; pendingMutation?: unknown } | undefined;
+              try {
+                record = JSON.parse(String(data));
+              } catch {
+                record = undefined;
+              }
+              if (
+                record?.id === (globalThis as Record<string, unknown>)[JOURNAL_FAIL_KEY] &&
+                record?.pendingMutation === undefined
+              ) {
+                delete (globalThis as Record<string, unknown>)[JOURNAL_FAIL_KEY];
+                throw new Error('injected journal persist failure');
+              }
+              return object.writeFile(data as never, options as never);
+            };
+          }
+          const value = Reflect.get(object, property);
+          return typeof value === 'function'
+            ? (value as (...a: unknown[]) => unknown).bind(object)
+            : value;
+        },
+      });
+    },
+  };
+});
+
 const roots: string[] = [];
 const version = (id: string, path = '/doc.txt'): Version => ({
   id,
@@ -37,6 +86,7 @@ const version = (id: string, path = '/doc.txt'): Version => ({
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  delete (globalThis as Record<string, unknown>)[JOURNAL_FAIL_KEY];
   vi.restoreAllMocks();
 });
 
@@ -52,6 +102,8 @@ type FakeSettings = {
   loseFirstCommitAck?: boolean;
   conflict?: boolean;
   expireIntent?: boolean;
+  /** Fail this many uploads before any intent is created. */
+  failPuts?: number;
 };
 
 function fakeClient(settings: FakeSettings = {}) {
@@ -62,6 +114,7 @@ function fakeClient(settings: FakeSettings = {}) {
   const metadataReads: string[] = [];
   let intentNumber = 0;
   let lostAck = false;
+  let failedPuts = 0;
   const committed = new Map<string, Version>();
   const client = {
     apiOrigin: 'https://api.synthetic.invalid',
@@ -89,6 +142,10 @@ function fakeClient(settings: FakeSettings = {}) {
       _size: number,
       options: PutStreamOptions,
     ) {
+      if (failedPuts < (settings.failPuts ?? 0)) {
+        failedPuts += 1;
+        throw Object.assign(new Error('upload unavailable'), { status: 503 });
+      }
       const chunks: Uint8Array[] = [];
       for await (const chunk of plaintext) chunks.push(chunk.slice());
       const bytes = joinBytes(chunks);
@@ -277,6 +334,18 @@ describe('mount writeback journal protocol', () => {
     ]);
     expect(fake.uploads).toHaveLength(0);
     expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('staged');
+    // A same-path reopen fails closed while the quarantined record retains
+    // pending data; the recovery file stays readable for manual recovery.
+    await expect(restarted.openWrite('/doc.txt', null, 0, true)).rejects.toMatchObject({
+      code: 'EBUSY',
+      path: '/doc.txt',
+      recoveryPath: handle.recoveryPath,
+    });
+    expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('staged');
+    // Resolving the quarantine manually — removing the retained journal and
+    // stage — unblocks the path for a fresh write session.
+    await rm(handle.recoveryPath);
+    await rm(handle.recoveryPath.replace(/\.data$/u, '.json'));
     const next = await restarted.openWrite('/doc.txt', null, 0, true);
     await expect(restarted.listStaged('/')).resolves.toEqual([
       expect.objectContaining({ path: '/doc.txt', handleId: next.handleId }),
@@ -287,7 +356,6 @@ describe('mount writeback journal protocol', () => {
       path: '/doc.txt',
     });
     expect(fake.uploads).toHaveLength(1);
-    expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('staged');
     await restarted.close();
   });
 
@@ -885,5 +953,813 @@ describe('mount writeback journal protocol', () => {
       }
       await journal.close().catch(() => undefined);
     }
+  });
+
+  it('keeps a manual-recovery pending mutation local across remount', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const { recoveryPath } = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'base-version',
+        state: 'dirty',
+        size: 7,
+        generation: 2,
+        committedGeneration: 0,
+        producerComplete: true,
+        errorCode: 'MANUAL_RECOVERY',
+        pendingMutation: {
+          kind: 'write',
+          offset: 0,
+          data: Buffer.from('MUTANTS').toString('base64'),
+        },
+      },
+      'partial',
+    );
+    const restarted = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    await expect(restarted.recover()).resolves.toMatchObject([
+      { path: '/doc.txt', state: 'pending', recoveryPath },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    // Recovery honored the manual-recovery marker before replaying the
+    // persisted mutation: the staged bytes are untouched.
+    expect(await readFile(recoveryPath, 'utf8')).toBe('partial');
+    await restarted.close();
+  });
+
+  it('fails closed on a clean manual-recovery journal when reopening the path', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    // mutate() persists the pending mutation and MANUAL_RECOVERY marker
+    // before applyPendingMutation marks the record dirty; a failure in
+    // between leaves state 'clean' on disk while the stage still holds the
+    // only copy of the edit. Reopening the same path must not unlink it.
+    const persisted = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'base-version',
+        state: 'clean',
+        size: 10,
+        generation: 0,
+        committedGeneration: 0,
+        versionId: 'base-version',
+        errorCode: 'MANUAL_RECOVERY',
+        pendingMutation: {
+          kind: 'write',
+          offset: 0,
+          data: Buffer.from('MUTANTS!').toString('base64'),
+        },
+      },
+      'abcdefghij',
+    );
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+
+    // The same-path reopen must fail closed while the quarantined record
+    // retains pending data, exposing the preserved recovery location.
+    await expect(journal.openWrite('/doc.txt', 'base-version')).rejects.toMatchObject({
+      code: 'EBUSY',
+      path: '/doc.txt',
+      recoveryPath: persisted.recoveryPath,
+    });
+    // The quarantined journal and its staged bytes survive untouched.
+    expect(await readFile(persisted.recoveryPath, 'utf8')).toBe('abcdefghij');
+    const retained = JSON.parse(
+      await readFile(persisted.recoveryPath.replace(/\.data$/u, '.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    expect(retained.errorCode).toBe('MANUAL_RECOVERY');
+    expect(retained.pendingMutation).toMatchObject({ kind: 'write' });
+
+    // Recovery still surfaces the retained record for manual recovery
+    // instead of publishing or deleting it.
+    await expect(journal.recover()).resolves.toMatchObject([
+      { path: '/doc.txt', state: 'pending', recoveryPath: persisted.recoveryPath },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    expect(await readFile(persisted.recoveryPath, 'utf8')).toBe('abcdefghij');
+    await journal.close();
+  });
+
+  it('fails closed on a manual-recovery marker without other pending signals', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    // A quarantined record whose pending signals were already resolved
+    // still carries the marker; reopen and recovery must retain it for a
+    // human rather than treating it as an ordinary clean journal.
+    const persisted = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'base-version',
+        state: 'clean',
+        size: 10,
+        generation: 1,
+        committedGeneration: 1,
+        versionId: 'committed-v1',
+        errorCode: 'MANUAL_RECOVERY',
+      },
+      'abcdefghij',
+    );
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+
+    await expect(journal.openWrite('/doc.txt', 'base-version')).rejects.toMatchObject({
+      code: 'EBUSY',
+      path: '/doc.txt',
+      recoveryPath: persisted.recoveryPath,
+    });
+    expect(await readFile(persisted.recoveryPath, 'utf8')).toBe('abcdefghij');
+    // recover() reports the quarantine and must not delete the retained
+    // stage while releasing the recovered session.
+    await expect(journal.recover()).resolves.toMatchObject([
+      { path: '/doc.txt', state: 'pending', recoveryPath: persisted.recoveryPath },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    expect(await readFile(persisted.recoveryPath, 'utf8')).toBe('abcdefghij');
+    await journal.close();
+  });
+
+  it('still retires an ordinary clean journal when reopening the same path', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const persisted = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'base-version',
+        state: 'clean',
+        size: 10,
+        generation: 1,
+        committedGeneration: 1,
+        versionId: 'committed-v1',
+      },
+      'abcdefghij',
+    );
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+
+    const reopened = await journal.openWrite('/doc.txt', 'base-version');
+    await expect(stat(persisted.recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(stat(persisted.recoveryPath.replace(/\.data$/u, '.json'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    await journal.closeWithoutFlush(reopened.handleId);
+    await journal.close();
+  });
+
+  it('keeps the session quarantined when the final journal record fails to persist', async () => {
+    const root = await fixture();
+    const fake = fakeClient({ baseVersionId: null });
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    const handle = await journal.openWrite('/doc.txt', null, 0, true, true);
+    await journal.write(handle.handleId, 0, new TextEncoder().encode('aaaa'));
+
+    // Fail only the journal record written after the mutation is applied
+    // and synced: the marker record carrying pendingMutation still
+    // persists, the clean record that follows it does not.
+    (globalThis as Record<string, unknown>)[JOURNAL_FAIL_KEY] = handle.handleId;
+    await expect(
+      journal.write(handle.handleId, 4, new TextEncoder().encode('BBBB')),
+    ).rejects.toThrow('injected journal persist failure');
+
+    // The failed write must not become publishable: the live session stays
+    // quarantined and nothing uploads.
+    await expect(journal.flush(handle.handleId)).rejects.toMatchObject({
+      code: 'EINPROGRESS',
+    });
+    expect(fake.uploads).toHaveLength(0);
+    await expect(journal.closeWithoutFlush(handle.handleId)).resolves.toMatchObject({
+      recoveryPath: handle.recoveryPath,
+    });
+    await journal.close();
+
+    const restarted = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    await expect(restarted.recover()).resolves.toMatchObject([
+      { path: '/doc.txt', state: 'pending', recoveryPath: handle.recoveryPath },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('aaaaBBBB');
+    await restarted.close();
+  });
+
+  it('marks applied writes unacknowledged until the mount confirms them', async () => {
+    const root = await fixture();
+    const fake = fakeClient({ baseVersionId: null });
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+      writeAcknowledgement: true,
+    });
+    const handle = await journal.openWrite('/doc.txt', null, 0, true, true);
+    await journal.write(handle.handleId, 0, new TextEncoder().encode('partial-data'));
+
+    // The durable record must carry the acknowledgement boundary: the
+    // bytes are applied locally but the mount has not yet confirmed the
+    // kernel accepted them, so recovery must not publish them.
+    const scopeId = fake.client.writebackScopeId('drive-a');
+    const record = JSON.parse(
+      await readFile(join(root, scopeId, `${handle.handleId}.json`), 'utf8'),
+    );
+    expect(record.unacknowledged).toBe(true);
+    expect(record.errorCode).toBeUndefined();
+    expect(record.pendingMutation).toBeUndefined();
+
+    // A mount that dies after the durable apply but before the bridge
+    // reply reached the caller leaves exactly this record behind.
+    await journal.closeWithoutFlush(handle.handleId);
+    await journal.close();
+    const restarted = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    await expect(restarted.recover()).resolves.toMatchObject([
+      { path: '/doc.txt', state: 'pending', recoveryPath: handle.recoveryPath },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('partial-data');
+    await restarted.close();
+  });
+
+  it('reports unacknowledged staged writes as pending on recovery', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const { recoveryPath } = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'base-version',
+        state: 'dirty',
+        size: 12,
+        generation: 1,
+        committedGeneration: 0,
+        unacknowledged: true,
+      },
+      'partial-data',
+    );
+    const restarted = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    // The staged bytes may never have reached the kernel caller, so they
+    // stay local for manual recovery instead of auto-publishing.
+    await expect(restarted.recover()).resolves.toMatchObject([
+      {
+        path: '/doc.txt',
+        state: 'pending',
+        recoveryPath,
+        errorCode: 'EINPROGRESS',
+      },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    expect(new TextDecoder().decode(await readFile(recoveryPath))).toBe('partial-data');
+    await restarted.close();
+  });
+
+  it('publishes acknowledged staged writes through the normal flush path', async () => {
+    const root = await fixture();
+    const fake = fakeClient({ baseVersionId: null });
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+      writeAcknowledgement: true,
+    });
+    const handle = await journal.openWrite('/doc.txt', null, 0, true, true);
+    await journal.write(handle.handleId, 0, new TextEncoder().encode('published'));
+
+    // The mount acknowledges the write after the kernel accepted it; the
+    // acknowledgement is idempotent and clears only the durable marker.
+    await journal.ackWrite(handle.handleId);
+    await journal.ackWrite(handle.handleId);
+    const scopeId = fake.client.writebackScopeId('drive-a');
+    const record = JSON.parse(
+      await readFile(join(root, scopeId, `${handle.handleId}.json`), 'utf8'),
+    );
+    expect(record.unacknowledged).toBeUndefined();
+
+    await expect(journal.flush(handle.handleId)).resolves.toMatchObject({
+      id: 'committed-intent-1',
+      path: '/doc.txt',
+    });
+    expect(fake.uploads).toHaveLength(1);
+    expect(new TextDecoder().decode(fake.uploads[0]!.bytes)).toBe('published');
+    await journal.close();
+  });
+
+  it('keeps unacknowledged staged writes quarantined through flush and release', async () => {
+    const root = await fixture();
+    const fake = fakeClient({ baseVersionId: null });
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+      writeAcknowledgement: true,
+    });
+    const handle = await journal.openWrite('/doc.txt', null, 0, true, true);
+    await journal.write(handle.handleId, 0, new TextEncoder().encode('unconfirmed'));
+
+    // The reply was never proven delivered, so no ackWrite arrived: a
+    // direct flush must not upload bytes the caller may have seen fail.
+    await expect(journal.flush(handle.handleId)).rejects.toMatchObject({
+      code: 'EINPROGRESS',
+    });
+    expect(fake.uploads).toHaveLength(0);
+
+    // release() shares the same commit boundary: the session is retained
+    // with its recovery path instead of publishing the staged bytes.
+    await expect(journal.release(handle.handleId)).resolves.toMatchObject({
+      recoveryPath: handle.recoveryPath,
+    });
+    expect(fake.uploads).toHaveLength(0);
+
+    // The durable record still carries the marker, and a remounted
+    // writeback reports the stage pending rather than committing it.
+    await journal.close();
+    const restarted = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    await expect(restarted.recover()).resolves.toMatchObject([
+      { path: '/doc.txt', state: 'pending', recoveryPath: handle.recoveryPath },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('unconfirmed');
+    await restarted.close();
+  });
+
+  type Journal = Awaited<ReturnType<typeof createMountWriteback>>;
+  const encode = (text: string) => new TextEncoder().encode(text);
+
+  it.each([
+    {
+      name: 'a temporary size setattr retired without another publish attempt',
+      baseVersionId: 'base-version' as string | null,
+      mutate: async (journal: Journal, handleId: string) => {
+        await journal.truncate(handleId, 3);
+      },
+      retire: async (journal: Journal, handleId: string) =>
+        await journal.closeWithoutFlush(handleId, 'automatic'),
+      failPuts: 1,
+      expected: 'abc',
+    },
+    {
+      name: 'a created file whose release also failed to publish',
+      baseVersionId: null,
+      mutate: async (journal: Journal, handleId: string) => {
+        await journal.write(handleId, 0, encode('created'));
+      },
+      retire: async (journal: Journal, handleId: string) => await journal.release(handleId),
+      failPuts: 2,
+      expected: 'created',
+    },
+    {
+      name: 'a written file whose release also failed to publish',
+      baseVersionId: 'base-version',
+      mutate: async (journal: Journal, handleId: string) => {
+        await journal.write(handleId, 0, encode('XY'));
+      },
+      retire: async (journal: Journal, handleId: string) => await journal.release(handleId),
+      failPuts: 2,
+      expected: 'XYcdefghij',
+    },
+  ])(
+    'recovers acknowledged edits automatically on remount after $name',
+    async ({ baseVersionId, mutate, retire, failPuts, expected }) => {
+      const root = await fixture();
+      const fake = fakeClient({ baseVersionId, failPuts });
+      const journal = await createMountWriteback({
+        client: fake.client,
+        driveId: 'drive-a',
+        journalRoot: root,
+        writeAcknowledgement: true,
+      });
+      const handle =
+        baseVersionId === null
+          ? await journal.openWrite('/doc.txt', null, 0, true, true)
+          : await journal.openWrite('/doc.txt', baseVersionId);
+      await mutate(journal, handle.handleId);
+      // The kernel reply was delivered and acknowledged; only the
+      // publish that followed it failed.
+      await journal.ackWrite(handle.handleId);
+      await expect(journal.flush(handle.handleId)).rejects.toThrow('upload unavailable');
+      await expect(retire(journal, handle.handleId)).resolves.toMatchObject({
+        recoveryPath: handle.recoveryPath,
+      });
+      expect(fake.uploads).toHaveLength(0);
+      await journal.close();
+
+      const restarted = await createMountWriteback({
+        client: fake.client,
+        driveId: 'drive-a',
+        journalRoot: root,
+        writeAcknowledgement: true,
+      });
+      await expect(restarted.recover()).resolves.toMatchObject([
+        { path: '/doc.txt', state: 'committed', recoveryPath: handle.recoveryPath },
+      ]);
+      expect(fake.uploads).toHaveLength(1);
+      expect(new TextDecoder().decode(fake.uploads[0]!.bytes)).toBe(expected);
+      await restarted.close();
+    },
+  );
+
+  it.each([
+    {
+      name: 'an unacknowledged write closed for automatic recovery',
+      incomplete: false,
+      recovery: 'automatic' as const,
+      prepare: async (journal: Journal, handleId: string) => {
+        await journal.write(handleId, 0, encode('unconfirmed'));
+      },
+    },
+    {
+      name: 'a write whose acknowledgement was never persisted',
+      incomplete: false,
+      recovery: 'automatic' as const,
+      prepare: async (journal: Journal, handleId: string) => {
+        await journal.write(handleId, 0, encode('unconfirmed'));
+        (globalThis as Record<string, unknown>)[JOURNAL_FAIL_KEY] = handleId;
+        await expect(journal.ackWrite(handleId)).rejects.toThrow(
+          'injected journal persist failure',
+        );
+      },
+    },
+    {
+      name: 'an incomplete copy closed for automatic recovery',
+      incomplete: true,
+      recovery: 'automatic' as const,
+      prepare: async (journal: Journal, handleId: string) => {
+        await journal.write(handleId, 0, encode('partial'));
+        await journal.ackWrite(handleId);
+      },
+    },
+    {
+      name: 'an acknowledged write closed by the ordinary ambiguous close',
+      incomplete: false,
+      recovery: undefined,
+      prepare: async (journal: Journal, handleId: string) => {
+        await journal.write(handleId, 0, encode('acknowledged'));
+        await journal.ackWrite(handleId);
+      },
+    },
+  ])('keeps $name for manual recovery', async ({ incomplete, recovery, prepare }) => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+      writeAcknowledgement: true,
+    });
+    const handle = await journal.openWrite(
+      '/doc.txt',
+      'base-version',
+      undefined,
+      incomplete,
+      false,
+      incomplete,
+    );
+    await prepare(journal, handle.handleId);
+    await expect(journal.closeWithoutFlush(handle.handleId, recovery)).resolves.toMatchObject({
+      recoveryPath: handle.recoveryPath,
+    });
+    await journal.close();
+
+    const restarted = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+      writeAcknowledgement: true,
+    });
+    await expect(restarted.recover()).resolves.toMatchObject([
+      {
+        path: '/doc.txt',
+        state: 'pending',
+        recoveryPath: handle.recoveryPath,
+        errorCode: 'EINPROGRESS',
+      },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    await restarted.close();
+  });
+
+  it.each([
+    {
+      name: 'publishes acknowledged edits',
+      writeAcknowledgement: true,
+      incomplete: false,
+      prepare: async (journal: Journal, handleId: string) => {
+        await journal.write(handleId, 0, encode('XY'));
+        await journal.ackWrite(handleId);
+      },
+      recovered: 'XYcdefghij' as string | undefined,
+    },
+    {
+      name: 'keeps edits from a mount without write acknowledgement',
+      writeAcknowledgement: false,
+      incomplete: false,
+      prepare: async (journal: Journal, handleId: string) => {
+        await journal.write(handleId, 0, encode('XY'));
+      },
+      recovered: undefined,
+    },
+    {
+      name: 'keeps unacknowledged edits',
+      writeAcknowledgement: true,
+      incomplete: false,
+      prepare: async (journal: Journal, handleId: string) => {
+        await journal.write(handleId, 0, encode('XY'));
+        await journal.ackWrite(handleId);
+        await journal.write(handleId, 2, encode('Z'));
+      },
+      recovered: undefined,
+    },
+    {
+      name: 'keeps a half-written mutation',
+      writeAcknowledgement: true,
+      incomplete: false,
+      prepare: async (journal: Journal, handleId: string) => {
+        await journal.write(handleId, 0, encode('XY'));
+        await journal.ackWrite(handleId);
+        (globalThis as Record<string, unknown>)[JOURNAL_FAIL_KEY] = handleId;
+        await expect(journal.write(handleId, 2, encode('Z'))).rejects.toThrow(
+          'injected journal persist failure',
+        );
+      },
+      recovered: undefined,
+    },
+    {
+      name: 'keeps an incomplete copy',
+      writeAcknowledgement: true,
+      incomplete: true,
+      prepare: async (journal: Journal, handleId: string) => {
+        await journal.write(handleId, 0, encode('XY'));
+        await journal.ackWrite(handleId);
+      },
+      recovered: undefined,
+    },
+  ])(
+    'helper-style teardown $name on remount',
+    async ({ writeAcknowledgement, incomplete, prepare, recovered }) => {
+      const root = await fixture();
+      const fake = fakeClient();
+      const journal = await createMountWriteback({
+        client: fake.client,
+        driveId: 'drive-a',
+        journalRoot: root,
+        writeAcknowledgement,
+      });
+      const handle = await journal.openWrite(
+        '/doc.txt',
+        'base-version',
+        undefined,
+        incomplete,
+        false,
+        incomplete,
+      );
+      await prepare(journal, handle.handleId);
+      // The helper exited without closing the handle: only the bridge's
+      // teardown close runs, and it must never publish.
+      await expect(journal.close()).rejects.toMatchObject({ code: 'EIO' });
+      expect(fake.uploads).toHaveLength(0);
+
+      const restarted = await createMountWriteback({
+        client: fake.client,
+        driveId: 'drive-a',
+        journalRoot: root,
+        writeAcknowledgement,
+      });
+      await expect(restarted.recover()).resolves.toMatchObject([
+        {
+          path: '/doc.txt',
+          state: recovered === undefined ? 'pending' : 'committed',
+          recoveryPath: handle.recoveryPath,
+        },
+      ]);
+      if (recovered === undefined) {
+        expect(fake.uploads).toHaveLength(0);
+      } else {
+        expect(fake.uploads).toHaveLength(1);
+        expect(new TextDecoder().decode(fake.uploads[0]!.bytes)).toBe(recovered);
+      }
+      await restarted.close();
+    },
+  );
+
+  it('retains the session when teardown cannot persist the quarantine marker', async () => {
+    const root = await fixture();
+    const fake = fakeClient({ baseVersionId: null });
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    const handle = await journal.openWrite('/doc.txt', null, 0, true, true);
+    await journal.write(handle.handleId, 0, new TextEncoder().encode('staged'));
+
+    // Fail only the quarantine persist inside close(): the session must
+    // stay retained — data handle and path lock — so recovery can never
+    // auto-publish and a retried close can finish the teardown.
+    (globalThis as Record<string, unknown>)[JOURNAL_FAIL_KEY] = handle.handleId;
+    await expect(journal.close()).rejects.toMatchObject({ code: 'EIO' });
+    expect(fake.uploads).toHaveLength(0);
+
+    // Recovery on the retained session must still see the in-memory
+    // quarantine even though the marker never reached disk.
+    await expect(journal.recover()).resolves.toMatchObject([
+      {
+        path: '/doc.txt',
+        state: 'pending',
+        recoveryPath: handle.recoveryPath,
+        errorCode: 'EINPROGRESS',
+      },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+
+    // A retried close persists the marker and releases the session; the
+    // retained record then survives a restart for manual recovery. The
+    // second close still reports the pending edits as a failure; the
+    // third resolves cleanly once no sessions remain.
+    await expect(journal.close()).rejects.toMatchObject({ code: 'EIO' });
+    await journal.close();
+
+    const restarted = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    await expect(restarted.recover()).resolves.toMatchObject([
+      { path: '/doc.txt', state: 'pending', recoveryPath: handle.recoveryPath },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('staged');
+    await restarted.close();
+  });
+
+  it('replays a durable pending mutation before committing on recovery', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const { recoveryPath } = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'base-version',
+        state: 'dirty',
+        size: 7,
+        generation: 2,
+        committedGeneration: 0,
+        pendingMutation: { kind: 'truncate', size: 3 },
+      },
+      'partial',
+    );
+    const restarted = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    await expect(restarted.recover()).resolves.toMatchObject([
+      { path: '/doc.txt', state: 'committed', recoveryPath },
+    ]);
+    expect(fake.uploads).toHaveLength(1);
+    expect(new TextDecoder().decode(fake.uploads[0]!.bytes)).toBe('par');
+    await restarted.close();
+  });
+
+  it('teardown preserves uncommitted staged edits without publishing them', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    const handle = await journal.openWrite('/doc.txt', 'base-version');
+    await journal.write(handle.handleId, 0, new TextEncoder().encode('newbytes'));
+
+    await expect(journal.close()).rejects.toMatchObject({ code: 'EIO' });
+    expect(fake.uploads).toHaveLength(0);
+    expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('newbytesij');
+
+    const restarted = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    // Teardown cannot prove the mount caller saw the write acknowledged —
+    // a lost bridge response looks identical — so recovery must surface the
+    // stage as pending manual recovery instead of auto-committing it.
+    await expect(restarted.recover()).resolves.toMatchObject([
+      { path: '/doc.txt', state: 'pending', recoveryPath: handle.recoveryPath },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('newbytesij');
+    await restarted.close();
+  });
+
+  it('marks the whole stage manual-recovery when a mutation cannot be retired', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    const handle = await journal.openWrite('/doc.txt', 'base-version');
+    await journal.write(handle.handleId, 0, new TextEncoder().encode('aaaa'));
+    // Make the journal directory unwritable so the next mutation's write-ahead
+    // record cannot persist; the in-memory pending mutation must still mark the
+    // stage non-publishable when the handle is closed without flushing.
+    await chmod(journal.scopePath, 0o500);
+    await expect(
+      journal.write(handle.handleId, 4, new TextEncoder().encode('BBBB')),
+    ).rejects.toThrow();
+    await chmod(journal.scopePath, 0o700);
+    await expect(journal.closeWithoutFlush(handle.handleId)).resolves.toMatchObject({
+      recoveryPath: handle.recoveryPath,
+    });
+    await journal.close();
+    expect(fake.uploads).toHaveLength(0);
+    // The failed mutation was never applied; the byte at offset 4 is original.
+    expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('aaaaefghij');
+
+    const restarted = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    await expect(restarted.recover()).resolves.toMatchObject([
+      { path: '/doc.txt', state: 'pending', recoveryPath: handle.recoveryPath },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('aaaaefghij');
+    await restarted.close();
+  });
+
+  it('preserves the complete staged file for manual recovery after a failed later write', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    const handle = await journal.openWrite('/doc.txt', 'base-version');
+    // Hydrates 'abcdefghij'; 'WXYZ' at offset 2 overwrites 'cdef', leaving 'ghij'.
+    await journal.write(handle.handleId, 2, new TextEncoder().encode('WXYZ'));
+    // A later chunk fails with unknown outcome; the mount retires the handle
+    // through closeWrite/closeWithoutFlush instead of flushing or truncating.
+    await expect(journal.closeWithoutFlush(handle.handleId)).resolves.toMatchObject({
+      recoveryPath: handle.recoveryPath,
+    });
+    await journal.close();
+    expect(fake.uploads).toHaveLength(0);
+    expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('abWXYZghij');
+
+    const restarted = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    await expect(restarted.recover()).resolves.toMatchObject([
+      { path: '/doc.txt', state: 'pending', recoveryPath: handle.recoveryPath },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    // The complete recovery file — accepted write plus the original suffix —
+    // remains readable for manual recovery.
+    expect(new TextDecoder().decode(await readFile(handle.recoveryPath))).toBe('abWXYZghij');
+    await restarted.close();
   });
 });

@@ -173,6 +173,45 @@ describe('live workspace helper', () => {
     }
   });
 
+  it('answers a single-name stat with the listed entry and hides what the listing hides', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agent-drive-live-'));
+    roots.push(root);
+    await writeFile(join(root, 'note.txt'), 'abc');
+    await writeFile(join(root, '東京 (v2), #1.txt'), 'hello');
+    await mkdir(join(root, 'docs'));
+    await symlink('note.txt', join(root, 'link'));
+    await writeFile(join(root, 'shared.txt'), 'x');
+    await link(join(root, 'shared.txt'), join(root, 'shared-link.txt'));
+    await mkdir(join(root, '.agent-drive-live-staging-v1-reserved'));
+    const { child, send } = await startHelper(root);
+    try {
+      const listing = await send({ id: 1, op: 'list', path: '/' });
+      const entries = listing.entries as Array<{ name: string }>;
+      expect(entries.map(({ name }) => name)).toEqual(['docs', 'note.txt', '東京 (v2), #1.txt']);
+      // The mount builds a lookup node from this stat, so it must carry
+      // exactly the fields and values the listing reports for the name.
+      for (const [index, entry] of entries.entries()) {
+        expect(await send({ id: `stat-${index}`, op: 'stat', path: `/${entry.name}` })).toEqual({
+          id: `stat-${index}`,
+          ok: true,
+          entry,
+        });
+      }
+      for (const [path, errno] of [
+        ['/link', 'EINVAL'],
+        ['/shared.txt', 'EINVAL'],
+        ['/shared-link.txt', 'EINVAL'],
+        ['/.agent-drive-live-staging-v1-reserved', 'EACCES'],
+        ['/missing.txt', 'ENOENT'],
+      ]) {
+        expect(await send({ id: path, op: 'stat', path })).toEqual({ id: path, ok: false, errno });
+      }
+    } finally {
+      child.kill();
+      await once(child, 'exit').catch(() => undefined);
+    }
+  });
+
   it('overwrites existing files atomically with optimistic version checks and rejects stale bases', async () => {
     const root = await mkdtemp(join(tmpdir(), 'agent-drive-live-'));
     roots.push(root);
@@ -543,4 +582,29 @@ describe('live workspace helper', () => {
     expect(wakes).toBe(1);
     await provider.close();
   });
+
+  it.each([false, true])(
+    'advertises single-name stat lookups to the mount (read-only %s)',
+    async (readOnly) => {
+      const root = await mkdtemp(join(tmpdir(), 'agent-drive-live-'));
+      roots.push(root);
+      const provider = await createLiveWorkspaceProvider({
+        sandboxId: 'synthetic-sandbox',
+        root,
+        readOnly,
+        transport: {
+          request: async (payload) => ({ id: payload.id as string | number, ok: true }),
+          close: async () => undefined,
+        },
+      });
+      try {
+        expect(await provider.dispatch({ id: 'caps', op: 'capabilities' })).toMatchObject({
+          ok: true,
+          capabilities: { readOnly, lookupByStat: true, ops: expect.arrayContaining(['stat']) },
+        });
+      } finally {
+        await provider.close();
+      }
+    },
+  );
 });

@@ -18,6 +18,10 @@ const MAX_METADATA_CACHE_ENTRIES = 4096;
 const METADATA_CACHE_TTL_MS = 2000;
 const MAX_ACTIVE_LISTING_STATES = 256;
 const LISTING_STATE_TTL_MS = 5 * 60 * 1000;
+// Bound on listing pages one stat may scan while locating a path or
+// proving a staged file's same-named directory absent; matches the Rust
+// mount's per-scan page cap.
+const MAX_STAT_LIST_PAGES = 4096;
 
 export type MountEntry = {
   name: string;
@@ -44,6 +48,7 @@ type MountRequest = {
   size?: unknown;
   truncateOnOpen?: unknown;
   incomplete?: unknown;
+  recovery?: unknown;
 };
 export type MountResponse =
   | { id: string | number; ok: true; entries: MountEntry[]; nextCursor: string | null }
@@ -74,6 +79,12 @@ export type MountCapabilities = {
   maxReadBytes: number;
   maxWriteBytes: number;
   ops: string[];
+  /**
+   * `stat` is a direct filesystem lookup of one name with a single kind, so
+   * the Linux helper looks names up with it instead of scanning listings.
+   * Only live workspaces set it; drive listings never do.
+   */
+  lookupByStat?: boolean;
 };
 
 type MountReader = {
@@ -142,7 +153,11 @@ type MountWriteback = {
   flush(handleId: string): Promise<{ id: string; path: string }>;
   finalize?(handleId: string): Promise<{ id: string; path: string }>;
   release(handleId: string): Promise<{ recoveryPath?: string }>;
-  closeWithoutFlush?(handleId: string): Promise<{ recoveryPath?: string }>;
+  closeWithoutFlush?(
+    handleId: string,
+    recovery?: 'manual' | 'automatic',
+  ): Promise<{ recoveryPath?: string }>;
+  ackWrite?(handleId: string): Promise<void>;
   listStaged(prefix?: string): Promise<MountStagedEntry[]>;
   recover(): Promise<unknown[]>;
   close(): Promise<void>;
@@ -174,6 +189,7 @@ function mountErrno(error: unknown): string {
       'EFBIG',
       'EBUSY',
       'EBADF',
+      'EINPROGRESS',
     ].includes(code)
   )
     return code;
@@ -195,6 +211,23 @@ function mountErrorDetails(error: unknown) {
       ? { currentVersionId: record.currentVersionId }
       : {}),
   };
+}
+
+/**
+ * Show untrusted text, such as a remote path, on one terminal line: control
+ * characters and bidirectional overrides become visible escapes, as in the
+ * login messages.
+ */
+function terminalText(value: string) {
+  return value.replace(
+    /[\u0000-\u001f\u007f-\u009f\u{202A}-\u{202E}\u{2066}-\u{2069}]/gu,
+    (char) => {
+      if (char === '\n') return '\\n';
+      if (char === '\r') return '\\r';
+      if (char === '\t') return '\\t';
+      return `\\u${char.codePointAt(0)!.toString(16).padStart(4, '0')}`;
+    },
+  );
 }
 
 const STAGED_VERSION_PREFIX = 'staged:';
@@ -272,6 +305,12 @@ export async function createMountBridge(
     signal?: AbortSignal;
     capabilities?: MountCapabilities;
     writeback?: MountWriteback;
+    /**
+     * Leave startup recovery to `prepareWrites()`, so nothing is published
+     * before a writable helper is accepted. Until it succeeds the bridge
+     * answers only capabilities, stat, list and read.
+     */
+    deferRecovery?: boolean;
   } = {},
 ) {
   let activeReader: { key: string; reader: MountReader } | undefined;
@@ -311,9 +350,11 @@ export async function createMountBridge(
       client: client as AgentDriveClient,
       driveId,
       journalRoot: join(dirname(configPath()), 'mount-writeback'),
+      writeAcknowledgement: capabilities.ops.includes('ackWrite'),
     });
   }
-  if (writeback) {
+  async function recoverStartup() {
+    if (!writeback) return;
     for (const result of await writeback.recover()) {
       if (!result || typeof result !== 'object') continue;
       const recovery = result as { path?: unknown; state?: unknown; recoveryPath?: unknown };
@@ -322,11 +363,14 @@ export async function createMountBridge(
         typeof recovery.recoveryPath === 'string'
       ) {
         process.stderr.write(
-          `Agent Drive mount recovery: ${recovery.state} for ${typeof recovery.path === 'string' && recovery.path ? recovery.path : '(unknown remote path)'}; local recovery file: ${recovery.recoveryPath}\n`,
+          `Agent Drive mount recovery: ${recovery.state} for ${typeof recovery.path === 'string' && recovery.path ? terminalText(recovery.path) : '(unknown remote path)'}; local recovery file: ${terminalText(recovery.recoveryPath)}\n`,
         );
       }
     }
   }
+  let recovered = options.deferRecovery !== true;
+  if (recovered) await recoverStartup();
+  let startupRecovery: Promise<void> | undefined;
 
   function canWrite(path: string) {
     if (!capabilities.write || capabilities.readOnly)
@@ -366,6 +410,53 @@ export async function createMountBridge(
   function invalidateMetadata(path: string) {
     for (const key of metadataCache.keys()) {
       if (key === path || key.startsWith(`${path}/`)) metadataCache.delete(key);
+    }
+  }
+
+  // Once the helper retires a staged handle its overlay must not be served
+  // again: drop the cached `staged:<id>` entries and pending listing
+  // candidates, and remember the id so a list or stat that read the
+  // writeback's staged entries earlier cannot cache the overlay again.
+  // The writeback stops reporting a handle id once its close succeeds, so
+  // an id is kept (mapped to undefined) until then, and afterwards (mapped
+  // to the epoch of that success) only while a list or stat that started
+  // earlier is still running. A failed close keeps its id.
+  const retiredStages = new Map<string, number | undefined>();
+  const activeStagedReads = new Set<{ epoch: number }>();
+  let stagedEpoch = 0;
+  function forgetSettledRetirements() {
+    let oldest = Infinity;
+    for (const read of activeStagedReads) oldest = Math.min(oldest, read.epoch);
+    for (const [handleId, settled] of retiredStages) {
+      if (settled !== undefined && settled <= oldest) retiredStages.delete(handleId);
+    }
+  }
+  function settleRetiredStage(handleId: string) {
+    if (!retiredStages.has(handleId)) return;
+    retiredStages.set(handleId, ++stagedEpoch);
+    forgetSettledRetirements();
+  }
+  async function withStagedRead<T>(read: () => Promise<T>): Promise<T> {
+    const reader = { epoch: stagedEpoch };
+    activeStagedReads.add(reader);
+    try {
+      return await read();
+    } finally {
+      activeStagedReads.delete(reader);
+      forgetSettledRetirements();
+    }
+  }
+  function retireStagedOverlay(handleId: string) {
+    if (handleId.length < 1 || handleId.length > 128) return;
+    retiredStages.set(handleId, undefined);
+    const version = `${STAGED_VERSION_PREFIX}${handleId}`;
+    for (const [key, cached] of metadataCache) {
+      if (cached.entry.versionId === version) metadataCache.delete(key);
+    }
+    for (const listing of listingStates.values()) {
+      for (const [name, staged] of listing.candidates) {
+        if (staged.handleId === handleId) listing.candidates.delete(name);
+      }
     }
   }
 
@@ -459,7 +550,8 @@ export async function createMountBridge(
           parentPath(staged.path) !== path ||
           !Number.isSafeInteger(staged.size) ||
           staged.size < 0 ||
-          !staged.handleId
+          !staged.handleId ||
+          retiredStages.has(staged.handleId)
         )
           continue;
         candidates.set(entryName(staged.path, path), staged);
@@ -526,10 +618,17 @@ export async function createMountBridge(
     const cached = metadataCache.get(path);
     if (cached?.entry.kind === 'directory' && cached.expiresAt > Date.now()) return cached.entry;
     const staged = await stagedForPath(path);
-    if (staged && staged.handleId) {
+    const live = (handleId: string | undefined): handleId is string =>
+      handleId !== undefined && handleId !== '' && !retiredStages.has(handleId);
+    if (staged && live(staged.handleId)) {
       let directoryCursor: string | undefined;
       const directoryCursors = new Set<string>();
+      let directoryPages = 0;
       for (;;) {
+        if (++directoryPages > MAX_STAT_LIST_PAGES)
+          throw Object.assign(new Error('Directory listing exceeded the page limit.'), {
+            code: 'EIO',
+          });
         const page = await client.browse(driveId, {
           folder: parentPath(path),
           ...(directoryCursor ? { cursor: directoryCursor } : {}),
@@ -545,27 +644,37 @@ export async function createMountBridge(
         directoryCursors.add(page.nextCursor);
         directoryCursor = page.nextCursor;
       }
-      stagedHandles.set(staged.handleId, {
-        path: staged.path,
-        size: staged.size,
-        recoveryPath: staged.recoveryPath,
-      });
-      return {
-        name: entryName(path, parentPath(path)),
-        kind: 'file',
-        size: staged.size,
-        mtimeMs: Date.now(),
-        versionId: `${STAGED_VERSION_PREFIX}${staged.handleId}`,
-      };
+      if (live(staged.handleId)) {
+        stagedHandles.set(staged.handleId, {
+          path: staged.path,
+          size: staged.size,
+          recoveryPath: staged.recoveryPath,
+        });
+        return {
+          name: entryName(path, parentPath(path)),
+          kind: 'file',
+          size: staged.size,
+          mtimeMs: Date.now(),
+          versionId: `${STAGED_VERSION_PREFIX}${staged.handleId}`,
+        };
+      }
     }
-    if (cached) {
-      if (cached.expiresAt > Date.now()) return cached.entry;
+    // Re-read the cache: a stage retired while this stat awaited has
+    // already dropped its overlay.
+    const current = metadataCache.get(path);
+    if (current) {
+      if (current.expiresAt > Date.now()) return current.entry;
       metadataCache.delete(path);
     }
     const parent = parentPath(path);
     let cursor: string | undefined;
     const seen = new Set<string>();
+    let pages = 0;
     for (;;) {
+      if (++pages > MAX_STAT_LIST_PAGES)
+        throw Object.assign(new Error('Directory listing exceeded the page limit.'), {
+          code: 'EIO',
+        });
       const page = await client.browse(driveId, {
         folder: parent,
         ...(cursor ? { cursor } : {}),
@@ -643,17 +752,21 @@ export async function createMountBridge(
             });
         };
         ensureRequestActive();
+        if (!recovered && !['capabilities', 'stat', 'list', 'read'].includes(request.op))
+          throw Object.assign(new Error('Startup recovery has not run.'), { code: 'EIO' });
         if (request.op === 'capabilities') return { id: request.id, ok: true, capabilities };
         const path = ['list', 'stat', 'read'].includes(request.op)
           ? requestPath(request)
           : undefined;
         if (request.op === 'list') {
-          const response = await list(path!, request.cursor as string | undefined);
+          const response = await withStagedRead(() =>
+            list(path!, request.cursor as string | undefined),
+          );
           return { ...response, id: request.id } as MountResponse;
         }
         if (request.op === 'stat') {
           if (request.versionId === undefined)
-            return { id: request.id, ok: true, entry: await stat(path!) };
+            return { id: request.id, ok: true, entry: await withStagedRead(() => stat(path!)) };
           if (!validUuid(request.versionId) || path === '/')
             throw Object.assign(new Error('Invalid pinned stat request.'), { code: 'EINVAL' });
           return {
@@ -890,7 +1003,9 @@ export async function createMountBridge(
           } finally {
             activeWriteHandles.delete(request.handleId);
             stagedHandles.delete(request.handleId);
+            retireStagedOverlay(request.handleId);
           }
+          settleRetiredStage(request.handleId);
           if (!validUuid(version.id))
             throw Object.assign(new Error('The committed file version is invalid.'), {
               code: 'EIO',
@@ -942,10 +1057,27 @@ export async function createMountBridge(
             result = await requireWriteback().release(request.handleId);
           } finally {
             activeWriteHandles.delete(request.handleId);
+            retireStagedOverlay(request.handleId);
           }
+          settleRetiredStage(request.handleId);
           if (failure) throw failure;
           if (result.recoveryPath)
             return { id: request.id, ok: false, errno: 'EIO', recoveryPath: result.recoveryPath };
+          return { id: request.id, ok: true } as MountResponse;
+        }
+        if (request.op === 'ackWrite') {
+          if (typeof request.handleId !== 'string' || request.handleId.length > 128)
+            throw Object.assign(new Error('Invalid write-acknowledgement request.'), {
+              code: 'EINVAL',
+            });
+          // The writeback owns the durable flag; an unknown or already
+          // released handle is a no-op rather than an error the mount
+          // must retry.
+          try {
+            await requireWriteback().ackWrite?.(request.handleId);
+          } catch (error) {
+            if (mountErrno(error) !== 'EBADF') throw error;
+          }
           return { id: request.id, ok: true } as MountResponse;
         }
         if (request.op === 'closeWrite') {
@@ -953,29 +1085,48 @@ export async function createMountBridge(
             throw Object.assign(new Error('Invalid write-handle close request.'), {
               code: 'EINVAL',
             });
+          // The helper has retired this handle whatever the close reports.
+          // A failed close may leave the writeback session listed, so its
+          // retirement stays unsettled.
+          retireStagedOverlay(request.handleId);
           const stage = stagedHandles.get(request.handleId);
           if (!stage) {
             activeWriteHandles.delete(request.handleId);
+            settleRetiredStage(request.handleId);
             return { id: request.id, ok: true } as MountResponse;
           }
           const writer = requireWriteback();
-          if (!writer.closeWithoutFlush)
+          if (!writer.closeWithoutFlush) {
+            // Retire the staged handle locally so later operations fail instead
+            // of silently falling back to a flushing release; the residual
+            // writeback session is preserved for non-flushing teardown.
+            stagedHandles.delete(request.handleId);
+            activeWriteHandles.delete(request.handleId);
             throw Object.assign(new Error('No-flush write-handle close is unavailable.'), {
               code: 'EIO',
             });
+          }
           let result: { recoveryPath?: string };
           try {
             try {
-              result = await writer.closeWithoutFlush(request.handleId);
+              // Only the explicit disposition may leave edits to automatic
+              // recovery; the writeback still requires a durable
+              // acknowledgement before honoring it.
+              result =
+                request.recovery === 'automatic'
+                  ? await writer.closeWithoutFlush(request.handleId, 'automatic')
+                  : await writer.closeWithoutFlush(request.handleId);
             } catch (error) {
               if (mountErrno(error) !== 'EBADF') throw error;
               stagedHandles.delete(request.handleId);
+              settleRetiredStage(request.handleId);
               return { id: request.id, ok: true } as MountResponse;
             }
           } finally {
             activeWriteHandles.delete(request.handleId);
           }
           stagedHandles.delete(request.handleId);
+          settleRetiredStage(request.handleId);
           return {
             id: request.id,
             ok: true,
@@ -1114,7 +1265,8 @@ export async function createMountBridge(
         input &&
         typeof input === 'object' &&
         'op' in input &&
-        ['mkdir', 'rmdir', 'unlink', 'rename'].includes(String(input.op));
+        typeof input.op === 'string' &&
+        ['mkdir', 'rmdir', 'unlink', 'rename'].includes(input.op);
       const progress = { mutationSubmitted: false };
       const canceled = (): MountResponse => ({
         id: requestId,
@@ -1125,8 +1277,8 @@ export async function createMountBridge(
           : {}),
       });
       if (requestSignal?.aborted) return Promise.resolve(canceled());
-      const op = input && typeof input === 'object' && 'op' in input ? String(input.op) : undefined;
-      const independentRead = ['capabilities', 'stat', 'list', 'read'].includes(op ?? '');
+      const op = helperRequestOp(input);
+      const independentRead = ['capabilities', 'stat', 'list', 'read'].includes(op);
       const independentClose = op === 'closeWrite';
       const bypassFlushWait = independentRead && activeFlushes > 0;
       const bypassGlobalQueue = bypassFlushWait || independentClose;
@@ -1187,6 +1339,25 @@ export async function createMountBridge(
         );
       });
     },
+    /**
+     * Run deferred startup recovery once, queued behind earlier requests so
+     * close() waits for it. A failure is final: recovery is never repeated.
+     */
+    prepareWrites(): Promise<void> {
+      startupRecovery ??= (() => {
+        const run = requestTail.then(async () => {
+          if (closed) throw Object.assign(new Error('Mount bridge is closed.'), { code: 'EIO' });
+          if (!recovered) await recoverStartup();
+          recovered = true;
+        });
+        requestTail = run.then(
+          () => undefined,
+          () => undefined,
+        );
+        return run;
+      })();
+      return startupRecovery;
+    },
     async close() {
       if (closePromise) return closePromise;
       closed = true;
@@ -1210,6 +1381,12 @@ export async function createMountBridge(
           }
         }
       })();
+      // A rejected close must not be memoized forever: the writeback can
+      // retain sessions whose quarantine marker failed to persist, and a
+      // later close() has to be able to retry that teardown.
+      closePromise.catch(() => {
+        closePromise = undefined;
+      });
       return closePromise;
     },
   };
@@ -1243,11 +1420,53 @@ function childEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   ) as NodeJS.ProcessEnv;
 }
 
+/**
+ * Helper protocol revision 2 sends a mutation's kernel reply before it
+ * publishes the mutation. Older helpers publish some truncates first, so a
+ * failed reply could leave a change live; no writable mount may use them,
+ * whatever the backend supports.
+ */
+const MOUNT_HELPER_REVISION = 2;
+
+function helperChecksReplies(request: unknown) {
+  const revision =
+    request && typeof request === 'object' && 'revision' in request ? request.revision : undefined;
+  return (
+    typeof revision === 'number' &&
+    Number.isSafeInteger(revision) &&
+    revision >= MOUNT_HELPER_REVISION
+  );
+}
+
+/**
+ * The only requests a read-only session forwards, and the only ones a
+ * writable session forwards before its capabilities handshake.
+ */
+const PRE_HANDSHAKE_OPS = new Set(['capabilities', 'stat', 'list', 'read']);
+
+function helperRequestOp(request: unknown) {
+  return request && typeof request === 'object' && 'op' in request && typeof request.op === 'string'
+    ? request.op
+    : '';
+}
+
+function helperRequestId(request: unknown): string | number {
+  if (!request || typeof request !== 'object' || !('id' in request)) return '';
+  const { id } = request;
+  return typeof id === 'string' || (typeof id === 'number' && Number.isSafeInteger(id)) ? id : '';
+}
+
 export type LinuxMountExit = { code: number | null; signal: NodeJS.Signals | null };
 
 /** The request surface the native Linux helper consumes; mirrors `createMountBridge`'s `request`. */
 export type LinuxMountBridge = {
   request(input: unknown, requestSignal?: AbortSignal): Promise<MountResponse>;
+  /**
+   * Called after `request` accepts a writable session's capabilities request
+   * and before that reply is sent, on every such request; it must do its work
+   * only once.
+   */
+  prepareWrites?(): Promise<void>;
   close?(): Promise<void>;
 };
 
@@ -1270,6 +1489,8 @@ export async function runLinuxMount(
         signal,
         ...(options.capabilities ? { capabilities: options.capabilities } : {}),
         ...(options.writeback ? { writeback: options.writeback } : {}),
+        // A writable session publishes nothing until its helper is accepted.
+        deferRecovery: options.readWrite === true,
       }),
     options,
   );
@@ -1355,12 +1576,17 @@ export async function runLinuxMountBridge(
     child = runningChild;
     if (!runningChild.stdin || !runningChild.stdout || !runningChild.stderr)
       throw new Error('Mount helper pipes are unavailable.');
-    runningChild.stderr.resume(); // Diagnostics from the native helper are intentionally not forwarded.
+    // Forward native-helper diagnostics (including staged recovery paths
+    // printed to stderr) to the parent process instead of draining them.
+    runningChild.stderr.on('data', (chunk: Buffer) => {
+      process.stderr.write(chunk);
+    });
     const decoder = new StringDecoder('utf8');
     let pending = '';
     let queue = Promise.resolve();
     let protocolFailure: Error | undefined;
     let processing = false;
+    let negotiated = false;
     const send = async (response: MountResponse) => {
       if (!runningChild.stdin || runningChild.stdin.destroyed)
         throw new Error('Mount helper stopped reading requests.');
@@ -1399,7 +1625,41 @@ export async function runLinuxMountBridge(
                 request.op !== 'write')
             )
               throw new Error('Mount helper protocol metadata line is too long.');
-            await send(await bridge.request(request));
+            const op = helperRequestOp(request);
+            if (!PRE_HANDSHAKE_OPS.has(op) && (!options.readWrite || !negotiated)) {
+              // A read-only session never forwards a mutation, whatever the
+              // helper or the backend's capabilities say. A writable session
+              // forwards one only after negotiating checked replies.
+              await send({
+                id: helperRequestId(request),
+                ok: false,
+                errno: options.readWrite ? 'EPROTO' : 'EROFS',
+              });
+              continue;
+            }
+            if (options.readWrite && op === 'capabilities' && !helperChecksReplies(request)) {
+              // Refuse the capabilities request itself, before the backend
+              // sees it, so the helper exits before it mounts or stages anything.
+              await send({ id: helperRequestId(request), ok: false, errno: 'EIO' });
+              throw new Error(
+                'The Agent Drive mount helper is older than this CLI and cannot mount this drive for writing. Reinstall the CLI, or point AGENT_DRIVE_MOUNT_HELPER at the helper it ships with.',
+              );
+            }
+            const response = await bridge.request(request);
+            if (options.readWrite && op === 'capabilities' && response.ok && bridge.prepareWrites) {
+              // Startup recovery may publish, so it runs only once the backend
+              // has accepted the handshake, and finishes before the helper
+              // learns it may write.
+              try {
+                await bridge.prepareWrites();
+              } catch (error) {
+                await send({ id: response.id, ok: false, errno: 'EIO' });
+                throw error;
+              }
+            }
+            await send(response);
+            // Forward mutations only after the helper has the successful reply.
+            if (op === 'capabilities' && response.ok) negotiated = true;
           }
         })
         .catch((error: unknown) => {

@@ -19,7 +19,9 @@ import {
   resolveMountHelper,
   runLinuxMount,
   runLinuxMountBridge,
+  type MountResponse,
 } from './mount.js';
+import { createMountWriteback } from './mount-writeback.js';
 
 const DRIVE = '11111111-1111-4111-8111-111111111111';
 const VERSION = '22222222-2222-4222-8222-222222222222';
@@ -412,6 +414,28 @@ describe('mount bridge', () => {
       );
       expect(stderr).toHaveBeenCalledWith(expect.stringContaining('/docs/report.txt'));
       expect(stderr).toHaveBeenCalledWith(expect.stringContaining('/private/local-stage'));
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it('shows untrusted recovery paths on one escaped stderr line without changing them', async () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const remotePath =
+      '/docs/Résumé — 東京 (v2)\u001bX\r\nAgent Drive mount recovery: x\u009b\u007f.txt';
+    const localPath = '/private/stage\u{202E} #1, [draft].tmp';
+    const result = { path: remotePath, state: 'pending', recoveryPath: localPath };
+    const writeback = { recover: vi.fn(async () => [result]), close: vi.fn(async () => {}) };
+    try {
+      const bridge = await createMountBridge({ browse: vi.fn(), openRangeReader: vi.fn() }, DRIVE, {
+        writeback: writeback as never,
+      });
+      await bridge.close();
+      const lines = stderr.mock.calls.map(([chunk]) => String(chunk));
+      expect(lines).toEqual([
+        'Agent Drive mount recovery: pending for /docs/Résumé — 東京 (v2)\\u001bX\\r\\nAgent Drive mount recovery: x\\u009b\\u007f.txt; local recovery file: /private/stage\\u202e #1, [draft].tmp\n',
+      ]);
+      expect(result).toEqual({ path: remotePath, state: 'pending', recoveryPath: localPath });
     } finally {
       stderr.mockRestore();
     }
@@ -889,6 +913,355 @@ describe('mount bridge', () => {
     } finally {
       await bridge.close();
     }
+  });
+
+  it('retires a staged handle when the writeback cannot close without flushing', async () => {
+    const client = { browse: vi.fn(), openRangeReader: vi.fn() };
+    const writeback = {
+      openWrite: vi.fn(async () => ({
+        handleId: 'stage-x',
+        recoveryPath: '/private/stage-x',
+        size: 0,
+      })),
+      write: vi.fn(async (_handleId: string, _offset: number, data: Uint8Array) => ({
+        bytesWritten: data.byteLength,
+      })),
+      // No closeWithoutFlush: an injected writeback without no-flush support.
+      flush: vi.fn(),
+      release: vi.fn(async () => ({})),
+      listStaged: vi.fn(async () => []),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const bridge = await createMountBridge(client, DRIVE, {
+      capabilities: {
+        readOnly: false,
+        write: true,
+        delete: false,
+        writePaths: ['/docs'],
+        maxReadBytes: 1024 * 1024,
+        maxWriteBytes: 1024 * 1024,
+        ops: ['openWrite', 'write', 'closeWrite'],
+      },
+      writeback: writeback as never,
+    });
+    try {
+      await expect(
+        bridge.request({
+          id: 'open',
+          op: 'openWrite',
+          path: '/docs/new.txt',
+          baseVersionId: null,
+        }),
+      ).resolves.toMatchObject({ ok: true });
+      await expect(
+        bridge.request({ id: 'close', op: 'closeWrite', handleId: 'stage-x' }),
+      ).resolves.toMatchObject({ ok: false, errno: 'EIO' });
+      // The staged handle was retired: later operations fail instead of
+      // reaching the session, and nothing falls back to a flushing release.
+      await expect(
+        bridge.request({
+          id: 'write',
+          op: 'write',
+          handleId: 'stage-x',
+          offset: 0,
+          data: Buffer.from('x').toString('base64'),
+        }),
+      ).resolves.toMatchObject({ ok: false });
+      expect(writeback.flush).not.toHaveBeenCalled();
+      expect(writeback.release).not.toHaveBeenCalled();
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it('passes only an explicit automatic recovery disposition through closeWrite', async () => {
+    const client = { browse: vi.fn(), openRangeReader: vi.fn() };
+    let opened = 0;
+    const writeback = {
+      openWrite: vi.fn(async () => {
+        opened += 1;
+        return {
+          handleId: `stage-${opened}`,
+          recoveryPath: `/private/stage-${opened}`,
+          size: 0,
+        };
+      }),
+      closeWithoutFlush: vi.fn(async (handleId: string) => ({
+        recoveryPath: `/private/${handleId}`,
+      })),
+      flush: vi.fn(),
+      release: vi.fn(async () => ({})),
+      listStaged: vi.fn(async () => []),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const bridge = await createMountBridge(client, DRIVE, {
+      capabilities: {
+        readOnly: false,
+        write: true,
+        delete: false,
+        writePaths: ['/docs'],
+        maxReadBytes: 1024 * 1024,
+        maxWriteBytes: 1024 * 1024,
+        ops: ['openWrite', 'write', 'closeWrite', 'ackWrite'],
+      },
+      writeback: writeback as never,
+    });
+    try {
+      for (const [index, recovery] of [
+        ['1', 'automatic'],
+        ['2', undefined],
+        ['3', 'bogus'],
+      ]) {
+        await expect(
+          bridge.request({
+            id: `open-${index}`,
+            op: 'openWrite',
+            path: `/docs/file-${index}.txt`,
+            baseVersionId: null,
+          }),
+        ).resolves.toMatchObject({ ok: true });
+        await expect(
+          bridge.request({
+            id: `close-${index}`,
+            op: 'closeWrite',
+            handleId: `stage-${index}`,
+            ...(recovery === undefined ? {} : { recovery }),
+          }),
+        ).resolves.toMatchObject({ ok: true, recoveryPath: `/private/stage-${index}` });
+      }
+      // Anything but the explicit disposition keeps the default manual
+      // quarantine, so an old or malformed request can never widen it.
+      expect(writeback.closeWithoutFlush.mock.calls).toEqual([
+        ['stage-1', 'automatic'],
+        ['stage-2'],
+        ['stage-3'],
+      ]);
+      expect(writeback.flush).not.toHaveBeenCalled();
+      expect(writeback.release).not.toHaveBeenCalled();
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it('reports an unacknowledged flush as EINPROGRESS on the wire', async () => {
+    const client = {
+      browse: vi.fn(),
+      openRangeReader: vi.fn(),
+      writebackScopeId: () => 'a'.repeat(64),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: await scratch(),
+      writeAcknowledgement: true,
+    });
+    const bridge = await createMountBridge(client, DRIVE, {
+      capabilities: {
+        readOnly: false,
+        write: true,
+        delete: false,
+        writePaths: ['/docs'],
+        maxReadBytes: 1024 * 1024,
+        maxWriteBytes: 1024 * 1024,
+        ops: ['openWrite', 'write', 'flush', 'release', 'closeWrite', 'ackWrite'],
+      },
+      writeback,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 'open',
+        op: 'openWrite',
+        path: '/docs/new.txt',
+        baseVersionId: null,
+      });
+      expect(opened).toMatchObject({ ok: true });
+      const handleId = (opened as { handleId: string }).handleId;
+      // The create's reply was never acknowledged, so the writeback must
+      // refuse to publish; the helper needs the real errno to tell this
+      // apart from an I/O failure.
+      await expect(bridge.request({ id: 'flush', op: 'flush', handleId })).resolves.toEqual(
+        expect.objectContaining({ ok: false, errno: 'EINPROGRESS' }),
+      );
+      await expect(
+        bridge.request({ id: 'close', op: 'closeWrite', handleId }),
+      ).resolves.toMatchObject({ ok: true });
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  describe('a staged overlay after its handle closes', () => {
+    const stagedEntry = {
+      path: '/docs/new.txt',
+      size: 5,
+      handleId: 'stage-1',
+      recoveryPath: '/private/stage-1',
+      state: 'dirty',
+    };
+
+    async function overlayBridge(options: {
+      firstNextCursor: string | null;
+      listStaged?: () => Promise<unknown[]>;
+    }) {
+      let live = false;
+      const writeback = {
+        openWrite: vi.fn(async () => {
+          live = true;
+          return { handleId: 'stage-1', recoveryPath: '/private/stage-1', size: 0 };
+        }),
+        closeWithoutFlush: vi.fn(async () => {
+          live = false;
+          return { recoveryPath: '/private/stage-1' };
+        }),
+        listStaged: vi.fn(options.listStaged ?? (async () => (live ? [stagedEntry] : []))),
+        flush: vi.fn(),
+        release: vi.fn(),
+        recover: vi.fn(async () => []),
+        close: vi.fn(async () => {}),
+      };
+      const client = {
+        browse: vi.fn(async (_drive: string, query: { cursor?: string }) =>
+          query.cursor === undefined
+            ? { items: [], nextCursor: options.firstNextCursor }
+            : { items: [], nextCursor: null },
+        ),
+        openRangeReader: vi.fn(),
+      };
+      const bridge = await createMountBridge(client as never, DRIVE, {
+        capabilities: {
+          readOnly: false,
+          write: true,
+          delete: false,
+          writePaths: ['/docs'],
+          maxReadBytes: 1024 * 1024,
+          maxWriteBytes: 1024 * 1024,
+          ops: ['stat', 'list', 'openWrite', 'write', 'closeWrite'],
+        },
+        writeback: writeback as never,
+      });
+      await expect(
+        bridge.request({ id: 'open', op: 'openWrite', path: '/docs/new.txt', baseVersionId: null }),
+      ).resolves.toMatchObject({ ok: true });
+      return { bridge, writeback };
+    }
+
+    const names = (response: unknown) =>
+      ((response as { entries?: { name: string }[] }).entries ?? []).map((entry) => entry.name);
+
+    it('is not served from the metadata cache after list then close', async () => {
+      const { bridge } = await overlayBridge({ firstNextCursor: null });
+      try {
+        expect(names(await bridge.request({ id: 'l', op: 'list', path: '/docs' }))).toEqual([
+          'new.txt',
+        ]);
+        await expect(
+          bridge.request({ id: 'c', op: 'closeWrite', handleId: 'stage-1' }),
+        ).resolves.toMatchObject({ ok: true });
+        await expect(
+          bridge.request({ id: 's', op: 'stat', path: '/docs/new.txt' }),
+        ).resolves.toMatchObject({ ok: false, errno: 'ENOENT' });
+      } finally {
+        await bridge.close();
+      }
+    });
+
+    it('is not appended by a listing continuation that spans the close', async () => {
+      const { bridge } = await overlayBridge({ firstNextCursor: 'c1' });
+      try {
+        expect(names(await bridge.request({ id: 'l1', op: 'list', path: '/docs' }))).toEqual([]);
+        await bridge.request({ id: 'c', op: 'closeWrite', handleId: 'stage-1' });
+        const last = await bridge.request({ id: 'l2', op: 'list', path: '/docs', cursor: 'c1' });
+        expect(last).toMatchObject({ ok: true, nextCursor: null });
+        expect(names(last)).toEqual([]);
+      } finally {
+        await bridge.close();
+      }
+    });
+
+    it('is not cached by a page whose staged lookup was in flight during the close', async () => {
+      let finishLookup!: (entries: unknown[]) => void;
+      let calls = 0;
+      const { bridge, writeback } = await overlayBridge({
+        firstNextCursor: null,
+        listStaged: () => {
+          calls += 1;
+          if (calls > 1) return Promise.resolve([]);
+          return new Promise<unknown[]>((resolveLookup) => {
+            finishLookup = resolveLookup;
+          });
+        },
+      });
+      try {
+        const page = bridge.request({ id: 'l', op: 'list', path: '/docs' });
+        await vi.waitFor(() => expect(writeback.listStaged).toHaveBeenCalledTimes(1));
+        await expect(
+          bridge.request({ id: 'c', op: 'closeWrite', handleId: 'stage-1' }),
+        ).resolves.toMatchObject({ ok: true });
+        // The lookup started while the handle was live and finishes after
+        // the close: its stale answer must not reach the page or the cache.
+        finishLookup([stagedEntry]);
+        expect(names(await page)).toEqual([]);
+        await expect(
+          bridge.request({ id: 's', op: 'stat', path: '/docs/new.txt' }),
+        ).resolves.toMatchObject({ ok: false, errno: 'ENOENT' });
+      } finally {
+        await bridge.close();
+      }
+    });
+
+    it.each([
+      {
+        op: 'list',
+        request: { op: 'list', path: '/docs' },
+        stale: (response: unknown) => expect(names(response)).toEqual([]),
+      },
+      {
+        op: 'stat',
+        request: { op: 'stat', path: '/docs/new.txt' },
+        stale: (response: unknown) =>
+          expect(response).toMatchObject({ ok: false, errno: 'ENOENT' }),
+      },
+    ])(
+      'is not revived by a delayed $op however many other handles close meanwhile',
+      async ({ request, stale }) => {
+        let finishLookup!: (entries: unknown[]) => void;
+        let calls = 0;
+        const { bridge, writeback } = await overlayBridge({
+          firstNextCursor: null,
+          listStaged: () => {
+            calls += 1;
+            if (calls === 1)
+              return new Promise<unknown[]>((resolveLookup) => {
+                finishLookup = resolveLookup;
+              });
+            return Promise.resolve([stagedEntry]);
+          },
+        });
+        try {
+          const delayed = bridge.request({ id: 'delayed', ...request });
+          await vi.waitFor(() => expect(writeback.listStaged).toHaveBeenCalledTimes(1));
+          await bridge.request({ id: 'c', op: 'closeWrite', handleId: 'stage-1' });
+          // More closes than the earlier fixed-size retirement memory held.
+          for (let index = 0; index < 1100; index += 1) {
+            await expect(
+              bridge.request({ id: `c${index}`, op: 'closeWrite', handleId: `other-${index}` }),
+            ).resolves.toMatchObject({ ok: true });
+          }
+          finishLookup([stagedEntry]);
+          stale(await delayed);
+          // With no earlier read still running, the settled retirement is
+          // forgotten: the writeback no longer reports a closed handle, so
+          // a later report of the id is a live stage again.
+          expect(names(await bridge.request({ id: 'l', op: 'list', path: '/docs' }))).toEqual([
+            'new.txt',
+          ]);
+        } finally {
+          await bridge.close();
+        }
+      },
+    );
   });
 
   it('requires delete capability for unlink, rmdir, and replacement rename', async () => {
@@ -1861,6 +2234,8 @@ async function request(value) {
 }
 (async () => {
   if (process.argv[3] !== '--read-write') process.exit(71);
+  const negotiated = await request({ id: 0, op: 'capabilities', revision: 2 });
+  if (!negotiated.ok) process.exit(76);
   const opened = await request({ id: 1, op: 'openWrite', path: '/docs/file.bin', baseVersionId: null });
   if (!opened.ok || opened.handleId !== 'large-handle') process.exit(72);
   const write = await request({ id: 2, op: 'write', handleId: 'large-handle', offset: 0, data: Buffer.alloc(1048576, 165).toString('base64') });
@@ -1922,6 +2297,446 @@ async function request(value) {
     ).resolves.toBeUndefined();
     expect(writeback.write).toHaveBeenCalledTimes(1);
     expect(writeback.write.mock.calls[0]?.[2]).toHaveLength(1024 * 1024);
+  });
+
+  describe('helper revision negotiation', () => {
+    // A live-workspace backend: writable, without write acknowledgement.
+    const LIVE_OPS = ['stat', 'list', 'read', 'openWrite', 'write', 'truncate', 'flush', 'release'];
+    const OPEN = { op: 'openWrite', path: '/docs/file.txt', baseVersionId: null };
+
+    /**
+     * A helper configured through AGENT_DRIVE_MOUNT_HELPER that sends each
+     * request after the previous reply, stops after a refused capabilities
+     * reply unless told to continue, and records every reply as soon as it
+     * arrives.
+     */
+    async function configuredHelper(requests: object[], { stopOnRefusal = true } = {}) {
+      const root = await scratch();
+      const helper = join(root, 'scripted-helper');
+      const replies = join(root, 'replies.json');
+      await writeFile(
+        helper,
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+const lines = readline.createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+const requests = JSON.parse(${JSON.stringify(JSON.stringify(requests))});
+const replies = [];
+(async () => {
+  for (const request of requests) {
+    process.stdout.write(JSON.stringify(request) + '\\n');
+    const line = await lines.next();
+    if (line.done) break;
+    const reply = JSON.parse(line.value);
+    replies.push(reply);
+    fs.writeFileSync(${JSON.stringify(replies)}, JSON.stringify(replies));
+    if (${stopOnRefusal} && request.op === 'capabilities' && !reply.ok) process.exit(1);
+  }
+  fs.writeFileSync(${JSON.stringify(replies)}, JSON.stringify(replies));
+  process.exit(0);
+})().catch(() => process.exit(75));
+`,
+        { mode: 0o700 },
+      );
+      await chmod(helper, 0o700);
+      vi.stubEnv('AGENT_DRIVE_MOUNT_HELPER', helper);
+      return {
+        mountPoint: join(root, 'mountpoint'),
+        replies: async () => JSON.parse(await readFile(replies, 'utf8')) as unknown[],
+        repliesSoFar: async () => {
+          try {
+            return JSON.parse(await readFile(replies, 'utf8')) as unknown[];
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+            throw error;
+          }
+        },
+      };
+    }
+
+    /** A writeback whose recovery and openWrite record when they ran. */
+    function recordingWriteback(recover: () => Promise<unknown[]>) {
+      const events: string[] = [];
+      return {
+        events,
+        writeback: {
+          closeWithoutFlush: vi.fn(async () => ({})),
+          openWrite: vi.fn(async () => {
+            events.push('openWrite');
+            return { handleId: 'recovered-handle', recoveryPath: '/private/stage', size: 0 };
+          }),
+          write: vi.fn(),
+          truncate: vi.fn(),
+          readStaged: vi.fn(),
+          flush: vi.fn(),
+          release: vi.fn(),
+          listStaged: vi.fn(async () => []),
+          recover: vi.fn(recover),
+          close: vi.fn(async () => {}),
+        },
+      };
+    }
+
+    const WRITABLE = {
+      readOnly: false,
+      write: true,
+      delete: false,
+      writePaths: ['/docs'],
+      maxReadBytes: 1024 * 1024,
+      maxWriteBytes: 1024 * 1024,
+      ops: [
+        'stat',
+        'list',
+        'read',
+        'openWrite',
+        'write',
+        'truncate',
+        'flush',
+        'release',
+        'ackWrite',
+      ],
+    };
+    const browsingClient = () => ({
+      browse: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+      openRangeReader: vi.fn(),
+    });
+
+    it('recovers once, after an accepted handshake and before its capabilities reply', async () => {
+      const { mountPoint, replies, repliesSoFar } = await configuredHelper([
+        { id: 1, op: 'list', path: '/docs' },
+        { id: 2, op: 'capabilities', revision: 2 },
+        { id: 3, op: 'capabilities', revision: 2 },
+        { id: 4, ...OPEN },
+      ]);
+      const { events, writeback } = recordingWriteback(async () => {
+        events.push(`recover after ${(await repliesSoFar()).length} replies`);
+        return [];
+      });
+      await expect(
+        runLinuxMount(browsingClient(), DRIVE, mountPoint, {
+          readWrite: true,
+          writeback,
+          capabilities: WRITABLE,
+        }),
+      ).resolves.toBeUndefined();
+      // Only the pre-handshake listing had been answered when recovery ran,
+      // and the repeated capabilities probe did not run it again.
+      expect(events).toEqual(['recover after 1 replies', 'openWrite']);
+      expect(writeback.recover).toHaveBeenCalledTimes(1);
+      expect(await replies()).toMatchObject([
+        { id: 1, ok: true },
+        { id: 2, ok: true },
+        { id: 3, ok: true },
+        { id: 4, ok: true, handleId: 'recovered-handle' },
+      ]);
+    });
+
+    it.each([
+      {
+        name: 'sends no revision',
+        requests: [
+          { id: 1, op: 'capabilities' },
+          { id: 2, ...OPEN },
+        ],
+        refused: true,
+      },
+      { name: 'skips the handshake', requests: [{ id: 1, ...OPEN }], refused: false },
+      { name: 'exits before its handshake', requests: [], refused: false },
+    ])(
+      'does not run startup recovery when a writable helper $name',
+      async ({ requests, refused }) => {
+        const { mountPoint } = await configuredHelper(requests);
+        const { writeback } = recordingWriteback(async () => []);
+        const mounting = runLinuxMount(browsingClient(), DRIVE, mountPoint, {
+          readWrite: true,
+          writeback,
+          capabilities: WRITABLE,
+        });
+        if (refused) await expect(mounting).rejects.toThrow('older than this CLI');
+        else await expect(mounting).resolves.toBeUndefined();
+        expect(writeback.recover).not.toHaveBeenCalled();
+        expect(writeback.openWrite).not.toHaveBeenCalled();
+        expect(writeback.close).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('fails a writable mount without a capabilities reply when startup recovery fails', async () => {
+      const { mountPoint } = await configuredHelper([
+        { id: 1, op: 'capabilities', revision: 2 },
+        { id: 2, ...OPEN },
+      ]);
+      const { writeback } = recordingWriteback(async () => {
+        throw new Error('synthetic recovery failure');
+      });
+      await expect(
+        runLinuxMount(browsingClient(), DRIVE, mountPoint, {
+          readWrite: true,
+          writeback,
+          capabilities: WRITABLE,
+        }),
+      ).rejects.toThrow('synthetic recovery failure');
+      expect(writeback.recover).toHaveBeenCalledTimes(1);
+      expect(writeback.openWrite).not.toHaveBeenCalled();
+      expect(writeback.close).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { name: 'no id', request: { op: 'capabilities', revision: 2 } },
+      { name: 'an empty id', request: { id: '', op: 'capabilities', revision: 2 } },
+      { name: 'a negative id', request: { id: -1, op: 'capabilities', revision: 2 } },
+      { name: 'a fractional id', request: { id: 1.5, op: 'capabilities', revision: 2 } },
+      { name: 'its op in a list', request: { id: 1, op: ['capabilities'], revision: 2 } },
+    ])(
+      'does not recover or forward writes after a capabilities request with $name',
+      async ({ request }) => {
+        const { mountPoint, replies } = await configuredHelper([request, { id: 2, ...OPEN }], {
+          stopOnRefusal: false,
+        });
+        const { writeback } = recordingWriteback(async () => []);
+        await expect(
+          runLinuxMount(browsingClient(), DRIVE, mountPoint, {
+            readWrite: true,
+            writeback,
+            capabilities: WRITABLE,
+          }),
+        ).resolves.toBeUndefined();
+        expect(writeback.recover).not.toHaveBeenCalled();
+        expect(writeback.openWrite).not.toHaveBeenCalled();
+        expect(writeback.close).toHaveBeenCalledTimes(1);
+        expect(await replies()).toEqual([
+          expect.objectContaining({ ok: false }),
+          { id: 2, ok: false, errno: 'EPROTO' },
+        ]);
+      },
+    );
+
+    function recordingBackend(ops: string[]) {
+      const request = vi.fn(async (input: unknown): Promise<MountResponse> => {
+        const { id, op } = input as { id: number; op: string };
+        if (op === 'capabilities')
+          return {
+            id,
+            ok: true,
+            capabilities: {
+              readOnly: false,
+              write: true,
+              delete: true,
+              writePaths: ['/'],
+              maxReadBytes: 1024 * 1024,
+              maxWriteBytes: 1024 * 1024,
+              ops,
+            },
+          } as MountResponse;
+        if (op === 'openWrite')
+          return { id, ok: true, handleId: 'live-handle', size: 0 } as MountResponse;
+        return { id, ok: true, entries: [], nextCursor: null } as MountResponse;
+      });
+      return {
+        request,
+        ops: () => request.mock.calls.map(([input]) => (input as { op: string }).op),
+      };
+    }
+
+    it.each([
+      { name: 'no revision', revision: undefined, ops: LIVE_OPS },
+      {
+        name: 'no revision on an acknowledged backend',
+        revision: undefined,
+        ops: [...LIVE_OPS, 'ackWrite'],
+      },
+      { name: 'revision 1', revision: 1, ops: LIVE_OPS },
+      { name: 'a string revision', revision: '2', ops: LIVE_OPS },
+      { name: 'a fractional revision', revision: 2.5, ops: LIVE_OPS },
+      { name: 'a null revision', revision: null, ops: LIVE_OPS },
+    ])(
+      'refuses a writable helper sending $name before the backend sees any request',
+      async ({ revision, ops }) => {
+        const { mountPoint } = await configuredHelper([
+          { id: 1, op: 'capabilities', ...(revision === undefined ? {} : { revision }) },
+          { id: 2, ...OPEN },
+        ]);
+        const backend = recordingBackend(ops);
+        await expect(
+          runLinuxMountBridge(mountPoint, () => backend, { readWrite: true }),
+        ).rejects.toThrow('older than this CLI');
+        expect(backend.ops()).toEqual([]);
+      },
+    );
+
+    it.each([
+      { name: 'a live backend without write acknowledgement', ops: LIVE_OPS },
+      { name: 'an acknowledged backend', ops: [...LIVE_OPS, 'ackWrite'] },
+    ])('runs a current writable helper on $name', async ({ ops }) => {
+      const { mountPoint, replies } = await configuredHelper([
+        { id: 1, op: 'capabilities', revision: 2 },
+        { id: 2, ...OPEN },
+      ]);
+      const backend = recordingBackend(ops);
+      await expect(
+        runLinuxMountBridge(mountPoint, () => backend, { readWrite: true }),
+      ).resolves.toEqual({ code: 0, signal: null });
+      expect(backend.ops()).toEqual(['capabilities', 'openWrite']);
+      expect(await replies()).toMatchObject([
+        { id: 1, ok: true },
+        { id: 2, ok: true, handleId: 'live-handle' },
+      ]);
+    });
+
+    it.each([
+      {
+        outcome: 'accepts',
+        events: ['capabilities', 'prepareWrites after 0 replies', 'openWrite'],
+        replies: [
+          { id: 1, ok: true },
+          { id: 2, ok: true, handleId: 'live-handle' },
+        ],
+      },
+      {
+        outcome: 'denies',
+        events: ['capabilities'],
+        replies: [
+          { id: 1, ok: false, errno: 'EACCES' },
+          { id: 2, ok: false, errno: 'EPROTO' },
+        ],
+      },
+      { outcome: 'throws on', events: ['capabilities'], replies: [] },
+    ])(
+      'prepares writes only after the backend $outcome a current capabilities request',
+      async ({ outcome, events: expected, replies: expectedReplies }) => {
+        const { mountPoint, repliesSoFar } = await configuredHelper(
+          [
+            { id: 1, op: 'capabilities', revision: 2 },
+            { id: 2, ...OPEN },
+          ],
+          { stopOnRefusal: false },
+        );
+        const events: string[] = [];
+        const bridge = {
+          request: vi.fn(async (input: unknown): Promise<MountResponse> => {
+            const { id, op } = input as { id: number; op: string };
+            events.push(op);
+            if (op !== 'capabilities')
+              return { id, ok: true, handleId: 'live-handle', size: 0 } as MountResponse;
+            if (outcome === 'throws on') throw new Error('synthetic capabilities failure');
+            return (
+              outcome === 'denies'
+                ? { id, ok: false, errno: 'EACCES' }
+                : { id, ok: true, capabilities: WRITABLE }
+            ) as MountResponse;
+          }),
+          prepareWrites: vi.fn(async () => {
+            events.push(`prepareWrites after ${(await repliesSoFar()).length} replies`);
+          }),
+        };
+        const running = runLinuxMountBridge(mountPoint, () => bridge, { readWrite: true });
+        if (outcome === 'throws on')
+          await expect(running).rejects.toThrow('synthetic capabilities failure');
+        else await expect(running).resolves.toEqual({ code: 0, signal: null });
+        expect(events).toEqual(expected);
+        expect(await repliesSoFar()).toMatchObject(expectedReplies);
+      },
+    );
+
+    it('keeps a read-only session read-only when a legacy helper sends mutations', async () => {
+      const mutations = [
+        OPEN,
+        { op: 'write', handleId: 'h', offset: 0, data: 'AA==' },
+        { op: 'truncate', handleId: 'h', size: 0 },
+        { op: 'flush', handleId: 'h' },
+        { op: 'release', handleId: 'h' },
+        { op: 'ackWrite', handleId: 'h' },
+        { op: 'closeWrite', handleId: 'h' },
+        { op: 'mkdir', path: '/docs/new' },
+        { op: 'unlink', path: '/docs/file.txt', ifVersionId: VERSION },
+      ];
+      const { mountPoint, replies } = await configuredHelper([
+        { id: 1, op: 'capabilities' },
+        { id: 2, op: 'list', path: '/' },
+        ...mutations.map((mutation, index) => ({ id: index + 3, ...mutation })),
+      ]);
+      // The backend advertises writes; the session still must not forward one.
+      const backend = recordingBackend([...LIVE_OPS, 'ackWrite', 'mkdir', 'unlink']);
+      await expect(runLinuxMountBridge(mountPoint, () => backend)).resolves.toEqual({
+        code: 0,
+        signal: null,
+      });
+      expect(backend.ops()).toEqual(['capabilities', 'list']);
+      expect(await replies()).toEqual([
+        expect.objectContaining({ id: 1, ok: true }),
+        expect.objectContaining({ id: 2, ok: true }),
+        ...mutations.map((_, index) => ({ id: index + 3, ok: false, errno: 'EROFS' })),
+      ]);
+    });
+  });
+
+  it('refuses writable mutations that skip the capabilities handshake', async () => {
+    const root = await scratch();
+    const helper = join(root, 'skipped-handshake-helper');
+    await writeFile(
+      helper,
+      `#!/usr/bin/env node
+const readline = require('node:readline');
+const responses = readline.createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+async function request(value) {
+  process.stdout.write(JSON.stringify(value) + '\\n');
+  const line = await responses.next();
+  if (line.done) process.exit(70);
+  return JSON.parse(line.value);
+}
+const open = { op: 'openWrite', path: '/docs/file.txt', baseVersionId: null };
+(async () => {
+  const early = await request({ id: 1, ...open });
+  if (early.id !== 1 || early.ok !== false || early.errno !== 'EPROTO') process.exit(71);
+  const negotiated = await request({ id: 2, op: 'capabilities', revision: 2 });
+  if (!negotiated.ok) process.exit(72);
+  const opened = await request({ id: 3, ...open });
+  if (!opened.ok || opened.handleId !== 'negotiated-handle') process.exit(73);
+  process.exit(0);
+})().catch(() => process.exit(74));
+`,
+      { mode: 0o700 },
+    );
+    await chmod(helper, 0o700);
+    const writeback = {
+      closeWithoutFlush: vi.fn(async () => ({})),
+      openWrite: vi.fn(async () => ({
+        handleId: 'negotiated-handle',
+        recoveryPath: '/private/negotiated-stage',
+        size: 0,
+      })),
+      write: vi.fn(),
+      truncate: vi.fn(),
+      readStaged: vi.fn(),
+      flush: vi.fn(),
+      release: vi.fn(),
+      listStaged: vi.fn(async () => []),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    await expect(
+      runLinuxMount(
+        { browse: vi.fn(), openRangeReader: vi.fn() },
+        DRIVE,
+        join(root, 'mountpoint'),
+        {
+          helperPath: helper,
+          readWrite: true,
+          writeback,
+          capabilities: {
+            readOnly: false,
+            write: true,
+            delete: false,
+            writePaths: ['/docs'],
+            maxReadBytes: 1024 * 1024,
+            maxWriteBytes: 1024 * 1024,
+            ops: ['read', 'openWrite', 'write', 'truncate', 'flush', 'release', 'ackWrite'],
+          },
+        },
+      ),
+    ).resolves.toBeUndefined();
+    // The early openWrite never reached the writeback; only the one sent
+    // after the handshake did.
+    expect(writeback.openWrite).toHaveBeenCalledTimes(1);
   });
 
   it('requires an absolute configured helper and reports a missing executable before mounting', async () => {
@@ -2177,6 +2992,8 @@ function rpc(request) {
   });
 }
 (async () => {
+  const negotiated = await rpc({ id: nextId++, op: 'capabilities', revision: 2 });
+  if (!negotiated.ok) process.exit(84);
   const opened = await rpc({ id: nextId++, op: 'openWrite', path: '/docs/file.txt', baseVersionId: null, truncateOnOpen: true });
   if (!opened.ok || !opened.handleId) process.exit(81);
   fs.writeFileSync(${JSON.stringify(started)}, 'ready');
@@ -2355,5 +3172,52 @@ process.stdin.on('data', (chunk) => {
       }),
     ).rejects.toThrow('The Agent Drive mount helper is missing or not executable.');
     expect(factory).not.toHaveBeenCalled();
+  });
+
+  it('forwards native helper stderr diagnostics to the parent process', async () => {
+    const root = await scratch();
+    const helper = join(root, 'stderr-helper');
+    await writeFile(
+      helper,
+      `#!/usr/bin/env node
+process.stderr.write('helper diagnostic line\\n');
+process.stdout.write(JSON.stringify({ id: 'ws-list', op: 'list', path: '/' }) + '\\n');
+let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  input += chunk;
+  if (!input.includes('\\n')) return;
+  const response = JSON.parse(input.slice(0, input.indexOf('\\n')));
+  process.exit(response.ok === true && response.id === 'ws-list' ? 0 : 66);
+});
+`,
+      { mode: 0o700 },
+    );
+    await chmod(helper, 0o700);
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await expect(
+        runLinuxMountBridge(
+          join(root, 'mountpoint'),
+          () => ({
+            request: async (input: unknown) => ({
+              id: (input as { id: string }).id,
+              ok: true as const,
+              entries: [],
+              nextCursor: null,
+            }),
+            close: async () => {},
+          }),
+          { helperPath: helper },
+        ),
+      ).resolves.toEqual({ code: 0, signal: null });
+      await vi.waitFor(() => {
+        expect(
+          stderr.mock.calls.some(([chunk]) => String(chunk).includes('helper diagnostic line')),
+        ).toBe(true);
+      });
+    } finally {
+      stderr.mockRestore();
+    }
   });
 });

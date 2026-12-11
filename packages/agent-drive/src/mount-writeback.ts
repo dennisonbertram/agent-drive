@@ -25,7 +25,9 @@ export type MountWritebackRpcRequest =
   | { id: string; op: 'completeWrite'; handleId: string }
   | { id: string; op: 'finalizeWrite'; handleId: string; operationId: string }
   | { id: string; op: 'readStaged'; handleId: string; offset: number; size: number }
-  | { id: string; op: 'flush' | 'release' | 'closeWrite'; handleId: string };
+  | { id: string; op: 'ackWrite'; handleId: string }
+  | { id: string; op: 'closeWrite'; handleId: string; recovery?: 'automatic' }
+  | { id: string; op: 'flush' | 'release'; handleId: string };
 
 export type MountNamespaceMutationRequest =
   | { id: string; op: 'mkdir' | 'rmdir'; path: string }
@@ -45,6 +47,15 @@ export type MountWritebackOptions = {
   driveId: string;
   /** Private local root; the scope directory and files are created mode 0700/0600. */
   journalRoot: string;
+  /**
+   * The mount bridge sends `ackWrite` after replying to the kernel for a
+   * staged mutation. When enabled, applied mutations stay flagged
+   * `unacknowledged` in the journal until that acknowledgement (or a
+   * durable commit) arrives, so recovery can never auto-publish bytes the
+   * caller may not have seen accepted. Consumers whose protocol has no
+   * acknowledgement must leave this off.
+   */
+  writeAcknowledgement?: boolean;
 };
 
 export type WritebackVersion = Pick<Version, 'id' | 'path'>;
@@ -124,7 +135,24 @@ export type MountWriteback = {
   flush(handleId: string): Promise<WritebackVersion>;
   finalize(handleId: string): Promise<WritebackVersion>;
   release(handleId: string): Promise<{ recoveryPath?: string }>;
-  closeWithoutFlush(handleId: string): Promise<{ recoveryPath?: string }>;
+  /**
+   * Close without publishing. `manual` (the default) quarantines any
+   * uncommitted edits for manual recovery. `automatic` is for a mount whose
+   * kernel reply was delivered and acknowledged but whose publish then
+   * failed: the journal stays eligible for automatic recovery, but only when
+   * the durable record proves the acknowledgement and the session is
+   * complete — otherwise it falls back to the manual quarantine.
+   */
+  closeWithoutFlush(
+    handleId: string,
+    recovery?: 'manual' | 'automatic',
+  ): Promise<{ recoveryPath?: string }>;
+  /**
+   * Durable acknowledgement that the mount replied to the kernel for the
+   * handle's staged mutations. Bridges without the operation simply never
+   * call it, which keeps recovery conservative.
+   */
+  ackWrite(handleId: string): Promise<void>;
   listStaged(prefix?: string): Promise<MountWritebackStagedEntry[]>;
   recover(): Promise<MountWritebackRecovery[]>;
   close(): Promise<void>;
@@ -154,6 +182,13 @@ type JournalRecord = {
   pendingMutation?: PendingMutation;
   conflictVersionId?: string;
   errorCode?: string;
+  /**
+   * A staged mutation was durably applied but the mount has not yet
+   * confirmed the kernel accepted the bridge reply. Recovery treats the
+   * record like pending data and never auto-publishes it; the flag clears
+   * on `ackWrite` or when a commit intent becomes durable.
+   */
+  unacknowledged?: boolean;
 };
 
 type LockOwnership = {
@@ -170,6 +205,13 @@ type ActiveSession = {
   lock: LockOwnership;
   queue: Promise<void>;
   closed: boolean;
+  /**
+   * Teardown tried to quarantine this session's uncommitted edits but the
+   * marker persist may have failed. recover() re-applies the marker to the
+   * journal it reads from disk so a failed persist cannot silently
+   * downgrade the record back to auto-publishable.
+   */
+  quarantineAttempted?: boolean;
 };
 
 const JOURNAL_MAX_BYTES = 2 * 1024 * 1024;
@@ -340,6 +382,7 @@ function parseJournal(raw: Buffer, expectedScopeId: string, expectedId?: string)
     'pendingMutation',
     'conflictVersionId',
     'errorCode',
+    'unacknowledged',
   ]);
   if (Object.keys(value).some((key) => !allowedFields.has(key))) {
     throw new MountWritebackError('EIO', 'The writeback journal contains an unsupported field.');
@@ -355,6 +398,7 @@ function parseJournal(raw: Buffer, expectedScopeId: string, expectedId?: string)
     (typeof record.baseVersionId !== 'string' && record.baseVersionId !== null) ||
     !['hydrating', 'clean', 'dirty', 'uploading', 'uploaded', 'conflict'].includes(record.state) ||
     (record.producerComplete !== undefined && typeof record.producerComplete !== 'boolean') ||
+    (record.unacknowledged !== undefined && typeof record.unacknowledged !== 'boolean') ||
     !Number.isSafeInteger(record.size) ||
     record.size < 0 ||
     record.size > MOUNT_FILE_MAX_BYTES ||
@@ -591,15 +635,48 @@ async function applyPendingMutation(session: ActiveSession): Promise<void> {
     session.record.size = mutation.size;
   }
   await session.data.sync();
-  session.record.generation += 1;
-  session.record.state = 'dirty';
+  // Persist the post-mutation record before clearing the recovery marker
+  // in memory: if the durable write fails, the session must stay
+  // quarantined so no later flush, release, or recovery can publish or
+  // discard bytes whose journal commit never succeeded.
+  const committed: JournalRecord = {
+    ...session.record,
+    generation: session.record.generation + 1,
+    state: 'dirty',
+  };
+  delete committed.pendingMutation;
+  delete committed.errorCode;
+  await persistRecord(dirname(session.journalPath), committed);
+  session.record.generation = committed.generation;
+  session.record.state = committed.state;
   delete session.record.pendingMutation;
   delete session.record.errorCode;
-  await persistRecord(dirname(session.journalPath), session.record);
 }
 
-async function mutate(session: ActiveSession, mutation: PendingMutation): Promise<void> {
+async function mutate(
+  session: ActiveSession,
+  mutation: PendingMutation,
+  writeAcknowledgement: boolean,
+): Promise<void> {
+  if (session.record.errorCode === 'MANUAL_RECOVERY') {
+    throw new MountWritebackError(
+      'EINPROGRESS',
+      'This staged copy was retained for manual recovery and will not accept new mutations.',
+      { path: session.record.path, recoveryPath: session.dataPath },
+    );
+  }
+  // The non-publishable marker is persisted in the same write-ahead record as
+  // the mutation itself: if applying or syncing the mutation fails, recovery
+  // must never replay or publish the ambiguous bytes without depending on a
+  // second best-effort disk write. applyPendingMutation clears the marker
+  // only after the mutation and the final journal record persist together.
+  // `unacknowledged` rides the same records and survives the post-apply
+  // persist: the mutation is durable but the mount has not yet confirmed
+  // the kernel accepted the bridge reply, so recovery must keep treating
+  // the staged bytes as unconfirmed until ackWrite or a durable commit.
   session.record.pendingMutation = mutation;
+  session.record.errorCode = 'MANUAL_RECOVERY';
+  if (writeAcknowledgement) session.record.unacknowledged = true;
   await persistRecord(dirname(session.journalPath), session.record);
   await applyPendingMutation(session);
 }
@@ -656,6 +733,17 @@ function toVersion(record: JournalRecord): WritebackVersion {
   return { id: record.versionId, path: record.path };
 }
 
+// Local edits that no commit has durably published yet: an in-flight
+// mutation or a generation ahead of the committed one. Uploaded and
+// conflicted records already carry their own recovery semantics.
+function hasUncommittedEdits(record: JournalRecord): boolean {
+  return (
+    (record.pendingMutation !== undefined || record.generation !== record.committedGeneration) &&
+    record.state !== 'uploaded' &&
+    record.state !== 'conflict'
+  );
+}
+
 async function removeJournalFiles(session: ActiveSession): Promise<void> {
   const dir = dirname(session.journalPath);
   const dataInfo = await session.data.stat().catch(() => undefined);
@@ -682,6 +770,7 @@ export async function createMountWriteback(
   const scopeId = options.client.writebackScopeId(options.driveId);
   if (!/^[a-f0-9]{64}$/.test(scopeId))
     throw new MountWritebackError('EINVAL', 'The writeback scope identity is invalid.');
+  const writeAcknowledgement = options.writeAcknowledgement === true;
   const requestedRoot = resolve(options.journalRoot);
   await mkdir(requestedRoot, { recursive: true, mode: 0o700 });
   const rootInfo = await lstat(requestedRoot);
@@ -726,6 +815,9 @@ export async function createMountWriteback(
       record.state = 'dirty';
       record.committedGeneration = -1;
       record.size = 0;
+      // Creating the staged file is itself a mutation whose bridge reply
+      // can be lost after this durable record lands.
+      if (writeAcknowledgement) record.unacknowledged = true;
       await session.data.sync();
       await persistRecord(scopePath, record);
       return;
@@ -743,6 +835,9 @@ export async function createMountWriteback(
       record.state = 'dirty';
       record.generation = 0;
       record.committedGeneration = -1;
+      // Truncating on open mutates the staged copy before the open reply
+      // can be lost, so it carries the same acknowledgement requirement.
+      if (writeAcknowledgement) record.unacknowledged = true;
       await session.data.truncate(0);
       await session.data.sync();
       await persistRecord(scopePath, record);
@@ -786,7 +881,6 @@ export async function createMountWriteback(
 
   const commitSession = async (session: ActiveSession): Promise<WritebackVersion> => {
     const record = session.record;
-    if (record.pendingMutation) await applyPendingMutation(session);
     if (record.errorCode === 'MANUAL_RECOVERY') {
       throw new MountWritebackError(
         'EINPROGRESS',
@@ -794,6 +888,20 @@ export async function createMountWriteback(
         { path: record.path, recoveryPath: session.dataPath },
       );
     }
+    // A mutation whose bridge reply was never proven delivered must not
+    // be published by an ordinary commit: the write caller may have seen
+    // it fail. The flag clears only on ackWrite, so uncommitted
+    // unacknowledged edits stay quarantined here exactly as recover()
+    // already treats them — flush, finalize, release, and replay all
+    // share this boundary.
+    if (record.unacknowledged === true && hasUncommittedEdits(record)) {
+      throw new MountWritebackError(
+        'EINPROGRESS',
+        'The staged write was never confirmed by the mount and stays local until acknowledged or recovered.',
+        { path: record.path, recoveryPath: session.dataPath },
+      );
+    }
+    if (record.pendingMutation) await applyPendingMutation(session);
     if (record.producerComplete === false) {
       throw new MountWritebackError(
         'EINPROGRESS',
@@ -820,6 +928,9 @@ export async function createMountWriteback(
         delete record.intentId;
         delete record.errorCode;
         delete record.allowTrashedCreate;
+        // A durable commit supersedes the write acknowledgement: the
+        // replayable intent is itself the recovery record now.
+        delete record.unacknowledged;
         await persistRecord(scopePath, record);
         return { id: version.id, path: version.path };
       } catch (error) {
@@ -865,6 +976,9 @@ export async function createMountWriteback(
         if (record.intentId !== intentId)
           throw new MountWritebackError('EIO', 'The upload intent changed.');
         record.state = 'uploaded';
+        // The durable uploaded intent is replayable on recovery, so the
+        // staged bytes no longer need the write acknowledgement.
+        delete record.unacknowledged;
         await persistRecord(scopePath, record);
       },
     };
@@ -883,6 +997,7 @@ export async function createMountWriteback(
       delete record.intentId;
       delete record.errorCode;
       delete record.allowTrashedCreate;
+      delete record.unacknowledged;
       await persistRecord(scopePath, record);
       return { id: version.id, path: version.path };
     } catch (error) {
@@ -911,14 +1026,45 @@ export async function createMountWriteback(
       session.record.state === 'conflict' ||
       session.record.state === 'uploading' ||
       session.record.state === 'uploaded' ||
+      session.record.errorCode === 'MANUAL_RECOVERY' ||
       session.record.generation !== session.record.committedGeneration;
-    if (!recoveryPath && !pending) await removeJournalFiles(session);
-    else {
-      await session.data.close().catch(() => undefined);
-      session.closed = true;
+    try {
+      if (!recoveryPath && !pending) await removeJournalFiles(session);
+      else {
+        await session.data.close().catch(() => undefined);
+        session.closed = true;
+      }
+    } finally {
+      // The path lock must be released even when journal cleanup fails, or
+      // the file stays unopenable until process restart.
+      await releasePathLock(session.lock);
     }
-    await releasePathLock(session.lock);
     return recoveryPath || pending ? { recoveryPath: session.dataPath } : {};
+  };
+
+  // Whether a no-flush close may leave the session's edits to automatic
+  // recovery: the mount must confirm writes, and both the in-memory and the
+  // on-disk record must show every applied mutation acknowledged, complete,
+  // and not quarantined. Anything unproven fails closed to manual recovery.
+  const durablyAcknowledged = async (session: ActiveSession): Promise<boolean> => {
+    const publishable = (record: JournalRecord) =>
+      record.unacknowledged !== true &&
+      record.pendingMutation === undefined &&
+      record.producerComplete !== false &&
+      record.errorCode !== 'MANUAL_RECOVERY';
+    if (!writeAcknowledgement || session.quarantineAttempted || !publishable(session.record)) {
+      return false;
+    }
+    try {
+      const durable = parseJournal(
+        await readRegularFile(session.journalPath, JOURNAL_MAX_BYTES),
+        scopeId,
+        session.record.id,
+      );
+      return publishable(durable) && durable.generation === session.record.generation;
+    } catch {
+      return false;
+    }
   };
 
   const guardExistingJournal = async (path: string): Promise<void> => {
@@ -952,7 +1098,14 @@ export async function createMountWriteback(
         record.state === 'uploaded' ||
         record.state === 'conflict' ||
         record.generation !== record.committedGeneration;
-      if (hasPendingData && record.errorCode !== 'MANUAL_RECOVERY') {
+      // Any retained pending data fails closed: recoverable records must
+      // be committed through recover() first, and MANUAL_RECOVERY records
+      // are quarantined for manual recovery — in both cases the stage
+      // bytes are the sole copy of uncommitted edits, so a same-path
+      // reopen must not proceed until they are resolved. The marker alone
+      // also fails closed: every path that could clear it is guarded by the
+      // marker itself, so a quarantined record can never reach one.
+      if (hasPendingData || record.errorCode === 'MANUAL_RECOVERY') {
         throw new MountWritebackError('EBUSY', `Recover local edits before opening this path.`, {
           path,
           recoveryPath: stagePath(scopePath, id),
@@ -1050,14 +1203,17 @@ export async function createMountWriteback(
       const copy = Buffer.from(data).toString('base64');
       await serialized(
         session,
-        async () => await mutate(session, { kind: 'write', offset, data: copy }),
+        async () =>
+          await mutate(session, { kind: 'write', offset, data: copy }, writeAcknowledgement),
       );
       return { bytesWritten: data.byteLength };
     },
     async truncate(handleId, size) {
       const session = requireSession(handleId);
       checkSize(size, 'Truncate size');
-      await serialized(session, async () => await mutate(session, { kind: 'truncate', size }));
+      await serialized(session, async () =>
+        mutate(session, { kind: 'truncate', size }, writeAcknowledgement),
+      );
       return { size };
     },
     async completeWrite(handleId) {
@@ -1070,6 +1226,13 @@ export async function createMountWriteback(
           );
         }
         if (session.record.producerComplete) return;
+        if (session.record.errorCode === 'MANUAL_RECOVERY') {
+          throw new MountWritebackError(
+            'EINPROGRESS',
+            'This staged copy was retained for manual recovery and will not be uploaded automatically.',
+            { path: session.record.path, recoveryPath: session.dataPath },
+          );
+        }
         if (session.record.pendingMutation) await applyPendingMutation(session);
         const info = await session.data.stat();
         if (!info.isFile() || info.size < session.record.size) {
@@ -1153,24 +1316,45 @@ export async function createMountWriteback(
       const session = requireSession(handleId);
       return await serialized(session, async () => await releaseSession(session, true));
     },
-    async closeWithoutFlush(handleId) {
+    async closeWithoutFlush(handleId, recovery = 'manual') {
       const session = requireSession(handleId);
       return await serialized(session, async () => {
+        const automatic = recovery === 'automatic' && (await durablyAcknowledged(session));
+        // When the quarantine marker itself cannot be persisted the
+        // session must stay live: releasing it would leave a journal that
+        // recover() could auto-commit. The retained session keeps the data
+        // handle, journal, and path lock so a retried close or recover()
+        // can finish the quarantine; quarantineAttempted lets recover()
+        // re-apply the marker to whatever the disk actually holds.
+        let quarantinePersisted = automatic || !hasUncommittedEdits(session.record);
         try {
-          if (
-            session.record.generation !== session.record.committedGeneration &&
-            session.record.state !== 'uploaded' &&
-            session.record.state !== 'conflict'
-          ) {
+          if (!automatic && hasUncommittedEdits(session.record)) {
+            session.quarantineAttempted = true;
             session.record.producerComplete = false;
             session.record.errorCode = 'MANUAL_RECOVERY';
             await persistRecord(scopePath, session.record);
+            quarantinePersisted = true;
           }
           return await releaseSession(session, false);
         } catch (error) {
-          await releaseSession(session, false).catch(() => undefined);
+          if (quarantinePersisted) {
+            await releaseSession(session, false).catch(() => undefined);
+          }
           throw error;
         }
+      });
+    },
+    async ackWrite(handleId) {
+      const session = requireSession(handleId);
+      await serialized(session, async () => {
+        if (session.record.unacknowledged !== true) return;
+        // Persist the cleared record before updating memory, matching the
+        // commit-then-mutate discipline everywhere else: a failed persist
+        // leaves the flag set so recovery stays conservative.
+        const acknowledged: JournalRecord = { ...session.record };
+        delete acknowledged.unacknowledged;
+        await persistRecord(scopePath, acknowledged);
+        session.record = acknowledged;
       });
     },
     async listStaged(folderPath) {
@@ -1262,7 +1446,15 @@ export async function createMountWriteback(
             });
             continue;
           }
-          if (record.state === 'hydrating' && record.producerComplete !== false) {
+          // An interrupted hydration is disposable only when it carries no
+          // pending data: a retained mutation or MANUAL_RECOVERY marker
+          // means the stage bytes may be the sole copy of local edits.
+          if (
+            record.state === 'hydrating' &&
+            record.producerComplete !== false &&
+            record.pendingMutation === undefined &&
+            record.errorCode !== 'MANUAL_RECOVERY'
+          ) {
             await unlinkOwnedRegular(stagePath(scopePath, id)).catch(() => undefined);
             await unlinkJournalRecord(scopePath, scopeId, id).catch(() => undefined);
             await releasePathLock(lock);
@@ -1276,7 +1468,7 @@ export async function createMountWriteback(
               throw new MountWritebackError('EIO', 'The staging file is unsafe.');
             data = await open(dataPath, constants.O_RDWR | constants.O_NOFOLLOW);
             await data.chmod(0o600);
-            if (record.pendingMutation) {
+            if (record.pendingMutation && record.errorCode !== 'MANUAL_RECOVERY') {
               session = {
                 record,
                 journalPath: path,
@@ -1328,6 +1520,16 @@ export async function createMountWriteback(
               });
               continue;
             }
+            if (active.quarantineAttempted) {
+              // Teardown tried to quarantine this session but the marker
+              // persist failed, so the journal on disk may still look
+              // auto-publishable. Re-apply the marker to the record just
+              // read — in memory always, on disk best-effort — before it
+              // can reach commitSession.
+              current.producerComplete = false;
+              current.errorCode = 'MANUAL_RECOVERY';
+              await persistRecord(scopePath, current).catch(() => undefined);
+            }
             active.record = current;
             session = active;
           } catch {
@@ -1341,6 +1543,21 @@ export async function createMountWriteback(
           }
         }
         if (session?.record.producerComplete === false) {
+          results.push({
+            path: session.record.path,
+            state: 'pending',
+            recoveryPath: session.dataPath,
+            errorCode: 'EINPROGRESS',
+          });
+          if (!active) await releaseSession(session, false);
+          continue;
+        }
+        // A mutation the mount never confirmed reaching the kernel is
+        // indistinguishable from one the caller saw fail: recovery must
+        // not auto-publish it. The flag clears only on ackWrite or once a
+        // commit intent is durable, so uncommitted unacknowledged bytes
+        // stay pending for manual recovery.
+        if (session?.record.unacknowledged === true && hasUncommittedEdits(session.record)) {
           results.push({
             path: session.record.path,
             state: 'pending',
@@ -1382,8 +1599,28 @@ export async function createMountWriteback(
     async close() {
       const failures: string[] = [];
       for (const session of [...sessions.values()]) {
-        const result = await writeback.release(session.record.id);
-        if (result.recoveryPath) failures.push(result.recoveryPath);
+        // Teardown must never publish residual staged data; close each session
+        // without flushing so uncommitted local bytes stay recoverable. A
+        // session still holding uncommitted edits may carry bytes the mount
+        // caller never saw acknowledged — a lost bridge response looks
+        // identical to a completed write here — so it is quarantined as
+        // manual recovery before release instead of letting recover()
+        // auto-commit it later. Only edits the durable journal proves
+        // acknowledged and complete stay eligible for automatic recovery.
+        try {
+          const result = await serialized(session, async () => {
+            if (hasUncommittedEdits(session.record) && !(await durablyAcknowledged(session))) {
+              session.quarantineAttempted = true;
+              session.record.producerComplete = false;
+              session.record.errorCode = 'MANUAL_RECOVERY';
+              await persistRecord(scopePath, session.record);
+            }
+            return await releaseSession(session, false);
+          });
+          if (result.recoveryPath) failures.push(result.recoveryPath);
+        } catch {
+          failures.push(session.dataPath);
+        }
       }
       if (failures.length) {
         throw new MountWritebackError(

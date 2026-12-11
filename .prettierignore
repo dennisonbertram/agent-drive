@@ -12,3 +12,4 @@ apps/web/src/content/docs.generated.json
 CLAUDE.md
 docs/design/*.html
 apps/web/drizzle/meta/
+native/mount/vendor/fuser/
