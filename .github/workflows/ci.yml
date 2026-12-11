@@ -143,10 +143,14 @@ jobs:
         run: docker compose down -v
 
   playwright:
-    name: playwright
+    name: playwright (${{ matrix.shard }}/4)
     needs: changes
     if: needs.changes.outputs.integration == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -160,7 +164,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm services:up
-      - run: pnpm test:e2e
+      - run: pnpm exec playwright test --shard=${{ matrix.shard }}/4
       - if: always()
         run: docker compose down -v
 

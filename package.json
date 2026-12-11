@@ -15,6 +15,7 @@
     "check:fast": "pnpm lint && pnpm typecheck && pnpm test:unit",
     "preflight": "node scripts/preflight.mjs",
     "hooks:install": "git config core.hooksPath .githooks",
+    "worktree:gc": "node scripts/worktree-gc.mjs",
     "services:up": "node scripts/services-up.mjs",
     "verify": "pnpm lint && pnpm typecheck && pnpm test:unit && pnpm test:integration && pnpm test:mcp && pnpm test:e2e && pnpm build",
     "test:unit": "node apps/web/scripts/gen-docs.mjs && vitest run --config vitest.unit.config.ts",
