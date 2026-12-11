@@ -32,6 +32,14 @@ const json = async (response: Response) => (await response.json()) as Record<str
 const nextIp = () => `203.0.113.${(ipCounter += 1)}`;
 const sha256hex = (value: string) => createHash('sha256').update(value).digest('hex');
 
+// Real limiter keys are '<namespace>:' + 64 lowercase hex chars (device.ts,
+// trace-webhook.ts). A probe key pads the hash with leading zeros into a
+// bucket no real key occupies, so it sorts before every real key under any
+// collation; the mark letter orders probe keys within and across tests.
+const ZERO_HASH = '0'.repeat(16);
+const probe = (namespace: 'oauth-token' | 'webhook', mark: string) =>
+  `${namespace}:${ZERO_HASH}${mark}-${suffix}`;
+
 function consoleCall(path: string, method = 'GET', body?: unknown) {
   const headers = new Headers();
   if (method !== 'GET') headers.set('origin', origin);
@@ -240,9 +248,9 @@ describe('oauth token endpoint rate limit', () => {
 
   it('leaves stale limiter buckets to bounded maintenance, which spares live and billing rows', async () => {
     const partners = {
-      staleToken: `oauth-token:stale-${suffix}`,
-      liveToken: `oauth-token:live-${suffix}`,
-      staleWebhook: `webhook:stale-${suffix}`,
+      staleToken: probe('oauth-token', 's'),
+      liveToken: probe('oauth-token', 't'),
+      staleWebhook: probe('webhook', 's'),
       billing: `claim:stale-${suffix}`,
     };
     try {
@@ -280,7 +288,7 @@ describe('oauth token endpoint rate limit', () => {
   });
 
   it('never erases a limiter bucket that is being renewed concurrently', async () => {
-    const partner = `oauth-token:renewal-${suffix}`;
+    const partner = probe('oauth-token', 'r');
     try {
       await pool.query(
         `INSERT INTO partner_rate_limits (partner, window_start, requests)
@@ -326,47 +334,115 @@ describe('oauth token endpoint rate limit', () => {
   });
 
   it('stops at the per-invocation batch cap and resumes on the next run', async () => {
-    const prefix = `oauth-token:cap-${suffix}`;
+    // Probe keys sort at the head of the namespace so the capped pages reach
+    // them deterministically regardless of rows other suites leave behind.
+    const marks = ['a', 'b', 'c', 'd', 'e'];
+    const capKeys = marks.map((mark) => probe('oauth-token', mark));
+    const remaining = () =>
+      pool.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM partner_rate_limits WHERE partner = ANY($1::text[])',
+        [capKeys],
+      );
     try {
       // Drain any stale buckets other suites left behind so the removed
       // counts below measure only this test's rows.
       await cleanupAllPartnerRateLimits();
       await pool.query(
         `INSERT INTO partner_rate_limits (partner, window_start, requests)
-         SELECT $1 || '-' || g, now() - interval '2 hours', 1
+         SELECT 'oauth-token:' || $1 || chr(96 + g) || '-' || $2,
+                now() - interval '2 hours', 1
            FROM generate_series(1, 5) AS g`,
-        [prefix],
+        [ZERO_HASH, suffix],
       );
       // batchSize 2 with a 2-batch cap removes at most 4 rows per invocation;
       // the fifth is left for the next maintenance run.
       expect(await cleanupAllPartnerRateLimits(2, 2)).toBe(4);
-      expect(
-        (
-          await pool.query<{ n: number }>(
-            'SELECT count(*)::int AS n FROM partner_rate_limits WHERE partner LIKE $1',
-            [`${prefix}-%`],
-          )
-        ).rows[0]!.n,
-      ).toBe(1);
+      expect((await remaining()).rows[0]!.n).toBe(1);
       // The next invocation resumes and drains the remainder.
       expect(await cleanupAllPartnerRateLimits(2, 2)).toBe(1);
-      expect(
-        (
-          await pool.query<{ n: number }>(
-            'SELECT count(*)::int AS n FROM partner_rate_limits WHERE partner LIKE $1',
-            [`${prefix}-%`],
-          )
-        ).rows[0]!.n,
-      ).toBe(0);
+      expect((await remaining()).rows[0]!.n).toBe(0);
       // An empty backlog is a single no-progress pass, not an error.
       expect(await cleanupAllPartnerRateLimits(2, 2)).toBe(0);
     } finally {
-      await pool.query('DELETE FROM partner_rate_limits WHERE partner LIKE $1', [`${prefix}-%`]);
+      await pool.query('DELETE FROM partner_rate_limits WHERE partner = ANY($1::text[])', [
+        capKeys,
+      ]);
+    }
+  });
+
+  it('advances the scan cursor past fresh buckets to reach stale ones', async () => {
+    // Marks x < y < z fix the scan order: the fresh buckets fill the first
+    // page, so a one-page invocation scans them and removes nothing.
+    const freshA = probe('oauth-token', 'x');
+    const freshB = probe('oauth-token', 'y');
+    const stale = probe('oauth-token', 'z');
+    try {
+      await cleanupAllPartnerRateLimits();
+      await pool.query(
+        `INSERT INTO partner_rate_limits (partner, window_start, requests) VALUES
+           ($1, now(), 1), ($2, now(), 1), ($3, now() - interval '2 hours', 1)`,
+        [freshA, freshB, stale],
+      );
+      expect(await cleanupAllPartnerRateLimits(2, 1)).toBe(0);
+      expect(
+        (await pool.query('SELECT 1 FROM partner_rate_limits WHERE partner=$1', [stale])).rowCount,
+      ).toBe(1);
+      // The following invocation's second page reaches the stale bucket.
+      expect(await cleanupAllPartnerRateLimits(2, 2)).toBe(1);
+      expect(
+        (await pool.query('SELECT 1 FROM partner_rate_limits WHERE partner=$1', [stale])).rowCount,
+      ).toBe(0);
+      // Fresh buckets are never touched.
+      expect(
+        (
+          await pool.query<{ n: number }>(
+            'SELECT count(*)::int AS n FROM partner_rate_limits WHERE partner = ANY($1::text[])',
+            [[freshA, freshB]],
+          )
+        ).rows[0]!.n,
+      ).toBe(2);
+    } finally {
+      await pool.query('DELETE FROM partner_rate_limits WHERE partner = ANY($1::text[])', [
+        [freshA, freshB, stale],
+      ]);
+    }
+  });
+
+  it('scans only the intended limiter namespaces', async () => {
+    // Decoys around the bounded range: 'oauth-token;' sorts inside
+    // ['oauth-token:', 'oauth-tokeo') under bytewise and punctuation-ignoring
+    // collations but fails the LIKE guard, and 'oauth-tokenx:' sorts above
+    // the successor bound entirely. Neither may be touched even though both
+    // are stale.
+    const inside = `oauth-token;stale-${suffix}`;
+    const beyond = `oauth-tokenx:stale-${suffix}`;
+    const webhookStale = probe('webhook', 'n');
+    const oauthStale = probe('oauth-token', 'n');
+    try {
+      await cleanupAllPartnerRateLimits();
+      await pool.query(
+        `INSERT INTO partner_rate_limits (partner, window_start, requests) VALUES
+           ($1, now() - interval '2 hours', 1),
+           ($2, now() - interval '2 hours', 1),
+           ($3, now() - interval '2 hours', 1),
+           ($4, now() - interval '2 hours', 1)`,
+        [inside, beyond, webhookStale, oauthStale],
+      );
+      await cleanupAllPartnerRateLimits();
+      const remaining = await pool.query<{ partner: string }>(
+        'SELECT partner FROM partner_rate_limits WHERE partner = ANY($1::text[])',
+        [[inside, beyond, webhookStale, oauthStale]],
+      );
+      expect(remaining.rows.map((row) => row.partner).sort()).toEqual([inside, beyond].sort());
+    } finally {
+      await pool.query('DELETE FROM partner_rate_limits WHERE partner = ANY($1::text[])', [
+        [inside, beyond, webhookStale, oauthStale],
+      ]);
     }
   });
 
   it('stops without progress when every stale candidate is locked', async () => {
-    const partner = `oauth-token:locked-${suffix}`;
+    const partner = probe('oauth-token', 'l');
     try {
       await cleanupAllPartnerRateLimits();
       await pool.query(

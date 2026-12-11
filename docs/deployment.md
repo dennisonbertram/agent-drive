@@ -101,12 +101,30 @@ jobs complete automatically either: the missing target means the database side o
 deletion is unverified, and an automatic update would assert a deletion that may never
 have happened. For each row, reconcile by hand:
 
-1. Confirm which prefixes should be empty in the storage bucket
+1. For each flagged job, enumerate the storage prefixes involved
    (`objects/<account_id>/` and `staging/<account_id>/` for account jobs,
-   `objects/<account_id>/<drive_id>/` and `staging/<account_id>/<drive_id>/` for drive
-   jobs, plus any former-owner prefixes recorded on the drive's versions before they
-   were removed). List the bucket versions for those prefixes; delete any leftovers
-   through the normal object-deletion path rather than editing rows.
+   `objects/<account_id>/<drive_id>/` and `staging/<account_id>/<drive_id>/` for
+   drive jobs). Do **not** delete a whole prefix: a partner claim merge moves a
+   drive into another account without rewriting its object keys, so objects
+   under `objects/<old-account>/<drive>/…` can still be live files of a drive
+   the surviving account owns, and `versions.object_key` /
+   `upload_intents.staging_key` keep exact references to them. List the bucket
+   versions under each prefix (read-only), then prove every candidate object
+   unreferenced before deleting it through the normal object-deletion path:
+
+   ```sql
+   SELECT EXISTS (SELECT 1 FROM versions WHERE object_key = '<key>')
+       OR EXISTS (SELECT 1 FROM upload_intents
+                   WHERE staging_key = '<key>' AND committed_version_id IS NULL)
+          AS still_referenced;
+   ```
+
+   Delete only keys whose `still_referenced` is false, one at a time, through
+   the normal deletion path — never a prefix-wide or scripted bulk delete. If
+   the query returns true for any key, preserve the object bytes and reconcile
+   the metadata/ownership first (for example a drive transferred by a partner
+   claim still owns them); do not delete live data to satisfy the checklist.
+
 2. Check `deletion_billing_receipts`, `billing_meter_reports`, and
    `billing_notifications` for the account to confirm billing was finalized or is
    still owed; resolve pending deliveries through the billing runbook first.
@@ -230,12 +248,15 @@ does not run the maintenance jobs.
 Deletion first denies new application access, waits at least the presigned-upload grace period,
 then purges objects and metadata. Direct S3 links/in-flight requests cannot be recalled instantly.
 Post-completion prefix sweeps continue for 24 hours after `completed_at` (alongside staging
-lifecycle rules) to remove late uploads. A completed account job whose sweep still finds objects
-or errors keeps retrying past that window — its account row is gone, so the sweep is the only
-reclamation path — until a clean sweep, which is the durable terminal checkpoint; completed_at
-is never cleared. Drive jobs need no such extension because a non-empty sweep reschedules them
-into the active purge queue. Minimal deletion IDs and hashed revoked identity records remain for
-cleanup and stale-session protection.
+lifecycle rules) to remove late uploads. For both account and drive jobs `completed_at` is
+durable: a non-empty or failed sweep never re-enters the active purge queue — the job keeps
+retrying through the completed-job sweep queue instead, because its target row is gone and
+the sweep is the only reclamation path. Claiming a completed job marks it dirty
+(`last_error = 'Deletion cleanup is retryable.'`) in the same statement that takes its
+lease, so a worker that dies mid-sweep still leaves the job eligible; a sweep that comes
+back empty clears the marker and stamps `last_swept_at`, the durable terminal checkpoint
+after which the job is no longer selected. Minimal deletion IDs and hashed revoked identity
+records remain for cleanup and stale-session protection.
 
 Account deletion reports known usage, drains pending metering, closes open Checkout Sessions,
 and cancels subscriptions before final metadata removal. Ambiguous Checkout/meter delivery or
@@ -250,6 +271,11 @@ account's pending Stripe meter reports and Resend notifications, not only the de
 temporary behavior. PR8 acceptance criterion: scope the deletion drain to the target account
 where the billing primitives permit, and keep every provider network call (Stripe, Resend,
 Clerk, S3) outside database transactions.
+
+PR8 acceptance criterion: evaluate a concurrent or indexed `partner_rate_limits` cleanup only
+from actual production query-plan and backlog evidence — for example, a demonstrated scan or
+starvation pattern under real traffic. PR2 deliberately ships bounded primary-key-range
+pagination with no new index; do not add one without that evidence.
 
 ### Reconciling blocked billing before account erasure
 

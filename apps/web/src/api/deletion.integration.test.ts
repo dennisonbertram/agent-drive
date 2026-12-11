@@ -1758,6 +1758,88 @@ describe('deletion lifecycle', () => {
     expect(afterClean.rows[0]?.last_swept_at?.getTime()).toBe(Date.UTC(2001, 0, 1));
   });
 
+  it('keeps an interrupted completed sweep eligible after its lease is lost', async () => {
+    const userId = `e2e_sweep_crash_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    await pool.query('DELETE FROM drives WHERE id=$1', [fixture.driveId]);
+    // A completed job past a previous clean sweep but still inside the
+    // 24-hour tail: eligible for exactly one more sweep.
+    const job = await pool.query<{ id: string }>(
+      `INSERT INTO deletion_jobs (kind,target_id,account_id,not_before,completed_at,last_swept_at,lease_until)
+       VALUES ('drive',$1,$2,now(),now()-interval '23 hours',now()-interval '2 minutes',NULL)
+       RETURNING id`,
+      [fixture.driveId, fixture.accountId],
+    );
+    const jobId = job.rows[0]!.id;
+    const leftover = `objects/${fixture.accountId}/${fixture.driveId}/interrupted-${randomUUID()}`;
+    await putVersionedObject(leftover, 'must survive an interrupted sweep');
+
+    // A worker claimed this sweep and then lost its lease before the
+    // checkpoint — a hard crash leaves no catch-path update. The claim itself
+    // must mark the job dirty, or the job becomes unsweepable once the
+    // 24-hour tail ends: last_swept_at stays recent and last_error would
+    // otherwise remain NULL.
+    const leaseThief = {
+      send: vi.fn(async (command: unknown) => {
+        const result = await s3.send(command as never);
+        if (command instanceof ListObjectVersionsCommand)
+          await pool.query(
+            `UPDATE deletion_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1`,
+            [jobId],
+          );
+        return result;
+      }),
+    } as unknown as S3Client;
+    await runDeletionMaintenance({ objectStore: leaseThief, jobIds: [jobId] });
+
+    const crashed = await pool.query<{
+      completed_at: Date | null;
+      last_error: string | null;
+    }>('SELECT completed_at,last_error FROM deletion_jobs WHERE id=$1', [jobId]);
+    expect(crashed.rows[0]?.completed_at).not.toBeNull();
+    expect(crashed.rows[0]?.last_error).toBe('Deletion cleanup is retryable.');
+    const surviving = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: `objects/${fixture.accountId}/${fixture.driveId}/`,
+      }),
+    );
+    expect([...(surviving.Versions ?? []), ...(surviving.DeleteMarkers ?? [])].length).toBe(1);
+
+    // Aged past the tail, only the dirty marker keeps the job eligible: the
+    // retry sweeps the leftover and reaches the clean terminal checkpoint.
+    await pool.query(
+      `UPDATE deletion_jobs SET completed_at=now()-interval '25 hours',lease_until=NULL WHERE id=$1`,
+      [jobId],
+    );
+    await runDeletionMaintenance({ objectStore: s3, jobIds: [jobId] });
+    const recovered = await pool.query<{ last_error: string | null; completed_at: Date | null }>(
+      'SELECT last_error,completed_at FROM deletion_jobs WHERE id=$1',
+      [jobId],
+    );
+    expect(recovered.rows[0]?.completed_at).not.toBeNull();
+    expect(recovered.rows[0]?.last_error).toBeNull();
+    const drained = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: `objects/${fixture.accountId}/${fixture.driveId}/`,
+      }),
+    );
+    expect([...(drained.Versions ?? []), ...(drained.DeleteMarkers ?? [])]).toHaveLength(0);
+
+    // The clean checkpoint is terminal: even with the sweep throttle
+    // satisfied and completion aged, the job is not selected again.
+    await pool.query(`UPDATE deletion_jobs SET last_swept_at='2001-01-01T00:00:00Z' WHERE id=$1`, [
+      jobId,
+    ]);
+    const send = vi.fn(async (command: unknown) => s3.send(command as never));
+    await runDeletionMaintenance({
+      objectStore: { send } as unknown as S3Client,
+      jobIds: [jobId],
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it('stops a completed sweep when the worker lease is lost before a batch', async () => {
     const userId = `e2e_sweep_lease_${randomUUID()}`;
     const fixture = await createConsoleFixture(userId);
@@ -1898,10 +1980,10 @@ describe('deletion lifecycle', () => {
       });
       const jobId = ((await json(queued)).deletion as { id: string }).id;
       await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
-      // The delete request itself already ran billingState + queueBillingDeliveries
-      // while the job was still reversible — with no egress yet that queued
-      // nothing. This usage lands afterwards, so the marker transaction is the
-      // first to see it and must be the first to queue its delivery.
+      // The delete request queues no billing deliveries — usage reports are
+      // created only inside the marker transaction. This usage lands after
+      // the request, so the marker transaction is the first to see it and
+      // must be the first to queue its delivery.
       await pool.query(
         `INSERT INTO billing_egress_events (id,account_id,bytes_sent,occurred_at,object_key)
          VALUES ($1,$2,$3,now(),'objects/deleted-marker')`,
@@ -1917,6 +1999,9 @@ describe('deletion lifecycle', () => {
       );
       const baselineReports = baseline.rows[0]!.reports;
       const baselinePeriods = baseline.rows[0]!.periods;
+      // The request queued nothing: no pending reports, no period upsert.
+      expect(baselineReports).toBe(0);
+      expect(baselinePeriods).toBe(0);
       // The purge deletes the account's billing rows on completion, so the
       // dispatch-time observation is captured here and asserted after.
       let dispatchMarker: Date | null | undefined;
@@ -2026,10 +2111,10 @@ describe('deletion lifecycle', () => {
         [fixture.accountId, `cus_${randomUUID().replaceAll('-', '')}`],
       );
       // A stored period whose rate snapshot cannot be decoded makes the
-      // second billingState call throw after the first period already queued
-      // its meter report — inside the same transaction as the marker. The
-      // delete request's own billingState only touches the current period,
-      // so this historical row survives queueing.
+      // historical-period billingState call throw after the current period
+      // already queued its meter report — inside the same transaction as the
+      // marker. The delete request queues no billing work, so this row is
+      // only ever touched inside the marker transaction.
       await pool.query(
         `INSERT INTO billing_periods (account_id,period_start,plan,rates)
          VALUES ($1,'2020-01-01T00:00:00+00:00','free','{"drive":"bogus"}'::jsonb)`,
@@ -2040,17 +2125,16 @@ describe('deletion lifecycle', () => {
       });
       const jobId = ((await json(queued)).deletion as { id: string }).id;
       await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
-      // Usage that lands after the delete request's own billing pass: the
-      // marker transaction is the first to quote it, so its meter report and
-      // the marker must roll back together.
+      // Usage that lands after the delete request — which queues no billing
+      // deliveries — so the marker transaction is the first to quote it: its
+      // meter report and the marker must roll back together.
       await pool.query(
         `INSERT INTO billing_egress_events (id,account_id,bytes_sent,occurred_at,object_key)
          VALUES ($1,$2,$3,now(),'objects/deleted-marker')`,
         [`egress-${randomUUID()}`, fixture.accountId, '107374182401'],
       );
-      // Exact pre-purge baseline: the delete request already committed its
-      // own billing_state period upsert, so assertions compare full row sets,
-      // not zero counts.
+      // Exact pre-purge baseline: the delete request queues no billing work,
+      // so the row sets below must be byte-identical after the rollback.
       const baselineRows = `
         SELECT
           (SELECT COALESCE(jsonb_agg(row_to_json(r) ORDER BY r.id), '[]'::jsonb)
@@ -2121,6 +2205,239 @@ describe('deletion lifecycle', () => {
         (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
           .completed_at,
       ).not.toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('queues no billing deliveries when the account delete is requested', async () => {
+    const userId = `clerk_request_billing_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    vi.stubEnv('BILLING_DRIVE_MONTH_CENTS', '100');
+    vi.stubEnv('BILLING_STORAGE_GIB_MONTH_CENTS', '100');
+    vi.stubEnv('BILLING_EGRESS_GIB_CENTS', '100');
+    vi.stubEnv('BILLING_OPERATIONS_1000_CENTS', '100');
+    try {
+      await pool.query(
+        `INSERT INTO billing_accounts (account_id,plan,stripe_customer_id)
+         VALUES ($1,'developer',$2)`,
+        [fixture.accountId, `cus_${randomUUID().replaceAll('-', '')}`],
+      );
+      // Usage accrued before the request: if the request transaction quoted
+      // it, a pending meter report would sit dispatchable while the job is
+      // still inside its cancellable grace period.
+      await pool.query(
+        `INSERT INTO billing_egress_events (id,account_id,bytes_sent,occurred_at,object_key)
+         VALUES ($1,$2,$3,now(),'objects/request-billing')`,
+        [`egress-${randomUUID()}`, fixture.accountId, '107374182401'],
+      );
+      const billingRows = `
+        SELECT
+          (SELECT count(*)::int FROM billing_meter_reports
+            WHERE account_id=$1 AND reported_at IS NULL) AS reports,
+          (SELECT count(*)::int FROM billing_periods WHERE account_id=$1) AS periods`;
+      const before = await pool.query<{ reports: number; periods: number }>(billingRows, [
+        fixture.accountId,
+      ]);
+      const queued = await consoleRequest(userId, 'account', 'DELETE', {
+        confirmation: 'DELETE MY ACCOUNT',
+      });
+      expect(queued.status).toBe(202);
+      const jobId = ((await json(queued)).deletion as { id: string }).id;
+      const after = await pool.query<{ reports: number; periods: number }>(billingRows, [
+        fixture.accountId,
+      ]);
+      expect(after.rows[0]!.reports).toBe(before.rows[0]!.reports);
+      expect(after.rows[0]!.periods).toBe(before.rows[0]!.periods);
+
+      // The worker still reports the accrued usage — atomically with the
+      // irreversible marker, never at request time.
+      await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+      let dispatchMarker: Date | null | undefined;
+      let dispatchPendingReports: number | undefined;
+      const drainBilling = vi.fn(async () => {
+        const marker = await pool.query<{ irreversible_started_at: Date | null }>(
+          'SELECT irreversible_started_at FROM deletion_jobs WHERE id=$1',
+          [jobId],
+        );
+        const reports = await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM billing_meter_reports
+            WHERE account_id=$1 AND reported_at IS NULL`,
+          [fixture.accountId],
+        );
+        dispatchMarker = marker.rows[0]?.irreversible_started_at ?? null;
+        dispatchPendingReports = reports.rows[0]!.n;
+        await pool.query('UPDATE billing_meter_reports SET reported_at=now() WHERE account_id=$1', [
+          fixture.accountId,
+        ]);
+      });
+      await runDeletionMaintenance({
+        objectStore: s3,
+        closeBilling: vi.fn(async () => true),
+        drainBilling,
+        deleteIdentity: vi.fn(async () => undefined),
+        jobIds: [jobId],
+      });
+      expect(drainBilling).toHaveBeenCalledOnce();
+      expect(dispatchMarker).not.toBeNull();
+      expect(dispatchPendingReports).toBe(before.rows[0]!.reports + 1);
+      expect(
+        (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+          .completed_at,
+      ).not.toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('queues no billing deliveries when a drive delete is requested', async () => {
+    const userId = `clerk_drive_request_billing_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    vi.stubEnv('BILLING_DRIVE_MONTH_CENTS', '100');
+    vi.stubEnv('BILLING_STORAGE_GIB_MONTH_CENTS', '100');
+    vi.stubEnv('BILLING_EGRESS_GIB_CENTS', '100');
+    vi.stubEnv('BILLING_OPERATIONS_1000_CENTS', '100');
+    try {
+      await pool.query(
+        `INSERT INTO billing_accounts (account_id,plan,stripe_customer_id)
+         VALUES ($1,'developer',$2)`,
+        [fixture.accountId, `cus_${randomUUID().replaceAll('-', '')}`],
+      );
+      await pool.query(
+        `INSERT INTO billing_egress_events (id,account_id,bytes_sent,occurred_at,object_key)
+         VALUES ($1,$2,$3,now(),'objects/drive-request-billing')`,
+        [`egress-${randomUUID()}`, fixture.accountId, '107374182401'],
+      );
+      const billingRows = `
+        SELECT
+          (SELECT count(*)::int FROM billing_meter_reports
+            WHERE account_id=$1 AND reported_at IS NULL) AS reports,
+          (SELECT count(*)::int FROM billing_periods WHERE account_id=$1) AS periods`;
+      const before = await pool.query<{ reports: number; periods: number }>(billingRows, [
+        fixture.accountId,
+      ]);
+      const driveName = (
+        await pool.query<{ name: string }>('SELECT name FROM drives WHERE id=$1', [fixture.driveId])
+      ).rows[0]!.name;
+      const queued = await consoleRequest(userId, `drives/${fixture.driveId}`, 'DELETE', {
+        confirmation: driveName,
+      });
+      expect(queued.status).toBe(202);
+      const jobId = ((await json(queued)).deletion as { id: string }).id;
+      const after = await pool.query<{ reports: number; periods: number }>(billingRows, [
+        fixture.accountId,
+      ]);
+      expect(after.rows[0]!.reports).toBe(before.rows[0]!.reports);
+      expect(after.rows[0]!.periods).toBe(before.rows[0]!.periods);
+
+      // The purge's final transaction still queues the accrued usage with the
+      // drive removal; the delivery stays pending for the billing worker.
+      await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+      await runDeletionMaintenance({ objectStore: s3, jobIds: [jobId] });
+      const drained = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM billing_meter_reports
+          WHERE account_id=$1 AND reported_at IS NULL`,
+        [fixture.accountId],
+      );
+      expect(drained.rows[0]!.n).toBe(before.rows[0]!.reports + 1);
+      expect(
+        (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+          .completed_at,
+      ).not.toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('rolls back queued deliveries and the marker when the lease expires mid-transaction', async () => {
+    const userId = `clerk_lease_marker_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    vi.stubEnv('BILLING_DRIVE_MONTH_CENTS', '100');
+    vi.stubEnv('BILLING_STORAGE_GIB_MONTH_CENTS', '100');
+    vi.stubEnv('BILLING_EGRESS_GIB_CENTS', '100');
+    vi.stubEnv('BILLING_OPERATIONS_1000_CENTS', '100');
+    const fn = `expire_marker_lease_${randomUUID().replaceAll('-', '')}`;
+    try {
+      await pool.query(
+        `INSERT INTO billing_accounts (account_id,plan,stripe_customer_id)
+         VALUES ($1,'developer',$2)`,
+        [fixture.accountId, `cus_${randomUUID().replaceAll('-', '')}`],
+      );
+      const queued = await consoleRequest(userId, 'account', 'DELETE', {
+        confirmation: 'DELETE MY ACCOUNT',
+      });
+      const jobId = ((await json(queued)).deletion as { id: string }).id;
+      await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+      await pool.query(
+        `INSERT INTO billing_egress_events (id,account_id,bytes_sent,occurred_at,object_key)
+         VALUES ($1,$2,$3,now(),'objects/lease-expired-marker')`,
+        [`egress-${randomUUID()}`, fixture.accountId, '107374182401'],
+      );
+      const baselineRows = `
+        SELECT
+          (SELECT COALESCE(jsonb_agg(row_to_json(r) ORDER BY r.id), '[]'::jsonb)
+             FROM billing_meter_reports r WHERE r.account_id=$1) AS reports,
+          (SELECT COALESCE(jsonb_agg(row_to_json(p) ORDER BY p.period_start), '[]'::jsonb)
+             FROM billing_periods p WHERE p.account_id=$1) AS periods`;
+      const baseline = await pool.query<{ reports: unknown; periods: unknown }>(baselineRows, [
+        fixture.accountId,
+      ]);
+      // Test-only deterministic seam: expire this job's lease inside the
+      // marker transaction — after the queued report insert, before the
+      // conditional checkpoint write. The trigger is scoped to this account's
+      // report rows so inserts from other suites cannot expire the lease
+      // early. The marker UPDATE must then match zero rows and roll the
+      // whole transaction back.
+      await pool.query(`CREATE OR REPLACE FUNCTION ${fn}() RETURNS trigger AS $fn$
+        BEGIN
+          IF NEW.account_id = '${fixture.accountId}'::uuid THEN
+            UPDATE deletion_jobs SET lease_until = clock_timestamp() - interval '1 second'
+             WHERE id = '${jobId}'::uuid AND completed_at IS NULL;
+          END IF;
+          RETURN NEW;
+        END $fn$ LANGUAGE plpgsql`);
+      await pool.query(
+        `CREATE TRIGGER ${fn}_trg AFTER INSERT ON billing_meter_reports
+         FOR EACH ROW EXECUTE FUNCTION ${fn}()`,
+      );
+      const drainBilling = vi.fn(async () => undefined);
+      try {
+        await runDeletionMaintenance({
+          objectStore: s3,
+          closeBilling: vi.fn(async () => true),
+          drainBilling,
+          deleteIdentity: vi.fn(async () => undefined),
+          jobIds: [jobId],
+        });
+      } finally {
+        await pool.query(`DROP TRIGGER IF EXISTS ${fn}_trg ON billing_meter_reports`);
+        await pool.query(`DROP FUNCTION IF EXISTS ${fn}()`);
+      }
+
+      // Both halves rolled back: no marker, and the reports/periods row sets
+      // are byte-identical to the pre-purge baseline. If the deliveries were
+      // queued in an earlier committed transaction the new report would
+      // still be here. The job stays active for a later retry and no
+      // provider drain ever ran.
+      const state = await pool.query<{
+        completed_at: Date | null;
+        irreversible_started_at: Date | null;
+        last_error: string | null;
+      }>('SELECT completed_at,irreversible_started_at,last_error FROM deletion_jobs WHERE id=$1', [
+        jobId,
+      ]);
+      expect(state.rows[0]?.completed_at).toBeNull();
+      expect(state.rows[0]?.irreversible_started_at).toBeNull();
+      expect(state.rows[0]?.last_error).toBe('Deletion cleanup is retryable.');
+      expect(drainBilling).not.toHaveBeenCalled();
+      const after = await pool.query<{ reports: unknown; periods: unknown }>(baselineRows, [
+        fixture.accountId,
+      ]);
+      expect(after.rows[0]!.reports).toEqual(baseline.rows[0]!.reports);
+      expect(after.rows[0]!.periods).toEqual(baseline.rows[0]!.periods);
+      expect(
+        (await pool.query('SELECT 1 FROM accounts WHERE id=$1', [fixture.accountId])).rowCount,
+      ).toBe(1);
     } finally {
       vi.unstubAllEnvs();
     }

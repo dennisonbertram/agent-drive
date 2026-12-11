@@ -225,11 +225,19 @@ async function markAccountIrreversible(
     );
     if (!claim.rowCount) throw new Error('Deletion claim expired.');
     await beforeMarker?.(client);
-    await client.query(
+    // The callback above can run long enough for the lease to expire, so the
+    // marker write re-verifies the exact claimed lease — plus completion and
+    // expiry — at write time. Zero rows means this worker no longer owns the
+    // job: throw so the marker and every queued delivery roll back together
+    // and a live claimant retries instead of this worker draining providers
+    // for a claim it lost.
+    const marked = await client.query(
       `UPDATE deletion_jobs SET irreversible_started_at=COALESCE(irreversible_started_at, now())
-        WHERE id=$1`,
-      [job.id],
+        WHERE id=$1 AND lease_until=$2::timestamptz AND completed_at IS NULL
+          AND lease_until > clock_timestamp()`,
+      [job.id, job.lease_until],
     );
+    if (!marked.rowCount) throw new Error('Deletion claim expired.');
   });
 }
 
@@ -281,11 +289,17 @@ async function markDriveIrreversible(job: DeletionJob) {
       );
       if (!accountDone.rowCount) throw new Error('Deletion target is not marked for deletion.');
     }
-    await client.query(
+    // Same write-time lease re-check as markAccountIrreversible: the
+    // account-purge evidence lookup above can outlive the lease, and an
+    // expired claim must roll back rather than commit a marker this worker
+    // no longer owns.
+    const marked = await client.query(
       `UPDATE deletion_jobs SET irreversible_started_at=COALESCE(irreversible_started_at, now())
-        WHERE id=$1`,
-      [job.id],
+        WHERE id=$1 AND lease_until=$2::timestamptz AND completed_at IS NULL
+          AND lease_until > clock_timestamp()`,
+      [job.id, job.lease_until],
     );
+    if (!marked.rowCount) throw new Error('Deletion claim expired.');
   });
 }
 
@@ -742,7 +756,10 @@ export async function runDeletionMaintenance(adapters: Adapters = {}) {
   // active-purge retry would fail closed forever while objects leak. A
   // clean sweep clears last_error and stamps last_swept_at, the durable
   // terminal checkpoint; the job then finishes its 24-hour tail and stops
-  // being selected.
+  // being selected. The claim itself marks every completed job dirty, so a
+  // worker that dies after claiming — before any checkpoint or catch-path
+  // update can run — still leaves the job eligible beyond the tail instead
+  // of stranding it with a recent last_swept_at and a NULL last_error.
   const jobs = await getPool().query<DeletionJob>(
     `WITH active_jobs AS (
        SELECT id FROM deletion_jobs
@@ -765,7 +782,9 @@ export async function runDeletionMaintenance(adapters: Adapters = {}) {
         FOR UPDATE SKIP LOCKED LIMIT 2
      )
      UPDATE deletion_jobs SET lease_until=clock_timestamp()+interval '10 minutes',
-         last_attempt_at=clock_timestamp()
+         last_attempt_at=clock_timestamp(),
+         last_error=CASE WHEN completed_at IS NOT NULL
+                         THEN 'Deletion cleanup is retryable.' ELSE last_error END
       WHERE id IN (SELECT id FROM active_jobs UNION ALL SELECT id FROM sweep_jobs)
      RETURNING id, kind, target_id, account_id, lease_until::text AS lease_until, completed_at`,
     [adapters.jobIds ?? null],
