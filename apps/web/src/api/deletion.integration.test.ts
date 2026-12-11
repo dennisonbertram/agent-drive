@@ -2668,4 +2668,313 @@ describe('deletion lifecycle', () => {
     expect(request.rows[0]?.status).toBe('denied');
     expect(request.rows[0]?.approved_offer_id).toBeNull();
   });
+
+  it('preserves objects a transferred drive still references under the old account prefix', async () => {
+    const userId = `e2e_${randomUUID()}`;
+    const survivorUserId = `e2e_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    const survivor = await createConsoleFixture(survivorUserId);
+    // Simulate the partner-claim merge's durable effect: the drive row and
+    // its agents move to the surviving account (mergeInto reassigns
+    // agents.account_id without changing agent ids, so versions.agent_id
+    // stays valid) while versions and pending uploads keep object keys under
+    // the deleted account's prefix.
+    await pool.query('UPDATE drives SET account_id=$2 WHERE id=$1', [
+      fixture.driveId,
+      survivor.accountId,
+    ]);
+    // mergeInto renames on (account_id, name) collision via freeName; the
+    // id suffix keeps the simulated move collision-free like the real one.
+    await pool.query(
+      `UPDATE agents SET account_id=$2, name=name||'-'||substr(id::text,1,8)
+        WHERE account_id=$1`,
+      [fixture.accountId, survivor.accountId],
+    );
+    const versionId = randomUUID();
+    const preservedObjectKey = `objects/${fixture.accountId}/${fixture.driveId}/${versionId}`;
+    const file = await pool.query('INSERT INTO files (drive_id,path) VALUES ($1,$2) RETURNING id', [
+      fixture.driveId,
+      `/transferred-${randomUUID()}.bin`,
+    ]);
+    await pool.query(
+      `INSERT INTO versions (id,file_id,drive_id,object_key,ciphertext_size,wrapped_key,agent_id)
+       VALUES ($1,$2,$3,$4,5,'wrapped',$5)`,
+      [versionId, file.rows[0]!.id, fixture.driveId, preservedObjectKey, fixture.agentId],
+    );
+    const preservedStagingKey = `staging/${fixture.accountId}/${fixture.driveId}/${randomUUID()}`;
+    await pool.query(
+      `INSERT INTO upload_intents
+         (api_key_id,account_id,agent_id,drive_id,path,staging_key,ciphertext_size,wrapped_key,
+          conditional_mode,expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,7,'wrapped','unconditional',now()+interval '1 hour')`,
+      [
+        survivor.keyId,
+        survivor.accountId,
+        survivor.agentId,
+        fixture.driveId,
+        `/pending-${randomUUID()}.bin`,
+        preservedStagingKey,
+      ],
+    );
+    const orphanObjectKey = `objects/${fixture.accountId}/${fixture.driveId}/${randomUUID()}`;
+    const orphanAccountKey = `objects/${fixture.accountId}/${randomUUID()}`;
+    const orphanStagingKey = `staging/${fixture.accountId}/${randomUUID()}`;
+    for (const key of [
+      preservedObjectKey,
+      preservedStagingKey,
+      orphanObjectKey,
+      orphanAccountKey,
+      orphanStagingKey,
+    ])
+      await putVersionedObject(key, 'payload');
+
+    const queued = await consoleRequest(userId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    expect(queued.status).toBe(202);
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    await runDeletionMaintenance({
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      drainBilling: vi.fn(async () => {
+        await pool.query('UPDATE billing_meter_reports SET reported_at=now() WHERE account_id=$1', [
+          fixture.accountId,
+        ]);
+      }),
+      deleteIdentity: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    });
+
+    // The account and its job completed; every unreferenced object under its
+    // prefixes is gone while the two keys the surviving drive still references
+    // are preserved byte-for-byte.
+    expect(
+      (await pool.query('SELECT 1 FROM accounts WHERE id=$1', [fixture.accountId])).rowCount,
+    ).toBe(0);
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).not.toBeNull();
+    for (const key of [preservedObjectKey, preservedStagingKey])
+      expect(
+        (await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))).ContentLength,
+      ).toBe('payload'.length);
+    for (const [prefix, kept] of [
+      [`objects/${fixture.accountId}/`, preservedObjectKey],
+      [`staging/${fixture.accountId}/`, preservedStagingKey],
+    ] as const) {
+      const listed = await s3.send(
+        new ListObjectVersionsCommand({ Bucket: bucket, Prefix: prefix }),
+      );
+      expect(
+        [...(listed.Versions ?? []), ...(listed.DeleteMarkers ?? [])].map((entry) => entry.Key),
+      ).toEqual([kept]);
+    }
+
+    // The completed-job sweep applies the same reference check: a late orphan
+    // is reclaimed while the transferred drive's objects still survive.
+    await putVersionedObject(`objects/${fixture.accountId}/late-orphan`, 'late');
+    await pool.query(
+      `UPDATE deletion_jobs SET last_swept_at=now()-interval '2 minutes',lease_until=NULL
+        WHERE id=$1`,
+      [jobId],
+    );
+    await runDeletionMaintenance({ objectStore: s3, jobIds: [jobId] });
+    const swept = await pool.query<{ last_error: string | null }>(
+      'SELECT last_error FROM deletion_jobs WHERE id=$1',
+      [jobId],
+    );
+    expect(swept.rows[0]!.last_error).toBeNull();
+    for (const key of [preservedObjectKey, preservedStagingKey])
+      expect(
+        (await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))).ContentLength,
+      ).toBe('payload'.length);
+    const afterSweep = await s3.send(
+      new ListObjectVersionsCommand({ Bucket: bucket, Prefix: `objects/${fixture.accountId}/` }),
+    );
+    expect(
+      [...(afterSweep.Versions ?? []), ...(afterSweep.DeleteMarkers ?? [])].map(
+        (entry) => entry.Key,
+      ),
+    ).toEqual([preservedObjectKey]);
+  });
+
+  it('reclaims pending-only transferred-drive staging under the former owner prefix', async () => {
+    const survivorUserId = `e2e_${randomUUID()}`;
+    const bystanderUserId = `e2e_${randomUUID()}`;
+    const survivor = await createConsoleFixture(survivorUserId);
+    const bystander = await createConsoleFixture(bystanderUserId);
+    // mergeInto's durable effect with no committed versions: the drive and
+    // its uncommitted upload intents moved to the surviving account while
+    // staged bytes keep keys under staging/<former-owner>/<drive>/. With no
+    // version rows there is nothing to re-derive that prefix from, so
+    // foreignPrefixes must also read live upload intents — otherwise the
+    // survivor's purge never visits it and the staged bytes leak.
+    const formerOwner = randomUUID();
+    const transferredDrive = await pool.query(
+      'INSERT INTO drives (account_id,name) VALUES ($1,$2) RETURNING id',
+      [survivor.accountId, `drive-${randomUUID()}`],
+    );
+    const driveId = transferredDrive.rows[0]!.id as string;
+    const pendingKey = `staging/${formerOwner}/${driveId}/pending`;
+    const liveKey = `staging/${formerOwner}/${driveId}/live`;
+    const orphanKey = `staging/${formerOwner}/${driveId}/orphan`;
+    // The survivor's own pending upload: its intent cascades with the account
+    // purge, so the staged bytes must be reclaimed with it.
+    await pool.query(
+      `INSERT INTO upload_intents
+         (api_key_id,account_id,agent_id,drive_id,path,staging_key,ciphertext_size,wrapped_key,
+          conditional_mode,expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,7,'wrapped','unconditional',now()+interval '1 hour')`,
+      [
+        survivor.keyId,
+        survivor.accountId,
+        survivor.agentId,
+        driveId,
+        `/pending-${randomUUID()}.bin`,
+        pendingKey,
+      ],
+    );
+    // A live intent owned by another account still references a key under the
+    // same former-owner prefix; that object must survive byte-for-byte. Its
+    // drive_id stays on the bystander's own drive: upload_intents.drive_id
+    // cascades, so pointing it at the purged drive would delete the intent
+    // row along with the account instead of preserving the reference.
+    await pool.query(
+      `INSERT INTO upload_intents
+         (api_key_id,account_id,agent_id,drive_id,path,staging_key,ciphertext_size,wrapped_key,
+          conditional_mode,expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,7,'wrapped','unconditional',now()+interval '1 hour')`,
+      [
+        bystander.keyId,
+        bystander.accountId,
+        bystander.agentId,
+        bystander.driveId,
+        `/live-${randomUUID()}.bin`,
+        liveKey,
+      ],
+    );
+    for (const key of [pendingKey, liveKey, orphanKey]) await putVersionedObject(key, 'payload');
+
+    const queued = await consoleRequest(survivorUserId, 'account', 'DELETE', {
+      confirmation: 'DELETE MY ACCOUNT',
+    });
+    expect(queued.status).toBe(202);
+    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+    await runDeletionMaintenance({
+      objectStore: s3,
+      closeBilling: vi.fn(async () => true),
+      drainBilling: vi.fn(async () => {
+        await pool.query('UPDATE billing_meter_reports SET reported_at=now() WHERE account_id=$1', [
+          survivor.accountId,
+        ]);
+      }),
+      deleteIdentity: vi.fn(async () => undefined),
+      jobIds: [jobId],
+    });
+
+    // The survivor's account and job completed; its own pending bytes and the
+    // unreferenced orphan under the former owner's prefix are gone, while the
+    // bystander's intent row and its staged object are untouched.
+    expect(
+      (await pool.query('SELECT 1 FROM accounts WHERE id=$1', [survivor.accountId])).rowCount,
+    ).toBe(0);
+    expect(
+      (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+        .completed_at,
+    ).not.toBeNull();
+    expect(
+      (await pool.query('SELECT 1 FROM upload_intents WHERE staging_key=$1', [liveKey])).rowCount,
+    ).toBe(1);
+    expect(
+      (await pool.query('SELECT 1 FROM upload_intents WHERE staging_key=$1', [pendingKey]))
+        .rowCount,
+    ).toBe(0);
+    const listed = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: `staging/${formerOwner}/${driveId}/`,
+      }),
+    );
+    expect(
+      [...(listed.Versions ?? []), ...(listed.DeleteMarkers ?? [])].map((entry) => entry.Key),
+    ).toEqual([liveKey]);
+  });
+
+  it('queues usage reports for every billing month the deletion grace period spans', async () => {
+    const userId = `clerk_boundary_${randomUUID()}`;
+    const fixture = await createConsoleFixture(userId);
+    vi.stubEnv('BILLING_DRIVE_MONTH_CENTS', '100');
+    vi.stubEnv('BILLING_STORAGE_GIB_MONTH_CENTS', '100');
+    vi.stubEnv('BILLING_EGRESS_GIB_CENTS', '100');
+    vi.stubEnv('BILLING_OPERATIONS_1000_CENTS', '100');
+    try {
+      await pool.query(
+        `INSERT INTO billing_accounts (account_id,plan,stripe_customer_id)
+         VALUES ($1,'developer',$2)`,
+        [fixture.accountId, `cus_${randomUUID().replaceAll('-', '')}`],
+      );
+      // Usage accrued in the month before the request month. Moving
+      // deleting_at back across the boundary makes the grace window span two
+      // billing months; the worker must bill the earlier month even though it
+      // has no billing_periods row of its own.
+      await pool.query(
+        `INSERT INTO billing_egress_events (id,account_id,bytes_sent,occurred_at,object_key)
+         VALUES ($1,$2,$3,date_trunc('month',now()) - interval '1 day','objects/boundary')`,
+        [`egress-${randomUUID()}`, fixture.accountId, '107374182401'],
+      );
+      const queued = await consoleRequest(userId, 'account', 'DELETE', {
+        confirmation: 'DELETE MY ACCOUNT',
+      });
+      expect(queued.status).toBe(202);
+      const jobId = ((await json(queued)).deletion as { id: string }).id;
+      await pool.query(
+        `UPDATE accounts SET deleting_at = date_trunc('month',now()) - interval '1 day'
+          WHERE id=$1`,
+        [fixture.accountId],
+      );
+      await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
+      const priorStart = await pool.query<{ period_start: Date }>(
+        `SELECT date_trunc('month',now()) - interval '1 month' AS period_start`,
+      );
+      const priorStartMs = priorStart.rows[0]!.period_start.getTime();
+      // billing_meter_reports cascades away with the account row, so the
+      // queued periods are observable only while the purge is in flight —
+      // inside the post-marker dispatch, before the final account delete.
+      let reportPeriods: number[] = [];
+      await runDeletionMaintenance({
+        objectStore: s3,
+        closeBilling: vi.fn(async () => true),
+        drainBilling: vi.fn(async () => {
+          const reports = await pool.query<{ period_start: Date }>(
+            'SELECT period_start FROM billing_meter_reports WHERE account_id=$1',
+            [fixture.accountId],
+          );
+          reportPeriods = reports.rows.map((row) => row.period_start.getTime());
+          await pool.query(
+            'UPDATE billing_meter_reports SET reported_at=now() WHERE account_id=$1',
+            [fixture.accountId],
+          );
+        }),
+        deleteIdentity: vi.fn(async () => undefined),
+        jobIds: [jobId],
+      });
+      expect(
+        (await pool.query('SELECT completed_at FROM deletion_jobs WHERE id=$1', [jobId])).rows[0]!
+          .completed_at,
+      ).not.toBeNull();
+      expect(reportPeriods).toContain(priorStartMs);
+      // Receipts survive the account cascade — the durable record that every
+      // month the grace window spans was billed.
+      const receipts = await pool.query<{ period_start: Date }>(
+        'SELECT period_start FROM deletion_billing_receipts WHERE account_id=$1',
+        [fixture.accountId],
+      );
+      expect(receipts.rows.map((row) => row.period_start.getTime())).toContain(priorStartMs);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

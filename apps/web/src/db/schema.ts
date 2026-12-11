@@ -685,6 +685,16 @@ export const partnerRateLimits = pgTable(
   (table) => [check('partner_rate_limits_requests_positive', sql`${table.requests} > 0`)],
 );
 
+// Durable keyset position for the bounded partner_rate_limits hygiene pass: one
+// row per limiter namespace ('oauth-token:', 'webhook:'), advanced
+// transactionally so fresh head-of-namespace buckets cannot starve stale ones
+// behind them across maintenance invocations. Lazily created; no backfill.
+export const partnerRateLimitCleanupCursors = pgTable('partner_rate_limit_cleanup_cursors', {
+  namespace: text('namespace').primaryKey(),
+  cursor: text('cursor').notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+});
+
 // Single-use links a partner hands its user so they can attach the partner-created account to a
 // Clerk login (/claim/<token>). Only the SHA-256 of the token is stored.
 export const partnerClaimLinks = pgTable(

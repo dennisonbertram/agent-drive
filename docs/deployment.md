@@ -56,7 +56,10 @@ Migration 0015 (`file_events.seq`) takes a brief lock on `file_events` while it 
 run it in a quiet window. It fails fast after 5 seconds if blocked and is safe to retry.
 
 Migration `0036_deletion_irreversible_checkpoint` adds a nullable `irreversible_started_at`
-column to `deletion_jobs` with no backfill. Workers on the previous release ignore the
+column to `deletion_jobs` and creates `partner_rate_limit_cleanup_cursors` (the durable
+keyset position for bounded `partner_rate_limits` hygiene; rows are created lazily by the
+worker, with no backfill and no index on the hot table). Neither change backfills or
+rewrites existing rows. Workers on the previous release ignore the
 column and skip the irreversible-phase rechecks it enables, so apply it under a rollout
 gate: pause the `job=cleanup` maintenance cron (or otherwise stop deletion workers), wait
 longer than the 10-minute job lease TTL, confirm no `deletion_jobs` row still has a live
@@ -108,7 +111,22 @@ have happened. For each row, reconcile by hand:
    drive into another account without rewriting its object keys, so objects
    under `objects/<old-account>/<drive>/…` can still be live files of a drive
    the surviving account owns, and `versions.object_key` /
-   `upload_intents.staging_key` keep exact references to them. List the bucket
+   `upload_intents.staging_key` keep exact references to them.
+
+   For an account job the prefix set is not limited to the account's own id.
+   Drives transferred **into** the missing account by partner claim merges keep
+   their committed objects under `objects/<former-owner>/<drive_id>/…` and
+   pending uploads under `staging/<former-owner>/<drive_id>/…`, where
+   `<former-owner>` is a different — also deleted — account id. Because the
+   account and its drive rows are already gone, those historical prefixes
+   cannot be re-derived from live tables: enumerate them only from
+   backup/history evidence (a pre-deletion database backup, claim/merge audit
+   records, or provider-side inventory). If that evidence is unavailable,
+   keep the job blocked — do not guess at former-owner prefixes and never
+   treat an unverified prefix list as complete. Every candidate key, from any
+   prefix, still needs the per-object proof below before deletion.
+
+   List the bucket
    versions under each prefix (read-only), then prove every candidate object
    unreferenced before deleting it through the normal object-deletion path:
 
@@ -248,12 +266,16 @@ does not run the maintenance jobs.
 Deletion first denies new application access, waits at least the presigned-upload grace period,
 then purges objects and metadata. Direct S3 links/in-flight requests cannot be recalled instantly.
 Post-completion prefix sweeps continue for 24 hours after `completed_at` (alongside staging
-lifecycle rules) to remove late uploads. For both account and drive jobs `completed_at` is
+lifecycle rules) to remove late uploads. Every completed job remains sweep-eligible for
+the full first 24 hours — a clean sweep does not make it terminal early; after the cutoff,
+a job whose last sweep came back empty (`last_swept_at` stamped, `last_error` cleared) is
+no longer selected. For both account and drive jobs `completed_at` is
 durable: a non-empty or failed sweep never re-enters the active purge queue — the job keeps
 retrying through the completed-job sweep queue instead, because its target row is gone and
 the sweep is the only reclamation path. Claiming a completed job marks it dirty
 (`last_error = 'Deletion cleanup is retryable.'`) in the same statement that takes its
-lease, so a worker that dies mid-sweep still leaves the job eligible; a sweep that comes
+lease, so a worker that dies mid-sweep still leaves the job eligible beyond the cutoff;
+a sweep that comes
 back empty clears the marker and stamps `last_swept_at`, the durable terminal checkpoint
 after which the job is no longer selected. Minimal deletion IDs and hashed revoked identity
 records remain for cleanup and stale-session protection.

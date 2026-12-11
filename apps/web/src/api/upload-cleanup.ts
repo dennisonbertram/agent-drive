@@ -1,3 +1,4 @@
+import type { QueryResult, QueryResultRow } from 'pg';
 import { getPool, withTransaction } from '../db/client';
 import { deleteObject } from './storage';
 import { deleteSpentLegacyKeys } from './oauth';
@@ -105,10 +106,9 @@ export async function cleanupDeviceAuthorizations() {
 // DELETE, so a concurrent window renewal can never be erased: a row
 // mid-renewal is skipped, and a row whose window was already refreshed fails
 // the recheck. Fresh buckets consume page slots just like stale ones, so a
-// long run of permanently-active keys can defer stale keys behind them;
-// partner keys are hashes, so stale and fresh rows interleave and each
-// invocation restarts at the namespace head — bounded work per call, with
-// deferred rows picked up as their windows expire.
+// durable cursor — not a restart-at-head scan — is what keeps a run of
+// permanently-active keys from starving stale keys behind them: the cursor
+// advances over fresh and stale rows alike and wraps at the namespace end.
 //
 // Each namespace is bounded on both sides so a page is a genuine range scan
 // of the prefix alone: [prefix, successor). The successor increments the
@@ -130,19 +130,27 @@ type PartnerRateLimitPage = {
   lastPartner: string | null;
 };
 
+type Queryable = {
+  query<T extends QueryResultRow = QueryResultRow>(
+    text: string,
+    values?: unknown[],
+  ): Promise<QueryResult<T>>;
+};
+
 // One bounded page of a limiter namespace: the next `limit` partner keys in
 // primary-key order after `after` inside [prefix, successor), locked SKIP
 // LOCKED, expired buckets deleted under the same recheck. `scanned` counts
 // matching rows returned — keys outside the namespace the range scan passes
 // over never consume page slots — and `lastPartner` is the keyset cursor for
-// the following page.
+// the following page, whether or not its row was deleted.
 async function partnerRateLimitPage(
+  client: Queryable,
   prefix: string,
   successor: string,
   after: string,
   limit: number,
 ) {
-  const result = await getPool().query<PartnerRateLimitPage>(
+  const result = await client.query<PartnerRateLimitPage>(
     `WITH candidates AS (
        SELECT partner FROM partner_rate_limits
         WHERE partner >= $2 AND partner < $3 AND partner LIKE $1 AND partner > $4
@@ -171,7 +179,7 @@ export async function cleanupPartnerRateLimits(limit = 100) {
   }
   let removed = 0;
   for (const { prefix, successor } of PARTNER_CLEANUP_PREFIXES) {
-    removed += (await partnerRateLimitPage(prefix, successor, prefix, limit)).removed;
+    removed += (await partnerRateLimitPage(getPool(), prefix, successor, prefix, limit)).removed;
   }
   return removed;
 }
@@ -179,10 +187,67 @@ export async function cleanupPartnerRateLimits(limit = 100) {
 // Bound the work one maintenance invocation can do: batchSize caps rows per
 // page and this caps pages per namespace per call, so a large backlog is
 // drained over successive cron runs instead of holding the worker
-// indefinitely. A page that comes back short means the namespace is
-// exhausted and the pass moves on; a full page advances the keyset cursor so
-// the next page resumes past rows this invocation already scanned.
+// indefinitely.
 const PARTNER_RATE_LIMIT_MAX_BATCHES = 10;
+
+// One namespace pass inside a single transaction: the cursor row is created
+// lazily, locked FOR UPDATE for the whole pass (serializing concurrent
+// cleaners so the second resumes where the first committed rather than
+// rescanning the same range), advanced past every scanned key — stale or
+// fresh — and persisted with the deletes atomically, so a crash rolls the
+// pass back and the next invocation simply rescans. A short page means the
+// exclusive successor bound was reached: the first one wraps the scan back
+// to the namespace head within the same invocation's page budget, the second
+// means a full cycle completed and the durable position resets to the head.
+async function cleanupPartnerNamespace(
+  prefix: string,
+  successor: string,
+  batchSize: number,
+  maxBatches: number,
+) {
+  return withTransaction(async (client) => {
+    await client.query(
+      `INSERT INTO partner_rate_limit_cleanup_cursors (namespace, cursor)
+       VALUES ($1, $1)
+       ON CONFLICT (namespace) DO NOTHING`,
+      [prefix],
+    );
+    const cursor = await client.query<{ cursor: string }>(
+      `SELECT cursor FROM partner_rate_limit_cleanup_cursors
+        WHERE namespace = $1
+        FOR UPDATE`,
+      [prefix],
+    );
+    let after = cursor.rows[0]!.cursor;
+    // A cursor outside the namespace bounds (hand-edited or left by an older
+    // namespace layout) restarts at the head; it can never skip the range.
+    if (after < prefix || after >= successor) after = prefix;
+
+    let removed = 0;
+    let wrapped = false;
+    let cycleComplete = false;
+    for (let batch = 0; batch < maxBatches && !cycleComplete; batch += 1) {
+      const page = await partnerRateLimitPage(client, prefix, successor, after, batchSize);
+      removed += page.removed;
+      if (page.lastPartner !== null) after = page.lastPartner;
+      if (page.scanned < batchSize) {
+        if (wrapped) cycleComplete = true;
+        else {
+          wrapped = true;
+          after = prefix;
+        }
+      }
+    }
+    const nextCursor = cycleComplete ? prefix : after;
+    await client.query(
+      `UPDATE partner_rate_limit_cleanup_cursors
+          SET cursor = $2, updated_at = now()
+        WHERE namespace = $1`,
+      [prefix, nextCursor],
+    );
+    return removed;
+  });
+}
 
 export async function cleanupAllPartnerRateLimits(
   batchSize = 100,
@@ -193,13 +258,7 @@ export async function cleanupAllPartnerRateLimits(
   }
   let total = 0;
   for (const { prefix, successor } of PARTNER_CLEANUP_PREFIXES) {
-    let after: string = prefix;
-    for (let batch = 0; batch < maxBatches; batch += 1) {
-      const page = await partnerRateLimitPage(prefix, successor, after, batchSize);
-      total += page.removed;
-      if (page.scanned < batchSize) break;
-      after = page.lastPartner!;
-    }
+    total += await cleanupPartnerNamespace(prefix, successor, batchSize, maxBatches);
   }
   return total;
 }

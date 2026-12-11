@@ -61,11 +61,130 @@ async function assertSweepClaim(job: Pick<DeletionJob, 'id' | 'lease_until'>) {
   if (!claim.rowCount) throw new Error('Deletion claim expired.');
 }
 
+// Exact object keys under `prefix` that live rows still reference through a
+// different account. A drive moved by a partner claim merge keeps its
+// versions.object_key and uncommitted upload_intents.staging_key pointing at
+// the former owner's prefix, and those bytes belong to the surviving account:
+// a prefix sweep must skip them rather than trusting the prefix alone.
+// Committed intents are excluded — their staging bytes are garbage once the
+// version row exists. Returns an empty set when nothing foreign is referenced,
+// which is every ordinary purge.
+async function foreignReferencedKeys(prefix: string, ownerAccountId: string) {
+  const { rows } = await getPool().query<{ key: string }>(
+    `SELECT v.object_key AS key
+       FROM versions v JOIN drives d ON d.id = v.drive_id
+      WHERE v.object_key LIKE $1 AND d.account_id <> $2::uuid
+     UNION
+     SELECT u.staging_key
+       FROM upload_intents u JOIN drives d ON d.id = u.drive_id
+      WHERE u.staging_key LIKE $1 AND u.committed_version_id IS NULL
+        AND (u.account_id <> $2::uuid OR d.account_id <> $2::uuid)`,
+    [`${prefix}%`, ownerAccountId],
+  );
+  return new Set(rows.map((row) => row.key));
+}
+
+// Listing pages one guarded pass may walk per call. Preserved keys are skipped
+// by set membership, not by cursor, so each call re-lists them from the head;
+// the budget only needs to cover the preserved set itself, which in practice
+// is empty or a single transferred drive's objects.
+const PRESERVE_SCAN_PAGE_LIMIT = 100;
+
+// purgePrefix variant for prefixes holding keys another account still
+// references: paginates the whole prefix with S3 key markers (the plain
+// purgePrefix re-lists from the head because deleted rows shrink it; preserved
+// rows never do), deletes every unpreserved entry in bounded batches, and
+// reports empty only after a full scan finds nothing left to remove.
+async function purgePrefixPreserving(
+  store: S3Client,
+  prefix: string,
+  preserved: ReadonlySet<string>,
+  beforeBatch?: () => Promise<void>,
+) {
+  let removed = 0;
+  let pages = 0;
+  let useVersions = versionListingSupported;
+  let keyMarker: string | undefined;
+  let versionIdMarker: string | undefined;
+  let continuationToken: string | undefined;
+  while (pages < PRESERVE_SCAN_PAGE_LIMIT && removed < batchSize) {
+    pages += 1;
+    let entries: Array<{ Key: string; VersionId?: string | undefined }>;
+    let truncated: boolean;
+    if (useVersions) {
+      try {
+        const listed = await store.send(
+          new ListObjectVersionsCommand({
+            Bucket: storageBucket(),
+            Prefix: prefix,
+            MaxKeys: batchSize,
+            ...(keyMarker !== undefined
+              ? { KeyMarker: keyMarker, VersionIdMarker: versionIdMarker }
+              : {}),
+          }),
+        );
+        entries = [...(listed.Versions ?? []), ...(listed.DeleteMarkers ?? [])]
+          .filter((entry) => entry.Key)
+          .map((entry) => ({ Key: entry.Key!, VersionId: entry.VersionId }));
+        truncated = !!listed.IsTruncated;
+        keyMarker = listed.NextKeyMarker;
+        versionIdMarker = listed.NextVersionIdMarker;
+      } catch (error) {
+        if (!isUnimplemented(error)) throw error;
+        versionListingSupported = false;
+        useVersions = false;
+        // Restart the scan on the plain listing; already-deleted objects stay
+        // gone and preserved keys are skipped again by the set.
+        keyMarker = undefined;
+        versionIdMarker = undefined;
+        continuationToken = undefined;
+        continue;
+      }
+    } else {
+      const listed = await store.send(
+        new ListObjectsV2Command({
+          Bucket: storageBucket(),
+          Prefix: prefix,
+          MaxKeys: batchSize,
+          ...(continuationToken ? { ContinuationToken: continuationToken } : {}),
+        }),
+      );
+      entries = (listed.Contents ?? []).flatMap((entry) => (entry.Key ? [{ Key: entry.Key }] : []));
+      truncated = !!listed.IsTruncated;
+      continuationToken = listed.NextContinuationToken;
+    }
+    if (!entries.length) return true;
+    const batch = entries
+      .filter((entry) => !preserved.has(entry.Key))
+      .slice(0, batchSize - removed);
+    if (batch.length) {
+      // Same re-verification as purgePrefix: a cancelled target or a lost
+      // lease must stop object deletion rather than race the check.
+      await beforeBatch?.();
+      const deleted = await store.send(
+        new DeleteObjectsCommand({
+          Bucket: storageBucket(),
+          Delete: { Objects: batch, Quiet: true },
+        }),
+      );
+      if (deleted.Errors?.length) throw new Error('Object deletion was incomplete.');
+      removed += batch.length;
+    }
+    if (!truncated) return true;
+  }
+  return false;
+}
+
 export async function purgePrefix(
   store: S3Client,
   prefix: string,
   beforeBatch?: () => Promise<void>,
+  preservedOwnerId?: string,
 ) {
+  if (preservedOwnerId) {
+    const preserved = await foreignReferencedKeys(prefix, preservedOwnerId);
+    if (preserved.size) return purgePrefixPreserving(store, prefix, preserved, beforeBatch);
+  }
   let removed = 0;
   while (removed < batchSize) {
     let useVersions = versionListingSupported;
@@ -158,21 +277,32 @@ function safeError(error: unknown) {
 /**
  * Object prefixes of the account's drives (or one drive) under another account's id: a drive moved
  * into this account by a partner claim merge keeps its earlier objects under the old account id.
- * Read from version rows, so call before the drive rows are deleted.
+ * Read from version rows and live uncommitted upload intents, so call before
+ * the drive rows are deleted.
  */
 async function foreignPrefixes(accountId: string, driveId: string | null) {
   const { rows } = await getPool().query<{ owner: string; drive_id: string }>(
     `SELECT DISTINCT split_part(v.object_key, '/', 2) AS owner, v.drive_id
        FROM versions v JOIN drives d ON d.id = v.drive_id
       WHERE d.account_id = $1 AND ($2::uuid IS NULL OR d.id = $2)
-        AND v.object_key LIKE 'objects/%' AND split_part(v.object_key, '/', 2) <> $1::text`,
+        AND v.object_key LIKE 'objects/%' AND split_part(v.object_key, '/', 2) <> $1::text
+      UNION
+      SELECT DISTINCT split_part(u.staging_key, '/', 2) AS owner, u.drive_id
+        FROM upload_intents u JOIN drives d ON d.id = u.drive_id
+       WHERE d.account_id = $1 AND ($2::uuid IS NULL OR d.id = $2)
+         AND u.committed_version_id IS NULL
+         AND u.staging_key LIKE 'staging/%'
+         AND split_part(u.staging_key, '/', 2) <> $1::text`,
     [accountId, driveId],
   );
-  // ponytail: former owners are read from version object keys, so an orphan object under
-  // objects/<former>/<drive>/ survives only if a commit's copy succeeded and both its DB insert
-  // and cleanup delete failed, in a drive with no versions under that prefix. The post-deletion
-  // sweep cannot re-derive these (rows are gone). Upgrade path: a drives.former_account_ids
-  // column written by the merge and read here and by the sweep.
+  // ponytail: former owners are read from version object keys and live
+  // uncommitted staging keys, so an orphan object under
+  // objects/<former>/<drive>/ or staging/<former>/<drive>/ survives only if a
+  // commit's copy succeeded and both its DB insert and cleanup delete failed,
+  // in a drive with no versions or pending uploads under that prefix. The
+  // post-deletion sweep cannot re-derive these (rows are gone). Upgrade path:
+  // a drives.former_account_ids column written by the merge and read here and
+  // by the sweep.
   return rows.flatMap((row) => [
     `objects/${row.owner}/${row.drive_id}/`,
     `staging/${row.owner}/${row.drive_id}/`,
@@ -364,7 +494,7 @@ async function purgeForeign(
   let empty = true;
   for (const prefix of await foreignPrefixes(job.account_id, driveId)) {
     await renewClaim(job);
-    empty = (await purgePrefix(store, prefix, beforeBatch)) && empty;
+    empty = (await purgePrefix(store, prefix, beforeBatch, job.account_id)) && empty;
   }
   return empty;
 }
@@ -392,12 +522,14 @@ async function purgeDrive(store: S3Client, job: DeletionJob) {
     store,
     `objects/${job.account_id}/${job.target_id}/`,
     guard,
+    job.account_id,
   );
   await renewClaim(job);
   const stagingEmpty = await purgePrefix(
     store,
     `staging/${job.account_id}/${job.target_id}/`,
     guard,
+    job.account_id,
   );
   const foreignEmpty = await purgeForeign(store, job, job.target_id, guard);
   if (!objectEmpty || !stagingEmpty || !foreignEmpty) return false;
@@ -473,9 +605,9 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
     await assertAccountPurgeActive(job);
     const guard = accountPurgeGuard(job);
     await renewClaim(job);
-    const objectsEmpty = await purgePrefix(store, `objects/${targetId}/`, guard);
+    const objectsEmpty = await purgePrefix(store, `objects/${targetId}/`, guard, targetId);
     await renewClaim(job);
-    const stagingEmpty = await purgePrefix(store, `staging/${targetId}/`, guard);
+    const stagingEmpty = await purgePrefix(store, `staging/${targetId}/`, guard, targetId);
     await assertAccountPurgeActive(job);
     return objectsEmpty && stagingEmpty;
   }
@@ -504,7 +636,25 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
   // deliveries before the purge continues. No provider call runs inside the
   // transaction and no transaction is held across drainOutboxes.
   await markAccountIrreversible(job, targetId, async (client) => {
-    const periodStarts = [undefined, ...periods.rows.map((row) => row.period_start)];
+    // Enumerate every billing month from the deletion request month
+    // (deleting_at is stamped by the same request transaction as the job)
+    // through the month before the current one — not only months that
+    // already have a billing_periods row — so a grace period crossing a
+    // month boundary cannot omit usage that never got its own period row.
+    // billingState is idempotent per period, so overlapping the existing
+    // rows costs nothing; months before the request stay covered by them.
+    const windowMonths = await client.query<{ period_start: Date }>(
+      `SELECT generate_series(
+          date_trunc('month', $1::timestamptz),
+          date_trunc('month', now()) - interval '1 month',
+          interval '1 month') AS period_start`,
+      [account.rows[0]!.deleting_at],
+    );
+    const periodStarts = [
+      undefined,
+      ...windowMonths.rows.map((row) => row.period_start),
+      ...periods.rows.map((row) => row.period_start),
+    ];
     for (const periodStart of periodStarts) {
       const state = await billingState(client, targetId, periodStart, { allowDeleting: true });
       await queueBillingDeliveries(client, state, { notify: false });
@@ -610,9 +760,9 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
   }
   const guard = accountPurgeGuard(job);
   await renewClaim(job);
-  const objectsEmpty = await purgePrefix(store, `objects/${targetId}/`, guard);
+  const objectsEmpty = await purgePrefix(store, `objects/${targetId}/`, guard, targetId);
   await renewClaim(job);
-  const stagingEmpty = await purgePrefix(store, `staging/${targetId}/`, guard);
+  const stagingEmpty = await purgePrefix(store, `staging/${targetId}/`, guard, targetId);
   const foreignEmpty = await purgeForeign(store, job, null, guard);
   if (!objectsEmpty || !stagingEmpty || !foreignEmpty) return false;
   const accountRemoved = await withTransaction(async (client) => {
@@ -643,7 +793,21 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
       'SELECT period_start FROM billing_periods WHERE account_id=$1 ORDER BY period_start',
       [targetId],
     );
-    for (const periodStart of [undefined, ...periods.rows.map((row) => row.period_start)]) {
+    // Same request-month window as the marker transaction: receipts must
+    // cover every month the grace period can bill, including months that
+    // only gained a billing_periods row moments ago or never had usage.
+    const windowMonths = await client.query<{ period_start: Date }>(
+      `SELECT generate_series(
+          date_trunc('month', $1::timestamptz),
+          date_trunc('month', now()) - interval '1 month',
+          interval '1 month') AS period_start`,
+      [locked.rows[0]!.deleting_at],
+    );
+    for (const periodStart of [
+      undefined,
+      ...windowMonths.rows.map((row) => row.period_start),
+      ...periods.rows.map((row) => row.period_start),
+    ]) {
       const state = await billingState(client, targetId, periodStart, { allowDeleting: true });
       const quote = await queueBillingDeliveries(client, state, { notify: false });
       await client.query(
@@ -818,7 +982,9 @@ export async function runDeletionMaintenance(adapters: Adapters = {}) {
           // completed job immediately before dispatch; a lost lease or a job
           // that finalized elsewhere stops the sweep rather than deleting for
           // a claim it no longer holds.
-          empty = (await purgePrefix(store, prefix, () => assertSweepClaim(job))) && empty;
+          empty =
+            (await purgePrefix(store, prefix, () => assertSweepClaim(job), job.account_id)) &&
+            empty;
         }
         if (empty) {
           const swept = await getPool().query(

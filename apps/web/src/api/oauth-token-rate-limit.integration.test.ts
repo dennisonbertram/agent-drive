@@ -27,9 +27,22 @@ const REDIRECT = 'https://claude.ai/api/mcp/auth_callback';
 const deviceTokenGrant = 'urn:ietf:params:oauth:grant-type:device_code';
 let ipCounter = 0;
 
+// Every request IP is derived from this run's suffix: fixed cases and the
+// per-call alternates all live under one synthetic 2001:db8::/32 prefix that
+// no other run or suite can share, so a leftover bucket from an interrupted
+// run can never satisfy or exhaust this run's budget. usedIps feeds the
+// exact-key cleanup in afterAll.
+const ipStem = suffix.replaceAll('_', '').slice(0, 8);
+const usedIps = new Set<string>();
+const testIp = (n: number) => {
+  const ip = `2001:db8:${ipStem.slice(0, 4)}:${ipStem.slice(4)}::${n.toString(16)}`;
+  usedIps.add(ip);
+  return ip;
+};
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const json = async (response: Response) => (await response.json()) as Record<string, any>;
-const nextIp = () => `203.0.113.${(ipCounter += 1)}`;
+const nextIp = () => testIp((ipCounter += 1));
 const sha256hex = (value: string) => createHash('sha256').update(value).digest('hex');
 
 // Real limiter keys are '<namespace>:' + 64 lowercase hex chars (device.ts,
@@ -107,7 +120,16 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await pool.query('DELETE FROM partner_rate_limits WHERE partner LIKE $1', ['oauth-token:%']);
+  // Exact-key cleanup only: this file's probe rows carry the run suffix and
+  // its token-endpoint rows are the sha256 keys of the synthetic IPs it used.
+  // A namespace-wide delete would erase buckets other suites are exercising.
+  const tokenKeys = [...usedIps].map((ip) => `oauth-token:${sha256hex(ip)}`);
+  await pool.query(
+    `DELETE FROM partner_rate_limits
+      WHERE partner = ANY($1::text[])
+         OR (partner LIKE 'oauth-token:%' AND position($2 in partner) > 0)`,
+    [tokenKeys, suffix],
+  );
   if (startedCodes.length)
     await pool.query('DELETE FROM device_authorizations WHERE user_code = ANY($1::text[])', [
       startedCodes,
@@ -122,16 +144,19 @@ afterAll(async () => {
 // token limit is pinned too: integration files share one worker process, so an
 // ambient or leaked OAUTH_TOKEN_REQUESTS_PER_MINUTE must never decide a test.
 // Tests that exercise specific budgets override it inside the test body.
-beforeEach(() => {
+beforeEach(async () => {
   vi.stubEnv('VERCEL', '1');
   vi.stubEnv('OAUTH_TOKEN_REQUESTS_PER_MINUTE', '600');
+  // The durable limiter cursor persists across tests; reset it so each test's
+  // bounded pass starts at the namespace head like a fresh install.
+  await pool.query('DELETE FROM partner_rate_limit_cleanup_cursors');
 });
 
 describe('oauth token endpoint rate limit', () => {
   it('limits every grant on the token endpoint by client IP before parsing the body', async () => {
     vi.stubEnv('OAUTH_TOKEN_REQUESTS_PER_MINUTE', '3');
     try {
-      const ip = '198.51.100.60';
+      const ip = testIp(0xf0);
       const grant = {
         grant_type: deviceTokenGrant,
         device_code: 'bogus-device-code',
@@ -176,7 +201,7 @@ describe('oauth token endpoint rate limit', () => {
   it('covers a real authorization_code exchange and its replay under the same budget', async () => {
     vi.stubEnv('OAUTH_TOKEN_REQUESTS_PER_MINUTE', '2');
     try {
-      const ip = '198.51.100.61';
+      const ip = testIp(0xf1);
       const client = await register();
       const { verifier, challenge } = pkce();
       const approved = await consoleCall('/oauth/approve', 'POST', {
@@ -216,7 +241,7 @@ describe('oauth token endpoint rate limit', () => {
   it('keeps ordinary shared-IP device polling usable, then recovers after the window', async () => {
     vi.stubEnv('OAUTH_TOKEN_REQUESTS_PER_MINUTE', '6');
     try {
-      const ip = '198.51.100.62';
+      const ip = testIp(0xf2);
       const first = await startPending(ip);
       const second = await startPending(ip);
       const poll = (deviceCode: string) =>
@@ -405,6 +430,119 @@ describe('oauth token endpoint rate limit', () => {
       await pool.query('DELETE FROM partner_rate_limits WHERE partner = ANY($1::text[])', [
         [freshA, freshB, stale],
       ]);
+    }
+  });
+
+  it('cannot starve stale buckets behind fresh ones across invocations', async () => {
+    // Fresh buckets sort ahead of the stale one and never expire inside the
+    // test: a restart-at-head scan would rescan them on every capped
+    // invocation and never reach the tail. The durable cursor advances past
+    // fresh rows, so a bounded number of invocations still collects it.
+    const fresh = ['a', 'b', 'c', 'd'].map((mark) => probe('oauth-token', mark));
+    const stale = probe('oauth-token', 'e');
+    try {
+      await cleanupAllPartnerRateLimits();
+      await pool.query(
+        `INSERT INTO partner_rate_limits (partner, window_start, requests) VALUES
+           ($1, now(), 1), ($2, now(), 1), ($3, now(), 1), ($4, now(), 1),
+           ($5, now() - interval '2 hours', 1)`,
+        [...fresh, stale],
+      );
+      // batchSize 2 with a one-page cap: the first two invocations scan only
+      // the fresh pairs; the third reaches and removes the stale tail row.
+      expect(await cleanupAllPartnerRateLimits(2, 1)).toBe(0);
+      expect(await cleanupAllPartnerRateLimits(2, 1)).toBe(0);
+      expect(await cleanupAllPartnerRateLimits(2, 1)).toBe(1);
+      expect(
+        (await pool.query('SELECT 1 FROM partner_rate_limits WHERE partner=$1', [stale])).rowCount,
+      ).toBe(0);
+      expect(
+        (
+          await pool.query<{ n: number }>(
+            'SELECT count(*)::int AS n FROM partner_rate_limits WHERE partner = ANY($1::text[])',
+            [fresh],
+          )
+        ).rows[0]!.n,
+      ).toBe(4);
+    } finally {
+      await pool.query('DELETE FROM partner_rate_limits WHERE partner = ANY($1::text[])', [
+        [...fresh, stale],
+      ]);
+    }
+  });
+
+  it('wraps the durable cursor back to the namespace head', async () => {
+    // Stale buckets at both ends of the namespace with the cursor parked
+    // mid-range: one invocation must finish the tail, wrap, and collect the
+    // head — proving the position is durable, not restart-at-head.
+    const head = probe('oauth-token', 'a');
+    const tail = probe('oauth-token', 'z');
+    try {
+      await cleanupAllPartnerRateLimits();
+      await pool.query(
+        `INSERT INTO partner_rate_limits (partner, window_start, requests) VALUES
+           ($1, now() - interval '2 hours', 1), ($2, now() - interval '2 hours', 1)`,
+        [head, tail],
+      );
+      // Park the cursor just before the tail key; 'y' < 'z' so the tail is
+      // still ahead while the head 'a' is behind the cursor. Fresh buckets
+      // left by earlier cases keep the namespace non-empty, so the pass needs
+      // room to scan past them and still wrap inside one invocation.
+      await pool.query(
+        `UPDATE partner_rate_limit_cleanup_cursors SET cursor = $2
+          WHERE namespace = $1`,
+        ['oauth-token:', probe('oauth-token', 'y')],
+      );
+      expect(await cleanupAllPartnerRateLimits(1000, 10)).toBe(2);
+      expect(
+        (
+          await pool.query<{ n: number }>(
+            'SELECT count(*)::int AS n FROM partner_rate_limits WHERE partner = ANY($1::text[])',
+            [[head, tail]],
+          )
+        ).rows[0]!.n,
+      ).toBe(0);
+      // A completed cycle resets the durable position to the head.
+      const cursor = await pool.query<{ cursor: string }>(
+        `SELECT cursor FROM partner_rate_limit_cleanup_cursors WHERE namespace = $1`,
+        ['oauth-token:'],
+      );
+      expect(cursor.rows[0]!.cursor).toBe('oauth-token:');
+    } finally {
+      await pool.query('DELETE FROM partner_rate_limits WHERE partner = ANY($1::text[])', [
+        [head, tail],
+      ]);
+    }
+  });
+
+  it('serializes concurrent passes on the durable cursor', async () => {
+    // Two overlapping invocations must not double-scan or skip: the cursor
+    // row lock makes the second pass resume where the first committed, and
+    // the union of removals covers every stale row exactly once.
+    const keys = ['a', 'b', 'c', 'd'].map((mark) => probe('oauth-token', mark));
+    try {
+      await cleanupAllPartnerRateLimits();
+      await pool.query(
+        `INSERT INTO partner_rate_limits (partner, window_start, requests)
+         SELECT 'oauth-token:' || $1 || mark || '-' || $2, now() - interval '2 hours', 1
+           FROM (VALUES ('a'), ('b'), ('c'), ('d')) AS marks(mark)`,
+        [ZERO_HASH, suffix],
+      );
+      const [first, second] = await Promise.all([
+        cleanupAllPartnerRateLimits(2, 10),
+        cleanupAllPartnerRateLimits(2, 10),
+      ]);
+      expect(first + second).toBe(4);
+      expect(
+        (
+          await pool.query<{ n: number }>(
+            'SELECT count(*)::int AS n FROM partner_rate_limits WHERE partner = ANY($1::text[])',
+            [keys],
+          )
+        ).rows[0]!.n,
+      ).toBe(0);
+    } finally {
+      await pool.query('DELETE FROM partner_rate_limits WHERE partner = ANY($1::text[])', [keys]);
     }
   });
 
