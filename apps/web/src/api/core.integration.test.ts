@@ -1225,7 +1225,6 @@ describe('Phase 1 core API', () => {
     expect(
       (await uploadCommit(token, owner.driveId, '/inbox/x/a.txt', bytes)).response.status,
     ).toBe(201);
-    expect((await uploadCommit(token, owner.driveId, '/inbox/x', bytes)).response.status).toBe(201);
     for (const path of ['/inbox/xy/a.txt', '/outputs/a.txt'])
       await denied(
         await request(`/drives/${owner.driveId}/put`, token, 'POST', {
@@ -1255,6 +1254,7 @@ describe('Phase 1 core API', () => {
     await denied(await post('copy', { path: '/inbox/x/c.txt', destinationPath: '/outputs/c.txt' }));
     await denied(await post('delete', { path: '/outputs/o.txt' }));
     expect((await post('delete', { path: '/inbox/x/c.txt' })).status).toBe(200);
+    expect((await uploadCommit(token, owner.driveId, '/inbox/x', bytes)).response.status).toBe(201);
     await request(`/drives/${owner.driveId}/delete`, wide, 'POST', { path: '/outputs/o.txt' });
     await denied(await post('restore', { path: '/outputs/o.txt' }));
     // Reads are not path-limited.
