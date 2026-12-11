@@ -1104,6 +1104,339 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         return (port, acceptCount, task)
     }
 
+    // MARK: - 10. Regression Tests for Review Findings
+
+    func testCreateItemDoesNotAcknowledgeNewerRemoteVersionWhenStatRacesCommit() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41013, token: "token-1")
+        let desc = try MountDescriptor(connection: conn, sessionId: session1Id)
+        let mountSession = try store.startSession(desc)
+        defer { try? mountSession.close() }
+
+        let sourceFile = dir.appendingPathComponent("upload.txt")
+        try Data("hello".utf8).write(to: sourceFile)
+
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            let op = try XCTUnwrap(sent["op"] as? String)
+            switch op {
+            case "capabilities":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "capabilities": Self.fullCapabilitiesJSON()]
+                )
+            case "openWrite":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: [
+                        "id": id, "ok": true, "handleId": "stage-race",
+                        "recoveryPath": "/tmp/race-recovery.txt", "size": 0,
+                    ]
+                )
+            case "truncate":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "size": 5]
+                )
+            case "write":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "bytesWritten": 5]
+                )
+            case "finalizeWrite":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: [
+                        "id": id, "ok": true,
+                        "version": ["id": self.version1, "path": "/upload.txt"],
+                    ]
+                )
+            case "stat":
+                // Remote edit landed between finalizeWrite and stat: newer version2 + different size.
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: [
+                        "id": id, "ok": true,
+                        "entry": [
+                            "name": "upload.txt",
+                            "kind": "file",
+                            "size": 99,
+                            "mtimeMs": 200,
+                            "versionId": self.version2,
+                            "fileId": self.fileIdA,
+                        ],
+                    ]
+                )
+            default:
+                throw BridgeClientError.malformedResponse
+            }
+        }
+
+        let refreshedParents = ThreadSafeBox<[NSFileProviderItemIdentifier]>([])
+        let state = ProviderConnectionState(
+            store: store,
+            driveId: driveId,
+            session: LifecycleStubURLProtocol.makeSession()
+        )
+        let core = ProviderCore(
+            connectionState: state,
+            identityStore: ItemIdentityStore(),
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir },
+            onConflictRefresh: { parent in refreshedParents.modify { $0.append(parent) } }
+        )
+
+        let (created, _) = try await core.createItem(
+            parentIdentifier: .rootContainer,
+            filename: "upload.txt",
+            isDirectory: false,
+            contents: sourceFile,
+            fields: [.contents],
+            progress: Progress(totalUnitCount: 5)
+        )
+        XCTAssertEqual(
+            created.itemVersion.contentVersionString,
+            version1,
+            "createItem must acknowledge the committed version, never a newer remote edit from stat"
+        )
+        XCTAssertEqual(created.documentSize?.int64Value, 5)
+        XCTAssertEqual(refreshedParents.value, [.rootContainer])
+    }
+
+    func testFolderChangeEnumerationReportsMovedFileAsUpdateInsteadOfDeletingGlobalId() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41014, token: "token-1")
+        let desc = try MountDescriptor(connection: conn, sessionId: session1Id)
+        let mountSession = try store.startSession(desc)
+        defer { try? mountSession.close() }
+
+        let fileState = ThreadSafeBox<(path: String, version: String)>((path: "/work/report.txt", version: version1))
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            let op = try XCTUnwrap(sent["op"] as? String)
+            switch op {
+            case "capabilities":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "capabilities": Self.fullCapabilitiesJSON()]
+                )
+            case "list":
+                let listPath = sent["path"] as? String
+                let current = fileState.value
+                var entries: [[String: Any]] = []
+                if listPath == "/" {
+                    entries.append(["name": "work", "kind": "directory", "size": 0, "mtimeMs": 10])
+                    entries.append(["name": "archive", "kind": "directory", "size": 0, "mtimeMs": 10])
+                } else if listPath == ItemPath.parentPath(for: current.path) {
+                    entries.append([
+                        "name": (current.path as NSString).lastPathComponent,
+                        "kind": "file",
+                        "size": 12,
+                        "mtimeMs": 20,
+                        "versionId": current.version,
+                        "fileId": self.fileIdA,
+                    ])
+                }
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "entries": entries, "nextCursor": NSNull()]
+                )
+            case "stat":
+                let path = sent["path"] as? String
+                let current = fileState.value
+                if path == current.path {
+                    return try LifecycleStubURLProtocol.jsonResponse(
+                        url: request.url!,
+                        json: [
+                            "id": id,
+                            "ok": true,
+                            "entry": [
+                                "name": (current.path as NSString).lastPathComponent,
+                                "kind": "file",
+                                "size": 12,
+                                "mtimeMs": 20,
+                                "versionId": current.version,
+                                "fileId": self.fileIdA,
+                            ],
+                        ]
+                    )
+                }
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": false, "errno": "ENOENT"]
+                )
+            case "rename":
+                let dest = try XCTUnwrap(sent["destinationPath"] as? String)
+                fileState.set((path: dest, version: self.version2))
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: [
+                        "id": id,
+                        "ok": true,
+                        "entry": ["id": self.fileIdA, "path": dest, "versionId": self.version2],
+                    ]
+                )
+            default:
+                throw BridgeClientError.malformedResponse
+            }
+        }
+
+        let state = ProviderConnectionState(
+            store: store,
+            driveId: driveId,
+            session: LifecycleStubURLProtocol.makeSession()
+        )
+        let identity = ItemIdentityStore()
+        let core = ProviderCore(
+            connectionState: state,
+            identityStore: identity,
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir }
+        )
+
+        let workDirId = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/work"))
+        let archiveDirId = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/archive"))
+        let workEnumerator = try core.enumerator(for: workDirId)
+
+        let initialItems = try await enumerateAll(workEnumerator)
+        let reportItem = try XCTUnwrap(initialItems.first)
+        XCTAssertEqual(reportItem.itemIdentifier.rawValue, "f:\(fileIdA)")
+        let anchorBeforeMove = NSFileProviderSyncAnchor(rawValue: workEnumerator.currentPublishedAnchorData)
+
+        // Move /work/report.txt -> /archive/report.txt
+        _ = try await core.modifyItem(
+            identifier: reportItem.itemIdentifier,
+            parentIdentifier: archiveDirId,
+            filename: "report.txt",
+            baseVersion: reportItem.itemVersion,
+            changedFields: [.parentItemIdentifier],
+            contents: nil,
+            progress: Progress(totalUnitCount: 1)
+        )
+
+        // Refresh /work via enumerateChanges: must NOT delete f:<fileIdA>!
+        let changes = await enumerateChanges(workEnumerator, from: anchorBeforeMove)
+        XCTAssertNil(changes.error)
+        XCTAssertFalse(
+            changes.deleted.contains(reportItem.itemIdentifier),
+            "Moving a file out of /work must not emit didDeleteItems for its global stable ID"
+        )
+        let updatedReport = try XCTUnwrap(changes.updated.first(where: { $0.itemIdentifier == reportItem.itemIdentifier }))
+        XCTAssertEqual(updatedReport.parentItemIdentifier, archiveDirId)
+    }
+
+    func testCrossFolderMoveConflictSignalsBothSourceAndDestinationParents() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41015, token: "token-1")
+        let desc = try MountDescriptor(connection: conn, sessionId: session1Id)
+        let mountSession = try store.startSession(desc)
+        defer { try? mountSession.close() }
+
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            let op = try XCTUnwrap(sent["op"] as? String)
+            switch op {
+            case "capabilities":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "capabilities": Self.fullCapabilitiesJSON()]
+                )
+            case "stat":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: [
+                        "id": id,
+                        "ok": true,
+                        "entry": [
+                            "name": "report.txt",
+                            "kind": "file",
+                            "size": 12,
+                            "mtimeMs": 20,
+                            "versionId": self.version1,
+                            "fileId": self.fileIdA,
+                        ],
+                    ]
+                )
+            case "rename":
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: [
+                        "id": id,
+                        "ok": false,
+                        "errno": "ESTALE",
+                        "currentVersionId": self.version2,
+                    ]
+                )
+            default:
+                throw BridgeClientError.malformedResponse
+            }
+        }
+
+        let refreshedParents = ThreadSafeBox<[NSFileProviderItemIdentifier]>([])
+        let state = ProviderConnectionState(
+            store: store,
+            driveId: driveId,
+            session: LifecycleStubURLProtocol.makeSession()
+        )
+        let identity = ItemIdentityStore()
+        await identity.record(
+            path: "/work/report.txt",
+            entry: BridgeEntry(
+                name: "report.txt",
+                kind: "file",
+                size: 12,
+                mtimeMs: 20,
+                versionId: version1,
+                fileId: fileIdA
+            )
+        )
+        let core = ProviderCore(
+            connectionState: state,
+            identityStore: identity,
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir },
+            onConflictRefresh: { parent in refreshedParents.modify { $0.append(parent) } }
+        )
+
+        let workDirId = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/work"))
+        let archiveDirId = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/archive"))
+        let itemId = NSFileProviderItemIdentifier(ItemPath.fileIdentifier(for: fileIdA))
+        let baseVersion = NSFileProviderItemVersion(
+            contentVersion: Data(version1.utf8),
+            metadataVersion: Data("m".utf8)
+        )
+
+        do {
+            _ = try await core.modifyItem(
+                identifier: itemId,
+                parentIdentifier: archiveDirId,
+                filename: "report.txt",
+                baseVersion: baseVersion,
+                changedFields: [.parentItemIdentifier],
+                contents: nil,
+                progress: Progress(totalUnitCount: 1)
+            )
+            XCTFail("Expected ESTALE on cross-folder move")
+        } catch BridgeClientError.remoteFailure(let failure) {
+            XCTAssertEqual(failure.errno, "ESTALE")
+        }
+
+        XCTAssertEqual(
+            Set(refreshedParents.value),
+            Set([workDirId, archiveDirId]),
+            "Cross-folder move conflict must refresh both source and destination parent folders"
+        )
+    }
+
     // MARK: - Helpers
 
     private func makeTempDir() -> URL {

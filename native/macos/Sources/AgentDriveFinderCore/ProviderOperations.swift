@@ -297,11 +297,25 @@ public final class ProviderCore: Sendable {
                     capabilities: session.capabilities,
                     progress: progress
                 )
-                // Stat the newly committed file to acquire its stable server fileId immediately.
+                // Stat the newly committed file to acquire its stable server fileId immediately,
+                // but only adopt the statted entry if its versionId matches the version we just
+                // committed. If a newer remote edit landed in between, keep the committed version
+                // pinned and signal a refresh so Finder never overwrites the remote edit silently.
                 let committedEntry: BridgeEntry
                 if let statted = try? await session.bridge.stat(path: path),
                    !statted.isDirectory {
-                    committedEntry = statted
+                    if statted.versionId == result.flush.version {
+                        committedEntry = statted
+                    } else {
+                        onConflictRefresh(parentIdentifier)
+                        committedEntry = BridgeEntry(
+                            name: filename,
+                            kind: "file",
+                            size: result.size,
+                            mtimeMs: Int64(Date().timeIntervalSince1970 * 1_000),
+                            versionId: result.flush.version
+                        )
+                    }
                 } else {
                     committedEntry = BridgeEntry(
                         name: filename,
@@ -313,7 +327,7 @@ public final class ProviderCore: Sendable {
                 }
                 entry = committedEntry
             } catch {
-                notifyConflictIfNeeded(error, parentIdentifier: parentIdentifier)
+                notifyConflictIfNeeded(error, parentIdentifiers: [parentIdentifier])
                 throw error
             }
         }
@@ -340,6 +354,10 @@ public final class ProviderCore: Sendable {
             maxPages: maxPages
         )
         let oldPath = resolved.path
+        let sourceParentPath = ItemPath.parentPath(for: oldPath)
+        let sourceParentIdentifier: NSFileProviderItemIdentifier = sourceParentPath == "/"
+            ? .rootContainer
+            : NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: sourceParentPath))
         let nameOrParentChanged = changedFields.contains(.filename) || changedFields.contains(.parentItemIdentifier)
         let proposedPath: String
         if nameOrParentChanged {
@@ -386,7 +404,7 @@ public final class ProviderCore: Sendable {
                     fileId: current.stableFileId ?? resolved.stableFileId
                 )
             } catch {
-                notifyConflictIfNeeded(error, parentIdentifier: parentIdentifier)
+                notifyConflictIfNeeded(error, parentIdentifiers: [sourceParentIdentifier, parentIdentifier])
                 throw error
             }
         }
@@ -430,7 +448,7 @@ public final class ProviderCore: Sendable {
                 )
                 await identityStore.recordRename(fileId: finalFileId, from: oldPath, to: resultPath)
             } catch {
-                notifyConflictIfNeeded(error, parentIdentifier: parentIdentifier)
+                notifyConflictIfNeeded(error, parentIdentifiers: [sourceParentIdentifier, parentIdentifier])
                 throw error
             }
         } else {
@@ -668,11 +686,22 @@ public final class ProviderCore: Sendable {
         }
     }
 
-    private func notifyConflictIfNeeded(_ error: Error, parentIdentifier: NSFileProviderItemIdentifier) {
+    private func notifyConflictIfNeeded(
+        _ error: Error,
+        parentIdentifiers: [NSFileProviderItemIdentifier]
+    ) {
+        let isConflict: Bool
         if case BridgeClientError.remoteFailure(let failure) = error, failure.errno == "ESTALE" {
-            onConflictRefresh(parentIdentifier)
+            isConflict = true
         } else if case BridgeClientError.remote("ESTALE") = error {
-            onConflictRefresh(parentIdentifier)
+            isConflict = true
+        } else {
+            isConflict = false
+        }
+        guard isConflict else { return }
+        var seen: Set<NSFileProviderItemIdentifier> = []
+        for parent in parentIdentifiers where seen.insert(parent).inserted {
+            onConflictRefresh(parent)
         }
     }
 

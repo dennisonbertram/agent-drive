@@ -276,42 +276,76 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
             }
             do {
                 try Task.checkCancellation()
-                let (candidate, batchToRecord) = try await self.connectionState.withSession { session in
-                    var cursor: String?
-                    var seenCursors: Set<String> = []
-                    var pageCount = 0
-                    var items: [String: FileProviderItem] = [:]
-                    var batch: [(path: String, entry: BridgeEntry)] = []
+                let previousSnapshot = self.lock.withLock { self.publishedSnapshot }
+                let (candidate, batchToRecord, movedItems, confirmedRemoved) =
+                    try await self.connectionState.withSession { session in
+                        var cursor: String?
+                        var seenCursors: Set<String> = []
+                        var pageCount = 0
+                        var items: [String: FileProviderItem] = [:]
+                        var batch: [(path: String, entry: BridgeEntry)] = []
 
-                    repeat {
-                        try Task.checkCancellation()
-                        pageCount += 1
-                        guard pageCount <= self.maxPages else {
-                            throw BridgeClientError.malformedResponse
-                        }
-                        let page = try await session.bridge.list(path: path, cursor: cursor)
-                        for entry in page.entries {
-                            let childPath = path == "/" ? "/\(entry.name)" : "\(path)/\(entry.name)"
-                            batch.append((childPath, entry))
-                            let item = FileProviderItem(
-                                path: childPath,
-                                entry: entry,
-                                capabilities: session.capabilities
-                            )
-                            items[item.itemIdentifier.rawValue] = item
-                        }
-                        if let nextCursor = page.nextCursor {
-                            guard nextCursor != cursor, seenCursors.insert(nextCursor).inserted else {
+                        repeat {
+                            try Task.checkCancellation()
+                            pageCount += 1
+                            guard pageCount <= self.maxPages else {
                                 throw BridgeClientError.malformedResponse
                             }
-                            cursor = nextCursor
-                        } else {
-                            cursor = nil
-                        }
-                    } while cursor != nil
+                            let page = try await session.bridge.list(path: path, cursor: cursor)
+                            for entry in page.entries {
+                                let childPath = path == "/" ? "/\(entry.name)" : "\(path)/\(entry.name)"
+                                batch.append((childPath, entry))
+                                let item = FileProviderItem(
+                                    path: childPath,
+                                    entry: entry,
+                                    capabilities: session.capabilities
+                                )
+                                items[item.itemIdentifier.rawValue] = item
+                            }
+                            if let nextCursor = page.nextCursor {
+                                guard nextCursor != cursor, seenCursors.insert(nextCursor).inserted else {
+                                    throw BridgeClientError.malformedResponse
+                                }
+                                cursor = nextCursor
+                            } else {
+                                cursor = nil
+                            }
+                        } while cursor != nil
 
-                    return (items, batch)
-                }
+                        // Reconcile stable-ID items that disappeared from this directory:
+                        // if a file moved to another directory, report it as an update with its
+                        // new parent instead of deleting the global file identifier.
+                        var relocated: [FileProviderItem] = []
+                        var deletions: [NSFileProviderItemIdentifier] = []
+                        for missingKey in previousSnapshot.keys where items[missingKey] == nil {
+                            let missingIdentifier = NSFileProviderItemIdentifier(rawValue: missingKey)
+                            guard ItemPath.stableFileId(from: missingKey) != nil else {
+                                deletions.append(missingIdentifier)
+                                continue
+                            }
+                            do {
+                                let resolved = try await self.identityStore.resolve(
+                                    identifier: missingIdentifier,
+                                    bridge: session.bridge,
+                                    maxPages: self.maxPages
+                                )
+                                if let resolvedEntry = resolved.entry,
+                                   ItemPath.parentPath(for: resolved.path) != path {
+                                    relocated.append(FileProviderItem(
+                                        path: resolved.path,
+                                        entry: resolvedEntry,
+                                        capabilities: session.capabilities
+                                    ))
+                                } else {
+                                    deletions.append(missingIdentifier)
+                                }
+                            } catch BridgeClientError.remote("ENOENT") {
+                                deletions.append(missingIdentifier)
+                            }
+                        }
+
+                        return (items, batch, relocated, deletions)
+                    }
 
                 try Task.checkCancellation()
                 await self.identityStore.recordBatch(batchToRecord)
@@ -332,14 +366,12 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
                     return
                 }
 
-                let updates = candidate.compactMap { key, value in
+                var updates = candidate.compactMap { key, value in
                     published.old[key]?.itemVersion == value.itemVersion ? nil : value
                 }
-                let removed = published.old.keys
-                    .filter { candidate[$0] == nil }
-                    .map(NSFileProviderItemIdentifier.init(rawValue:))
+                updates.append(contentsOf: movedItems)
                 if !updates.isEmpty { observer.didUpdate(updates) }
-                if !removed.isEmpty { observer.didDeleteItems(withIdentifiers: removed) }
+                if !confirmedRemoved.isEmpty { observer.didDeleteItems(withIdentifiers: confirmedRemoved) }
                 observer.finishEnumeratingChanges(
                     upTo: NSFileProviderSyncAnchor(rawValue: published.newAnchor),
                     moreComing: false
