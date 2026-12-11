@@ -21,6 +21,7 @@ export function runCanary(options: {
   url: string;
   credentials?: string;
   requireAuth?: boolean;
+  requireHealth?: boolean;
   fetchImpl?: (
     url: string,
     init?: RequestInit,

@@ -81,6 +81,7 @@ export async function runCanary({
   url,
   credentials = process.env.AGENT_DRIVE_CANARY_CREDENTIALS ?? '',
   requireAuth = false,
+  requireHealth = false,
   fetchImpl = fetch,
   cliImpl = defaultCli,
   localAllowed = false,
@@ -110,7 +111,20 @@ export async function runCanary({
     );
   }
 
-  // 2. OAuth & Remote MCP discovery endpoints
+  // 2. Database-backed health endpoint
+  const healthRes = await fetchWithTimeout(fetchImpl, `${origin}/api/health`);
+  if (healthRes.status === 404 && !requireHealth) {
+    record('GET /api/health', true, 'status=404 (not yet deployed)');
+  } else {
+    const healthJson = healthRes.ok ? await healthRes.json().catch(() => null) : null;
+    record(
+      'GET /api/health',
+      healthRes.status === 200 && healthJson?.ok === true && healthJson?.db === 'ok',
+      `status=${healthRes.status}`,
+    );
+  }
+
+  // 3. OAuth & Remote MCP discovery endpoints
   const protectedRes = await fetchWithTimeout(
     fetchImpl,
     `${origin}/.well-known/oauth-protected-resource`,
@@ -237,12 +251,14 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     options: {
       url: { type: 'string', default: 'https://agentdrive.xyz' },
       'require-auth': { type: 'boolean', default: false },
+      'require-health': { type: 'boolean', default: false },
       local: { type: 'boolean', default: false },
     },
   });
   runCanary({
     url: values.url,
     requireAuth: values['require-auth'],
+    requireHealth: values['require-health'],
     localAllowed: values.local,
   })
     .then((result) => {
