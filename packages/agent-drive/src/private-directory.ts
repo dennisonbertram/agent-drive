@@ -33,7 +33,7 @@ export type EnsurePrivateDirectoryOptions = {
   repair?: boolean;
 };
 
-const ACL_COMMAND_TIMEOUT_MS = 15_000;
+const ACL_COMMAND_TIMEOUT_MS = 30_000;
 const ACL_COMMAND_MAX_BUFFER = 256 * 1024;
 
 // The child environment is an explicit whitelist: OS plumbing only. AGENT_DRIVE_* variables,
@@ -50,6 +50,11 @@ const ACL_ENV_NAMES = [
   'USERPROFILE',
   'HOMEDRIVE',
   'HOMEPATH',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'ProgramFiles',
+  'ProgramData',
+  'PSModulePath',
   'OS',
 ] as const;
 
@@ -87,7 +92,10 @@ const defaultRunner: PrivateDirectoryCommandRunner = (command, args, env, option
     };
     const timer = setTimeout(() => {
       child.kill();
-      fail(`timed out after ${ACL_COMMAND_TIMEOUT_MS}ms`);
+      const extra = (stderr || stdout).trim();
+      fail(
+        `timed out after ${ACL_COMMAND_TIMEOUT_MS}ms${extra ? ` (${extra.slice(0, 200)})` : ''}`,
+      );
     }, ACL_COMMAND_TIMEOUT_MS);
     timer.unref();
     child.stdout?.setEncoding('utf8');
