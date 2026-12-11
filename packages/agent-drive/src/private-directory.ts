@@ -481,7 +481,7 @@ type DarwinAce = { principal: string; allow: boolean; rights: string[] };
 // The directory's own `ls -l` entry line: a mode string (type char + 9 permission chars,
 // with the optional @/+ extended-attribute marker), the link count, owner, group, size,
 // date, and name. `ls -led` on a directory always emits it first.
-const DARWIN_LISTING_HEADER = /^d[rwxstST-]{9}[+@]?\s+\d+\s/u;
+const DARWIN_LISTING_HEADER = /^[d-][rwxstST-]{9}[+@]?\s+\d+\s/u;
 
 // Parses `ls -le` output: the directory's own entry line followed by indented ACE lines of
 // the form `<n>: user:<name> allow <rights>` / `<n>: group:<name> deny <rights>` /
@@ -537,6 +537,30 @@ async function assertDarwinTrustedAcls(dir: string, run: PrivateDirectoryCommand
     if (ace.principal === `user:${username}` || ace.principal === 'user:root') continue;
     throw new Error(
       `Refusing to stage plaintext in a shared writable directory: ${dir} (${ace.principal})`,
+    );
+  }
+}
+
+/**
+ * macOS only: refuses a file that carries any Allow ACE for a principal other than the current
+ * user or root. A file created by name receives its directory's inheritable ACEs, which mode
+ * 0600 does not override, so a file about to receive plaintext is checked before any is written.
+ */
+export async function assertDarwinFilePrivate(
+  directory: string,
+  name: string,
+  options: Pick<EnsurePrivateDirectoryOptions, 'run'> = {},
+) {
+  const run = options.run ?? defaultRunner;
+  const listing = await run('/bin/ls', ['-le', '--', name], minimalAclEnvironment(), {
+    cwd: directory,
+  });
+  const username = userInfo().username;
+  for (const ace of parseDarwinAcls(listing.stdout)) {
+    if (!ace.allow) continue;
+    if (ace.principal === `user:${username}` || ace.principal === 'user:root') continue;
+    throw new Error(
+      `Refusing to write plaintext into a file that grants access to another principal: ${join(directory, name)} (${ace.principal})`,
     );
   }
 }

@@ -1891,6 +1891,93 @@ describe('downloadShareToFile publication', () => {
     expect(await readdir(dir)).toEqual(['out.txt']);
   });
 
+  it('stages copy-mode plaintext in the system temp folder, not the output folder', async () => {
+    const { url, ciphertext } = await fixture('staged in temp');
+    okShareFetch(ciphertext);
+    refuseHardLinks();
+    let stagingPath: string | undefined;
+    privateDirectoryHooks.afterEnsure = (path) => {
+      stagingPath = path;
+    };
+    const dir = await tempDir();
+    await downloadShareToFile(url, join(dir, 'out.txt'));
+    expect(dirname(stagingPath!)).toBe(await realpath(tmpdir()));
+    await expect(stat(stagingPath!)).rejects.toThrow();
+  });
+
+  it('stops a copy on abort and removes the partial output', async () => {
+    const { url, ciphertext } = await fixture('aborted copy');
+    okShareFetch(ciphertext);
+    refuseHardLinks();
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    const controller = new AbortController();
+    fileHandleHooks.afterOpen = (path, handle) => {
+      if (basename(path) !== 'out.txt') return;
+      const target = handle as unknown as { write: (...args: unknown[]) => Promise<unknown> };
+      const original = target.write.bind(target);
+      target.write = async (...args: unknown[]) => {
+        const result = await original(...args);
+        controller.abort(new Error('interrupted'));
+        return result;
+      };
+    };
+    await expect(downloadShareToFile(url, out, { signal: controller.signal })).rejects.toThrow(
+      /interrupted/u,
+    );
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it('refuses a linkless, shared output folder on Windows before any fetch', async () => {
+    const { url, ciphertext } = await fixture('windows refused');
+    const calls = okShareFetch(ciphertext);
+    refuseHardLinks();
+    const dir = await tempDir();
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      await expect(
+        downloadShareToFile(url, join(dir, 'out.txt'), { onWarning: () => undefined }),
+      ).rejects.toThrow(/does not support hard links/u);
+    } finally {
+      Object.defineProperty(process, 'platform', original);
+    }
+    expect(calls).toHaveLength(0);
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it.runIf(process.platform === 'darwin')(
+    'refuses to copy plaintext into a file that inherits a read ACL for others',
+    async () => {
+      const { url, ciphertext } = await fixture('inherited acl');
+      okShareFetch(ciphertext);
+      refuseHardLinks();
+      const dir = await tempDir();
+      const { execFileSync } = await import('node:child_process');
+      execFileSync('/bin/chmod', ['+a', 'everyone allow read,file_inherit', dir]);
+      await expect(downloadShareToFile(url, join(dir, 'out.txt'))).rejects.toThrow(
+        /grants access to another principal/u,
+      );
+      expect(await readdir(dir)).toEqual([]);
+    },
+  );
+
+  it('never deletes recursively when cleaning up staging', async () => {
+    const { url, ciphertext } = await fixture('non-recursive cleanup');
+    okShareFetch(ciphertext);
+    let stagingPath: string | undefined;
+    privateDirectoryHooks.afterEnsure = async (path) => {
+      stagingPath = path;
+      await writeFile(join(path, 'someone-else'), 'keep me');
+    };
+    const dir = await tempDir();
+    const result = await downloadShareToFile(url, join(dir, 'out.txt'));
+    expect(await readFile(join(dir, 'out.txt'), 'utf8')).toBe('non-recursive cleanup');
+    expect(result.cleanupWarning).toMatch(/staging directory/u);
+    expect(await readFile(join(stagingPath!, 'someone-else'), 'utf8')).toBe('keep me');
+    await expect(stat(join(stagingPath!, 'payload.bin'))).rejects.toThrow();
+  });
+
   it('removes a partial copy and the staged plaintext when the copy fails', async () => {
     const { url, ciphertext } = await fixture('copy fails midway');
     okShareFetch(ciphertext);

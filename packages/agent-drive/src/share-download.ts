@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { constants } from 'node:fs';
-import { link, lstat, open, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
+import { link, lstat, open, realpath, rename, rmdir, stat, unlink } from 'node:fs/promises';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { isIP } from 'node:net';
+import { tmpdir } from 'node:os';
 import type { TLSSocket } from 'node:tls';
 import { basename, dirname, join } from 'node:path';
 import type { Writable } from 'node:stream';
@@ -17,7 +18,11 @@ import {
   destinationStat,
   type DestinationSnapshot,
 } from './node-transfer.js';
-import { assertTrustedStagingParent, ensurePrivateDirectory } from './private-directory.js';
+import {
+  assertDarwinFilePrivate,
+  assertTrustedStagingParent,
+  ensurePrivateDirectory,
+} from './private-directory.js';
 
 const SHARE_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/u;
 
@@ -1078,9 +1083,13 @@ async function createDirectoryMarker(
 // path — including a symlink — is never replaced or followed) and copies the private staged
 // plaintext into it. On failure the partial file is truncated and removed while its path still
 // names the file this call created; a file that cannot be removed is named in the error.
+// `beforeWrite` runs after the empty file exists and before any plaintext is written into it;
+// an abort is honoured between chunks and after the final sync.
 async function publishByExclusiveCopy(
   source: Awaited<ReturnType<typeof open>>,
   destinationPath: string,
+  beforeWrite: (id: FileIdentity) => Promise<void>,
+  signal?: AbortSignal,
 ): Promise<FileIdentity> {
   const out = await open(
     destinationPath,
@@ -1091,8 +1100,10 @@ async function publishByExclusiveCopy(
   try {
     const info = await out.stat({ bigint: true });
     id = { dev: info.dev, ino: info.ino };
+    await beforeWrite(id);
     const buffer = Buffer.allocUnsafe(1024 * 1024);
     for (let position = 0; ; ) {
+      if (signal?.aborted) throw abortError(signal);
       const { bytesRead } = await source.read(buffer, 0, buffer.length, position);
       if (bytesRead === 0) break;
       let offset = 0;
@@ -1104,6 +1115,7 @@ async function publishByExclusiveCopy(
       position += bytesRead;
     }
     await out.sync();
+    if (signal?.aborted) throw abortError(signal);
     await out.close();
     return id;
   } catch (error) {
@@ -1235,9 +1247,11 @@ export async function downloadShareToFile(
   // current-user-only directory, and every identity check below fails closed if another user
   // renames or swaps the staging directory, marker, or destination. What such a user CAN do
   // is rename, delete, or replace the published file afterwards, as with any file in that folder.
+  let outputPrivate = true;
   try {
     await assertTrustedStagingParent(parentReal);
   } catch (error) {
+    outputPrivate = false;
     const detail = ((error as Error)?.message ?? String(error)).replace(
       /^Refusing to stage plaintext /u,
       '',
@@ -1251,6 +1265,30 @@ export async function downloadShareToFile(
   const willPublishByLink = !(overwrite && expectedDestination);
   marker = await createDirectoryMarker(parentReal, willPublishByLink);
   const linkSupported = marker.linkSupported;
+  const copyMode = willPublishByLink && !linkSupported;
+  // Copy publication creates the output by name, so it receives the folder's inheritable ACLs.
+  // Another user who can rename a folder above it could redirect that create into a folder
+  // whose ACLs grant them access. macOS checks the new file's ACLs before writing (below);
+  // Windows has no equivalent check here, so that combination is refused before any egress.
+  if (copyMode && !outputPrivate && process.platform === 'win32') {
+    const refusal = new Error(
+      `Refusing to save into ${outputDirectory}: it does not support hard links and other local users can change it or a folder above it. Choose a folder only you can write.`,
+    );
+    throw withMarkerProblem(refusal, await releaseMarker());
+  }
+  // Without hard links the staged copy is never published by name, so it is staged in a
+  // private directory under the system temp folder instead: that location must pass the strict
+  // check, it supports private permissions even when the output volume (FAT/exFAT, SMB) does
+  // not, and the output volume only needs room for one copy.
+  let stagingParent = parentReal;
+  if (copyMode) {
+    try {
+      stagingParent = await realpath(tmpdir());
+      await assertTrustedStagingParent(stagingParent);
+    } catch (error) {
+      throw withMarkerProblem(error, await releaseMarker());
+    }
+  }
   let share: Awaited<ReturnType<typeof fetchPublicShare>>;
   try {
     share = await fetchPublicShare(
@@ -1263,14 +1301,25 @@ export async function downloadShareToFile(
   } catch (error) {
     throw withMarkerProblem(error, await releaseMarker());
   }
-  // Plaintext is staged in a random private directory next to the destination: the helper
+  // Plaintext is staged in a random private directory next to the destination (in the temp
+  // folder for copy publication): the helper
   // creates it owner-only (0700 on POSIX, a current-user-only DACL on Windows) and verifies
   // that, so no other local user can read or swap the staged file. Every temporary path stays
   // inside it and only this exact directory is removed.
-  const stagingDir = join(parentReal, `.agent-drive-share-${randomUUID()}`);
+  const stagingDir = join(stagingParent, `.agent-drive-share-${randomUUID()}`);
   const tempPath = join(stagingDir, 'payload.bin');
   let stagingReady = false;
   let stagingId: FileIdentity | undefined;
+  let payloadId: FileIdentity | undefined;
+  // Removes payload.bin (only while it is still our inode) and then the now-empty staging
+  // directory. Never a recursive delete by path: if another user redirected a folder above
+  // staging, rmdir can only remove an empty directory and unlink only our own inode.
+  const removeStaging = async () => {
+    if (payloadId) await unlinkIfSameFile(tempPath, payloadId);
+    await rmdir(stagingDir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+  };
   // Set the moment the publication operation itself succeeds — BEFORE the pathname
   // verification below. Once link()/rename() has run, the staged inode already has a name at
   // the destination (or was moved there): a watcher that swaps destinationPath before the
@@ -1295,7 +1344,7 @@ export async function downloadShareToFile(
     await assertParentUnchanged();
     await assertDestinationUnchanged(destinationPath, expectedDestination);
     // Marked before the helper runs so a failure after mkdir still removes the exact staging
-    // directory it may have created; rm() on a symlink removes only the link itself.
+    // directory it may have created; rmdir() on a symlink fails instead of following it.
     stagingReady = true;
     const stagingInfo = await ensurePrivateDirectory(stagingDir);
     // The helper verified the directory with numeric stats; pin its full-precision identity,
@@ -1318,6 +1367,8 @@ export async function downloadShareToFile(
       constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
       0o600,
     );
+    const payloadInfo = await handle.stat({ bigint: true });
+    payloadId = { dev: payloadInfo.dev, ino: payloadInfo.ino };
     // The open resolved stagingDir by path: if the entry was swapped after verification the
     // file now lives in a foreign directory. Writes would still go to the opened inode, but
     // plaintext must not be staged outside the verified private directory — check before the
@@ -1375,7 +1426,22 @@ export async function downloadShareToFile(
       // A hard link publishes a new file without replacing a path created during the download.
       await link(tempPath, destinationPath);
     } else {
-      publishedId = await publishByExclusiveCopy(handle, destinationPath);
+      // Before any plaintext enters the new file: it must be the entry just created in the
+      // verified output directory, and on macOS it must not have inherited ACEs that let
+      // another principal read it (a create redirected into another user's folder would).
+      publishedId = await publishByExclusiveCopy(
+        handle,
+        destinationPath,
+        async (id) => {
+          const entry = await lstat(destinationPath, { bigint: true });
+          if (!entry.isFile() || !sameIdentity(entry, id))
+            throw new Error('Published file does not match the file just created.');
+          await assertParentUnchanged();
+          if (process.platform === 'darwin')
+            await assertDarwinFilePrivate(parentReal, basename(destinationPath));
+        },
+        options.signal,
+      );
     }
     // The publication operation succeeded: the staged inode is now reachable at the
     // destination. Commit BEFORE the pathname verification — if a same-UID watcher moved or
@@ -1410,7 +1476,7 @@ export async function downloadShareToFile(
     const warnings: string[] = [];
     if (stagingIntact) {
       try {
-        await rm(stagingDir, { recursive: true, force: true });
+        await removeStaging();
       } catch (cleanupError) {
         warnings.push(
           `removing the plaintext staging directory ${stagingDir} failed: ${(cleanupError as Error).message}`,
@@ -1456,7 +1522,7 @@ export async function downloadShareToFile(
         }
         // Removing by path is only trustworthy while the parent is intact AND the staging
         // path still resolves to the verified private directory: if either was renamed or
-        // replaced, rm(stagingDir) can report success while deleting a foreign directory or
+        // replaced, removing stagingDir can report success while touching a foreign entry or
         // leaving plaintext behind under the moved one. Verify before trusting it.
         const parentIntact = await parentUnchanged();
         let removed = false;
@@ -1464,7 +1530,7 @@ export async function downloadShareToFile(
           // Recursive deletion requires BOTH identities; either one alone is not enough.
           if (parentIntact && (await stagingMatches())) {
             try {
-              await rm(stagingDir, { recursive: true, force: true });
+              await removeStaging();
               removed = await lstat(stagingDir).then(
                 () => false,
                 (statError: NodeJS.ErrnoException) => statError.code === 'ENOENT',
