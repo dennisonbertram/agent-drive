@@ -48,6 +48,7 @@ type MountRequest = {
   size?: unknown;
   truncateOnOpen?: unknown;
   incomplete?: unknown;
+  recovery?: unknown;
 };
 export type MountResponse =
   | { id: string | number; ok: true; entries: MountEntry[]; nextCursor: string | null }
@@ -146,7 +147,10 @@ type MountWriteback = {
   flush(handleId: string): Promise<{ id: string; path: string }>;
   finalize?(handleId: string): Promise<{ id: string; path: string }>;
   release(handleId: string): Promise<{ recoveryPath?: string }>;
-  closeWithoutFlush?(handleId: string): Promise<{ recoveryPath?: string }>;
+  closeWithoutFlush?(
+    handleId: string,
+    recovery?: 'manual' | 'automatic',
+  ): Promise<{ recoveryPath?: string }>;
   ackWrite?(handleId: string): Promise<void>;
   listStaged(prefix?: string): Promise<MountStagedEntry[]>;
   recover(): Promise<unknown[]>;
@@ -179,6 +183,7 @@ function mountErrno(error: unknown): string {
       'EFBIG',
       'EBUSY',
       'EBADF',
+      'EINPROGRESS',
     ].includes(code)
   )
     return code;
@@ -375,6 +380,53 @@ export async function createMountBridge(
     }
   }
 
+  // Once the helper retires a staged handle its overlay must not be served
+  // again: drop the cached `staged:<id>` entries and pending listing
+  // candidates, and remember the id so a list or stat that read the
+  // writeback's staged entries earlier cannot cache the overlay again.
+  // The writeback stops reporting a handle id once its close succeeds, so
+  // an id is kept (mapped to undefined) until then, and afterwards (mapped
+  // to the epoch of that success) only while a list or stat that started
+  // earlier is still running. A failed close keeps its id.
+  const retiredStages = new Map<string, number | undefined>();
+  const activeStagedReads = new Set<{ epoch: number }>();
+  let stagedEpoch = 0;
+  function forgetSettledRetirements() {
+    let oldest = Infinity;
+    for (const read of activeStagedReads) oldest = Math.min(oldest, read.epoch);
+    for (const [handleId, settled] of retiredStages) {
+      if (settled !== undefined && settled <= oldest) retiredStages.delete(handleId);
+    }
+  }
+  function settleRetiredStage(handleId: string) {
+    if (!retiredStages.has(handleId)) return;
+    retiredStages.set(handleId, ++stagedEpoch);
+    forgetSettledRetirements();
+  }
+  async function withStagedRead<T>(read: () => Promise<T>): Promise<T> {
+    const reader = { epoch: stagedEpoch };
+    activeStagedReads.add(reader);
+    try {
+      return await read();
+    } finally {
+      activeStagedReads.delete(reader);
+      forgetSettledRetirements();
+    }
+  }
+  function retireStagedOverlay(handleId: string) {
+    if (handleId.length < 1 || handleId.length > 128) return;
+    retiredStages.set(handleId, undefined);
+    const version = `${STAGED_VERSION_PREFIX}${handleId}`;
+    for (const [key, cached] of metadataCache) {
+      if (cached.entry.versionId === version) metadataCache.delete(key);
+    }
+    for (const listing of listingStates.values()) {
+      for (const [name, staged] of listing.candidates) {
+        if (staged.handleId === handleId) listing.candidates.delete(name);
+      }
+    }
+  }
+
   async function stagedForPath(path: string) {
     if (!writeback) return undefined;
     const values = await writeback.listStaged(parentPath(path));
@@ -465,7 +517,8 @@ export async function createMountBridge(
           parentPath(staged.path) !== path ||
           !Number.isSafeInteger(staged.size) ||
           staged.size < 0 ||
-          !staged.handleId
+          !staged.handleId ||
+          retiredStages.has(staged.handleId)
         )
           continue;
         candidates.set(entryName(staged.path, path), staged);
@@ -532,7 +585,9 @@ export async function createMountBridge(
     const cached = metadataCache.get(path);
     if (cached?.entry.kind === 'directory' && cached.expiresAt > Date.now()) return cached.entry;
     const staged = await stagedForPath(path);
-    if (staged && staged.handleId) {
+    const live = (handleId: string | undefined): handleId is string =>
+      handleId !== undefined && handleId !== '' && !retiredStages.has(handleId);
+    if (staged && live(staged.handleId)) {
       let directoryCursor: string | undefined;
       const directoryCursors = new Set<string>();
       let directoryPages = 0;
@@ -556,21 +611,26 @@ export async function createMountBridge(
         directoryCursors.add(page.nextCursor);
         directoryCursor = page.nextCursor;
       }
-      stagedHandles.set(staged.handleId, {
-        path: staged.path,
-        size: staged.size,
-        recoveryPath: staged.recoveryPath,
-      });
-      return {
-        name: entryName(path, parentPath(path)),
-        kind: 'file',
-        size: staged.size,
-        mtimeMs: Date.now(),
-        versionId: `${STAGED_VERSION_PREFIX}${staged.handleId}`,
-      };
+      if (live(staged.handleId)) {
+        stagedHandles.set(staged.handleId, {
+          path: staged.path,
+          size: staged.size,
+          recoveryPath: staged.recoveryPath,
+        });
+        return {
+          name: entryName(path, parentPath(path)),
+          kind: 'file',
+          size: staged.size,
+          mtimeMs: Date.now(),
+          versionId: `${STAGED_VERSION_PREFIX}${staged.handleId}`,
+        };
+      }
     }
-    if (cached) {
-      if (cached.expiresAt > Date.now()) return cached.entry;
+    // Re-read the cache: a stage retired while this stat awaited has
+    // already dropped its overlay.
+    const current = metadataCache.get(path);
+    if (current) {
+      if (current.expiresAt > Date.now()) return current.entry;
       metadataCache.delete(path);
     }
     const parent = parentPath(path);
@@ -664,12 +724,14 @@ export async function createMountBridge(
           ? requestPath(request)
           : undefined;
         if (request.op === 'list') {
-          const response = await list(path!, request.cursor as string | undefined);
+          const response = await withStagedRead(() =>
+            list(path!, request.cursor as string | undefined),
+          );
           return { ...response, id: request.id } as MountResponse;
         }
         if (request.op === 'stat') {
           if (request.versionId === undefined)
-            return { id: request.id, ok: true, entry: await stat(path!) };
+            return { id: request.id, ok: true, entry: await withStagedRead(() => stat(path!)) };
           if (!validUuid(request.versionId) || path === '/')
             throw Object.assign(new Error('Invalid pinned stat request.'), { code: 'EINVAL' });
           return {
@@ -906,7 +968,9 @@ export async function createMountBridge(
           } finally {
             activeWriteHandles.delete(request.handleId);
             stagedHandles.delete(request.handleId);
+            retireStagedOverlay(request.handleId);
           }
+          settleRetiredStage(request.handleId);
           if (!validUuid(version.id))
             throw Object.assign(new Error('The committed file version is invalid.'), {
               code: 'EIO',
@@ -958,7 +1022,9 @@ export async function createMountBridge(
             result = await requireWriteback().release(request.handleId);
           } finally {
             activeWriteHandles.delete(request.handleId);
+            retireStagedOverlay(request.handleId);
           }
+          settleRetiredStage(request.handleId);
           if (failure) throw failure;
           if (result.recoveryPath)
             return { id: request.id, ok: false, errno: 'EIO', recoveryPath: result.recoveryPath };
@@ -984,9 +1050,14 @@ export async function createMountBridge(
             throw Object.assign(new Error('Invalid write-handle close request.'), {
               code: 'EINVAL',
             });
+          // The helper has retired this handle whatever the close reports.
+          // A failed close may leave the writeback session listed, so its
+          // retirement stays unsettled.
+          retireStagedOverlay(request.handleId);
           const stage = stagedHandles.get(request.handleId);
           if (!stage) {
             activeWriteHandles.delete(request.handleId);
+            settleRetiredStage(request.handleId);
             return { id: request.id, ok: true } as MountResponse;
           }
           const writer = requireWriteback();
@@ -1003,16 +1074,24 @@ export async function createMountBridge(
           let result: { recoveryPath?: string };
           try {
             try {
-              result = await writer.closeWithoutFlush(request.handleId);
+              // Only the explicit disposition may leave edits to automatic
+              // recovery; the writeback still requires a durable
+              // acknowledgement before honoring it.
+              result = await writer.closeWithoutFlush(
+                request.handleId,
+                request.recovery === 'automatic' ? 'automatic' : 'manual',
+              );
             } catch (error) {
               if (mountErrno(error) !== 'EBADF') throw error;
               stagedHandles.delete(request.handleId);
+              settleRetiredStage(request.handleId);
               return { id: request.id, ok: true } as MountResponse;
             }
           } finally {
             activeWriteHandles.delete(request.handleId);
           }
           stagedHandles.delete(request.handleId);
+          settleRetiredStage(request.handleId);
           return {
             id: request.id,
             ok: true,
@@ -1286,6 +1365,40 @@ function childEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   ) as NodeJS.ProcessEnv;
 }
 
+/**
+ * Helper protocol revision 2 sends a mutation's kernel reply before it
+ * publishes the mutation. Older helpers publish some truncates first, so a
+ * failed reply could leave a change live; no writable mount may use them,
+ * whatever the backend supports.
+ */
+const MOUNT_HELPER_REVISION = 2;
+
+function helperChecksReplies(request: unknown) {
+  const revision =
+    request && typeof request === 'object' && 'revision' in request ? request.revision : undefined;
+  return (
+    typeof revision === 'number' &&
+    Number.isSafeInteger(revision) &&
+    revision >= MOUNT_HELPER_REVISION
+  );
+}
+
+/**
+ * The only requests a read-only session forwards, and the only ones a
+ * writable session forwards before its capabilities handshake.
+ */
+const PRE_HANDSHAKE_OPS = new Set(['capabilities', 'stat', 'list', 'read']);
+
+function helperRequestOp(request: unknown) {
+  return request && typeof request === 'object' && 'op' in request ? String(request.op) : '';
+}
+
+function helperRequestId(request: unknown): string | number {
+  if (!request || typeof request !== 'object' || !('id' in request)) return '';
+  const { id } = request;
+  return typeof id === 'string' || (typeof id === 'number' && Number.isSafeInteger(id)) ? id : '';
+}
+
 export type LinuxMountExit = { code: number | null; signal: NodeJS.Signals | null };
 
 /** The request surface the native Linux helper consumes; mirrors `createMountBridge`'s `request`. */
@@ -1408,6 +1521,7 @@ export async function runLinuxMountBridge(
     let queue = Promise.resolve();
     let protocolFailure: Error | undefined;
     let processing = false;
+    let negotiated = false;
     const send = async (response: MountResponse) => {
       if (!runningChild.stdin || runningChild.stdin.destroyed)
         throw new Error('Mount helper stopped reading requests.');
@@ -1446,7 +1560,29 @@ export async function runLinuxMountBridge(
                 request.op !== 'write')
             )
               throw new Error('Mount helper protocol metadata line is too long.');
-            await send(await bridge.request(request));
+            const op = helperRequestOp(request);
+            if (!PRE_HANDSHAKE_OPS.has(op) && (!options.readWrite || !negotiated)) {
+              // A read-only session never forwards a mutation, whatever the
+              // helper or the backend's capabilities say. A writable session
+              // forwards one only after negotiating checked replies.
+              await send({
+                id: helperRequestId(request),
+                ok: false,
+                errno: options.readWrite ? 'EPROTO' : 'EROFS',
+              });
+              continue;
+            }
+            if (options.readWrite && op === 'capabilities' && !helperChecksReplies(request)) {
+              // Refuse the capabilities request itself, before the backend
+              // sees it, so the helper exits before it mounts or stages anything.
+              await send({ id: helperRequestId(request), ok: false, errno: 'EIO' });
+              throw new Error(
+                'The Agent Drive mount helper is older than this CLI and cannot mount this drive for writing. Reinstall the CLI, or point AGENT_DRIVE_MOUNT_HELPER at the helper it ships with.',
+              );
+            }
+            const response = await bridge.request(request);
+            if (op === 'capabilities' && response.ok) negotiated = true;
+            await send(response);
           }
         })
         .catch((error: unknown) => {

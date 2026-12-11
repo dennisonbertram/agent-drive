@@ -18,6 +18,7 @@ pub const MAX_WRITE: usize = 1024 * 1024;
 const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
 const MAX_DATA_LINE_BYTES: usize = 1536 * 1024;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+const HELPER_PROTOCOL_REVISION: u64 = 2;
 const ROOT_INO: u64 = 1;
 // Largest single FUSE read reply assembled from bridge chunks.
 const MAX_READ_REPLY: usize = 16 * 1024 * 1024;
@@ -70,6 +71,30 @@ pub struct ListResponse {
 #[derive(Debug, Deserialize)]
 struct ReadResponse {
     data: String,
+}
+
+/// Whether a FUSE reply is known to have reached the kernel. The
+/// vendored fuser patch exposes the reply channel's send result
+/// (`ReplyWrite::written_result`, `ReplyCreate::created_result`,
+/// `ReplyAttr::attr_result`): `Ok` means the reply bytes were written
+/// to `/dev/fuse`, `Err` means delivery failed. Only `Delivered` may
+/// acknowledge a staged write; `Failed` leaves the durable record
+/// unacknowledged for recovery. No later kernel request proves an
+/// earlier reply completed — requests and replies share the
+/// `/dev/fuse` fd but the kernel reads replies asynchronously, so a
+/// subsequent request arriving says nothing about the prior reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplyOutcome {
+    Delivered,
+    Failed,
+}
+
+/// Maps a checked reply send to the acknowledgement outcome.
+fn reply_delivery(result: std::io::Result<()>) -> ReplyOutcome {
+    match result {
+        Ok(()) => ReplyOutcome::Delivered,
+        Err(_) => ReplyOutcome::Failed,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,6 +245,14 @@ pub enum MountError {
     Poisoned,
     #[error("invalid canonical drive path")]
     InvalidPath,
+}
+
+/// A failed publish attempt: its errno, and whether the failure proves
+/// nothing was published.
+#[derive(Clone, Copy, Debug)]
+struct PublishFailure {
+    errno: i32,
+    refused: bool,
 }
 
 pub struct Bridge<R: BufRead, W: Write> {
@@ -395,7 +428,13 @@ impl<R: BufRead, W: Write> Bridge<R, W> {
     }
 
     pub fn capabilities(&mut self) -> Result<MountCapabilities, MountError> {
-        let response = self.request("capabilities", serde_json::Value::Null)?;
+        // Revision 2: a temporary truncate acknowledges its kernel reply
+        // before flushing. Bridges that require that order refuse older
+        // helpers here, before anything is mounted or staged.
+        let response = self.request(
+            "capabilities",
+            serde_json::json!({ "revision": HELPER_PROTOCOL_REVISION }),
+        )?;
         let capabilities =
             serde_json::from_value::<CapabilitiesResponse>(response.body)?.capabilities;
         if capabilities.max_read_bytes == 0
@@ -582,13 +621,30 @@ impl<R: BufRead, W: Write> Bridge<R, W> {
 
     /// Close a staged write handle without flushing or publishing its staged
     /// mutation. Returns the remote recovery path when one is reported.
-    pub fn close_write(&mut self, handle_id: &str) -> Result<Option<String>, MountError> {
+    /// By default the writeback quarantines uncommitted edits for manual
+    /// recovery; `automatic_recovery` asks it to leave acknowledged edits
+    /// eligible for automatic recovery instead, which the writeback honors
+    /// only when its durable journal proves the acknowledgement. Bridges
+    /// that predate the field ignore it and quarantine.
+    pub fn close_write(
+        &mut self,
+        handle_id: &str,
+        automatic_recovery: bool,
+    ) -> Result<Option<String>, MountError> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Args<'a> {
             handle_id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            recovery: Option<&'static str>,
         }
-        let response = self.request("closeWrite", Args { handle_id })?;
+        let response = self.request(
+            "closeWrite",
+            Args {
+                handle_id,
+                recovery: automatic_recovery.then_some("automatic"),
+            },
+        )?;
         Ok(response.recovery_path)
     }
 
@@ -805,6 +861,11 @@ struct DirCache {
     /// no longer be proven for unrecorded names.
     scan_dirs: HashSet<String>,
     scan_dirs_saturated: bool,
+    /// Set when a file claim was dropped only because the saturated name
+    /// bound could not prove directory precedence. The listing is then
+    /// provably incomplete, so operations on this directory must fail
+    /// explicitly rather than report a silently truncated result.
+    scan_dirs_dropped_files: bool,
 }
 impl DirCache {
     /// Remember a directory name observed during this scan epoch. Past the
@@ -856,6 +917,15 @@ struct State {
     dirs: HashMap<String, DirCache>,
     next_ino: u64,
     handles: HashMap<u64, FileHandleState>,
+    /// Per staged file handle: the inode attributes of the last committed
+    /// version, restored when the handle's unpublished edits are
+    /// quarantined. A version id of `None` marks a file created through
+    /// the handle that was never committed.
+    committed_attrs: HashMap<u64, Node>,
+    /// Inodes whose cached attributes may not match the remote file after
+    /// a publish with an unknown outcome. Inode attribute reads refresh
+    /// them from a listing (or fail) instead of serving the cache.
+    unsettled: HashSet<u64>,
     directory_handles: HashMap<u64, DirectoryHandleState>,
     lookup_refs: HashMap<u64, u64>,
     next_handle: u64,
@@ -878,10 +948,11 @@ pub struct DriveFs<R: BufRead + Send, W: Write + Send> {
     bridge: Arc<Mutex<Bridge<R, W>>>,
     state: Arc<RwLock<State>>,
     list_lock: Mutex<()>,
-    /// Per-file-handle locks serializing staged writes against their
-    /// durable acknowledgement, so an `ackWrite` can never overtake the
-    /// write it confirms on the bridge wire. Entries are dropped with
-    /// their handle in `remove_handle`.
+    /// Per-file-handle locks serializing every kernel operation on a file
+    /// handle, so an `ackWrite` can never overtake the write it confirms
+    /// and no flush or release can act between a mutation and its
+    /// disposition. Entries are created by `reserve_file_handle` and
+    /// dropped with their handle in `remove_handle`.
     ack_locks: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
     capabilities: MountCapabilities,
     read_write: bool,
@@ -936,6 +1007,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 dirs: HashMap::new(),
                 next_ino: 2,
                 handles: HashMap::new(),
+                committed_attrs: HashMap::new(),
+                unsettled: HashSet::new(),
                 directory_handles: HashMap::new(),
                 lookup_refs: HashMap::new(),
                 next_handle: 1,
@@ -948,11 +1021,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             gid,
         }
     }
-    /// The acknowledgement lock for a file handle, created on first use.
-    /// `write_data` holds it across every bridge mutation for the handle;
-    /// `acknowledge_stage_write` takes the same lock before sending
-    /// `ackWrite`, which orders the acknowledgement after the write it
-    /// confirms on the single bridge stream.
+    /// Test seam for handles registered directly in `state.handles`:
+    /// production lock entries are created only by `reserve_file_handle`.
+    #[cfg(test)]
     fn ack_lock(&self, fh: u64) -> Arc<Mutex<()>> {
         self.ack_locks
             .lock()
@@ -960,6 +1031,39 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             .entry(fh)
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+    /// Allocate a file handle number together with its acknowledgement
+    /// lock. A lock entry exists only from this allocation until
+    /// `remove_handle` (or a failed open) retires the number, and numbers
+    /// are never reused, so a stale fh can neither create a second lock
+    /// for a live handle nor remove one.
+    fn reserve_file_handle(&self) -> (u64, Arc<Mutex<()>>) {
+        let fh = {
+            let mut state = self.state.write().unwrap();
+            let fh = state.next_handle;
+            state.next_handle = state.next_handle.saturating_add(1);
+            fh
+        };
+        let serial = Arc::new(Mutex::new(()));
+        self.ack_locks.lock().unwrap().insert(fh, serial.clone());
+        (fh, serial)
+    }
+    /// Run `f` holding `fh`'s acknowledgement lock, or return `None` when
+    /// the handle is not registered. Every kernel operation on an existing
+    /// file handle — write, size setattr, flush, fsync, release — goes
+    /// through here, so none can interleave with another's mutation, reply,
+    /// acknowledgement, and disposition. Registration is checked after
+    /// locking, closing the race with a retirement that finished while
+    /// this call waited. The caller must not already hold an ack lock, and
+    /// `f` must not take one; `f` may take the listing lock (ack, then
+    /// listing — the order every path uses).
+    fn with_live_handle<T>(&self, fh: u64, f: impl FnOnce() -> T) -> Option<T> {
+        let serial = self.ack_locks.lock().unwrap().get(&fh).cloned()?;
+        let _guard = serial.lock().unwrap();
+        if !self.state.read().unwrap().handles.contains_key(&fh) {
+            return None;
+        }
+        Some(f())
     }
     fn errno(error: MountError) -> i32 {
         match error {
@@ -978,6 +1082,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 "EBUSY" => libc::EBUSY,
                 "EDQUOT" => libc::EDQUOT,
                 "EFBIG" => libc::EFBIG,
+                "EINPROGRESS" => libc::EINPROGRESS,
                 _ => libc::EIO,
             },
             MountError::InvalidPath => libc::EINVAL,
@@ -1041,6 +1146,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         fetched_at: now,
                         scan_dirs: HashSet::new(),
                         scan_dirs_saturated: false,
+                        scan_dirs_dropped_files: false,
                     },
                 );
                 Self::bound_dir_cache(&mut state, path);
@@ -1112,6 +1218,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         fetched_at: now,
                         scan_dirs: HashSet::new(),
                         scan_dirs_saturated: false,
+                        scan_dirs_dropped_files: false,
                     },
                 );
                 Self::bound_dir_cache(&mut state, path);
@@ -1153,6 +1260,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                             fetched_at: now,
                             scan_dirs: HashSet::new(),
                             scan_dirs_saturated: false,
+                            scan_dirs_dropped_files: false,
                         },
                     );
                     Self::bound_dir_cache(&mut state, path);
@@ -1203,15 +1311,50 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 .filter(|entry| entry.kind == "directory")
                 .map(|entry| entry.name.clone())
                 .collect();
-            let matching: Vec<Entry> = page
+            // Directory precedence is a scan-epoch property in both
+            // directions: the name filter keeps only lookup candidates,
+            // so a directory colliding with a file this epoch already
+            // claimed would never reach intern_entries and the stale
+            // file would keep the path. Pull those colliding directories
+            // into the intern set; intern_entries' own epoch rules decide
+            // whether they may claim it.
+            let mut intern_set: Vec<Entry> = page
                 .entries
-                .into_iter()
+                .iter()
                 .filter(|entry| entry.name == name)
+                .cloned()
                 .collect();
-            let (nodes, _) =
-                self.intern_entries(path, matching, cursor.as_deref(), true);
-            let found = nodes.into_iter().find(|node| node.name == name);
             {
+                let state = self.state.read().unwrap();
+                if let Some(cache) = state.dirs.get(path) {
+                    let started_at = cache.started_at;
+                    for entry in page.entries.iter() {
+                        if entry.kind != "directory" || entry.name == name {
+                            continue;
+                        }
+                        let child_path = if path == "/" {
+                            format!("/{}", entry.name)
+                        } else {
+                            format!("{path}/{}", entry.name)
+                        };
+                        let same_epoch_file = state
+                            .paths
+                            .get(&child_path)
+                            .and_then(|ino| state.nodes.get(ino))
+                            .is_some_and(|node| {
+                                node.kind == FileType::RegularFile
+                                    && node.observed_at >= started_at
+                            });
+                        if same_epoch_file {
+                            intern_set.push(entry.clone());
+                        }
+                    }
+                }
+            }
+            let (nodes, _) =
+                self.intern_entries(path, intern_set, cursor.as_deref(), true);
+            let found = nodes.into_iter().find(|node| node.name == name);
+            let ambiguous_drop = {
                 let mut state = self.state.write().unwrap();
                 let cache = state
                     .dirs
@@ -1227,16 +1370,30 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 cache.pages = cache.pages.saturating_add(1);
                 cache.exhausted = page.next_cursor.is_none();
                 cache.fetched_at = Instant::now();
+                cache.scan_dirs_dropped_files
+            };
+            if ambiguous_drop {
+                return Err(libc::EIO);
             }
             match found {
                 Some(node) if node.kind == FileType::Directory => return Ok(Some(node)),
                 Some(node) => file_fallback = Some(node),
                 None => {}
             }
+            // The sort-bound exit is only sound when the listing's own
+            // cursor proves canonical path order: contract cursors carry
+            // the sort key, while opaque cursors — live-workspace sorts
+            // raw names — leave the order unproven, so the scan must run
+            // until the target or exhaustion instead.
+            let sort_order_proven = page
+                .next_cursor
+                .as_deref()
+                .and_then(decode_listing_cursor)
+                .is_some_and(|decoded| decoded.time.is_none());
             // Once the scan has covered every earlier page and this page
             // reaches past the directory slot, the file match is proven:
             // no later page can still hold a same-named directory.
-            if prefix_covered && past_target {
+            if prefix_covered && past_target && sort_order_proven {
                 return self.resolve_lookup_result(name, &full_path, file_fallback);
             }
         }
@@ -1417,6 +1574,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 fetched_at: cache_now,
                 scan_dirs: HashSet::new(),
                 scan_dirs_saturated: false,
+                scan_dirs_dropped_files: false,
             });
         let compatible = authoritative
             || Self::scan_compatible(state.dirs.get(path), request_cursor);
@@ -1433,6 +1591,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 // apply, and this scan records its own as pages arrive.
                 cache.scan_dirs.clear();
                 cache.scan_dirs_saturated = false;
+                cache.scan_dirs_dropped_files = false;
             }
         }
         let scan_started_at = state
@@ -1508,6 +1667,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                                     &state.handles,
                                     &entry.version_id,
                                 );
+                            // This compatible page is an authoritative
+                            // observation, so an unsettled inode is settled.
+                            state.unsettled.remove(&existing_ino);
                             let existing =
                                 state.nodes.get_mut(&existing_ino).expect("node checked");
                             if !preserve_staged {
@@ -1590,15 +1752,30 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 // precedence over a same-named file even after its inode
                 // was evicted from the bounded node cache; the epoch's
                 // name set is the remaining proof. Past the name bound
-                // the scan cannot prove precedence, so new file claims
-                // fail closed.
-                if kind == FileType::RegularFile
-                    && state.dirs.get(path).is_some_and(|cache| {
-                        cache.scan_dirs_saturated
-                            || cache.scan_dirs.contains(entry.name.as_str())
-                    })
-                {
-                    continue;
+                // the scan cannot prove precedence: dropping the file
+                // would silently lose the entry, so record the ambiguity
+                // and let the caller fail the operation explicitly.
+                if kind == FileType::RegularFile {
+                    // `Some(false)` is a proven directory precedence drop;
+                    // `Some(true)` is an ambiguous drop the saturated name
+                    // bound could not prove, which callers must surface.
+                    let drop_reason = state.dirs.get(path).and_then(|cache| {
+                        if cache.scan_dirs.contains(entry.name.as_str()) {
+                            Some(false)
+                        } else if cache.scan_dirs_saturated {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(ambiguous) = drop_reason {
+                        if ambiguous {
+                            if let Some(cache) = state.dirs.get_mut(path) {
+                                cache.scan_dirs_dropped_files = true;
+                            }
+                        }
+                        continue;
+                    }
                 }
                 let ino = state.next_ino;
                 state.next_ino = state.next_ino.saturating_add(1);
@@ -1727,6 +1904,24 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             }
             let (nodes, compatible) =
                 self.intern_entries(&current.path, page.entries, cursor.as_deref(), false);
+            // A saturated directory-name epoch that could not prove a
+            // file's precedence makes the listing provably incomplete;
+            // fail explicitly rather than return a silently truncated page.
+            // Only pages continuing that scan can drop files: a divergent
+            // page interns every row (as detached shadows where needed) and
+            // must not fail on another scan's ambiguity while its shadows
+            // are owned by no handle.
+            if compatible
+                && self
+                    .state
+                    .read()
+                    .unwrap()
+                    .dirs
+                    .get(&current.path)
+                    .is_some_and(|cache| cache.scan_dirs_dropped_files)
+            {
+                return Err(libc::EIO);
+            }
             let items: Vec<DirectoryItem> = nodes
                 .into_iter()
                 .map(|node| DirectoryItem {
@@ -1800,6 +1995,45 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     fn node(&self, ino: u64) -> Option<Node> {
         self.state.read().unwrap().nodes.get(&ino).cloned()
     }
+    /// Attributes for getattr and attribute-only setattr: an open handle's
+    /// own view, otherwise the inode's.
+    fn attributes_for(&self, ino: u64, fh: Option<u64>) -> Result<Node, i32> {
+        let handle_view = fh.and_then(|fh| {
+            self.state
+                .read()
+                .unwrap()
+                .handles
+                .get(&fh)
+                .map(|handle| handle.node.clone())
+        });
+        match handle_view {
+            Some(node) => Ok(node),
+            None => self.inode_attributes(ino),
+        }
+    }
+    /// An inode's attributes. An unsettled inode — one whose last publish
+    /// had an unknown outcome — is first refreshed from its parent
+    /// listing: the refresh error is returned when it cannot run, and
+    /// ESTALE when the path no longer resolves to this inode, so stale
+    /// cached attributes are never reported as current.
+    fn inode_attributes(&self, ino: u64) -> Result<Node, i32> {
+        let node = self.node(ino).ok_or(libc::ENOENT)?;
+        if !self.state.read().unwrap().unsettled.contains(&ino) {
+            return Ok(node);
+        }
+        let (parent, name) = match node.path.rsplit_once('/') {
+            Some(("", name)) => ("/", name),
+            Some((parent, name)) => (parent, name),
+            None => return Err(libc::ESTALE),
+        };
+        match self.ensure_child(parent, name)? {
+            Some(found) if found.ino == ino => {
+                self.state.write().unwrap().unsettled.remove(&ino);
+                Ok(found)
+            }
+            _ => Err(libc::ESTALE),
+        }
+    }
     fn note_lookup(&self, ino: u64) {
         let mut state = self.state.write().unwrap();
         let refs = state.lookup_refs.entry(ino).or_default();
@@ -1826,17 +2060,30 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     state.paths.remove(&node.path);
                 }
                 state.lookup_refs.remove(&ino);
+                state.unsettled.remove(&ino);
             }
         }
     }
     fn open_write_handle(
         &self,
-        mut node: Node,
+        node: Node,
         readable: bool,
         writable: bool,
         initially_dirty: bool,
         reserved_fh: Option<u64>,
     ) -> Result<u64, i32> {
+        let fh = reserved_fh.unwrap_or_else(|| self.reserve_file_handle().0);
+        let result = self.open_write_handle_inner(node, readable, writable, initially_dirty, fh);
+        if result.is_err() {
+            // A reserved fh whose open failed never registers a handle,
+            // so `remove_handle` will never retire its acknowledgement
+            // lock; drop it here or every failed open leaks a map entry.
+            self.ack_locks.lock().unwrap().remove(&fh);
+        }
+        result
+    }
+    /// The local checks an openWrite must pass before anything is sent.
+    fn check_open_write(&self, node: &Node) -> Result<(), i32> {
         if node.read_only {
             return Err(libc::EROFS);
         }
@@ -1849,6 +2096,17 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         if node.kind != FileType::RegularFile {
             return Err(libc::EISDIR);
         }
+        Ok(())
+    }
+    fn open_write_handle_inner(
+        &self,
+        mut node: Node,
+        readable: bool,
+        writable: bool,
+        initially_dirty: bool,
+        fh: u64,
+    ) -> Result<u64, i32> {
+        self.check_open_write(&node)?;
         let opened = self
             .bridge
             .lock()
@@ -1859,14 +2117,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         node.observed_at = Instant::now();
         node.mode = self.entry_mode(&node.path, node.kind, node.read_only);
         let mut state = self.state.write().unwrap();
-        let fh = match reserved_fh {
-            Some(fh) => fh,
-            None => {
-                let fh = state.next_handle;
-                state.next_handle = state.next_handle.saturating_add(1);
-                fh
-            }
-        };
+        state.committed_attrs.insert(fh, node.clone());
         state.handles.insert(
             fh,
             FileHandleState {
@@ -2068,10 +2319,39 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     stage.dirty = true;
                 }
                 let updated = current.node.clone();
-                state.nodes.insert(updated.ino, updated);
+                Self::publish_handle_view(&mut state, fh, updated);
             }
         }
         Ok(written)
+    }
+    /// Whether the cached inode still shows this handle's own view — its
+    /// last committed version or its staged overlay — rather than a newer
+    /// observation a listing or lookup installed since. A handle with no
+    /// recorded committed attributes has nothing to compare and keeps the
+    /// handle's view authoritative.
+    fn cached_node_is_handles(state: &State, fh: u64, cached: &Node) -> bool {
+        let Some(committed) = state.committed_attrs.get(&fh) else {
+            return true;
+        };
+        let staged = state
+            .handles
+            .get(&fh)
+            .and_then(|handle| handle.staged.as_ref())
+            .map(|stage| format!("{STAGED_VERSION_PREFIX}{}", stage.handle_id));
+        committed.version_id == cached.version_id
+            || (staged.is_some() && cached.version_id == staged)
+    }
+    /// Show a staged mutation's attributes on the shared inode unless a
+    /// newer observation already replaced the handle's view there.
+    fn publish_handle_view(state: &mut State, fh: u64, updated: Node) {
+        let view: &State = state;
+        let ours = view
+            .nodes
+            .get(&updated.ino)
+            .is_none_or(|cached| Self::cached_node_is_handles(view, fh, cached));
+        if ours {
+            state.nodes.insert(updated.ino, updated);
+        }
     }
     /// Tell the writeback journal that the kernel has seen the accepted
     /// reply for this handle's staged mutations. Callers performing a
@@ -2082,15 +2362,22 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     /// critical section (tests, exclusive fresh handles).
     #[cfg(test)]
     fn acknowledge_stage_write(&self, fh: u64) {
+        self.acknowledge_stage_write_with_outcome(fh, ReplyOutcome::Delivered);
+    }
+    /// Test seam for the reply-outcome gate: production handlers map the
+    /// checked reply send onto `Delivered`/`Failed`.
+    #[cfg(test)]
+    fn acknowledge_stage_write_with_outcome(&self, fh: u64, outcome: ReplyOutcome) {
         let serial = self.ack_lock(fh);
         let _guard = serial.lock().unwrap();
-        self.acknowledge_stage_write_locked(fh);
+        self.acknowledge_stage_write_locked(fh, outcome);
     }
     /// The acknowledgement itself; the caller must hold `ack_lock(fh)`.
-    /// Best-effort: a lost acknowledgement leaves the durable record
+    /// It is sent only when `outcome` proves the kernel received the
+    /// reply just sent — anything else leaves the durable record
     /// conservative, never publishable early.
-    fn acknowledge_stage_write_locked(&self, fh: u64) {
-        if !self.capabilities.supports("ackWrite") {
+    fn acknowledge_stage_write_locked(&self, fh: u64, outcome: ReplyOutcome) {
+        if outcome != ReplyOutcome::Delivered || !self.capabilities.supports("ackWrite") {
             return;
         }
         let stage = self
@@ -2105,7 +2392,39 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         };
         let _ = self.bridge.lock().unwrap().ack_write(&stage.handle_id);
     }
+    /// Disposition for a staged mutation once its kernel reply's delivery
+    /// outcome is known. The caller must hold `ack_lock(fh)`. A failed
+    /// send means the kernel never confirmed the mutation's acceptance,
+    /// so the handle is closed without flushing: the staged copy is
+    /// quarantined for recovery and the fh retired, which keeps every
+    /// later flush, release, or mutation from publishing or extending
+    /// bytes whose delivery was never proven.
+    fn staged_mutation_reply_locked(&self, fh: u64, outcome: ReplyOutcome) {
+        match outcome {
+            ReplyOutcome::Delivered => self.acknowledge_stage_write_locked(fh, outcome),
+            ReplyOutcome::Failed => {
+                self.close_handle_without_flush(fh);
+            }
+        }
+    }
+    /// Test seam for the reply-outcome disposition: production handlers
+    /// map the checked reply send onto `Delivered`/`Failed`.
+    #[cfg(test)]
+    fn staged_mutation_reply_with_outcome(&self, fh: u64, outcome: ReplyOutcome) {
+        let serial = self.ack_lock(fh);
+        let _guard = serial.lock().unwrap();
+        self.staged_mutation_reply_locked(fh, outcome);
+    }
     fn flush_stage(&self, fh: u64) -> Result<(), i32> {
+        self.flush_stage_outcome(fh).map_err(|failure| failure.errno)
+    }
+    /// Flush a staged handle; a failure says whether it proves nothing was
+    /// published.
+    fn flush_stage_outcome(&self, fh: u64) -> Result<(), PublishFailure> {
+        let refused = |errno| PublishFailure {
+            errno,
+            refused: true,
+        };
         let _listing = self.list_lock.lock().unwrap();
         let handle = self
             .state
@@ -2114,7 +2433,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             .handles
             .get(&fh)
             .cloned()
-            .ok_or(libc::EBADF)?;
+            .ok_or(refused(libc::EBADF))?;
         let Some(stage) = handle.staged else {
             return Ok(());
         };
@@ -2122,9 +2441,14 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             return Ok(());
         }
         if !self.capabilities.supports("flush") {
-            return Err(libc::EROFS);
+            return Err(refused(libc::EROFS));
         }
         let result = self.bridge.lock().unwrap().flush(&stage.handle_id);
+        // The bridge reported a commit, but not one this handle can use.
+        let committed_unusable = |errno| PublishFailure {
+            errno,
+            refused: false,
+        };
         match result {
             Ok(version)
                 if version.id.is_empty()
@@ -2132,13 +2456,13 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     || !Self::valid_path(&version.path)
                     || version.path != handle.node.path =>
             {
-                Err(libc::EIO)
+                Err(committed_unusable(libc::EIO))
             }
             Ok(version) => {
                 let mut state = self.state.write().unwrap();
                 let updated = {
                     let Some(current) = state.handles.get_mut(&fh) else {
-                        return Err(libc::EBADF);
+                        return Err(committed_unusable(libc::EBADF));
                     };
                     let old_path = current.node.path.clone();
                     let version_id = version.id.clone();
@@ -2157,24 +2481,30 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     state.paths.remove(&updated.0);
                 }
                 state.paths.insert(updated.1.path.clone(), updated.1.ino);
+                state.committed_attrs.insert(fh, updated.1.clone());
+                state.unsettled.remove(&updated.1.ino);
                 state.nodes.insert(updated.1.ino, updated.1);
                 Ok(())
             }
             Err(error) => {
                 self.update_recovery_path(fh, &error);
-                Err(Self::errno(error))
+                let refused = Self::publish_refused(&error);
+                Err(PublishFailure {
+                    errno: Self::errno(error),
+                    refused,
+                })
             }
         }
     }
     fn remove_handle(&self, fh: u64) -> Option<u64> {
+        // Unregister the handle before its ack lock: a resolver that finds
+        // the lock entry gone must also find the handle gone.
+        let released = {
+            let mut state = self.state.write().unwrap();
+            state.committed_attrs.remove(&fh);
+            state.handles.remove(&fh).map(|handle| handle.node.ino)
+        };
         self.ack_locks.lock().unwrap().remove(&fh);
-        let released = self
-            .state
-            .write()
-            .unwrap()
-            .handles
-            .remove(&fh)
-            .map(|handle| handle.node.ino);
         if let Some(ino) = released {
             self.prune_nodes([ino]);
         }
@@ -2183,8 +2513,98 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     /// Close a staged write handle without flushing it, then retire the local
     /// handle even when the remote close fails. Used only for failed staged
     /// mutations; ordinary closes go through `finish_release`/`release`,
-    /// which publish staged data first.
+    /// which publish staged data first. The writeback quarantines the
+    /// handle's uncommitted edits for manual recovery.
     fn close_handle_without_flush(&self, fh: u64) -> Option<String> {
+        self.close_handle_unpublished(fh, false, true)
+    }
+    /// Retire a staged handle whose mutations the kernel saw acknowledged
+    /// but whose publish failed, without another publish attempt. The
+    /// writeback leaves the acknowledged journal to automatic recovery when
+    /// its durable record proves the acknowledgement, and otherwise
+    /// quarantines it like any no-flush close. `publish_refused` says the
+    /// failed publish proved nothing went live.
+    fn close_handle_for_recovery(&self, fh: u64, publish_refused: bool) -> Option<String> {
+        self.close_handle_unpublished(fh, true, publish_refused)
+    }
+    /// Return the cached inode to the handle's last committed attributes
+    /// once its unpublished edits leave the mount. Another observation of
+    /// the inode — a newer version from a listing or a replacement mapping —
+    /// is left alone; a file that was never committed loses its path
+    /// mapping, and its inode survives only while the kernel references it.
+    fn restore_committed_attrs(&self, fh: u64) {
+        let mut guard = self.state.write().unwrap();
+        let state = &mut *guard;
+        let Some(committed) = state.committed_attrs.get(&fh).cloned() else {
+            return;
+        };
+        let stale = Instant::now().checked_sub(TTL).unwrap_or_else(Instant::now);
+        let view: &State = state;
+        if !view
+            .nodes
+            .get(&committed.ino)
+            .is_some_and(|cached| Self::cached_node_is_handles(view, fh, cached))
+        {
+            return;
+        }
+        let Some(node) = state.nodes.get_mut(&committed.ino) else {
+            return;
+        };
+        node.size = committed.size;
+        node.mtime_ms = committed.mtime_ms;
+        node.version_id = committed.version_id.clone();
+        node.observed_at = stale;
+        if committed.version_id.is_none()
+            && state.paths.get(&node.path) == Some(&committed.ino)
+        {
+            let path = node.path.clone();
+            state.paths.remove(&path);
+        }
+        state.unsettled.remove(&committed.ino);
+    }
+    /// The handle's edits may or may not be live and the published version
+    /// is unknown: the cached inode stops being authoritative. Lookups
+    /// re-list it (stale observation) and inode attribute reads refresh it
+    /// or fail (`unsettled`). A newer observation another listing already
+    /// installed is left alone.
+    fn unsettle_handle_view(&self, fh: u64) {
+        let mut guard = self.state.write().unwrap();
+        let state = &mut *guard;
+        let Some(ino) = state.committed_attrs.get(&fh).map(|node| node.ino) else {
+            return;
+        };
+        let view: &State = state;
+        if !view
+            .nodes
+            .get(&ino)
+            .is_some_and(|cached| Self::cached_node_is_handles(view, fh, cached))
+        {
+            return;
+        }
+        if let Some(node) = state.nodes.get_mut(&ino) {
+            node.observed_at = Instant::now().checked_sub(TTL).unwrap_or_else(Instant::now);
+            state.unsettled.insert(ino);
+        }
+    }
+    /// Whether a failed publish request proves nothing was published: it
+    /// was never sent (poisoned bridge) or the remote refused it before
+    /// committing. Lost or malformed responses and I/O failures do not.
+    fn publish_refused(error: &MountError) -> bool {
+        match error {
+            MountError::Poisoned => true,
+            MountError::Remote { errno, .. } => matches!(
+                errno.as_str(),
+                "ESTALE" | "EINPROGRESS" | "EINVAL" | "EBADF" | "EACCES" | "EROFS" | "EPERM"
+            ),
+            _ => false,
+        }
+    }
+    fn close_handle_unpublished(
+        &self,
+        fh: u64,
+        automatic_recovery: bool,
+        publish_refused: bool,
+    ) -> Option<String> {
         let staged = self
             .state
             .read()
@@ -2198,7 +2618,12 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let mut recovery_path = staged.as_ref().and_then(|stage| stage.1.clone());
         if let Some((handle_id, _)) = staged {
             if self.capabilities.supports("closeWrite") {
-                match self.bridge.lock().unwrap().close_write(&handle_id) {
+                let closed = self
+                    .bridge
+                    .lock()
+                    .unwrap()
+                    .close_write(&handle_id, automatic_recovery);
+                match closed {
                     Ok(path) => {
                         if path.is_some() {
                             recovery_path = path;
@@ -2226,6 +2651,11 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 );
             }
         }
+        if publish_refused {
+            self.restore_committed_attrs(fh);
+        } else {
+            self.unsettle_handle_view(fh);
+        }
         self.remove_handle(fh);
         if let Some(path) = recovery_path.as_ref() {
             eprintln!("agent-drive-mount: staged write retained for recovery at {path}");
@@ -2236,12 +2666,28 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let handle = self.state.read().unwrap().handles.get(&fh).cloned();
         let mut release_error = None;
         if let Some(stage) = handle.as_ref().and_then(|handle| handle.staged.as_ref()) {
+            let mut flush_failure = None;
             if stage.dirty {
-                if let Err(error) = self.flush_stage(fh) {
-                    release_error = Some(error);
+                if let Err(failure) = self.flush_stage_outcome(fh) {
+                    release_error = Some(failure.errno);
+                    flush_failure = Some(failure);
                 }
             }
-            if let Err(error) = self.bridge.lock().unwrap().release(&stage.handle_id) {
+            let released = self.bridge.lock().unwrap().release(&stage.handle_id);
+            // The bridge release retries the publish. The committed
+            // attributes come back only when both the flush and the retry
+            // prove nothing went live; a release refused locally says
+            // nothing about an ambiguous flush. A successful retry (version
+            // unknown) or any uncertain outcome unsettles the inode instead.
+            if let Some(failure) = flush_failure {
+                match &released {
+                    Err(error) if failure.refused && Self::publish_refused(error) => {
+                        self.restore_committed_attrs(fh)
+                    }
+                    _ => self.unsettle_handle_view(fh),
+                }
+            }
+            if let Err(error) = released {
                 self.update_recovery_path(fh, &error);
                 release_error.get_or_insert_with(|| Self::errno(error));
             }
@@ -2322,7 +2768,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             current_stage.dirty = true;
         }
         let node = current.node.clone();
-        state.nodes.insert(node.ino, node.clone());
+        Self::publish_handle_view(&mut state, fh, node.clone());
         Ok(node)
     }
     fn refresh_parent(&self, path: &str) {
@@ -2377,10 +2823,11 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         moved: &Node,
         source_stage_id: Option<&str>,
     ) {
-        for handle in state
+        let mut committed = Vec::new();
+        for (fh, handle) in state
             .handles
-            .values_mut()
-            .filter(|handle| handle.node.ino == source_ino)
+            .iter_mut()
+            .filter(|(_, handle)| handle.node.ino == source_ino)
         {
             let staged_handle = handle.staged.as_mut();
             if staged_handle
@@ -2399,8 +2846,10 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 handle.node.mtime_ms = moved.mtime_ms;
                 stage.dirty = false;
                 stage.current_version_id = moved.version_id.clone();
+                committed.push((*fh, handle.node.clone()));
             }
         }
+        state.committed_attrs.extend(committed);
     }
     fn next_operation_id(&self) -> Result<String, i32> {
         let mut bytes = [0_u8; 16];
@@ -2509,10 +2958,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             flags: 0,
         }
     }
-    /// The staged file handle serving `ino`, if any. `setattr` resolves it
-    /// before calling `setattr_node` so the acknowledgement lock can be
-    /// held across the whole truncate; `setattr_node` repeats the same
-    /// lookup for its own use.
+    /// The staged file handle serving `ino`, if any.
     fn staged_fh_for_ino(&self, ino: u64) -> Option<u64> {
         self.state
             .read()
@@ -2522,98 +2968,270 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             .find(|(_, handle)| handle.node.ino == ino && handle.staged.is_some())
             .map(|(fh, _)| *fh)
     }
-    /// Resolve the node a size setattr applies to, performing any staged
-    /// truncate. Handles opened here by this call are temporary: they are
-    /// always retired, and failed staged mutations are closed without
-    /// flushing so cleanup can never publish remote data.
-    fn setattr_node(
+    /// Whether `fh` is still the staged handle serving `ino`.
+    fn staged_handle_current(&self, ino: u64, fh: u64) -> bool {
+        self.state
+            .read()
+            .unwrap()
+            .handles
+            .get(&fh)
+            .is_some_and(|handle| handle.node.ino == ino && handle.staged.is_some())
+    }
+    /// A size setattr. The staged handle it truncates is resolved once,
+    /// and that handle's ack lock is held across the truncate, the
+    /// attribute reply, and the reply's disposition; a temporary handle
+    /// opened here holds its own lock before any other operation can find
+    /// it. `reply` sends the attribute reply and reports its delivery; it
+    /// runs only after a successful truncate, so `Err` means nothing was
+    /// replied.
+    fn size_setattr(
         &self,
-        ino: INodeNo,
-        size: Option<u64>,
-        fh: Option<FileHandle>,
-    ) -> Result<Node, i32> {
-        let Some(size) = size else {
-            if let Some(fh) = fh {
-                return self
-                    .state
-                    .read()
-                    .unwrap()
-                    .handles
-                    .get(&fh.0)
-                    .map(|handle| handle.node.clone())
-                    .or_else(|| self.node(ino.0))
-                    .ok_or(libc::ENOENT);
-            }
-            return self.node(ino.0).ok_or(libc::ENOENT);
-        };
-        let opened_here = if let Some(fh) = fh {
-            Some((fh.0, false))
-        } else {
-            if let Some(fh) = self.staged_fh_for_ino(ino.0) {
-                Some((fh, false))
-            } else {
-                let Some(node) = self.node(ino.0) else {
-                    return Err(libc::ENOENT);
-                };
-                if node.version_id.is_none() {
-                    return Err(libc::ESTALE);
+        ino: u64,
+        size: u64,
+        fh: Option<u64>,
+        reply: impl FnOnce(&Node) -> ReplyOutcome,
+    ) -> Result<(), i32> {
+        if let Some(fh) = fh {
+            return self
+                .with_live_handle(fh, || self.truncate_and_reply(fh, size, reply))
+                .unwrap_or(Err(libc::EBADF));
+        }
+        let mut reply = Some(reply);
+        while let Some(fh) = self.staged_fh_for_ino(ino) {
+            let settled = self.with_live_handle(fh, || {
+                self.staged_handle_current(ino, fh).then(|| {
+                    let reply = reply.take().expect("the attribute reply is sent once");
+                    self.truncate_and_reply(fh, size, reply)
+                })
+            });
+            match settled {
+                Some(Some(result)) => return result,
+                // Retired while this call waited: resolve the inode again.
+                // A still-registered handle that refused the lock would be
+                // found again forever, so it fails instead.
+                _ if self.state.read().unwrap().handles.contains_key(&fh) => {
+                    return Err(libc::EBADF);
                 }
-                match self.open_write_handle(node, true, true, false, None) {
-                    Ok(fh) => Some((fh, true)),
-                    Err(error) => return Err(error),
-                }
+                _ => {}
             }
+        }
+        let reply = reply.expect("no borrowed handle replied");
+        let Some(node) = self.node(ino) else {
+            return Err(libc::ENOENT);
         };
-        let Some((fh, opened_here)) = opened_here else {
-            return Err(libc::EBADF);
-        };
+        if node.version_id.is_none() {
+            return Err(libc::ESTALE);
+        }
+        if !self.capabilities.supports("ackWrite") {
+            // A path-only truncate needs a temporary handle whose reply can
+            // fail after staging. Without durable acknowledgement there is
+            // no journal to quarantine that outcome in, and committing
+            // before the reply could publish a truncate the caller saw fail.
+            // Refuse it before anything is opened, after the more specific
+            // permission errors. Truncating through an open descriptor
+            // (ftruncate, open with O_TRUNC) still uses that handle.
+            self.check_open_write(&node)?;
+            if !self.capabilities.supports("truncate") {
+                return Err(libc::EROFS);
+            }
+            return Err(libc::EOPNOTSUPP);
+        }
+        // The temporary handle's lock is held before the handle is
+        // registered, so another setattr that finds it queues behind this
+        // whole truncate, reply, and disposition.
+        let (reserved, serial) = self.reserve_file_handle();
+        let _guard = serial.lock().unwrap();
+        let fh = self.open_write_handle(node, true, true, false, Some(reserved))?;
         let node = match self.truncate_stage(fh, size) {
             Ok(node) => node,
             Err(error) => {
-                if opened_here {
-                    self.close_handle_without_flush(fh);
-                }
-                return Err(error);
-            }
-        };
-        if opened_here {
-            if let Err(error) = self.flush_stage(fh) {
                 self.close_handle_without_flush(fh);
                 return Err(error);
             }
-            let handle_id = self
+        };
+        // The temporary handle commits only after its reply: the writeback
+        // refuses to publish a mutation whose delivery was never proven.
+        match reply(&node) {
+            ReplyOutcome::Failed => {
+                self.close_handle_without_flush(fh);
+            }
+            ReplyOutcome::Delivered => {
+                self.acknowledge_stage_write_locked(fh, ReplyOutcome::Delivered);
+                match self.flush_stage_outcome(fh) {
+                    Ok(()) => self.release_staged_handle(fh),
+                    // A release would try to publish again; the
+                    // acknowledged truncate is left to automatic recovery.
+                    Err(failure) => {
+                        self.close_handle_for_recovery(fh, failure.refused);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Create `template.path`, or open it for create when the listing
+    /// already has it. The listing lock and the new handle's ack lock are
+    /// held across the open, any O_TRUNC truncate of an existing file, the
+    /// create reply, and its disposition. `reply` sends the create reply and
+    /// reports its delivery; `Err` means nothing was replied.
+    fn create_file(
+        &self,
+        parent_path: &str,
+        template: Node,
+        flags: i32,
+        reply: impl FnOnce(&Node, u64) -> ReplyOutcome,
+    ) -> Result<(), i32> {
+        let existing = self.ensure_child(parent_path, &template.name)?;
+        if existing.is_some() && flags & libc::O_EXCL != 0 {
+            return Err(libc::EEXIST);
+        }
+        let _listing = self.list_lock.lock().unwrap();
+        let is_new = existing.is_none();
+        let mut node = existing.unwrap_or(template);
+        if node.kind != FileType::RegularFile {
+            return Err(libc::EISDIR);
+        }
+        let readable = flags & libc::O_ACCMODE != libc::O_WRONLY;
+        // Reserve the file handle and hold its acknowledgement lock before
+        // the staged session becomes discoverable through `state.handles`:
+        // the openWrite hydration may already mark the journal
+        // unacknowledged, so no concurrent operation may acknowledge — or
+        // mutate — this handle until the create reply has been sent.
+        let (reserved_fh, ack_serial) = self.reserve_file_handle();
+        let _ack_guard = ack_serial.lock().unwrap();
+        let fh = self.open_write_handle(
+            node.clone(),
+            readable,
+            flags & libc::O_ACCMODE != libc::O_RDONLY,
+            is_new,
+            Some(reserved_fh),
+        )?;
+        if is_new {
+            node = self.insert_node(node);
+            let mut state = self.state.write().unwrap();
+            if let Some(handle) = state.handles.get_mut(&fh) {
+                handle.node = node.clone();
+            }
+            state.committed_attrs.insert(fh, node.clone());
+        }
+        if flags & libc::O_TRUNC != 0 && !is_new {
+            match self.truncate_stage(fh, 0) {
+                Ok(updated) => node = updated,
+                Err(error) => {
+                    // Retire only the handle this create opened; other open
+                    // handles on the same inode are caller-owned.
+                    self.close_handle_without_flush(fh);
+                    return Err(error);
+                }
+            }
+        }
+        self.note_lookup(node.ino);
+        // The create reply carries the open handle's acceptance to the
+        // kernel; the disposition follows only a proven delivery.
+        let outcome = reply(&node, fh);
+        if outcome == ReplyOutcome::Failed {
+            // The kernel never received the entry, so it will never forget
+            // this lookup; dropping it lets a never-committed file vanish.
+            self.forget_lookups(node.ino, 1);
+        }
+        self.staged_mutation_reply_locked(fh, outcome);
+        Ok(())
+    }
+    /// Drop `nlookup` kernel references to `ino` and prune it if unused.
+    fn forget_lookups(&self, ino: u64, nlookup: u64) {
+        if ino == ROOT_INO {
+            return;
+        }
+        let mut state = self.state.write().unwrap();
+        let refs = state.lookup_refs.get(&ino).copied().unwrap_or(0);
+        if refs <= nlookup {
+            state.lookup_refs.remove(&ino);
+        } else {
+            state.lookup_refs.insert(ino, refs - nlookup);
+        }
+        drop(state);
+        self.prune_nodes([ino]);
+    }
+    /// A kernel write: the handle's ack lock spans the staged mutation,
+    /// the checked reply, and its disposition, so no other operation on
+    /// the handle can begin — and no acknowledgement can be sent — until
+    /// the kernel has seen this write's accepted count. `reply` sends the
+    /// count and reports its delivery; `Err` means nothing was replied.
+    fn write_and_reply(
+        &self,
+        fh: u64,
+        offset: u64,
+        data: &[u8],
+        reply: impl FnOnce(usize) -> ReplyOutcome,
+    ) -> Result<(), i32> {
+        self.with_live_handle(fh, || {
+            let written = self.write_data(fh, offset, data)?;
+            let outcome = reply(written);
+            self.staged_mutation_reply_locked(fh, outcome);
+            Ok(())
+        })
+        .unwrap_or(Err(libc::EBADF))
+    }
+    /// A kernel flush or fsync, queued behind any in-flight mutation on the
+    /// handle so it can publish only acknowledged edits.
+    fn flush_handle(&self, fh: u64) -> Result<(), i32> {
+        self.with_live_handle(fh, || self.flush_stage(fh))
+            .unwrap_or(Err(libc::EBADF))
+    }
+    /// A kernel release, queued like `flush_handle`. A handle a failed
+    /// mutation already retired has nothing left to release, which
+    /// succeeds as it always has.
+    fn release_handle(&self, fh: u64) -> Result<(), i32> {
+        self.with_live_handle(fh, || self.finish_release(fh))
+            .unwrap_or(Ok(()))
+    }
+    /// Truncate a staged handle the caller already holds the ack lock for,
+    /// reply, and settle the truncate by the reply's delivery.
+    fn truncate_and_reply(
+        &self,
+        fh: u64,
+        size: u64,
+        reply: impl FnOnce(&Node) -> ReplyOutcome,
+    ) -> Result<(), i32> {
+        let node = self.truncate_stage(fh, size)?;
+        let outcome = reply(&node);
+        self.staged_mutation_reply_locked(fh, outcome);
+        Ok(())
+    }
+    /// Release the staged bridge session for `fh` and retire the handle.
+    /// A failed release keeps its recovery reference on the staged state
+    /// before the handle is dropped.
+    fn release_staged_handle(&self, fh: u64) {
+        let handle_id = self
+            .state
+            .read()
+            .unwrap()
+            .handles
+            .get(&fh)
+            .and_then(|handle| handle.staged.as_ref())
+            .map(|stage| stage.handle_id.clone());
+        let Some(handle_id) = handle_id else {
+            self.remove_handle(fh);
+            return;
+        };
+        if let Err(error) = self.bridge.lock().unwrap().release(&handle_id) {
+            self.update_recovery_path(fh, &error);
+            // update_recovery_path merges the release error's path into the
+            // staged state; log it before remove_handle drops the handle so
+            // the failed operation keeps its only recovery reference.
+            let recovery_path = self
                 .state
                 .read()
                 .unwrap()
                 .handles
                 .get(&fh)
                 .and_then(|handle| handle.staged.as_ref())
-                .map(|stage| stage.handle_id.clone());
-            let Some(handle_id) = handle_id else {
-                return Err(libc::EBADF);
-            };
-            if let Err(error) = self.bridge.lock().unwrap().release(&handle_id) {
-                self.update_recovery_path(fh, &error);
-                // update_recovery_path merges the release error's path into the
-                // staged state; log it before remove_handle drops the handle so
-                // the failed operation keeps its only recovery reference.
-                let recovery_path = self
-                    .state
-                    .read()
-                    .unwrap()
-                    .handles
-                    .get(&fh)
-                    .and_then(|handle| handle.staged.as_ref())
-                    .and_then(|stage| stage.recovery_path.clone());
-                if let Some(path) = recovery_path.as_ref() {
-                    eprintln!("agent-drive-mount: staged write retained for recovery at {path}");
-                }
-                self.remove_handle(fh);
-                return Err(Self::errno(error));
+                .and_then(|stage| stage.recovery_path.clone());
+            if let Some(path) = recovery_path.as_ref() {
+                eprintln!("agent-drive-mount: staged write retained for recovery at {path}");
             }
-            self.remove_handle(fh);
         }
-        Ok(self.node(ino.0).unwrap_or(node))
+        self.remove_handle(fh);
     }
 }
 /// Decide which version id a successful rename leaves on the destination
@@ -2704,20 +3322,9 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         }
     }
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
-        let node = fh
-            .and_then(|handle| {
-                self.state
-                    .read()
-                    .unwrap()
-                    .handles
-                    .get(&handle.0)
-                    .map(|h| h.node.clone())
-            })
-            .or_else(|| self.node(ino.0));
-        if let Some(n) = node {
-            reply.attr(&TTL, &self.attr(&n));
-        } else {
-            reply.error(Errno::ENOENT);
+        match self.attributes_for(ino.0, fh.map(|handle| handle.0)) {
+            Ok(node) => reply.attr(&TTL, &self.attr(&node)),
+            Err(error) => reply.error(Errno::from_i32(error)),
         }
     }
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
@@ -2893,10 +3500,10 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             }
             return;
         }
-        let mut state = self.state.write().unwrap();
-        let fh = state.next_handle;
-        state.next_handle = state.next_handle.saturating_add(1);
-        state.handles.insert(
+        // Read-only handles get a lock entry too: flush, fsync, and
+        // release find every live handle through it.
+        let (fh, _) = self.reserve_file_handle();
+        self.state.write().unwrap().handles.insert(
             fh,
             FileHandleState {
                 node,
@@ -2942,22 +3549,9 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             reply.error(Errno::EACCES);
             return;
         }
-        let existing = match self.ensure_child(&parent_node.path, &file_name) {
-            Ok(entry) => entry,
-            Err(error) => {
-                reply.error(Errno::from_i32(error));
-                return;
-            }
-        };
-        if existing.is_some() && flags & libc::O_EXCL != 0 {
-            reply.error(Errno::EEXIST);
-            return;
-        }
-        let _listing = self.list_lock.lock().unwrap();
-        let is_new = existing.is_none();
-        let mut node = existing.unwrap_or_else(|| Node {
+        let template = Node {
             ino: 0,
-            path: path.clone(),
+            path,
             name: file_name,
             kind: FileType::RegularFile,
             size: 0,
@@ -2968,67 +3562,25 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             mode: (mode & !umask & 0o777) as u16,
             uid: owner.uid,
             gid: owner.gid,
+        };
+        let mut reply = Some(reply);
+        let result = self.create_file(&parent_node.path, template, flags, |node, fh| {
+            reply_delivery(
+                reply
+                    .take()
+                    .expect("the create reply is sent once")
+                    .created_result(
+                        &TTL,
+                        &self.attr(node),
+                        Generation(0),
+                        FileHandle(fh),
+                        FopenFlags::FOPEN_DIRECT_IO,
+                    ),
+            )
         });
-        if node.kind != FileType::RegularFile {
-            reply.error(Errno::EISDIR);
-            return;
+        if let (Err(error), Some(reply)) = (result, reply) {
+            reply.error(Errno::from_i32(error));
         }
-        let readable = flags & libc::O_ACCMODE != libc::O_WRONLY;
-        // Reserve the file handle and hold its acknowledgement lock before
-        // the staged session becomes discoverable through `state.handles`:
-        // the openWrite hydration may already mark the journal
-        // unacknowledged, so no concurrent operation may acknowledge — or
-        // mutate — this handle until the create reply has been sent.
-        let reserved_fh = {
-            let mut state = self.state.write().unwrap();
-            let fh = state.next_handle;
-            state.next_handle = state.next_handle.saturating_add(1);
-            fh
-        };
-        let ack_serial = self.ack_lock(reserved_fh);
-        let _ack_guard = ack_serial.lock().unwrap();
-        let fh = match self.open_write_handle(
-            node.clone(),
-            readable,
-            flags & libc::O_ACCMODE != libc::O_RDONLY,
-            is_new,
-            Some(reserved_fh),
-        ) {
-            Ok(fh) => fh,
-            Err(error) => {
-                reply.error(Errno::from_i32(error));
-                return;
-            }
-        };
-        if is_new {
-            node = self.insert_node(node);
-            if let Some(handle) = self.state.write().unwrap().handles.get_mut(&fh) {
-                handle.node = node.clone();
-            }
-        }
-        if flags & libc::O_TRUNC != 0 && !is_new {
-            match self.truncate_stage(fh, 0) {
-                Ok(updated) => node = updated,
-                Err(error) => {
-                    // Retire only the handle this create opened; other open
-                    // handles on the same inode are caller-owned.
-                    self.close_handle_without_flush(fh);
-                    reply.error(Errno::from_i32(error));
-                    return;
-                }
-            }
-        }
-        self.note_lookup(node.ino);
-        reply.created(
-            &TTL,
-            &self.attr(&node),
-            Generation(0),
-            FileHandle(fh),
-            FopenFlags::FOPEN_DIRECT_IO,
-        );
-        // The create reply carries the open handle's acceptance to the
-        // kernel; only now may the staged creation be acknowledged.
-        self.acknowledge_stage_write_locked(fh);
     }
     fn write(
         &self,
@@ -3053,18 +3605,17 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             reply.written(0);
             return;
         }
-        // The acknowledgement lock spans the staged mutation, the kernel
-        // reply, and the ackWrite itself: no other mutation on this handle
-        // can begin — and no acknowledgement can be sent — until the
-        // kernel has seen this write's accepted count.
-        let ack_serial = self.ack_lock(fh.0);
-        let _ack_guard = ack_serial.lock().unwrap();
-        match self.write_data(fh.0, offset, data) {
-            Ok(written) => {
-                reply.written(u32::try_from(written).unwrap_or(u32::MAX));
-                self.acknowledge_stage_write_locked(fh.0);
-            }
-            Err(error) => reply.error(Errno::from_i32(error)),
+        let mut reply = Some(reply);
+        let result = self.write_and_reply(fh.0, offset, data, |written| {
+            reply_delivery(
+                reply
+                    .take()
+                    .expect("the write reply is sent once")
+                    .written_result(u32::try_from(written).unwrap_or(u32::MAX)),
+            )
+        });
+        if let (Err(error), Some(reply)) = (result, reply) {
+            reply.error(Errno::from_i32(error));
         }
     }
     fn flush(
@@ -3075,7 +3626,7 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        match self.flush_stage(fh.0) {
+        match self.flush_handle(fh.0) {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(Errno::from_i32(error)),
         }
@@ -3088,7 +3639,7 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        match self.flush_stage(fh.0) {
+        match self.flush_handle(fh.0) {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(Errno::from_i32(error)),
         }
@@ -3116,28 +3667,27 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             reply.error(Errno::EPERM);
             return;
         }
-        // A size setattr mutates the staged copy, so the acknowledgement
-        // lock must span the truncate, the attribute reply, and the
-        // ackWrite — exactly as for write. When no handle was passed the
-        // truncate lands on the staged handle `setattr_node` resolves for
-        // this inode, so resolve it here first; a handle `setattr_node`
-        // opens itself is flushed, released, and committed before it
-        // returns, which needs no acknowledgement.
-        let ack_fh = match (fh, size) {
-            (Some(handle), Some(_)) => Some(handle.0),
-            (None, Some(_)) => self.staged_fh_for_ino(ino.0),
-            _ => None,
-        };
-        let ack_serial = ack_fh.map(|fh| self.ack_lock(fh));
-        let _ack_guard = ack_serial.as_ref().map(|serial| serial.lock().unwrap());
-        match self.setattr_node(ino, size, fh) {
-            Ok(node) => {
-                reply.attr(&TTL, &self.attr(&node));
-                if let Some(fh) = ack_fh {
-                    self.acknowledge_stage_write_locked(fh);
-                }
+        let Some(size) = size else {
+            match self.attributes_for(ino.0, fh.map(|handle| handle.0)) {
+                Ok(node) => reply.attr(&TTL, &self.attr(&node)),
+                Err(error) => reply.error(Errno::from_i32(error)),
             }
-            Err(error) => reply.error(Errno::from_i32(error)),
+            return;
+        };
+        // Without FUSE_ATOMIC_O_TRUNC (never negotiated in `init`), a plain
+        // open(O_TRUNC) of an existing file also arrives here, as a size
+        // setattr carrying the new handle.
+        let mut reply = Some(reply);
+        let result = self.size_setattr(ino.0, size, fh.map(|handle| handle.0), |node| {
+            reply_delivery(
+                reply
+                    .take()
+                    .expect("the attribute reply is sent once")
+                    .attr_result(&TTL, &self.attr(node)),
+            )
+        });
+        if let (Err(error), Some(reply)) = (result, reply) {
+            reply.error(Errno::from_i32(error));
         }
     }
     fn mkdir(
@@ -3545,24 +4095,13 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         _flush: bool,
         reply: fuser::ReplyEmpty,
     ) {
-        match self.finish_release(fh.0) {
+        match self.release_handle(fh.0) {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(Errno::from_i32(error)),
         }
     }
     fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
-        if ino.0 == ROOT_INO {
-            return;
-        }
-        let mut state = self.state.write().unwrap();
-        let refs = state.lookup_refs.get(&ino.0).copied().unwrap_or(0);
-        if refs <= nlookup {
-            state.lookup_refs.remove(&ino.0);
-        } else {
-            state.lookup_refs.insert(ino.0, refs - nlookup);
-        }
-        drop(state);
-        self.prune_nodes([ino.0]);
+        self.forget_lookups(ino.0, nlookup);
     }
 }
 
@@ -5453,6 +5992,10 @@ mod tests {
             .collect();
         assert_eq!(requests.len(), 7);
         assert_eq!(requests[0]["op"], "capabilities");
+        assert_eq!(
+            requests[0]["revision"], 2,
+            "the helper declares acknowledged truncates so writable bridges accept it"
+        );
         assert_eq!(requests[1]["op"], "openWrite");
         assert_eq!(requests[1]["path"], "/docs/a.txt");
         assert_eq!(requests[1]["baseVersionId"], "v1");
@@ -5816,13 +6359,27 @@ mod tests {
         let input = "{\"id\":1,\"ok\":true,\"recoveryPath\":\"/tmp/stage-9\"}\n";
         let mut bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
         assert_eq!(
-            bridge.close_write("stage-9").unwrap().as_deref(),
+            bridge.close_write("stage-9", false).unwrap().as_deref(),
             Some("/tmp/stage-9")
         );
         let sent = String::from_utf8(bridge.writer).unwrap();
         let request: serde_json::Value = serde_json::from_str(sent.trim()).unwrap();
         assert_eq!(request["op"], "closeWrite");
         assert_eq!(request["handleId"], "stage-9");
+        // The default close keeps the established wire shape: manual
+        // quarantine is implied by the absence of a recovery disposition.
+        assert!(request.get("recovery").is_none());
+    }
+
+    #[test]
+    fn close_write_for_automatic_recovery_names_the_disposition() {
+        let input = "{\"id\":1,\"ok\":true}\n";
+        let mut bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        bridge.close_write("stage-9", true).unwrap();
+        let sent = String::from_utf8(bridge.writer).unwrap();
+        let request: serde_json::Value = serde_json::from_str(sent.trim()).unwrap();
+        assert_eq!(request["op"], "closeWrite");
+        assert_eq!(request["recovery"], "automatic");
     }
 
     #[test]
@@ -5833,17 +6390,23 @@ mod tests {
             "{\"id\":3,\"ok\":true,\"recoveryPath\":\"/tmp/stage-tmp\"}\n"
         );
         let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        // Temporary path truncates exist only on the journaled backend.
         let capabilities = write_capabilities(
             MAX_WRITE,
-            &["openWrite", "write", "truncate", "flush", "release", "closeWrite"],
+            &["openWrite", "write", "truncate", "flush", "release", "closeWrite", "ackWrite"],
         );
         let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
         let node = staged_file_node(2, "/docs/report.txt");
         insert_file_node(&fs, &node);
 
-        assert_eq!(fs.setattr_node(INodeNo(2), Some(3), None).unwrap_err(), libc::EIO);
+        assert_eq!(
+            fs.size_setattr(2, 3, None, |_| panic!("a failed truncate must not reply"))
+                .unwrap_err(),
+            libc::EIO
+        );
         assert!(fs.state.read().unwrap().handles.is_empty());
         assert!(fs.mount_activity().is_idle());
+        assert!(fs.ack_locks.lock().unwrap().is_empty());
         let ops: Vec<_> = sent_requests(&fs)
             .into_iter()
             .map(|request| request["op"].as_str().unwrap().to_owned())
@@ -5852,33 +6415,145 @@ mod tests {
     }
 
     #[test]
-    fn setattr_flush_failure_closes_the_temporary_handle_without_flushing() {
+    fn setattr_delivered_reply_acknowledges_before_the_deferred_commit() {
+        // The temporary handle's commit is deferred until the attribute
+        // reply's delivery is known: ackWrite must precede flush so the
+        // writeback never sees an unacknowledged mutation at commit time.
         let input = concat!(
             "{\"id\":1,\"ok\":true,\"handleId\":\"stage-tmp\",\"size\":8}\n",
             "{\"id\":2,\"ok\":true,\"size\":3}\n",
-            "{\"id\":3,\"ok\":false,\"errno\":\"ESTALE\",\"recoveryPath\":\"/tmp/stage-tmp\",\"currentVersionId\":\"v-remote\"}\n",
-            "{\"id\":4,\"ok\":true,\"recoveryPath\":\"/tmp/stage-tmp\"}\n"
+            "{\"id\":3,\"ok\":true}\n",
+            "{\"id\":4,\"ok\":true,\"version\":{\"id\":\"v2\",\"path\":\"/docs/report.txt\"}}\n",
+            "{\"id\":5,\"ok\":true}\n"
         );
         let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
         let capabilities = write_capabilities(
             MAX_WRITE,
-            &["openWrite", "write", "truncate", "flush", "release", "closeWrite"],
+            &[
+                "openWrite",
+                "write",
+                "truncate",
+                "flush",
+                "release",
+                "closeWrite",
+                "ackWrite",
+            ],
         );
         let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
         let node = staged_file_node(2, "/docs/report.txt");
         insert_file_node(&fs, &node);
 
-        assert_eq!(
-            fs.setattr_node(INodeNo(2), Some(3), None).unwrap_err(),
-            libc::ESTALE
-        );
+        let mut reported = None;
+        fs.size_setattr(2, 3, None, |node| {
+            reported = Some(node.size);
+            ReplyOutcome::Delivered
+        })
+        .unwrap();
+        assert_eq!(reported, Some(3));
         assert!(fs.state.read().unwrap().handles.is_empty());
+        assert!(fs.ack_locks.lock().unwrap().is_empty());
         assert!(fs.mount_activity().is_idle());
         let ops: Vec<_> = sent_requests(&fs)
             .into_iter()
             .map(|request| request["op"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(ops, ["openWrite", "truncate", "flush", "closeWrite"]);
+        assert_eq!(ops, ["openWrite", "truncate", "ackWrite", "flush", "release"]);
+    }
+
+    #[test]
+    fn setattr_failed_reply_quarantines_the_deferred_truncate() {
+        // An unproven attribute reply must not publish the truncate: no
+        // ackWrite, no flush, no release — the staged copy is closed
+        // without flushing for recovery instead.
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-tmp\",\"size\":8}\n",
+            "{\"id\":2,\"ok\":true,\"size\":3}\n",
+            "{\"id\":3,\"ok\":true,\"recoveryPath\":\"/tmp/stage-tmp\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(
+            MAX_WRITE,
+            &[
+                "openWrite",
+                "write",
+                "truncate",
+                "flush",
+                "release",
+                "closeWrite",
+                "ackWrite",
+            ],
+        );
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/report.txt");
+        insert_file_node(&fs, &node);
+
+        fs.size_setattr(2, 3, None, |_| ReplyOutcome::Failed).unwrap();
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert!(fs.mount_activity().is_idle());
+        assert!(fs.ack_locks.lock().unwrap().is_empty());
+        let requests = sent_requests(&fs);
+        let ops: Vec<_> = requests
+            .iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["openWrite", "truncate", "closeWrite"]);
+        assert!(
+            requests[2].get("recovery").is_none(),
+            "an undelivered reply keeps the default manual quarantine"
+        );
+    }
+
+    #[test]
+    fn setattr_flush_failure_retires_the_temporary_handle_for_automatic_recovery() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-tmp\",\"size\":8}\n",
+            "{\"id\":2,\"ok\":true,\"size\":3}\n",
+            "{\"id\":3,\"ok\":true}\n",
+            "{\"id\":4,\"ok\":false,\"errno\":\"ESTALE\",\"recoveryPath\":\"/tmp/stage-tmp\",\"currentVersionId\":\"v-remote\"}\n",
+            "{\"id\":5,\"ok\":true,\"recoveryPath\":\"/tmp/stage-tmp\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(
+            MAX_WRITE,
+            &[
+                "openWrite",
+                "write",
+                "truncate",
+                "flush",
+                "release",
+                "closeWrite",
+                "ackWrite",
+            ],
+        );
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = Node {
+            size: 8,
+            ..staged_file_node(2, "/docs/report.txt")
+        };
+        insert_file_node(&fs, &node);
+        fs.note_lookup(2);
+
+        // The reply already went out, so a flush failure can no longer
+        // fail the setattr. The acknowledged truncate must not be
+        // published again by a release: the temporary handle is closed
+        // without flushing, but for automatic recovery rather than the
+        // manual quarantine an unproven mutation gets.
+        fs.size_setattr(2, 3, None, |_| ReplyOutcome::Delivered).unwrap();
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert!(fs.mount_activity().is_idle());
+        assert!(fs.ack_locks.lock().unwrap().is_empty());
+        let requests = sent_requests(&fs);
+        let ops: Vec<_> = requests
+            .iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["openWrite", "truncate", "ackWrite", "flush", "closeWrite"]);
+        assert_eq!(requests[4]["recovery"], "automatic");
+        // Nothing was committed, so the cache reports the committed size
+        // again; the kernel's reference keeps the inode alive.
+        let restored = fs.node(2).expect("the referenced inode stays cached");
+        assert_eq!(restored.size, 8);
+        assert_eq!(restored.version_id.as_deref(), Some("v1"));
     }
 
     #[test]
@@ -5891,13 +6566,17 @@ mod tests {
         let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
         let capabilities = write_capabilities(
             MAX_WRITE,
-            &["openWrite", "write", "truncate", "flush", "release", "closeWrite"],
+            &["openWrite", "write", "truncate", "flush", "release", "closeWrite", "ackWrite"],
         );
         let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
         let node = staged_file_node(2, "/docs/report.txt");
         insert_file_node(&fs, &node);
 
-        assert_eq!(fs.setattr_node(INodeNo(2), Some(3), None).unwrap_err(), libc::EIO);
+        assert_eq!(
+            fs.size_setattr(2, 3, None, |_| panic!("a failed truncate must not reply"))
+                .unwrap_err(),
+            libc::EIO
+        );
         assert!(fs.state.read().unwrap().handles.is_empty());
         assert!(fs.mount_activity().is_idle());
     }
@@ -5907,26 +6586,145 @@ mod tests {
         let input = concat!(
             "{\"id\":1,\"ok\":true,\"handleId\":\"stage-tmp\",\"size\":8}\n",
             "{\"id\":2,\"ok\":true,\"size\":3}\n",
-            "{\"id\":3,\"ok\":true,\"version\":{\"id\":\"v2\",\"path\":\"/docs/report.txt\"}}\n",
-            "{\"id\":4,\"ok\":false,\"errno\":\"EIO\",\"recoveryPath\":\"/tmp/stage-tmp\"}\n"
+            "{\"id\":3,\"ok\":true}\n",
+            "{\"id\":4,\"ok\":true,\"version\":{\"id\":\"v2\",\"path\":\"/docs/report.txt\"}}\n",
+            "{\"id\":5,\"ok\":false,\"errno\":\"EIO\",\"recoveryPath\":\"/tmp/stage-tmp\"}\n"
         );
         let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
         let capabilities = write_capabilities(
             MAX_WRITE,
-            &["openWrite", "write", "truncate", "flush", "release", "closeWrite"],
+            &[
+                "openWrite",
+                "write",
+                "truncate",
+                "flush",
+                "release",
+                "closeWrite",
+                "ackWrite",
+            ],
         );
         let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
         let node = staged_file_node(2, "/docs/report.txt");
         insert_file_node(&fs, &node);
 
-        assert_eq!(fs.setattr_node(INodeNo(2), Some(3), None).unwrap_err(), libc::EIO);
+        // A failed release after a delivered reply still retires the
+        // temporary handle; the recovery path stays on the staged state.
+        fs.size_setattr(2, 3, None, |_| ReplyOutcome::Delivered).unwrap();
         assert!(fs.state.read().unwrap().handles.is_empty());
         assert!(fs.mount_activity().is_idle());
         let ops: Vec<_> = sent_requests(&fs)
             .into_iter()
             .map(|request| request["op"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(ops, ["openWrite", "truncate", "flush", "release"]);
+        assert_eq!(ops, ["openWrite", "truncate", "ackWrite", "flush", "release"]);
+    }
+
+    /// Staged-write ops of a backend like live-workspace: per-process
+    /// handles, no durable write acknowledgement, no automatic replay.
+    const ACKLESS_OPS: [&str; 6] = ["openWrite", "write", "truncate", "flush", "release", "closeWrite"];
+
+    fn ackless_fs(
+        wire: &str,
+        capabilities: MountCapabilities,
+        read_write: bool,
+    ) -> DriveFs<BufReader<std::io::Cursor<Vec<u8>>>, Vec<u8>> {
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(wire.as_bytes().to_vec())),
+            Vec::new(),
+        );
+        DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, read_write)
+    }
+
+    #[test]
+    fn ackless_path_size_setattr_is_refused_before_any_bridge_request() {
+        // A path-only truncate would need a temporary handle whose reply
+        // can fail after staging; without durable acknowledgement nothing
+        // could quarantine that outcome. It is refused with EOPNOTSUPP
+        // before a handle, lock, openWrite, truncate, or flush exists.
+        let fs = ackless_fs("", write_capabilities(MAX_WRITE, &ACKLESS_OPS), true);
+        pinned_committed_file(&fs);
+        assert_eq!(
+            fs.size_setattr(2, 3, None, |_| panic!("a refused truncate must not reply")),
+            Err(libc::EOPNOTSUPP)
+        );
+        assert!(sent_requests(&fs).is_empty(), "no bridge request may be sent");
+        let state = fs.state.read().unwrap();
+        assert!(state.handles.is_empty());
+        assert!(state.committed_attrs.is_empty());
+        let cached = &state.nodes[&2];
+        assert_eq!((cached.size, cached.mtime_ms), (10, 5_000));
+        assert_eq!(cached.version_id.as_deref(), Some("v1"));
+        assert_eq!(state.lookup_refs.get(&2), Some(&1));
+        drop(state);
+        assert!(fs.ack_locks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ackless_path_size_setattr_keeps_more_specific_errors() {
+        let ops_without_truncate: Vec<&str> =
+            ACKLESS_OPS.iter().copied().filter(|op| *op != "truncate").collect();
+        let outside = MountCapabilities {
+            write_paths: vec!["/docs".into()],
+            ..write_capabilities(MAX_WRITE, &ACKLESS_OPS)
+        };
+        for (case, capabilities, read_write, read_only_node, expected) in [
+            ("read-only file", write_capabilities(MAX_WRITE, &ACKLESS_OPS), true, true, libc::EROFS),
+            ("outside the write paths", outside, true, false, libc::EACCES),
+            ("read-only mount", write_capabilities(MAX_WRITE, &ACKLESS_OPS), false, false, libc::EACCES),
+            ("no truncate support", write_capabilities(MAX_WRITE, &ops_without_truncate), true, false, libc::EROFS),
+        ] {
+            let fs = ackless_fs("", capabilities, read_write);
+            let node = pinned_committed_file(&fs);
+            if read_only_node {
+                insert_file_node(&fs, &Node { read_only: true, ..node });
+            }
+            assert_eq!(
+                fs.size_setattr(2, 3, None, |_| panic!("{case}: must not reply")),
+                Err(expected),
+                "{case}"
+            );
+            assert!(sent_requests(&fs).is_empty(), "{case}");
+            assert!(fs.ack_locks.lock().unwrap().is_empty(), "{case}");
+        }
+    }
+
+    #[test]
+    fn ackless_open_handles_keep_the_staged_checked_reply_path() {
+        // ftruncate on an explicit fh and a path truncate that borrows an
+        // open staged handle still truncate through that handle; only the
+        // checked reply decides its disposition, and nothing is flushed.
+        let fs = ackless_fs(
+            concat!(
+                "{\"id\":1,\"ok\":true,\"handleId\":\"stage-o\",\"size\":10}\n",
+                "{\"id\":2,\"ok\":true,\"size\":4}\n",
+                "{\"id\":3,\"ok\":true,\"size\":2}\n",
+                "{\"id\":4,\"ok\":true,\"recoveryPath\":\"/tmp/stage-o\"}\n"
+            ),
+            write_capabilities(MAX_WRITE, &ACKLESS_OPS),
+            true,
+        );
+        let node = pinned_committed_file(&fs);
+        let fh = fs.open_write_handle(node, true, true, false, None).unwrap();
+        fs.size_setattr(2, 4, Some(fh), |node| {
+            assert_eq!(node.size, 4);
+            ReplyOutcome::Delivered
+        })
+        .unwrap();
+        assert!(fs.state.read().unwrap().handles.contains_key(&fh));
+        assert_eq!(fs.node(2).unwrap().size, 4);
+        assert_eq!(sent_ops(&fs), ["openWrite", "truncate"]);
+
+        fs.size_setattr(2, 2, None, |node| {
+            assert_eq!(node.size, 2);
+            ReplyOutcome::Failed
+        })
+        .unwrap();
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        let restored = fs.node(2).unwrap();
+        assert_eq!((restored.size, restored.version_id.as_deref()), (10, Some("v1")));
+        let requests = sent_requests(&fs);
+        assert_eq!(sent_ops(&fs), ["openWrite", "truncate", "truncate", "closeWrite"]);
+        assert!(requests[3].get("recovery").is_none());
     }
 
     #[test]
@@ -6797,11 +7595,14 @@ mod tests {
         // The listing is key-ordered — "{path}/{name}" for files and
         // "{path}/{name}/" for directories — so once a scanned page contains
         // an entry sorting past "/dup/", no later page can still hold a
-        // same-named directory and the file match is final.
-        let wire = concat!(
-            "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"a.txt\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"},{\"name\":\"dup\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n",
-            "{\"id\":2,\"ok\":true,\"entries\":[{\"name\":\"dup0\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"},{\"name\":\"dup1\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c2\"}\n",
-            "{\"id\":3,\"ok\":true,\"entries\":[{\"name\":\"dup2\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":null}\n"
+        // same-named directory and the file match is final. Contract
+        // cursors carry the sort key, which is what proves the order.
+        let cursor_c1 = contract_listing_cursor("/dup");
+        let cursor_c2 = contract_listing_cursor("/dup1");
+        let wire = format!(
+            "{{\"id\":1,\"ok\":true,\"entries\":[{{\"name\":\"a.txt\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}},{{\"name\":\"dup\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}}],\"nextCursor\":\"{cursor_c1}\"}}\n\
+             {{\"id\":2,\"ok\":true,\"entries\":[{{\"name\":\"dup0\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}},{{\"name\":\"dup1\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}}],\"nextCursor\":\"{cursor_c2}\"}}\n\
+             {{\"id\":3,\"ok\":true,\"entries\":[{{\"name\":\"dup2\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}}],\"nextCursor\":null}}\n"
         );
         let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
         let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
@@ -6913,9 +7714,10 @@ mod tests {
         // where the bridge appends staged-only files. On a writable mount
         // the staged overlay must be consulted before ENOENT: here the
         // stat answer carries the staged version id.
-        let wire = concat!(
-            "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"zzz\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n",
-            "{\"id\":2,\"ok\":true,\"entry\":{\"name\":\"new.txt\",\"kind\":\"file\",\"size\":3,\"mtimeMs\":1,\"versionId\":\"staged:h1\"}}\n"
+        let cursor = contract_listing_cursor("/zzz");
+        let wire = format!(
+            "{{\"id\":1,\"ok\":true,\"entries\":[{{\"name\":\"zzz\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}}],\"nextCursor\":\"{cursor}\"}}\n\
+             {{\"id\":2,\"ok\":true,\"entry\":{{\"name\":\"new.txt\",\"kind\":\"file\",\"size\":3,\"mtimeMs\":1,\"versionId\":\"staged:h1\"}}}}\n"
         );
         let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
         let fs = DriveFs::with_capabilities(
@@ -6937,9 +7739,10 @@ mod tests {
 
     #[test]
     fn lookup_reports_enoent_when_neither_listing_nor_staged_overlay_has_the_name() {
-        let wire = concat!(
-            "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"zzz\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n",
-            "{\"id\":2,\"ok\":false,\"errno\":\"ENOENT\"}\n"
+        let cursor = contract_listing_cursor("/zzz");
+        let wire = format!(
+            "{{\"id\":1,\"ok\":true,\"entries\":[{{\"name\":\"zzz\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}}],\"nextCursor\":\"{cursor}\"}}\n\
+             {{\"id\":2,\"ok\":false,\"errno\":\"ENOENT\"}}\n"
         );
         let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
         let fs = DriveFs::with_capabilities(
@@ -6965,7 +7768,10 @@ mod tests {
         // A read-only mount can hold no staged write sessions, so the
         // overlay check is skipped entirely and the listing scan's verdict
         // stands on its own.
-        let wire = "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"zzz\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n";
+        let cursor = contract_listing_cursor("/zzz");
+        let wire = format!(
+            "{{\"id\":1,\"ok\":true,\"entries\":[{{\"name\":\"zzz\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}}],\"nextCursor\":\"{cursor}\"}}\n"
+        );
         let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
         let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
             libc::getegid()
@@ -7000,6 +7806,7 @@ mod tests {
                     fetched_at: now,
                     scan_dirs: HashSet::new(),
                     scan_dirs_saturated: false,
+                    scan_dirs_dropped_files: false,
                 },
             );
         }
@@ -7017,7 +7824,10 @@ mod tests {
         // skipped page holds only names below the target, so coverage is
         // proven and the scan may continue from the shared cursor — and
         // the sort bound still applies to the resumed scan.
-        let wire = "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"nnn\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":\"c1\"}\n";
+        let cursor_c1 = contract_listing_cursor("/nnn");
+        let wire = format!(
+            "{{\"id\":1,\"ok\":true,\"entries\":[{{\"name\":\"nnn\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}}],\"nextCursor\":\"{cursor_c1}\"}}\n"
+        );
         let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
         let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
             libc::getegid()
@@ -7036,6 +7846,7 @@ mod tests {
                     fetched_at: now,
                     scan_dirs: HashSet::new(),
                     scan_dirs_saturated: false,
+                    scan_dirs_dropped_files: false,
                 },
             );
         }
@@ -7248,5 +8059,1420 @@ mod tests {
         }
         let dirs = fs.state.read().unwrap().dirs.len();
         assert!(dirs <= MAX_DIR_CACHE_ENTRIES, "dirs cache grew to {dirs}");
+    }
+
+    #[test]
+    fn stage_write_acknowledgement_requires_proven_reply_delivery() {
+        // Production handlers map the checked reply send onto
+        // `Delivered`/`Failed`: only a send that reached `/dev/fuse`
+        // acknowledges the staged mutation; a failed send leaves the
+        // durable record unacknowledged for recovery.
+        let input = "{\"id\":1,\"ok\":true}\n{\"id\":2,\"ok\":true}\n{\"id\":3,\"ok\":true}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(4, &["write", "ackWrite"]),
+            true,
+        );
+        insert_staged_handle(&fs, 5, "s1");
+        fs.acknowledge_stage_write_with_outcome(5, ReplyOutcome::Failed);
+        assert!(
+            sent_requests(&fs).is_empty(),
+            "a failed reply delivery must not acknowledge"
+        );
+        fs.acknowledge_stage_write_with_outcome(5, ReplyOutcome::Delivered);
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["op"], "ackWrite");
+        assert_eq!(requests[0]["handleId"], "s1");
+    }
+
+    #[test]
+    fn failed_write_reply_quarantines_the_handle_without_acknowledging() {
+        // A write reply whose send failed leaves the staged bytes
+        // unconfirmed: the handle must be closed without flushing so no
+        // later flush, release, or write can publish or extend them,
+        // and its acknowledgement lock must not leak.
+        let input = "{\"id\":1,\"ok\":true,\"recoveryPath\":\"/tmp/stage-s1\"}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(MAX_WRITE, &["write", "ackWrite", "closeWrite"]),
+            true,
+        );
+        insert_staged_handle(&fs, 5, "s1");
+
+        fs.staged_mutation_reply_with_outcome(5, ReplyOutcome::Failed);
+
+        assert!(
+            !fs.state.read().unwrap().handles.contains_key(&5),
+            "a failed write reply must retire the handle"
+        );
+        assert!(
+            fs.ack_locks.lock().unwrap().is_empty(),
+            "a failed write reply must not leak the acknowledgement lock"
+        );
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["closeWrite"], "quarantine must not acknowledge");
+        assert_eq!(fs.flush_stage(5).unwrap_err(), libc::EBADF);
+        assert_eq!(fs.write_data(5, 0, b"x").unwrap_err(), libc::EBADF);
+    }
+
+    #[test]
+    fn failed_create_reply_retires_the_handle_and_ack_lock() {
+        // The same boundary applies to a create whose reply send
+        // failed: the never-delivered fh is retired and its staged
+        // session quarantined for recovery.
+        let input = "{\"id\":1,\"ok\":true,\"recoveryPath\":\"/tmp/stage-s2\"}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(MAX_WRITE, &["write", "ackWrite", "closeWrite"]),
+            true,
+        );
+        insert_staged_handle(&fs, 7, "s2");
+
+        fs.staged_mutation_reply_with_outcome(7, ReplyOutcome::Failed);
+
+        assert!(!fs.state.read().unwrap().handles.contains_key(&7));
+        assert!(fs.ack_locks.lock().unwrap().is_empty());
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["closeWrite"]);
+        assert_eq!(fs.flush_stage(7).unwrap_err(), libc::EBADF);
+    }
+
+    #[test]
+    fn failed_setattr_reply_quarantines_the_borrowed_handle() {
+        // An fh-less setattr truncates a borrowed staged handle; when
+        // the attribute reply's send fails, that handle's uncertain
+        // truncate is quarantined exactly like a failed write.
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"size\":3}\n",
+            "{\"id\":2,\"ok\":true,\"recoveryPath\":\"/tmp/stage-s3\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(MAX_WRITE, &["write", "truncate", "ackWrite", "closeWrite"]),
+            true,
+        );
+        insert_staged_handle(&fs, 9, "s3");
+        fs.truncate_stage(9, 3).unwrap();
+
+        fs.staged_mutation_reply_with_outcome(9, ReplyOutcome::Failed);
+
+        assert!(!fs.state.read().unwrap().handles.contains_key(&9));
+        assert!(fs.ack_locks.lock().unwrap().is_empty());
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["truncate", "closeWrite"]);
+        assert_eq!(fs.flush_stage(9).unwrap_err(), libc::EBADF);
+    }
+
+    #[test]
+    fn delivered_write_reply_acknowledges_and_keeps_the_handle() {
+        // The success path is unchanged: a delivered reply
+        // acknowledges the staged mutation and the handle stays usable
+        // for the ordinary flush/release lifecycle.
+        let input = concat!(
+            "{\"id\":1,\"ok\":true}\n",
+            "{\"id\":2,\"ok\":true,\"version\":{\"id\":\"v2\",\"path\":\"/staged-target\"}}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(
+                MAX_WRITE,
+                &["write", "flush", "ackWrite", "closeWrite"],
+            ),
+            true,
+        );
+        insert_staged_handle(&fs, 11, "s4");
+
+        fs.staged_mutation_reply_with_outcome(11, ReplyOutcome::Delivered);
+
+        assert!(fs.state.read().unwrap().handles.contains_key(&11));
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["ackWrite"]);
+        fs.flush_stage(11).unwrap();
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["ackWrite", "flush"]);
+    }
+
+    #[test]
+    fn directory_precedence_survives_across_lookup_pages() {
+        // A readdir interns file "x" on page 1; a later lookup for "z"
+        // scans the final page carrying directory "x/" and file "z". The
+        // directory is not the lookup target, but the exhausted scan
+        // must still map "/x" to the directory: a subsequent lookup of
+        // "x" returns Directory, not the stale file claim.
+        use serde_json::json;
+        let cursor_c1 = contract_listing_cursor("/x");
+        let responses = [
+            json!({
+                "id": 1, "ok": true,
+                "entries": [
+                    {"name": "x", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-x"}
+                ],
+                "nextCursor": cursor_c1.as_str()
+            })
+            .to_string(),
+            json!({
+                "id": 2, "ok": true,
+                "entries": [
+                    {"name": "x", "kind": "directory", "size": 0, "mtimeMs": 1},
+                    {"name": "z", "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v-z"}
+                ],
+                "nextCursor": null
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(responses.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        fs.state.write().unwrap().directory_handles.insert(
+            7,
+            DirectoryHandleState {
+                ino: ROOT_INO,
+                path: "/".into(),
+                page_start: 0,
+                page: Vec::new(),
+                next_cursor: None,
+                cursors: CursorRing::new(),
+                pages: 0,
+                exhausted: false,
+                started: false,
+            },
+        );
+        fs.load_directory_page(FileHandle(7), 0).unwrap();
+        let z = fs.ensure_child("/", "z").unwrap().unwrap();
+        assert_eq!(z.name, "z");
+        let x = fs.ensure_child("/", "x").unwrap().unwrap();
+        assert_eq!(
+            x.kind,
+            FileType::Directory,
+            "the later directory must claim the path over the earlier file"
+        );
+    }
+
+    #[test]
+    fn lookup_continues_when_the_listing_cursor_cannot_prove_sort_order() {
+        // live-workspace lists raw names, so directory "a/" can precede
+        // file "a.txt" and its cursors are opaque. The sort-bound early
+        // stop is only sound for contract cursors; with an undecodable
+        // cursor the scan must continue until it finds "a.txt" on page 2.
+        let wire = concat!(
+            "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"a\",\"kind\":\"directory\",\"size\":0,\"mtimeMs\":1}],\"nextCursor\":\"listing.1\"}\n",
+            "{\"id\":2,\"ok\":true,\"entries\":[{\"name\":\"a.txt\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":null}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        let node = fs.ensure_child("/", "a.txt").unwrap().unwrap();
+        assert_eq!(node.name, "a.txt");
+        assert_eq!(sent_requests(&fs).len(), 2);
+    }
+
+    /// A listing that saturates the scan-epoch directory-name bound:
+    /// 16,385 distinct directory names across pages small enough for the
+    /// 64 KiB control-line cap, then a final page carrying only `z.txt`.
+    /// Each response is one line; cursors are opaque like
+    /// live-workspace's.
+    fn saturated_dir_listing_wire() -> String {
+        use serde_json::json;
+        let mut wire = String::new();
+        let mut id = 1u64;
+        let mut name = 0usize;
+        while name <= MAX_SCAN_DIR_NAMES {
+            let mut entries = Vec::new();
+            while name <= MAX_SCAN_DIR_NAMES && entries.len() < 800 {
+                entries.push(json!({
+                    "name": format!("n{name}"),
+                    "kind": "directory",
+                    "size": 0,
+                    "mtimeMs": 1
+                }));
+                name += 1;
+            }
+            wire.push_str(
+                &json!({
+                    "id": id, "ok": true, "entries": entries,
+                    "nextCursor": format!("c{id}")
+                })
+                .to_string(),
+            );
+            wire.push('\n');
+            id += 1;
+        }
+        wire.push_str(
+            &json!({
+                "id": id, "ok": true,
+                "entries": [{
+                    "name": "z.txt",
+                    "kind": "file",
+                    "size": 1,
+                    "mtimeMs": 1,
+                    "versionId": "v-z"
+                }],
+                "nextCursor": null
+            })
+            .to_string(),
+        );
+        wire.push('\n');
+        wire
+    }
+
+    #[test]
+    fn saturated_directory_names_fail_readdir_instead_of_dropping_files() {
+        // Past MAX_SCAN_DIR_NAMES the epoch cannot prove a later file
+        // does not share its name with an unseen directory. Dropping it
+        // would silently lose the entry, so the page must fail
+        // explicitly and stably.
+        let wire = saturated_dir_listing_wire();
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(wire.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        fs.state.write().unwrap().directory_handles.insert(
+            7,
+            DirectoryHandleState {
+                ino: ROOT_INO,
+                path: "/".into(),
+                page_start: 0,
+                page: Vec::new(),
+                next_cursor: None,
+                cursors: CursorRing::new(),
+                pages: 0,
+                exhausted: false,
+                started: false,
+            },
+        );
+        let mut offset = 0usize;
+        let outcome = loop {
+            match fs.load_directory_page(FileHandle(7), offset) {
+                Ok(handle) => {
+                    offset = handle.page_start + handle.page.len();
+                    if handle.exhausted {
+                        break Ok(());
+                    }
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        assert_eq!(
+            outcome.err(),
+            Some(libc::EIO),
+            "an ambiguous file drop must fail the listing, not succeed silently"
+        );
+        assert_no_detached_inodes(&fs.state.read().unwrap());
+    }
+
+    #[test]
+    fn saturated_directory_names_fail_lookup_instead_of_missing_the_file() {
+        // The same saturated epoch must not let a lookup report ENOENT
+        // for a file it could not prove directory-free.
+        let wire = saturated_dir_listing_wire();
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(wire.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        assert_eq!(
+            fs.ensure_child("/", "z.txt").err(),
+            Some(libc::EIO),
+            "an ambiguous file drop must fail the lookup, not report ENOENT"
+        );
+    }
+
+    #[test]
+    fn a_divergent_readdir_retry_ignores_another_scans_ambiguous_drop() {
+        // The shared scan recorded an ambiguous drop and sits mid-listing,
+        // so a fresh cursorless retry diverges from it. That page interns
+        // every row itself — here a detached shadow for the unmapped file —
+        // and must list it instead of failing with EIO and stranding the
+        // shadow inode outside any handle.
+        let wire = "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"a.txt\",\"kind\":\"file\",\"size\":1,\"mtimeMs\":1,\"versionId\":\"v1\"}],\"nextCursor\":null}\n";
+        let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
+        let fs = DriveFs::new(bridge, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        });
+        {
+            let now = Instant::now();
+            let mut state = fs.state.write().unwrap();
+            state.dirs.insert(
+                "/".into(),
+                DirCache {
+                    cursor: Some("c-shared".into()),
+                    cursors: CursorRing::new(),
+                    pages: 3,
+                    exhausted: false,
+                    started_at: now,
+                    fetched_at: now,
+                    scan_dirs: HashSet::new(),
+                    scan_dirs_saturated: true,
+                    scan_dirs_dropped_files: true,
+                },
+            );
+            state.directory_handles.insert(
+                7,
+                DirectoryHandleState {
+                    ino: ROOT_INO,
+                    path: "/".into(),
+                    page_start: 0,
+                    page: Vec::new(),
+                    next_cursor: None,
+                    cursors: CursorRing::new(),
+                    pages: 0,
+                    exhausted: false,
+                    started: false,
+                },
+            );
+        }
+        let handle = fs
+            .load_directory_page(FileHandle(7), 0)
+            .expect("a divergent retry must not inherit another scan's drop");
+        let names: Vec<&str> = handle.page.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["a.txt"], "the retry lists every row");
+        let state = fs.state.read().unwrap();
+        let cache = state.dirs.get("/").unwrap();
+        assert_eq!(cache.cursor.as_deref(), Some("c-shared"));
+        assert!(
+            cache.scan_dirs_dropped_files,
+            "the divergent page leaves the shared scan's own error in place"
+        );
+        assert_no_detached_inodes(&state);
+    }
+
+    /// Every cached inode is the root, registered under its path, or owned
+    /// by a directory handle's page; anything else is a leaked shadow.
+    fn assert_no_detached_inodes(state: &State) {
+        for ino in state.nodes.keys() {
+            assert!(
+                *ino == ROOT_INO
+                    || state.paths.values().any(|mapped| mapped == ino)
+                    || state
+                        .directory_handles
+                        .values()
+                        .any(|handle| handle.page.iter().any(|item| item.ino == *ino)),
+                "inode {ino} is detached and owned by no handle"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_open_write_releases_the_reserved_ack_lock() {
+        // create reserves the fh and its ack lock before openWrite; every
+        // open failure must drop the lock or repeated failures leak map
+        // entries for handles that were never registered.
+        let wire = concat!(
+            "{\"id\":1,\"ok\":false,\"errno\":\"EIO\"}\n",
+            "{\"id\":2,\"ok\":false,\"errno\":\"EIO\"}\n",
+            "{\"id\":3,\"ok\":false,\"errno\":\"EIO\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(wire.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(8, &["openWrite", "write", "ackWrite"]),
+            true,
+        );
+        let node = staged_file_node(42, "/target");
+        for fh in [101u64, 102, 103] {
+            let _ = fs.ack_lock(fh);
+            assert!(
+                fs.open_write_handle(node.clone(), true, true, true, Some(fh))
+                    .is_err(),
+                "the injected openWrite failure must reject the handle"
+            );
+            assert!(
+                !fs.ack_locks.lock().unwrap().contains_key(&fh),
+                "fh {fh} leaked its acknowledgement lock"
+            );
+        }
+        assert!(fs.ack_locks.lock().unwrap().is_empty());
+    }
+
+    fn sent_ops<R: BufRead + Send>(fs: &DriveFs<R, Vec<u8>>) -> Vec<String> {
+        sent_requests(fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// The node `create` would intern for a file the listing lacks.
+    fn new_file_template(path: &str) -> Node {
+        Node {
+            version_id: None,
+            ..staged_file_node(0, path)
+        }
+    }
+
+    /// A committed file cached at inode 2 with one kernel lookup reference.
+    fn pinned_committed_file<R: BufRead + Send, W: Write + Send>(fs: &DriveFs<R, W>) -> Node {
+        let node = Node {
+            size: 10,
+            mtime_ms: 5_000,
+            ..staged_file_node(2, "/report.txt")
+        };
+        insert_file_node(fs, &node);
+        fs.note_lookup(2);
+        node
+    }
+
+    #[test]
+    fn failed_new_create_reply_leaves_no_phantom_path_inode_or_lookup() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"entries\":[],\"nextCursor\":null}\n",
+            "{\"id\":2,\"ok\":true,\"handleId\":\"stage-new\",\"size\":0}\n",
+            "{\"id\":3,\"ok\":true,\"recoveryPath\":\"/tmp/stage-new\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(MAX_WRITE, &["openWrite", "write", "ackWrite", "closeWrite"]),
+            true,
+        );
+        let mut created = None;
+        fs.create_file("/", new_file_template("/new.txt"), libc::O_WRONLY, |node, fh| {
+            created = Some((node.ino, fh));
+            ReplyOutcome::Failed
+        })
+        .unwrap();
+        let (ino, fh) = created.unwrap();
+        {
+            let state = fs.state.read().unwrap();
+            assert!(!state.paths.contains_key("/new.txt"), "phantom path stayed mapped");
+            assert!(!state.nodes.contains_key(&ino), "phantom inode stayed cached");
+            assert!(!state.lookup_refs.contains_key(&ino), "phantom lookup was pinned");
+            assert!(!state.handles.contains_key(&fh));
+        }
+        assert!(fs.ack_locks.lock().unwrap().is_empty());
+        assert_eq!(sent_ops(&fs), ["list", "openWrite", "closeWrite"]);
+        assert!(sent_requests(&fs)[2].get("recovery").is_none());
+    }
+
+    #[test]
+    fn delivered_create_then_failed_write_unmaps_the_uncommitted_path() {
+        // The kernel holds the delivered create's reference, so the inode
+        // stays; but the file was never committed, so a quarantined write
+        // must not leave the path resolving to the staged attributes.
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"entries\":[],\"nextCursor\":null}\n",
+            "{\"id\":2,\"ok\":true,\"handleId\":\"stage-new\",\"size\":0}\n",
+            "{\"id\":3,\"ok\":true}\n",
+            "{\"id\":4,\"ok\":true,\"bytesWritten\":5}\n",
+            "{\"id\":5,\"ok\":true,\"recoveryPath\":\"/tmp/stage-new\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(MAX_WRITE, &["openWrite", "write", "ackWrite", "closeWrite"]),
+            true,
+        );
+        let mut created = None;
+        fs.create_file("/", new_file_template("/new.txt"), libc::O_RDWR, |node, fh| {
+            created = Some((node.ino, fh));
+            ReplyOutcome::Delivered
+        })
+        .unwrap();
+        let (ino, fh) = created.unwrap();
+        {
+            let state = fs.state.read().unwrap();
+            assert_eq!(state.paths.get("/new.txt"), Some(&ino));
+            assert_eq!(state.lookup_refs.get(&ino), Some(&1));
+        }
+        assert_eq!(fs.write_data(fh, 0, b"hello").unwrap(), 5);
+        assert_eq!(fs.node(ino).unwrap().size, 5);
+        fs.staged_mutation_reply_with_outcome(fh, ReplyOutcome::Failed);
+        let state = fs.state.read().unwrap();
+        assert!(!state.paths.contains_key("/new.txt"));
+        assert_eq!(state.nodes[&ino].size, 0);
+        assert_eq!(state.lookup_refs.get(&ino), Some(&1));
+        assert!(!state.handles.contains_key(&fh));
+        drop(state);
+        assert_eq!(
+            sent_ops(&fs),
+            ["list", "openWrite", "ackWrite", "write", "closeWrite"]
+        );
+    }
+
+    #[test]
+    fn failed_truncating_create_restores_the_committed_attrs_of_an_existing_file() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"entries\":[{\"name\":\"report.txt\",\"kind\":\"file\",\"size\":10,\"mtimeMs\":5000,\"versionId\":\"v1\"}],\"nextCursor\":null}\n",
+            "{\"id\":2,\"ok\":true,\"handleId\":\"stage-trunc\",\"size\":10}\n",
+            "{\"id\":3,\"ok\":true,\"size\":0}\n",
+            "{\"id\":4,\"ok\":true,\"recoveryPath\":\"/tmp/stage-trunc\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(
+                MAX_WRITE,
+                &["openWrite", "write", "truncate", "ackWrite", "closeWrite"],
+            ),
+            true,
+        );
+        pinned_committed_file(&fs);
+        let mut replied_size = None;
+        fs.create_file(
+            "/",
+            new_file_template("/report.txt"),
+            libc::O_WRONLY | libc::O_TRUNC,
+            |node, _| {
+                assert_eq!(node.ino, 2);
+                replied_size = Some(node.size);
+                ReplyOutcome::Failed
+            },
+        )
+        .unwrap();
+        assert_eq!(replied_size, Some(0));
+        let state = fs.state.read().unwrap();
+        assert_eq!(state.paths.get("/report.txt"), Some(&2));
+        let node = &state.nodes[&2];
+        assert_eq!(node.size, 10, "the unpublished truncate stayed in the cache");
+        assert_eq!(node.mtime_ms, 5_000);
+        assert_eq!(node.version_id.as_deref(), Some("v1"));
+        assert_eq!(
+            state.lookup_refs.get(&2),
+            Some(&1),
+            "only the earlier kernel reference may remain"
+        );
+        assert!(state.handles.is_empty());
+        drop(state);
+        assert!(fs.ack_locks.lock().unwrap().is_empty());
+        assert_eq!(sent_ops(&fs), ["list", "openWrite", "truncate", "closeWrite"]);
+    }
+
+    #[test]
+    fn failed_write_after_acknowledged_dirty_edits_restores_the_committed_attrs() {
+        // The quarantine discards every unflushed edit on the handle, not
+        // only the failed write, so the cache returns to the committed
+        // version rather than to the size after the acknowledged write.
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-w\",\"size\":10}\n",
+            "{\"id\":2,\"ok\":true,\"bytesWritten\":16}\n",
+            "{\"id\":3,\"ok\":true}\n",
+            "{\"id\":4,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":5,\"ok\":true,\"recoveryPath\":\"/tmp/stage-w\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(MAX_WRITE, &["openWrite", "write", "ackWrite", "closeWrite"]),
+            true,
+        );
+        let node = pinned_committed_file(&fs);
+        let fh = fs.open_write_handle(node, true, true, false, None).unwrap();
+        assert_eq!(fs.write_data(fh, 0, b"0123456789abcdef").unwrap(), 16);
+        fs.staged_mutation_reply_with_outcome(fh, ReplyOutcome::Delivered);
+        assert_eq!(fs.write_data(fh, 16, b"WXYZ").unwrap(), 4);
+        assert_eq!(fs.node(2).unwrap().size, 20);
+        fs.staged_mutation_reply_with_outcome(fh, ReplyOutcome::Failed);
+        let restored = fs.node(2).unwrap();
+        assert_eq!(restored.size, 10);
+        assert_eq!(restored.mtime_ms, 5_000);
+        assert_eq!(restored.version_id.as_deref(), Some("v1"));
+        assert_eq!(fs.state.read().unwrap().paths.get("/report.txt"), Some(&2));
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert_eq!(
+            sent_ops(&fs),
+            ["openWrite", "write", "ackWrite", "write", "closeWrite"]
+        );
+    }
+
+    #[test]
+    fn failed_write_reply_keeps_a_newer_version_observed_meanwhile() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-w\",\"size\":10}\n",
+            "{\"id\":2,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":3,\"ok\":true}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(MAX_WRITE, &["openWrite", "write", "ackWrite", "closeWrite"]),
+            true,
+        );
+        let node = pinned_committed_file(&fs);
+        let fh = fs.open_write_handle(node, true, true, false, None).unwrap();
+        assert_eq!(fs.write_data(fh, 0, b"WXYZ").unwrap(), 4);
+        // A listing refresh observed a newer remote version before the
+        // write's reply outcome was known.
+        {
+            let mut state = fs.state.write().unwrap();
+            let cached = state.nodes.get_mut(&2).unwrap();
+            cached.version_id = Some("v3".into());
+            cached.size = 30;
+        }
+        fs.staged_mutation_reply_with_outcome(fh, ReplyOutcome::Failed);
+        let kept = fs.node(2).unwrap();
+        assert_eq!(kept.version_id.as_deref(), Some("v3"));
+        assert_eq!(kept.size, 30);
+    }
+
+    /// Replace the cached inode 2 with a newer remote observation, the way
+    /// a listing or lookup refresh does while a v1 stage is open.
+    fn observe_newer_version<R: BufRead + Send, W: Write + Send>(fs: &DriveFs<R, W>) {
+        let mut state = fs.state.write().unwrap();
+        let cached = state.nodes.get_mut(&2).unwrap();
+        cached.version_id = Some("v3".into());
+        cached.size = 30;
+        cached.mtime_ms = 9_000;
+    }
+
+    #[test]
+    fn staged_write_keeps_a_newer_version_observed_before_it() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-w\",\"size\":10}\n",
+            "{\"id\":2,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":3,\"ok\":true}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(MAX_WRITE, &["openWrite", "write", "ackWrite", "closeWrite"]),
+            true,
+        );
+        let node = pinned_committed_file(&fs);
+        let fh = fs.open_write_handle(node, true, true, false, None).unwrap();
+        observe_newer_version(&fs);
+        assert_eq!(fs.write_data(fh, 10, b"WXYZ").unwrap(), 4);
+        fs.staged_mutation_reply_with_outcome(fh, ReplyOutcome::Delivered);
+        let state = fs.state.read().unwrap();
+        let shared = &state.nodes[&2];
+        assert_eq!(shared.version_id.as_deref(), Some("v3"));
+        assert_eq!((shared.size, shared.mtime_ms), (30, 9_000));
+        assert_eq!(state.handles[&fh].node.size, 14, "the handle keeps its own view");
+    }
+
+    /// A failed flush followed by the release's own publish retry:
+    /// (case, flush response, release response, restores). A `None`
+    /// release is never sent: the flush's lost response poisoned the
+    /// bridge, so the release is refused locally. Only a refused flush
+    /// and a refused retry together prove nothing was published.
+    const RELEASE_AFTER_FAILED_FLUSH: [(&str, &str, Option<&str>, bool); 5] = [
+        (
+            "refused flush, refused retry",
+            "{\"ok\":false,\"errno\":\"ESTALE\"}",
+            Some("{\"ok\":false,\"errno\":\"ESTALE\"}"),
+            true,
+        ),
+        (
+            "refused flush, successful retry",
+            "{\"ok\":false,\"errno\":\"ESTALE\"}",
+            Some("{\"ok\":true}"),
+            false,
+        ),
+        (
+            "refused flush, uncertain retry",
+            "{\"ok\":false,\"errno\":\"ESTALE\"}",
+            Some("{\"ok\":false,\"errno\":\"EIO\"}"),
+            false,
+        ),
+        (
+            "uncertain flush, refused retry",
+            "{\"ok\":false,\"errno\":\"EIO\"}",
+            Some("{\"ok\":false,\"errno\":\"ESTALE\"}"),
+            false,
+        ),
+        ("lost flush response, poisoned release", "LOST", None, false),
+    ];
+
+    fn with_id(id: u64, response: &str) -> String {
+        format!("{{\"id\":{id},{rest}\n", rest = &response[1..])
+    }
+
+    /// The flush and release lines for one RELEASE_AFTER_FAILED_FLUSH case.
+    /// A lost flush response answers the wrong request id, which poisons
+    /// the bridge without proving anything about the remote commit.
+    fn failed_flush_wire(flush_id: u64, flush: &str, release: Option<&str>) -> String {
+        let mut wire = if flush == "LOST" {
+            "{\"id\":999,\"ok\":true}\n".to_owned()
+        } else {
+            with_id(flush_id, flush)
+        };
+        if let Some(release) = release {
+            wire.push_str(&with_id(flush_id + 1, release));
+        }
+        wire
+    }
+
+    #[test]
+    fn release_after_a_failed_flush_settles_a_pinned_file_by_both_outcomes() {
+        for (case, flush, release, restores) in RELEASE_AFTER_FAILED_FLUSH {
+            let mut wire = String::from(concat!(
+                "{\"id\":1,\"ok\":true,\"handleId\":\"stage-r\",\"size\":10}\n",
+                "{\"id\":2,\"ok\":true,\"bytesWritten\":4}\n",
+                "{\"id\":3,\"ok\":true}\n"
+            ));
+            wire.push_str(&failed_flush_wire(4, flush, release));
+            let bridge = Bridge::new(
+                BufReader::new(std::io::Cursor::new(wire.into_bytes())),
+                Vec::new(),
+            );
+            let fs = DriveFs::with_capabilities(
+                bridge,
+                1000,
+                1000,
+                write_capabilities(
+                    MAX_WRITE,
+                    &["openWrite", "write", "flush", "release", "ackWrite", "closeWrite"],
+                ),
+                true,
+            );
+            let node = pinned_committed_file(&fs);
+            let fh = fs.open_write_handle(node, true, true, false, None).unwrap();
+            assert_eq!(fs.write_data(fh, 10, b"WXYZ").unwrap(), 4);
+            fs.staged_mutation_reply_with_outcome(fh, ReplyOutcome::Delivered);
+            // The kernel release reports the flush failure.
+            let flush_errno = if flush.contains("ESTALE") { libc::ESTALE } else { libc::EIO };
+            assert_eq!(fs.release_handle(fh), Err(flush_errno), "{case}");
+            let state = fs.state.read().unwrap();
+            let cached = &state.nodes[&2];
+            assert_eq!(state.paths.get("/report.txt"), Some(&2), "{case}");
+            assert_eq!(cached.version_id.as_deref(), Some("v1"), "{case}");
+            if restores {
+                assert_eq!((cached.size, cached.mtime_ms), (10, 5_000), "{case}");
+                assert!(!state.unsettled.contains(&2), "{case}");
+            } else {
+                assert_eq!(cached.size, 14, "{case}: a possible publish is not reverted");
+                assert!(
+                    state.unsettled.contains(&2),
+                    "{case}: inode reads must not serve the cached view as current"
+                );
+            }
+            assert!(cached.observed_at.elapsed() >= TTL, "{case}: lookups must refresh");
+            assert!(state.handles.is_empty(), "{case}");
+            drop(state);
+            let mut expected_ops = vec!["openWrite", "write", "ackWrite", "flush"];
+            if release.is_some() {
+                expected_ops.push("release");
+            }
+            assert_eq!(sent_ops(&fs), expected_ops, "{case}");
+        }
+    }
+
+    #[test]
+    fn release_after_a_failed_flush_settles_an_uncommitted_create_by_both_outcomes() {
+        for (case, flush, release, restores) in RELEASE_AFTER_FAILED_FLUSH {
+            let mut wire = String::from(concat!(
+                "{\"id\":1,\"ok\":true,\"entries\":[],\"nextCursor\":null}\n",
+                "{\"id\":2,\"ok\":true,\"handleId\":\"stage-n\",\"size\":0}\n",
+                "{\"id\":3,\"ok\":true}\n",
+                "{\"id\":4,\"ok\":true,\"bytesWritten\":5}\n",
+                "{\"id\":5,\"ok\":true}\n"
+            ));
+            wire.push_str(&failed_flush_wire(6, flush, release));
+            let bridge = Bridge::new(
+                BufReader::new(std::io::Cursor::new(wire.into_bytes())),
+                Vec::new(),
+            );
+            let fs = DriveFs::with_capabilities(
+                bridge,
+                1000,
+                1000,
+                write_capabilities(
+                    MAX_WRITE,
+                    &["openWrite", "write", "flush", "release", "ackWrite", "closeWrite"],
+                ),
+                true,
+            );
+            let mut created = None;
+            fs.create_file("/", new_file_template("/new.txt"), libc::O_RDWR, |node, fh| {
+                created = Some((node.ino, fh));
+                ReplyOutcome::Delivered
+            })
+            .unwrap();
+            let (ino, fh) = created.unwrap();
+            assert_eq!(fs.write_data(fh, 0, b"hello").unwrap(), 5);
+            fs.staged_mutation_reply_with_outcome(fh, ReplyOutcome::Delivered);
+            let flush_errno = if flush.contains("ESTALE") { libc::ESTALE } else { libc::EIO };
+            assert_eq!(fs.release_handle(fh), Err(flush_errno), "{case}");
+            let state = fs.state.read().unwrap();
+            assert_eq!(
+                state.lookup_refs.get(&ino),
+                Some(&1),
+                "{case}: the kernel's reference keeps the inode"
+            );
+            if restores {
+                assert!(
+                    !state.paths.contains_key("/new.txt"),
+                    "{case}: a refused create must not stay mapped"
+                );
+                assert_eq!(state.nodes[&ino].size, 0, "{case}");
+                assert!(!state.unsettled.contains(&ino), "{case}");
+            } else {
+                assert_eq!(state.paths.get("/new.txt"), Some(&ino), "{case}");
+                assert_eq!(state.nodes[&ino].size, 5, "{case}");
+                assert!(state.unsettled.contains(&ino), "{case}");
+            }
+            assert!(state.nodes[&ino].observed_at.elapsed() >= TTL, "{case}");
+            assert!(state.handles.is_empty(), "{case}");
+            drop(state);
+            let mut expected_ops =
+                vec!["list", "openWrite", "ackWrite", "write", "ackWrite", "flush"];
+            if release.is_some() {
+                expected_ops.push("release");
+            }
+            assert_eq!(sent_ops(&fs), expected_ops, "{case}");
+        }
+    }
+
+    /// Open, write and acknowledge 4 bytes past the end of the pinned v1
+    /// file at inode 2, then release with the given failed-flush outcome;
+    /// `refresh` holds the bridge responses after the release.
+    fn unsettled_pinned_file(
+        flush: &str,
+        release: Option<&str>,
+        refresh: &str,
+    ) -> DriveFs<BufReader<std::io::Cursor<Vec<u8>>>, Vec<u8>> {
+        let mut wire = String::from(concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-u\",\"size\":10}\n",
+            "{\"id\":2,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":3,\"ok\":true}\n"
+        ));
+        wire.push_str(&failed_flush_wire(4, flush, release));
+        wire.push_str(refresh);
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(wire.into_bytes())),
+            Vec::new(),
+        );
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(
+                MAX_WRITE,
+                &["openWrite", "write", "flush", "release", "ackWrite", "closeWrite"],
+            ),
+            true,
+        );
+        let node = pinned_committed_file(&fs);
+        // An unrelated pinned file that no publish touched.
+        let other = Node {
+            ino: 3,
+            size: 7,
+            ..staged_file_node(3, "/other.txt")
+        };
+        insert_file_node(&fs, &other);
+        fs.note_lookup(3);
+        let fh = fs.open_write_handle(node, true, true, false, None).unwrap();
+        assert_eq!(fs.write_data(fh, 10, b"WXYZ").unwrap(), 4);
+        fs.staged_mutation_reply_with_outcome(fh, ReplyOutcome::Delivered);
+        assert!(fs.release_handle(fh).is_err());
+        assert_eq!(fs.state.read().unwrap().nodes[&2].size, 14);
+        fs
+    }
+
+    #[test]
+    fn getattr_after_an_uncertain_publish_refreshes_to_the_remote_result() {
+        // The release's own retry failed ambiguously; the remote now holds
+        // a conflicting v3. getattr must not report the cached staged size
+        // as current: it refreshes from the listing and reports v3.
+        let fs = unsettled_pinned_file(
+            "{\"ok\":false,\"errno\":\"EIO\"}",
+            Some("{\"ok\":false,\"errno\":\"EIO\"}"),
+            "{\"id\":6,\"ok\":true,\"entries\":[{\"name\":\"report.txt\",\"kind\":\"file\",\"size\":30,\"mtimeMs\":9000,\"versionId\":\"v3\"}],\"nextCursor\":null}\n",
+        );
+        let requests_before = sent_requests(&fs).len();
+        let other = fs.attributes_for(3, None).unwrap();
+        assert_eq!(other.size, 7);
+        assert_eq!(
+            sent_requests(&fs).len(),
+            requests_before,
+            "an unaffected pinned file is served from the cache"
+        );
+
+        let refreshed = fs.attributes_for(2, None).unwrap();
+        assert_eq!(refreshed.ino, 2);
+        assert_eq!(refreshed.version_id.as_deref(), Some("v3"));
+        assert_eq!((refreshed.size, refreshed.mtime_ms), (30, 9_000));
+        assert_eq!(sent_ops(&fs).last().map(String::as_str), Some("list"));
+        assert!(!fs.state.read().unwrap().unsettled.contains(&2));
+
+        // Settled: later reads and a fresh lookup use the refreshed node
+        // without another listing.
+        let settled_requests = sent_requests(&fs).len();
+        assert_eq!(fs.attributes_for(2, None).unwrap().size, 30);
+        let looked_up = fs.ensure_child("/", "report.txt").unwrap().unwrap();
+        assert_eq!((looked_up.ino, looked_up.size), (2, 30));
+        assert_eq!(sent_requests(&fs).len(), settled_requests);
+    }
+
+    #[test]
+    fn lookup_after_a_successful_retry_refreshes_the_unknown_version() {
+        // The release's retry published, but its version is unknown: a
+        // fresh lookup must re-list rather than reuse the cached node.
+        let fs = unsettled_pinned_file(
+            "{\"ok\":false,\"errno\":\"ESTALE\"}",
+            Some("{\"ok\":true}"),
+            "{\"id\":6,\"ok\":true,\"entries\":[{\"name\":\"report.txt\",\"kind\":\"file\",\"size\":14,\"mtimeMs\":9500,\"versionId\":\"v2\"}],\"nextCursor\":null}\n",
+        );
+        let looked_up = fs.ensure_child("/", "report.txt").unwrap().unwrap();
+        assert_eq!(looked_up.ino, 2);
+        assert_eq!(looked_up.version_id.as_deref(), Some("v2"));
+        assert_eq!(sent_ops(&fs).last().map(String::as_str), Some("list"));
+        assert!(
+            !fs.state.read().unwrap().unsettled.contains(&2),
+            "the authoritative listing settles the inode"
+        );
+        assert_eq!(fs.attributes_for(2, None).unwrap().version_id.as_deref(), Some("v2"));
+    }
+
+    #[test]
+    fn getattr_fails_explicitly_while_an_unsettled_inode_cannot_refresh() {
+        // A lost flush response poisoned the bridge and the release was
+        // refused locally: nothing proves the flush failed remotely, and
+        // no refresh can run. Every attribute read and lookup fails
+        // instead of reporting the cached staged size.
+        let fs = unsettled_pinned_file("LOST", None, "");
+        for _ in 0..2 {
+            assert_eq!(fs.attributes_for(2, None).err(), Some(libc::EIO));
+            assert_eq!(fs.ensure_child("/", "report.txt").err(), Some(libc::EIO));
+        }
+        assert!(fs.state.read().unwrap().unsettled.contains(&2));
+        assert_eq!(
+            fs.attributes_for(3, None).unwrap().size,
+            7,
+            "an unaffected pinned file still answers from the cache"
+        );
+        assert_eq!(sent_ops(&fs), ["openWrite", "write", "ackWrite", "flush"]);
+    }
+
+    #[test]
+    fn getattr_reports_estale_when_an_unsettled_path_no_longer_resolves() {
+        let fs = unsettled_pinned_file(
+            "{\"ok\":false,\"errno\":\"EIO\"}",
+            Some("{\"ok\":false,\"errno\":\"EIO\"}"),
+            concat!(
+                "{\"id\":6,\"ok\":true,\"entries\":[],\"nextCursor\":null}\n",
+                "{\"id\":7,\"ok\":true,\"entries\":[],\"nextCursor\":null}\n"
+            ),
+        );
+        assert_eq!(fs.attributes_for(2, None).err(), Some(libc::ESTALE));
+        assert!(fs.state.read().unwrap().unsettled.contains(&2));
+        // The listing cache is fresh now, yet the cached node is still not
+        // served: the next read refreshes again and fails the same way.
+        assert_eq!(fs.attributes_for(2, None).err(), Some(libc::ESTALE));
+    }
+
+    #[test]
+    fn staged_truncate_keeps_a_newer_version_observed_before_it() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-t\",\"size\":10}\n",
+            "{\"id\":2,\"ok\":true,\"size\":4}\n",
+            "{\"id\":3,\"ok\":true,\"recoveryPath\":\"/tmp/stage-t\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(
+                MAX_WRITE,
+                &["openWrite", "write", "truncate", "ackWrite", "closeWrite"],
+            ),
+            true,
+        );
+        let node = pinned_committed_file(&fs);
+        let fh = fs.open_write_handle(node, true, true, false, None).unwrap();
+        observe_newer_version(&fs);
+        fs.size_setattr(2, 4, Some(fh), |node| {
+            assert_eq!(node.size, 4, "the reply carries the handle's view");
+            let shared = fs.node(2).unwrap();
+            assert_eq!(shared.version_id.as_deref(), Some("v3"));
+            assert_eq!(shared.size, 30);
+            ReplyOutcome::Failed
+        })
+        .unwrap();
+        let kept = fs.node(2).unwrap();
+        assert_eq!(kept.version_id.as_deref(), Some("v3"));
+        assert_eq!((kept.size, kept.mtime_ms), (30, 9_000));
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert_eq!(sent_ops(&fs), ["openWrite", "truncate", "closeWrite"]);
+    }
+
+    #[test]
+    fn borrowed_size_setattr_failure_restores_the_committed_attrs() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-b\",\"size\":10}\n",
+            "{\"id\":2,\"ok\":true,\"bytesWritten\":6}\n",
+            "{\"id\":3,\"ok\":true}\n",
+            "{\"id\":4,\"ok\":true,\"size\":3}\n",
+            "{\"id\":5,\"ok\":true,\"recoveryPath\":\"/tmp/stage-b\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(
+                MAX_WRITE,
+                &["openWrite", "write", "truncate", "ackWrite", "closeWrite"],
+            ),
+            true,
+        );
+        let node = pinned_committed_file(&fs);
+        let fh = fs.open_write_handle(node, true, true, false, None).unwrap();
+        assert_eq!(fs.write_data(fh, 10, b"extend").unwrap(), 6);
+        fs.staged_mutation_reply_with_outcome(fh, ReplyOutcome::Delivered);
+        // An fh-less truncate borrows the open staged handle; its reply
+        // runs with that handle's acknowledgement lock held.
+        fs.size_setattr(2, 3, None, |node| {
+            assert_eq!(node.size, 3);
+            assert!(
+                fs.ack_locks.lock().unwrap()[&fh].try_lock().is_err(),
+                "the borrowed handle's ack lock must span the reply"
+            );
+            ReplyOutcome::Failed
+        })
+        .unwrap();
+        assert_eq!(fs.node(2).unwrap().size, 10);
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert!(fs.ack_locks.lock().unwrap().is_empty());
+        let requests = sent_requests(&fs);
+        assert_eq!(
+            sent_ops(&fs),
+            ["openWrite", "write", "ackWrite", "truncate", "closeWrite"]
+        );
+        assert!(requests[4].get("recovery").is_none());
+    }
+
+    #[test]
+    fn explicit_handle_size_setattr_acknowledges_and_keeps_the_handle() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-e\",\"size\":10}\n",
+            "{\"id\":2,\"ok\":true,\"size\":4}\n",
+            "{\"id\":3,\"ok\":true}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(
+                MAX_WRITE,
+                &["openWrite", "write", "truncate", "ackWrite", "closeWrite"],
+            ),
+            true,
+        );
+        let node = pinned_committed_file(&fs);
+        let fh = fs.open_write_handle(node, true, true, false, None).unwrap();
+        fs.size_setattr(2, 4, Some(fh), |node| {
+            assert_eq!(node.size, 4);
+            assert!(fs.ack_locks.lock().unwrap()[&fh].try_lock().is_err());
+            ReplyOutcome::Delivered
+        })
+        .unwrap();
+        assert!(fs.state.read().unwrap().handles.contains_key(&fh));
+        assert_eq!(fs.node(2).unwrap().size, 4);
+        assert_eq!(sent_ops(&fs), ["openWrite", "truncate", "ackWrite"]);
+    }
+
+    #[test]
+    fn temporary_size_setattr_holds_its_ack_lock_and_restores_on_a_failed_reply() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-t\",\"size\":10}\n",
+            "{\"id\":2,\"ok\":true,\"size\":3}\n",
+            "{\"id\":3,\"ok\":true,\"recoveryPath\":\"/tmp/stage-t\"}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(
+                MAX_WRITE,
+                &["openWrite", "write", "truncate", "flush", "release", "ackWrite", "closeWrite"],
+            ),
+            true,
+        );
+        pinned_committed_file(&fs);
+        fs.size_setattr(2, 3, None, |node| {
+            assert_eq!(node.size, 3);
+            // A second fh-less setattr would now find the temporary
+            // handle; it must find its ack lock already held.
+            let fh = fs
+                .staged_fh_for_ino(2)
+                .expect("the temporary handle is registered");
+            assert!(fs.ack_locks.lock().unwrap()[&fh].try_lock().is_err());
+            ReplyOutcome::Failed
+        })
+        .unwrap();
+        let restored = fs.node(2).unwrap();
+        assert_eq!(restored.size, 10);
+        assert_eq!(restored.version_id.as_deref(), Some("v1"));
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert!(fs.ack_locks.lock().unwrap().is_empty());
+        assert_eq!(sent_ops(&fs), ["openWrite", "truncate", "closeWrite"]);
+    }
+
+    #[test]
+    fn stale_handle_resolution_never_creates_an_ack_lock() {
+        // A resolver holding a dead fh — one retired while it waited —
+        // must neither create a lock entry for it nor act on it; the
+        // fh-less setattr resolves the inode again instead.
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-t\",\"size\":10}\n",
+            "{\"id\":2,\"ok\":true,\"size\":3}\n",
+            "{\"id\":3,\"ok\":true}\n",
+            "{\"id\":4,\"ok\":true,\"version\":{\"id\":\"v2\",\"path\":\"/report.txt\"}}\n",
+            "{\"id\":5,\"ok\":true}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(
+                MAX_WRITE,
+                &["openWrite", "write", "truncate", "flush", "release", "ackWrite", "closeWrite"],
+            ),
+            true,
+        );
+        pinned_committed_file(&fs);
+        assert!(fs.with_live_handle(77, || ()).is_none());
+        assert!(!fs.staged_handle_current(2, 77));
+        assert!(fs.ack_locks.lock().unwrap().is_empty());
+        fs.size_setattr(2, 3, None, |_| ReplyOutcome::Delivered).unwrap();
+        assert!(fs.ack_locks.lock().unwrap().is_empty());
+        assert_eq!(
+            sent_ops(&fs),
+            ["openWrite", "truncate", "ackWrite", "flush", "release"]
+        );
+        assert_eq!(fs.node(2).unwrap().version_id.as_deref(), Some("v2"));
+    }
+
+    #[test]
+    fn ordinary_flush_and_release_wait_for_a_borrowed_truncate_disposition() {
+        // A truncate on a borrowed staged handle holds that handle's ack
+        // lock from the truncate through its reply, ackWrite, and
+        // disposition. A kernel flush or release arriving meanwhile must
+        // wait: it may neither publish before the acknowledgement nor act
+        // on a handle the failed reply retired.
+        for release in [false, true] {
+            for outcome in [ReplyOutcome::Delivered, ReplyOutcome::Failed] {
+                for explicit_fh in [false, true] {
+                    let case = format!(
+                        "release={release} outcome={outcome:?} explicit_fh={explicit_fh}"
+                    );
+                    let mut wire = String::from(concat!(
+                        "{\"id\":1,\"ok\":true,\"handleId\":\"stage-b\",\"size\":10}\n",
+                        "{\"id\":2,\"ok\":true,\"size\":3}\n"
+                    ));
+                    if outcome == ReplyOutcome::Delivered {
+                        wire.push_str("{\"id\":3,\"ok\":true}\n");
+                        wire.push_str(
+                            "{\"id\":4,\"ok\":true,\"version\":{\"id\":\"v2\",\"path\":\"/report.txt\"}}\n",
+                        );
+                        wire.push_str("{\"id\":5,\"ok\":true}\n");
+                    } else {
+                        wire.push_str("{\"id\":3,\"ok\":true,\"recoveryPath\":\"/tmp/stage-b\"}\n");
+                    }
+                    let bridge = Bridge::new(
+                        BufReader::new(std::io::Cursor::new(wire.into_bytes())),
+                        Vec::new(),
+                    );
+                    let fs = DriveFs::with_capabilities(
+                        bridge,
+                        1000,
+                        1000,
+                        write_capabilities(
+                            MAX_WRITE,
+                            &[
+                                "openWrite",
+                                "write",
+                                "truncate",
+                                "flush",
+                                "release",
+                                "ackWrite",
+                                "closeWrite",
+                            ],
+                        ),
+                        true,
+                    );
+                    let node = pinned_committed_file(&fs);
+                    let fh = fs.open_write_handle(node, true, true, false, None).unwrap();
+                    let fs_ref = &fs;
+                    let lock_users =
+                        || Arc::strong_count(&fs_ref.ack_locks.lock().unwrap()[&fh]);
+                    let contended = std::thread::scope(|scope| {
+                        let mut contender = None;
+                        fs.size_setattr(2, 3, explicit_fh.then_some(fh), |node| {
+                            assert_eq!(node.size, 3, "{case}");
+                            let before = lock_users();
+                            contender = Some(scope.spawn(move || {
+                                if release {
+                                    fs_ref.release_handle(fh)
+                                } else {
+                                    fs_ref.flush_handle(fh)
+                                }
+                            }));
+                            // The contender clones the lock before blocking
+                            // on it, so a rising count proves it is queued
+                            // behind this still-unsettled reply.
+                            let mut spins = 0u64;
+                            while lock_users() == before {
+                                spins += 1;
+                                assert!(spins < 10_000_000, "{case}: contender never queued");
+                                std::thread::yield_now();
+                            }
+                            assert!(
+                                fs_ref.ack_locks.lock().unwrap()[&fh].try_lock().is_err(),
+                                "{case}"
+                            );
+                            assert_eq!(sent_ops(fs_ref), ["openWrite", "truncate"], "{case}");
+                            outcome
+                        })
+                        .unwrap();
+                        contender.unwrap().join().unwrap()
+                    });
+                    let ops = sent_ops(&fs);
+                    match (outcome, release) {
+                        (ReplyOutcome::Delivered, false) => {
+                            assert_eq!(contended, Ok(()), "{case}");
+                            assert_eq!(ops, ["openWrite", "truncate", "ackWrite", "flush"], "{case}");
+                            assert!(fs.state.read().unwrap().handles.contains_key(&fh), "{case}");
+                        }
+                        (ReplyOutcome::Delivered, true) => {
+                            assert_eq!(contended, Ok(()), "{case}");
+                            assert_eq!(
+                                ops,
+                                ["openWrite", "truncate", "ackWrite", "flush", "release"],
+                                "{case}"
+                            );
+                        }
+                        (ReplyOutcome::Failed, _) => {
+                            // The retired handle is neither flushed nor
+                            // released; a late release still succeeds as it
+                            // always has, and a late flush sees EBADF.
+                            let expected = if release { Ok(()) } else { Err(libc::EBADF) };
+                            assert_eq!(contended, expected, "{case}");
+                            assert_eq!(ops, ["openWrite", "truncate", "closeWrite"], "{case}");
+                            assert_eq!(fs.node(2).unwrap().size, 10, "{case}");
+                        }
+                    }
+                    if release || outcome == ReplyOutcome::Failed {
+                        assert!(fs.state.read().unwrap().handles.is_empty(), "{case}");
+                        assert!(fs.ack_locks.lock().unwrap().is_empty(), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stale_calls_after_a_failed_reply_return_ebadf_without_side_effects() {
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"handleId\":\"stage-w\",\"size\":10}\n",
+            "{\"id\":2,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":3,\"ok\":true}\n",
+            "{\"id\":4,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":5,\"ok\":true,\"recoveryPath\":\"/tmp/stage-w\"}\n",
+            "{\"id\":6,\"ok\":true,\"handleId\":\"stage-next\",\"size\":10}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let fs = DriveFs::with_capabilities(
+            bridge,
+            1000,
+            1000,
+            write_capabilities(
+                MAX_WRITE,
+                &["openWrite", "write", "truncate", "flush", "release", "ackWrite", "closeWrite"],
+            ),
+            true,
+        );
+        let node = pinned_committed_file(&fs);
+        let fh = fs.open_write_handle(node, true, true, false, None).unwrap();
+        fs.write_and_reply(fh, 0, b"WXYZ", |written| {
+            assert_eq!(written, 4);
+            ReplyOutcome::Delivered
+        })
+        .unwrap();
+        fs.write_and_reply(fh, 4, b"wxyz", |_| ReplyOutcome::Failed)
+            .unwrap();
+        assert!(fs.ack_locks.lock().unwrap().is_empty());
+        // A live handle opened afterwards owns the only lock entry.
+        let next = fs
+            .open_write_handle(fs.node(2).unwrap(), true, true, false, None)
+            .unwrap();
+        assert_ne!(next, fh);
+        let live_lock = fs.ack_locks.lock().unwrap()[&next].clone();
+        let before = sent_ops(&fs);
+        assert_eq!(
+            before,
+            ["openWrite", "write", "ackWrite", "write", "closeWrite", "openWrite"]
+        );
+
+        assert_eq!(
+            fs.write_and_reply(fh, 8, b"late", |_| panic!("a stale write must not reply"))
+                .unwrap_err(),
+            libc::EBADF
+        );
+        assert_eq!(
+            fs.size_setattr(2, 1, Some(fh), |_| panic!("a stale setattr must not reply"))
+                .unwrap_err(),
+            libc::EBADF
+        );
+        assert_eq!(fs.flush_handle(fh).unwrap_err(), libc::EBADF);
+        assert_eq!(fs.release_handle(fh), Ok(()));
+
+        assert_eq!(sent_ops(&fs), before, "stale calls must not reach the journal");
+        let locks = fs.ack_locks.lock().unwrap();
+        assert_eq!(locks.len(), 1, "stale calls must not register lock entries");
+        assert!(
+            Arc::ptr_eq(&locks[&next], &live_lock),
+            "stale calls must not replace the live handle's lock"
+        );
     }
 }

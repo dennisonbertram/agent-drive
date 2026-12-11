@@ -26,7 +26,8 @@ export type MountWritebackRpcRequest =
   | { id: string; op: 'finalizeWrite'; handleId: string; operationId: string }
   | { id: string; op: 'readStaged'; handleId: string; offset: number; size: number }
   | { id: string; op: 'ackWrite'; handleId: string }
-  | { id: string; op: 'flush' | 'release' | 'closeWrite'; handleId: string };
+  | { id: string; op: 'closeWrite'; handleId: string; recovery?: 'automatic' }
+  | { id: string; op: 'flush' | 'release'; handleId: string };
 
 export type MountNamespaceMutationRequest =
   | { id: string; op: 'mkdir' | 'rmdir'; path: string }
@@ -134,7 +135,18 @@ export type MountWriteback = {
   flush(handleId: string): Promise<WritebackVersion>;
   finalize(handleId: string): Promise<WritebackVersion>;
   release(handleId: string): Promise<{ recoveryPath?: string }>;
-  closeWithoutFlush(handleId: string): Promise<{ recoveryPath?: string }>;
+  /**
+   * Close without publishing. `manual` (the default) quarantines any
+   * uncommitted edits for manual recovery. `automatic` is for a mount whose
+   * kernel reply was delivered and acknowledged but whose publish then
+   * failed: the journal stays eligible for automatic recovery, but only when
+   * the durable record proves the acknowledgement and the session is
+   * complete — otherwise it falls back to the manual quarantine.
+   */
+  closeWithoutFlush(
+    handleId: string,
+    recovery?: 'manual' | 'automatic',
+  ): Promise<{ recoveryPath?: string }>;
   /**
    * Durable acknowledgement that the mount replied to the kernel for the
    * handle's staged mutations. Bridges without the operation simply never
@@ -876,6 +888,19 @@ export async function createMountWriteback(
         { path: record.path, recoveryPath: session.dataPath },
       );
     }
+    // A mutation whose bridge reply was never proven delivered must not
+    // be published by an ordinary commit: the write caller may have seen
+    // it fail. The flag clears only on ackWrite, so uncommitted
+    // unacknowledged edits stay quarantined here exactly as recover()
+    // already treats them — flush, finalize, release, and replay all
+    // share this boundary.
+    if (record.unacknowledged === true && hasUncommittedEdits(record)) {
+      throw new MountWritebackError(
+        'EINPROGRESS',
+        'The staged write was never confirmed by the mount and stays local until acknowledged or recovered.',
+        { path: record.path, recoveryPath: session.dataPath },
+      );
+    }
     if (record.pendingMutation) await applyPendingMutation(session);
     if (record.producerComplete === false) {
       throw new MountWritebackError(
@@ -1015,6 +1040,31 @@ export async function createMountWriteback(
       await releasePathLock(session.lock);
     }
     return recoveryPath || pending ? { recoveryPath: session.dataPath } : {};
+  };
+
+  // Whether a no-flush close may leave the session's edits to automatic
+  // recovery: the mount must confirm writes, and both the in-memory and the
+  // on-disk record must show every applied mutation acknowledged, complete,
+  // and not quarantined. Anything unproven fails closed to manual recovery.
+  const durablyAcknowledged = async (session: ActiveSession): Promise<boolean> => {
+    const publishable = (record: JournalRecord) =>
+      record.unacknowledged !== true &&
+      record.pendingMutation === undefined &&
+      record.producerComplete !== false &&
+      record.errorCode !== 'MANUAL_RECOVERY';
+    if (!writeAcknowledgement || session.quarantineAttempted || !publishable(session.record)) {
+      return false;
+    }
+    try {
+      const durable = parseJournal(
+        await readRegularFile(session.journalPath, JOURNAL_MAX_BYTES),
+        scopeId,
+        session.record.id,
+      );
+      return publishable(durable) && durable.generation === session.record.generation;
+    } catch {
+      return false;
+    }
   };
 
   const guardExistingJournal = async (path: string): Promise<void> => {
@@ -1266,18 +1316,19 @@ export async function createMountWriteback(
       const session = requireSession(handleId);
       return await serialized(session, async () => await releaseSession(session, true));
     },
-    async closeWithoutFlush(handleId) {
+    async closeWithoutFlush(handleId, recovery = 'manual') {
       const session = requireSession(handleId);
       return await serialized(session, async () => {
+        const automatic = recovery === 'automatic' && (await durablyAcknowledged(session));
         // When the quarantine marker itself cannot be persisted the
         // session must stay live: releasing it would leave a journal that
         // recover() could auto-commit. The retained session keeps the data
         // handle, journal, and path lock so a retried close or recover()
         // can finish the quarantine; quarantineAttempted lets recover()
         // re-apply the marker to whatever the disk actually holds.
-        let quarantinePersisted = !hasUncommittedEdits(session.record);
+        let quarantinePersisted = automatic || !hasUncommittedEdits(session.record);
         try {
-          if (hasUncommittedEdits(session.record)) {
+          if (!automatic && hasUncommittedEdits(session.record)) {
             session.quarantineAttempted = true;
             session.record.producerComplete = false;
             session.record.errorCode = 'MANUAL_RECOVERY';
@@ -1554,10 +1605,11 @@ export async function createMountWriteback(
         // caller never saw acknowledged — a lost bridge response looks
         // identical to a completed write here — so it is quarantined as
         // manual recovery before release instead of letting recover()
-        // auto-commit it later.
+        // auto-commit it later. Only edits the durable journal proves
+        // acknowledged and complete stay eligible for automatic recovery.
         try {
           const result = await serialized(session, async () => {
-            if (hasUncommittedEdits(session.record)) {
+            if (hasUncommittedEdits(session.record) && !(await durablyAcknowledged(session))) {
               session.quarantineAttempted = true;
               session.record.producerComplete = false;
               session.record.errorCode = 'MANUAL_RECOVERY';
