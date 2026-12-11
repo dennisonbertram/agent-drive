@@ -5,10 +5,20 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { smokeOrigin } from './release-smoke.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_TIMEOUT_MS = 30_000;
+
+export function smokeOrigin(value, localAllowed = false) {
+  const url = new URL(value);
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (url.username || url.password || url.search || url.hash || url.pathname !== '/')
+    throw new Error('Provide an origin only, without credentials, paths, or query parameters.');
+  if (url.protocol !== 'https:' && !(local && url.protocol === 'http:'))
+    throw new Error('A hosted smoke target must use HTTPS.');
+  if (localAllowed && !local) throw new Error('Local smoke mode is loopback-only.');
+  return url.origin;
+}
 
 export function buildCanaryCliEnv(origin, credentials, baseEnv = process.env) {
   return {
