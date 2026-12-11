@@ -453,7 +453,7 @@ describe('authorization code grant', () => {
     }
   });
 
-  it('still revokes the replayed key when the failure receipt cannot be written', async () => {
+  it('commits the replay revocation and its receipt together', async () => {
     const { verifier, challenge } = pkce();
     const approvedBody = await json(
       await approve(clientId, challenge, {
@@ -462,36 +462,69 @@ describe('authorization code grant', () => {
       }),
     );
     const receiptDriveId = approvedBody.driveId as string;
+    const code = codeOf(approvedBody.redirectUrl);
+    const codeHash = createHash('sha256').update(code).digest('hex');
+    const revokedAt = async () =>
+      (
+        await pool.query<{ revoked_at: Date | null }>(
+          `SELECT k.revoked_at FROM api_keys k
+             JOIN oauth_codes c ON c.api_key_id = k.id
+            WHERE c.code_hash = $1`,
+          [codeHash],
+        )
+      ).rows[0]!.revoked_at;
     try {
-      const code = codeOf(approvedBody.redirectUrl);
       expect((await token(clientId, code, verifier)).status).toBe(200);
 
-      // Fail only the best-effort failure-receipt insert; the security
-      // revocation inside the exchange transaction must still commit.
+      // Fail the receipt insert inside the exchange transaction: the revocation
+      // must roll back with it rather than commit without its record.
       const sourcePool = getPool();
-      const originalQuery = sourcePool.query.bind(sourcePool);
-      const receiptSpy = vi.spyOn(sourcePool, 'query').mockImplementation(((
-        sql: string,
-        params?: unknown[],
+      const originalConnect = sourcePool.connect.bind(sourcePool);
+      const patched: Array<{ client: { query: unknown }; query: unknown }> = [];
+      const connectSpy = vi.spyOn(sourcePool, 'connect').mockImplementation(((
+        callback?: unknown,
       ) => {
-        if (typeof sql === 'string' && sql.includes('audit_events') && sql.includes('failure'))
-          return Promise.reject(new Error('injected receipt failure'));
-        return originalQuery(sql, params as never[]);
-      }) as typeof sourcePool.query);
+        // pool.query() connects with a callback; pass those through untouched.
+        if (typeof callback === 'function') return originalConnect(callback as never);
+        return wrap();
+      }) as never);
+      async function wrap() {
+        const client = await originalConnect();
+        const query = client.query;
+        patched.push({ client, query });
+        // Forward every argument: pool.query() calls client.query with a callback.
+        client.query = ((...args: unknown[]) => {
+          const sql = args[0];
+          if (typeof sql !== 'string' || !sql.includes('audit_events') || !sql.includes('failure'))
+            return (query as (...rest: unknown[]) => unknown).apply(client, args);
+          const error = new Error('injected receipt failure');
+          const callback = args.at(-1);
+          if (typeof callback === 'function') return void callback(error);
+          return Promise.reject(error);
+        }) as never;
+        return client;
+      }
       try {
         const replay = await token(clientId, code, verifier);
-        expect(replay.status).toBe(400);
-        expect((await json(replay)).error).toBe('invalid_grant');
+        expect(replay.status).toBe(500);
       } finally {
-        receiptSpy.mockRestore();
+        connectSpy.mockRestore();
+        for (const entry of patched) entry.client.query = entry.query;
       }
-      const key = await pool.query<{ revoked_at: Date | null }>(
-        `SELECT k.revoked_at FROM api_keys k
-           JOIN oauth_codes c ON c.api_key_id = k.id
-          WHERE c.code_hash = $1`,
-        [createHash('sha256').update(code).digest('hex')],
+      expect(await revokedAt()).toBeNull();
+
+      // The next replay revokes the key and records it in one commit.
+      const replay = await token(clientId, code, verifier);
+      expect(replay.status).toBe(400);
+      expect((await json(replay)).error).toBe('invalid_grant');
+      expect(await revokedAt()).not.toBeNull();
+      const receipts = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM audit_events a
+           JOIN oauth_codes c ON c.api_key_id = a.api_key_id
+          WHERE c.code_hash = $1 AND a.outcome = 'failure'`,
+        [codeHash],
       );
-      expect(key.rows[0]!.revoked_at).not.toBeNull();
+      expect(receipts.rows[0]!.n).toBe(1);
     } finally {
       // The minted drive and its escrowed key must not leak into
       // shared-account drive/key counts for later tests.
@@ -499,15 +532,34 @@ describe('authorization code grant', () => {
     }
   });
 
-  it('rejects a PKCE mismatch and burns the code', async () => {
+  it('rejects a PKCE mismatch, burns the code and records one attributable failure', async () => {
     const { verifier, challenge } = pkce();
     const code = codeOf(
       (await json(await approve(clientId, challenge, { driveId: driveA, driveKey: keyA })))
         .redirectUrl,
     );
+    const agentId = (
+      await pool.query<{ agent_id: string }>(
+        'SELECT agent_id FROM oauth_codes WHERE code_hash = $1',
+        [createHash('sha256').update(code).digest('hex')],
+      )
+    ).rows[0]!.agent_id;
+    const failures = async () =>
+      (
+        await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM audit_events
+            WHERE outcome = 'failure' AND action = 'oauth.token'
+              AND account_id = $1 AND agent_id = $2 AND api_key_id IS NULL`,
+          [accountId, agentId],
+        )
+      ).rows[0]!.n;
+    const base = await failures();
     const wrong = await token(clientId, code, pkce().verifier);
     expect((await json(wrong)).error).toBe('invalid_grant');
+    expect(await failures()).toBe(base + 1);
+    // The burned code is refused without another row.
     expect((await json(await token(clientId, code, verifier))).error).toBe('invalid_grant');
+    expect(await failures()).toBe(base + 1);
   });
 
   it('rejects a wrong redirect_uri, a wrong client and a wrong resource', async () => {
@@ -1393,7 +1445,8 @@ describe('deletion', () => {
             false,
             ns.userId,
           );
-          await waitForLockWaiters('%agents%', 2);
+          // The second party queues on the account row the first already holds.
+          await waitForLockWaiters('%FROM accounts%', 1);
           await locker.query('COMMIT');
           const [exchanged, revoked] = await Promise.all([exchangeReq, revokeReq]);
           expect(revoked.status).toBe(200);
@@ -1491,7 +1544,8 @@ describe('deletion', () => {
           const revokeReq = apiCall(manageToken, `/keys/${keyId}`, 'DELETE');
           await waitForLockWaiters('%agents%', 1);
           const exchangeReq = token(raceClientId, raceCode, race.verifier);
-          await waitForLockWaiters('%agents%', 2);
+          // The second party queues on the account row the first already holds.
+          await waitForLockWaiters('%FROM accounts%', 1);
           await locker.query('COMMIT');
           const [revoked, exchanged] = await Promise.all([revokeReq, exchangeReq]);
           expect(revoked.status).toBe(200);

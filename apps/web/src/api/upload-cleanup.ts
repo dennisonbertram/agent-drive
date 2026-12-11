@@ -104,13 +104,17 @@ export async function cleanupPartnerRateLimits(limit = 1000) {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10000) {
     throw new RangeError('Cleanup limit must be an integer between 1 and 10000.');
   }
-  const stale = `(partner LIKE 'oauth-token:%' OR partner LIKE 'webhook:%')
-    AND window_start < now() - interval '1 hour'`;
+  // MATERIALIZED: an IN (... LIMIT) subquery may be rescanned by the planner and
+  // delete more than `limit` rows. Expiry is rechecked on the locked row.
   const removed = await getPool().query(
-    `DELETE FROM partner_rate_limits
-      WHERE partner IN (SELECT partner FROM partner_rate_limits WHERE ${stale}
-                         LIMIT $1 FOR UPDATE SKIP LOCKED)
-        AND ${stale}`,
+    `WITH candidates AS MATERIALIZED (
+       SELECT partner FROM partner_rate_limits
+        WHERE (partner LIKE 'oauth-token:%' OR partner LIKE 'webhook:%')
+          AND window_start < now() - interval '1 hour'
+        LIMIT $1 FOR UPDATE SKIP LOCKED
+     )
+     DELETE FROM partner_rate_limits p USING candidates c
+      WHERE p.partner = c.partner AND p.window_start < now() - interval '1 hour'`,
     [limit],
   );
   return removed.rowCount ?? 0;

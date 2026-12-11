@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { trustedClientAddress } from './validation';
+import { addressBudget, trustedClientAddress } from './validation';
 
 const headers = (value?: string) => {
   const h = new Headers();
@@ -44,5 +44,12 @@ describe('trustedClientAddress', () => {
       expect(trustedClientAddress(headers('2001:db8::1'))).toBe('unknown');
       expect(trustedClientAddress(headers())).toBe('unknown');
     }
+  });
+});
+
+describe('addressBudget', () => {
+  it('keeps per-address budgets and enlarges only the shared unknown bucket', () => {
+    expect(addressBudget('203.0.113.7', 20)).toBe(20);
+    expect(addressBudget('unknown', 20)).toBe(500);
   });
 });

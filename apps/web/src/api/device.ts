@@ -11,6 +11,7 @@ import { ApiError } from './errors';
 import { hitRateWindow } from './rate-window';
 import { exchangeAuthorizationCode, mcpSecret, OAuthError, registerClient } from './oauth';
 import {
+  addressBudget,
   assertDelegation,
   jsonBody,
   objectBody,
@@ -91,7 +92,8 @@ export async function startDeviceAuthorization(
         WHERE ip_hash = $1 AND created_at > now() - interval '1 hour'`,
       [ipHash],
     );
-    if (recent.rows[0]!.n >= STARTS_PER_HOUR) throw new OAuthError('slow_down', undefined, 429);
+    if (recent.rows[0]!.n >= addressBudget(context.ip, STARTS_PER_HOUR))
+      throw new OAuthError('slow_down', undefined, 429);
     await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
       'device-user-code',
     ]);
@@ -200,7 +202,7 @@ async function exchangeDeviceCode(deviceCode: string, origin: string): Promise<I
           ]);
         }
         const found = await client.query(
-          `SELECT *, expires_at <= now() AS is_expired,
+          `SELECT *,
                   (last_polled_at IS NOT NULL
                      AND last_polled_at + make_interval(secs => interval_seconds) > now()) AS too_fast
              FROM device_authorizations WHERE device_code_hash = $1 FOR UPDATE`,
@@ -213,7 +215,13 @@ async function exchangeDeviceCode(deviceCode: string, origin: string): Promise<I
           // account and agent locks are acquired in canonical order before minting a key.
           return 'retry';
         }
-        if (row.is_expired) return new OAuthError('expired_token');
+        // Judge expiry by the wall clock after the lock waits, in a separate query: a
+        // FOR UPDATE select computes its columns before it waits for the row lock.
+        const expiry = await client.query<{ expired: boolean }>(
+          'SELECT $1::timestamptz <= clock_timestamp() AS expired',
+          [row.expires_at],
+        );
+        if (expiry.rows[0]!.expired) return new OAuthError('expired_token');
         if (row.too_fast) {
           await client.query(
             `UPDATE device_authorizations
@@ -305,6 +313,12 @@ async function exchangeDeviceCode(deviceCode: string, origin: string): Promise<I
               WHERE id = $1 AND account_id = $2 AND agent_id = $3 AND revoked_at IS NULL FOR UPDATE`,
             [row.previous_api_key_id, row.account_id, row.agent_id],
           );
+          // That key lock can wait: judge expiry again before revoking or minting anything.
+          const expiredNow = await client.query<{ expired: boolean }>(
+            'SELECT $1::timestamptz <= clock_timestamp() AS expired',
+            [row.expires_at],
+          );
+          if (expiredNow.rows[0]!.expired) return new OAuthError('expired_token');
           if (!previous.rowCount && !row.new_drive_id) {
             await client.query("UPDATE device_authorizations SET status = 'denied' WHERE id = $1", [
               row.id,
@@ -459,7 +473,8 @@ async function enforceTokenRateLimit(request: Request) {
   const raw = process.env.OAUTH_TOKEN_REQUESTS_PER_MINUTE ?? '600';
   if (!/^\d{1,5}$/u.test(raw) || Number(raw) < 1 || Number(raw) > 10000)
     throw new OAuthError('server_error', 'The token rate limit is not configured correctly.', 500);
-  if (await hitRateWindow(`oauth-token:${sha256(clientIp(request))}`, Number(raw)))
+  const ip = clientIp(request);
+  if (await hitRateWindow(`oauth-token:${sha256(ip)}`, addressBudget(ip, Number(raw))))
     throw new OAuthError('slow_down', undefined, 429);
 }
 

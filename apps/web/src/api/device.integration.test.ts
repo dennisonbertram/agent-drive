@@ -1826,6 +1826,23 @@ describe('client address trust', () => {
   });
 });
 
+describe('shared unknown address budget', () => {
+  it('lets more than one address worth of starts through off Vercel', async () => {
+    vi.stubEnv('VERCEL', '0');
+    const codes: string[] = [];
+    try {
+      // Every caller shares the 'unknown' bucket here; its budget must not be one
+      // address's 20 per hour, or one busy client would lock everyone out.
+      for (let i = 0; i < 21; i += 1) codes.push((await start()).user_code as string);
+    } finally {
+      vi.stubEnv('VERCEL', '1');
+      await pool.query('DELETE FROM device_authorizations WHERE user_code = ANY($1::text[])', [
+        codes,
+      ]);
+    }
+  });
+});
+
 describe('canonical lock order', () => {
   // Canonical order: billing account → agent → request/code row → key rows.
   // Each race below holds a real row lock on a dedicated connection, fires both
@@ -1981,12 +1998,13 @@ describe('canonical lock order', () => {
       await allowPoll(started.device_code);
       const locker = await holdLock('SELECT id FROM agents WHERE id = $1 FOR UPDATE', [agentId]);
       try {
-        // Exchange locks account → agent → request; revoke locks agent first.
-        // Both are proven blocked on the agent row before the barrier lifts.
+        // Both take account → agent → request → keys: exchange holds the account and
+        // waits on the agent row; revoke then waits on the account row.
         const pollReq = poll(started.device_code);
         await waitForLockWaiters('%agents%', 1);
         const revokeReq = consoleCall(ownerUser, `/agents/${agentId}/revoke`, 'POST');
-        await waitForLockWaiters('%agents%', 2);
+        // The second party queues on the account row the first already holds.
+        await waitForLockWaiters('%FROM accounts%', 1);
         await locker.query('COMMIT');
         const [polled, revoked] = await Promise.all([pollReq, revokeReq]);
         expect(revoked.status).toBe(200);
@@ -2013,6 +2031,89 @@ describe('canonical lock order', () => {
       );
       expect(['denied', 'consumed']).toContain(auth.rows[0]!.status);
       expect(await liveKeys(agentId)).toBe(0);
+    }
+  });
+
+  it('takes the account lock before the agent, requests and keys on agent revoke', async () => {
+    await pool.query(
+      "UPDATE device_console_limits SET window_start = now() - interval '12 minutes' WHERE account_id = $1",
+      [ownerAccountId],
+    );
+    const started = await start({ client_name: `acct-${randomUUID()}` });
+    expect(
+      (
+        await consoleCall(ownerUser, `/device/${started.user_code}/approve`, 'POST', {
+          driveIds: [driveId],
+          scopes: ['read'],
+        })
+      ).status,
+    ).toBe(200);
+    await allowPoll(started.device_code);
+    const issued = await poll(started.device_code);
+    expect(issued.status).toBe(200);
+    const agentId = (
+      await pool.query<{ agent_id: string }>(
+        'SELECT agent_id FROM device_authorizations WHERE user_code = $1',
+        [started.user_code],
+      )
+    ).rows[0]!.agent_id;
+    const locker = await holdLock('SELECT id FROM accounts WHERE id = $1 FOR UPDATE', [
+      ownerAccountId,
+    ]);
+    try {
+      const revokeReq = consoleCall(ownerUser, `/agents/${agentId}/revoke`, 'POST');
+      // Revoke must queue on the account row before touching agent, request or key rows.
+      await waitForLockWaiters('%FROM accounts%', 1);
+      expect(await liveKeys(agentId)).toBe(1);
+      await locker.query('COMMIT');
+      expect((await revokeReq).status).toBe(200);
+      expect(await liveKeys(agentId)).toBe(0);
+    } finally {
+      await locker.query('ROLLBACK').catch(() => undefined);
+      locker.release();
+    }
+  });
+
+  it('refuses a device exchange when the request expires while it waits on a lock', async () => {
+    await pool.query(
+      "UPDATE device_console_limits SET window_start = now() - interval '12 minutes' WHERE account_id = $1",
+      [ownerAccountId],
+    );
+    const started = await start({ client_name: `exp-${randomUUID()}` });
+    expect(
+      (
+        await consoleCall(ownerUser, `/device/${started.user_code}/approve`, 'POST', {
+          driveIds: [driveId],
+          scopes: ['read'],
+        })
+      ).status,
+    ).toBe(200);
+    await pool.query(
+      `UPDATE device_authorizations SET expires_at = clock_timestamp() + interval '2 seconds'
+        WHERE user_code = $1`,
+      [started.user_code],
+    );
+    await allowPoll(started.device_code);
+    const locker = await holdLock(
+      'SELECT id FROM device_authorizations WHERE user_code = $1 FOR UPDATE',
+      [started.user_code],
+    );
+    try {
+      const pollReq = poll(started.device_code);
+      await waitForLockWaiters('%device_authorizations%FOR UPDATE%', 1);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 2500));
+      await locker.query('COMMIT');
+      const polled = await pollReq;
+      expect(polled.status).toBe(400);
+      expect((await json(polled)).error).toBe('expired_token');
+      const auth = await pool.query<{ status: string }>(
+        'SELECT status FROM device_authorizations WHERE user_code = $1',
+        [started.user_code],
+      );
+      expect(auth.rows[0]!.status).toBe('approved');
+    } finally {
+      await locker.query('ROLLBACK').catch(() => undefined);
+      locker.release();
     }
   });
 

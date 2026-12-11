@@ -32,6 +32,15 @@ export function trustedClientAddress(headers: Headers) {
   return isIP(value) ? value : 'unknown';
 }
 
+/**
+ * Off Vercel every caller shares the 'unknown' address, so a per-address budget
+ * would become one small global limit. The shared bucket gets a larger, explicit
+ * budget instead; the spoofable header is still ignored.
+ */
+export function addressBudget(address: string, perAddress: number) {
+  return address === 'unknown' ? perAddress * 25 : perAddress;
+}
+
 export function objectBody(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new ApiError('validation_error', 'The JSON body must be an object.');

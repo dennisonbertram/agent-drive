@@ -938,105 +938,128 @@ describe('deletion lifecycle', () => {
     ).toBe(0);
   });
 
-  it('completes an account job when the account was already removed mid-purge', async () => {
-    const userId = `clerk_gone_${randomUUID()}`;
+  // Queues an account deletion and returns a store that runs `onStaging` once, right
+  // after the staging prefix is listed: past every renewClaim and target recheck, so
+  // only the final guarded transaction can react.
+  const queueAccount = async (userId: string) => {
     const fixture = await createConsoleFixture(userId);
     const queued = await consoleRequest(userId, 'account', 'DELETE', {
       confirmation: 'DELETE MY ACCOUNT',
     });
     const jobId = ((await json(queued)).deletion as { id: string }).id;
     await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
-    const drainBilling = vi.fn(async () => {
-      await pool.query('DELETE FROM accounts WHERE id=$1', [fixture.accountId]);
-    });
-    await runDeletionMaintenance({
-      objectStore: s3,
-      closeBilling: vi.fn(async () => true),
-      deleteIdentity: vi.fn(async () => undefined),
-      drainBilling,
-      jobIds: [jobId],
-    });
-    const job = await pool.query<{ completed_at: Date | null; last_error: string | null }>(
-      'SELECT completed_at,last_error FROM deletion_jobs WHERE id=$1',
-      [jobId],
-    );
-    expect(job.rows[0]?.completed_at).not.toBeNull();
-    expect(job.rows[0]?.last_error).toBeNull();
+    return { fixture, jobId };
+  };
+  const stagingHook = (onStaging: () => Promise<void>) => {
+    let fired = false;
+    const store = {
+      send: async (command: { input: { Prefix?: string } }) => {
+        const output = await s3.send(command as never);
+        if (!fired && command.input.Prefix?.startsWith('staging/')) {
+          fired = true;
+          await onStaging();
+        }
+        return output;
+      },
+    } as unknown as S3Client;
+    return { store, fired: () => fired };
+  };
+  const jobState = async (jobId: string) =>
+    (
+      await pool.query<{
+        completed_at: Date | null;
+        last_error: string | null;
+        lease_until: Date | null;
+      }>('SELECT completed_at,last_error,lease_until FROM deletion_jobs WHERE id=$1', [jobId])
+    ).rows[0]!;
+  const adaptersFor = (store: S3Client, jobId: string) => ({
+    objectStore: store,
+    closeBilling: vi.fn(async () => true),
+    deleteIdentity: vi.fn(async () => undefined),
+    drainBilling: vi.fn(async () => undefined),
+    jobIds: [jobId],
   });
 
-  it('keeps a live account without deleting_at an error, not a completion', async () => {
-    const userId = `clerk_unmarked_${randomUUID()}`;
-    const fixture = await createConsoleFixture(userId);
-    const queued = await consoleRequest(userId, 'account', 'DELETE', {
-      confirmation: 'DELETE MY ACCOUNT',
+  it('completes an account job whose account was removed with completion evidence', async () => {
+    const userId = `clerk_gone_${randomUUID()}`;
+    const { fixture, jobId } = await queueAccount(userId);
+    const hook = stagingHook(async () => {
+      await pool.query(
+        `INSERT INTO deletion_billing_receipts (account_id,period_start,statement)
+         VALUES ($1,date_trunc('month',now()),'{}'::jsonb)`,
+        [fixture.accountId],
+      );
+      await pool.query(
+        'INSERT INTO console_user_tombstones (external_user_hash) VALUES ($1) ON CONFLICT DO NOTHING',
+        [tokenHash(userId)],
+      );
+      await pool.query('DELETE FROM accounts WHERE id=$1', [fixture.accountId]);
     });
-    const jobId = ((await json(queued)).deletion as { id: string }).id;
+    await runDeletionMaintenance(adaptersFor(hook.store, jobId));
+    const job = await jobState(jobId);
+    expect(hook.fired()).toBe(true);
+    expect(job.completed_at).not.toBeNull();
+    expect(job.last_error).toBeNull();
+  });
+
+  it('fails closed when the account vanished without completion evidence', async () => {
+    const { fixture, jobId } = await queueAccount(`clerk_unproven_${randomUUID()}`);
+    const hook = stagingHook(async () => {
+      await pool.query('DELETE FROM accounts WHERE id=$1', [fixture.accountId]);
+    });
+    await runDeletionMaintenance(adaptersFor(hook.store, jobId));
+    expect(hook.fired()).toBe(true);
+    let job = await jobState(jobId);
+    expect(job.completed_at).toBeNull();
+    expect(job.last_error).not.toBeNull();
+    // The retry takes the account-already-gone path, which needs the same evidence.
     await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
-    const drainBilling = vi.fn(async () => {
+    await runDeletionMaintenance(adaptersFor(s3, jobId));
+    job = await jobState(jobId);
+    expect(job.completed_at).toBeNull();
+    expect(job.last_error).not.toBeNull();
+  });
+
+  it('stops before identity deletion and storage purge once deleting_at is cleared', async () => {
+    const userId = `clerk_unmarked_${randomUUID()}`;
+    const { fixture, jobId } = await queueAccount(userId);
+    const objectKey = `objects/${fixture.accountId}/${fixture.driveId}/${randomUUID()}`;
+    await putVersionedObject(objectKey, 'must survive');
+    const adapters = adaptersFor(s3, jobId);
+    adapters.drainBilling = vi.fn(async () => {
       await pool.query('UPDATE accounts SET deleting_at=NULL WHERE id=$1', [fixture.accountId]);
     });
-    await runDeletionMaintenance({
-      objectStore: s3,
-      closeBilling: vi.fn(async () => true),
-      deleteIdentity: vi.fn(async () => undefined),
-      drainBilling,
-      jobIds: [jobId],
-    });
-    const job = await pool.query<{ completed_at: Date | null; last_error: string | null }>(
-      'SELECT completed_at,last_error FROM deletion_jobs WHERE id=$1',
-      [jobId],
-    );
-    expect(job.rows[0]?.completed_at).toBeNull();
-    expect(job.rows[0]?.last_error).not.toBeNull();
+    await runDeletionMaintenance(adapters);
+    const job = await jobState(jobId);
+    expect(adapters.drainBilling).toHaveBeenCalledOnce();
+    expect(adapters.deleteIdentity).not.toHaveBeenCalled();
+    expect(job.completed_at).toBeNull();
+    expect(job.last_error).not.toBeNull();
+    expect(
+      (await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: objectKey }))).ContentLength,
+    ).toBe('must survive'.length);
     expect(
       (await pool.query('SELECT 1 FROM accounts WHERE id=$1', [fixture.accountId])).rowCount,
     ).toBe(1);
   });
 
   it('does not complete a removed account when the worker lost the job lease', async () => {
-    const userId = `clerk_lease_${randomUUID()}`;
-    const fixture = await createConsoleFixture(userId);
-    const queued = await consoleRequest(userId, 'account', 'DELETE', {
-      confirmation: 'DELETE MY ACCOUNT',
+    const { fixture, jobId } = await queueAccount(`clerk_lease_${randomUUID()}`);
+    const hook = stagingHook(async () => {
+      await pool.query('DELETE FROM accounts WHERE id=$1', [fixture.accountId]);
+      await pool.query(
+        `UPDATE deletion_jobs SET lease_until=clock_timestamp()+interval '2 hours' WHERE id=$1`,
+        [jobId],
+      );
     });
-    const jobId = ((await json(queued)).deletion as { id: string }).id;
-    await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
-    // The account disappears and another worker takes the lease while the last
-    // prefix (staging) is listed, after every renewClaim, so only the final
-    // guarded transaction can refuse.
-    let stolen = false;
-    const store = {
-      send: async (command: { input: { Prefix?: string } }) => {
-        const output = await s3.send(command as never);
-        if (!stolen && command.input.Prefix?.startsWith('staging/')) {
-          stolen = true;
-          await pool.query('DELETE FROM accounts WHERE id=$1', [fixture.accountId]);
-          await pool.query(
-            `UPDATE deletion_jobs SET lease_until=clock_timestamp()+interval '2 hours' WHERE id=$1`,
-            [jobId],
-          );
-        }
-        return output;
-      },
-    } as unknown as S3Client;
-    await runDeletionMaintenance({
-      objectStore: store,
-      closeBilling: vi.fn(async () => true),
-      deleteIdentity: vi.fn(async () => undefined),
-      drainBilling: vi.fn(async () => undefined),
-      jobIds: [jobId],
-    });
-    const job = await pool.query<{ completed_at: Date | null; lease_until: Date }>(
-      'SELECT completed_at,lease_until FROM deletion_jobs WHERE id=$1',
-      [jobId],
-    );
-    expect(stolen).toBe(true);
-    expect(job.rows[0]?.completed_at).toBeNull();
-    expect(job.rows[0]?.lease_until.getTime()).toBeGreaterThan(Date.now() + 60 * 60 * 1000);
+    await runDeletionMaintenance(adaptersFor(hook.store, jobId));
+    const job = await jobState(jobId);
+    expect(hook.fired()).toBe(true);
+    expect(job.completed_at).toBeNull();
+    expect(job.lease_until!.getTime()).toBeGreaterThan(Date.now() + 60 * 60 * 1000);
   });
 
-  it('completes a drive job when the drive was already removed mid-purge', async () => {
-    const userId = `e2e_drive_gone_${randomUUID()}`;
+  const queueDrive = async (userId: string) => {
     const fixture = await createConsoleFixture(userId);
     const queued = await consoleRequest(userId, `drives/${fixture.driveId}`, 'DELETE', {
       confirmation: (await pool.query('SELECT name FROM drives WHERE id=$1', [fixture.driveId]))
@@ -1045,24 +1068,36 @@ describe('deletion lifecycle', () => {
     expect(queued.status).toBe(202);
     const jobId = ((await json(queued)).deletion as { id: string }).id;
     await pool.query('UPDATE deletion_jobs SET not_before=now() WHERE id=$1', [jobId]);
-    let removed = false;
-    const store = {
-      send: async (command: unknown) => {
-        if (!removed) {
-          removed = true;
-          await pool.query('DELETE FROM drives WHERE id=$1', [fixture.driveId]);
-        }
-        return s3.send(command as never);
-      },
-    } as unknown as S3Client;
-    await runDeletionMaintenance({ objectStore: store, jobIds: [jobId] });
-    const job = await pool.query<{ completed_at: Date | null; last_error: string | null }>(
-      'SELECT completed_at,last_error FROM deletion_jobs WHERE id=$1',
-      [jobId],
-    );
-    expect(removed).toBe(true);
-    expect(job.rows[0]?.completed_at).not.toBeNull();
-    expect(job.rows[0]?.last_error).toBeNull();
+    return { fixture, jobId };
+  };
+
+  it('completes a drive job whose drive was removed by its account deletion', async () => {
+    const { fixture, jobId } = await queueDrive(`e2e_drive_gone_${randomUUID()}`);
+    const hook = stagingHook(async () => {
+      await pool.query(
+        `INSERT INTO deletion_billing_receipts (account_id,period_start,statement)
+         VALUES ($1,date_trunc('month',now()),'{}'::jsonb)`,
+        [fixture.accountId],
+      );
+      await pool.query('DELETE FROM accounts WHERE id=$1', [fixture.accountId]);
+    });
+    await runDeletionMaintenance({ objectStore: hook.store, jobIds: [jobId] });
+    const job = await jobState(jobId);
+    expect(hook.fired()).toBe(true);
+    expect(job.completed_at).not.toBeNull();
+    expect(job.last_error).toBeNull();
+  });
+
+  it('fails closed when the drive vanished while its account still exists', async () => {
+    const { fixture, jobId } = await queueDrive(`e2e_drive_vanished_${randomUUID()}`);
+    const hook = stagingHook(async () => {
+      await pool.query('DELETE FROM drives WHERE id=$1', [fixture.driveId]);
+    });
+    await runDeletionMaintenance({ objectStore: hook.store, jobIds: [jobId] });
+    const job = await jobState(jobId);
+    expect(hook.fired()).toBe(true);
+    expect(job.completed_at).toBeNull();
+    expect(job.last_error).not.toBeNull();
   });
 
   it('deletes an account whose drive has a trace inbox, an active webhook token and the openrouter agent', async () => {

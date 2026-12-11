@@ -62,6 +62,35 @@ async function assertLiveClaim(client: PoolClient, job: Pick<DeletionJob, 'id' |
   if (!claim.rowCount) throw new Error('Deletion claim expired.');
 }
 
+// Fails unless the account is still marked for deletion. Checked right before each
+// irreversible external step (Stripe closure, identity deletion, storage purge).
+async function assertAccountMarked(accountId: string) {
+  const marked = await getPool().query(
+    'SELECT 1 FROM accounts WHERE id=$1 AND deleting_at IS NOT NULL',
+    [accountId],
+  );
+  if (!marked.rowCount) throw new Error('Deletion target is not marked for deletion.');
+}
+
+// A deleted account counts as finished only when this job's own final transaction
+// provably ran: it writes deletion_billing_receipts (no FK, so they survive the
+// account row) and, for a console identity, a tombstone, atomically with the
+// account delete. A row that vanished any other way fails closed.
+async function accountRemovalProven(
+  client: Pick<PoolClient, 'query'>,
+  accountId: string,
+  identity: string | null,
+) {
+  const proof = await client.query<{ receipt: boolean; tombstone: boolean }>(
+    `SELECT EXISTS (SELECT 1 FROM deletion_billing_receipts WHERE account_id=$1) AS receipt,
+            ($2::text IS NULL OR EXISTS (SELECT 1 FROM console_user_tombstones
+                                          WHERE external_user_hash=$2)) AS tombstone`,
+    [accountId, identity ? createHash('sha256').update(identity).digest('hex') : null],
+  );
+  if (!proof.rows[0]!.receipt || !proof.rows[0]!.tombstone)
+    throw new Error('Deletion target was removed without completion evidence.');
+}
+
 async function assertSweepClaim(job: Pick<DeletionJob, 'id' | 'lease_until'>) {
   const claim = await getPool().query(
     `SELECT 1 FROM deletion_jobs
@@ -221,10 +250,15 @@ async function purgeDrive(store: S3Client, job: DeletionJob) {
       [job.target_id, job.account_id],
     );
     if (!locked.rowCount) {
-      // Idempotent completion: a drive already removed is done, provided this
-      // worker still holds the lease. A drive that still exists unmarked is an error.
+      // Idempotent completion: a drive that vanished mid-purge is done only if its
+      // account's deletion removed it (that purge covered every prefix, former
+      // owners' included) and this worker still holds the lease. Otherwise fail closed.
       const exists = await client.query('SELECT 1 FROM drives WHERE id=$1', [job.target_id]);
       if (exists.rowCount) throw new Error('Deletion target is not marked for deletion.');
+      const account = await client.query('SELECT 1 FROM accounts WHERE id=$1', [job.account_id]);
+      if (account.rowCount)
+        throw new Error('Deletion target was removed without completion evidence.');
+      await accountRemovalProven(client, job.account_id, null);
       await assertLiveClaim(client, job);
       return;
     }
@@ -264,6 +298,7 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
     deleting_at: Date | null;
   }>('SELECT external_clerk_user_id, deleting_at FROM accounts WHERE id = $1', [targetId]);
   if (!account.rows[0]) {
+    await accountRemovalProven(getPool(), targetId, null);
     await renewClaim(job);
     const objectsEmpty = await purgePrefix(store, `objects/${targetId}/`);
     await renewClaim(job);
@@ -310,6 +345,7 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
   if (!billingJob.rows[0]) throw new Error('Deletion claim expired.');
   if (!billingJob.rows[0].billing_closed_at && billing.rows[0]?.stripe_customer_id) {
     await renewClaim(job);
+    await assertAccountMarked(targetId);
     const closed = await (adapters.closeBilling ?? closeStripeBillingForDeletion)(
       targetId,
       billing.rows[0].stripe_customer_id,
@@ -342,6 +378,7 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
     if (!recorded.rows[0]) throw new Error('Deletion claim expired.');
     if (!recorded.rows[0].identity_deleted_at) {
       await renewClaim(job);
+      await assertAccountMarked(targetId);
       await (adapters.deleteIdentity ?? deleteConsoleIdentity)(identity);
       const checkpoint = await getPool().query(
         `UPDATE deletion_jobs SET identity_deleted_at=now()
@@ -354,6 +391,7 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
     }
   }
   await renewClaim(job);
+  await assertAccountMarked(targetId);
   const objectsEmpty = await purgePrefix(store, `objects/${targetId}/`);
   await renewClaim(job);
   const stagingEmpty = await purgePrefix(store, `staging/${targetId}/`);
@@ -367,10 +405,12 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
       'SELECT deleting_at FROM accounts WHERE id=$1 FOR UPDATE',
       [targetId],
     );
-    // Idempotent completion: an account already removed is done, provided this
-    // worker still holds the lease. A live account without deleting_at is an error.
+    // Idempotent completion: an account already removed is done only with proof that
+    // a final transaction ran, and only while this worker holds the lease. A live
+    // account without deleting_at is an error.
     if (locked.rows[0] && !locked.rows[0].deleting_at)
       throw new Error('Deletion target is not marked for deletion.');
+    if (!locked.rowCount) await accountRemovalProven(client, targetId, identity);
     await assertLiveClaim(client, job);
     if (!locked.rowCount) return true;
     const periods = await client.query<{ period_start: Date }>(

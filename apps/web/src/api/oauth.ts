@@ -13,7 +13,7 @@ import { getPool, withTransaction } from '../db/client';
 import { billingOrigin } from '../billing/policy';
 import { enforceKeyRateLimit, enforceWriteBudget, lockBillingAccount } from '../billing/ledger';
 import { ApiError } from './errors';
-import { jsonBody, objectBody, stringField, uuid } from './validation';
+import { addressBudget, jsonBody, objectBody, stringField, uuid } from './validation';
 
 // Remote MCP over OAuth 2.1 (docs/remote-mcp.md): dynamic client registration, the authorization
 // code grant with PKCE S256, and server-side escrow of the drive keys the owner connects.
@@ -281,7 +281,7 @@ export async function registerClient(body: Record<string, unknown>, ip: string) 
         WHERE ip_hash = $1 AND created_at > now() - interval '1 hour'`,
       [ipHash],
     );
-    if (recent.rows[0]!.n >= REGISTRATIONS_PER_HOUR)
+    if (recent.rows[0]!.n >= addressBudget(ip, REGISTRATIONS_PER_HOUR))
       throw new OAuthError('slow_down', undefined, 429);
     return (
       await client.query<{ id: string; created_at: Date }>(
@@ -609,24 +609,26 @@ export async function exchangeAuthorizationCode(body: Record<string, unknown>, o
     );
     const row = found.rows[0];
     if (!row) return new OAuthError('invalid_grant');
+    // Attributable failure receipt, committed with the change it records. Each code
+    // earns at most one: the first failed attempt consumes it, and a replay records
+    // only when it actually revokes a still-live key.
+    const refuse = async (apiKeyId: string | null) => {
+      await client.query(
+        `INSERT INTO audit_events
+          (api_key_id, account_id, agent_id, action, outcome, error_code, http_status)
+         VALUES ($1, $2, $3, 'oauth.token', 'failure', 'invalid_grant', 400)`,
+        [apiKeyId, accountId, row.agent_id],
+      );
+      return new OAuthError('invalid_grant');
+    };
     if (row.consumed_at) {
       // A replayed code: revoke what it issued (RFC 6749 section 4.1.2), then refuse.
-      // The revocation commits with this transaction; the attributable failure
-      // receipt is written best-effort afterwards so a receipt failure can never
-      // roll the security revocation back. Only the replay that actually revokes
-      // a still-live key earns a receipt, so later replays add nothing.
       if (row.api_key_id) {
         const revoked = await client.query(
           'UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL',
           [row.api_key_id],
         );
-        if (revoked.rowCount === 1)
-          return {
-            replayReceipt: {
-              apiKeyId: row.api_key_id as string,
-              agentId: row.agent_id as string,
-            },
-          };
+        if (revoked.rowCount === 1) return refuse(row.api_key_id as string);
       }
       return new OAuthError('invalid_grant');
     }
@@ -654,14 +656,14 @@ export async function exchangeAuthorizationCode(body: Record<string, unknown>, o
       row.redirect_uri !== redirectUri ||
       row.code_challenge !== challenge
     )
-      return new OAuthError('invalid_grant');
+      return refuse(null);
     const live = await client.query(
       `SELECT 1 FROM drives d
          JOIN agents g ON g.id = $3 AND g.account_id = d.account_id
         WHERE d.id = $1 AND d.account_id = $2 AND d.deleting_at IS NULL`,
       [row.drive_id, accountId, row.agent_id],
     );
-    if (!live.rowCount) return new OAuthError('invalid_grant');
+    if (!live.rowCount) return refuse(null);
     // Rewrap the code's key under the token. A code approved before key locking has no wrap and
     // uses the legacy row; with neither, the connection starts locked.
     const legacy = legacyRow.rows[0]?.wrapped;
@@ -706,26 +708,6 @@ export async function exchangeAuthorizationCode(body: Record<string, unknown>, o
     return { access_token: token, token_type: 'Bearer', scope: 'drive' };
   });
   if (outcome instanceof OAuthError) throw outcome;
-  if ('replayReceipt' in outcome) {
-    // Best-effort durable receipt for the bounded replay failure; the key
-    // revocation already committed in the transaction above.
-    try {
-      await getPool().query(
-        `INSERT INTO audit_events
-          (api_key_id, account_id, agent_id, action, outcome, error_code, http_status)
-         VALUES ($1, $2, $3, 'oauth.token', 'failure', 'invalid_grant', 400)`,
-        [outcome.replayReceipt.apiKeyId, accountId, outcome.replayReceipt.agentId],
-      );
-    } catch (error) {
-      console.warn(
-        JSON.stringify({
-          event: 'oauth.receipt_failed',
-          error: error instanceof Error ? error.name : 'unknown',
-        }),
-      );
-    }
-    throw new OAuthError('invalid_grant');
-  }
   return outcome;
 }
 
