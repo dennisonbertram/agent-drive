@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { AgentDriveClient, AgentDriveApiError, publicOutput } from './client.js';
+import { AgentDriveClient, AgentDriveApiError, isValidApiToken, publicOutput } from './client.js';
 import { decodeDriveKey, generateDriveKey } from './crypto.js';
 import {
   apiErrorLines,
@@ -756,6 +756,12 @@ async function run(command: string, raw: string[]) {
       await sealSavedConnectionAfterKeyChange();
       return;
     }
+    // Reject tokens that cannot travel in an Authorization header BEFORE they overwrite the
+    // saved credentials: whitespace-only or control-character values are never valid.
+    if (!isValidApiToken(apiKey))
+      throw new Error(
+        'The API key contains characters that cannot be sent in an Authorization header.',
+      );
     const client = new AgentDriveClient({ apiUrl, apiKey, machine: machineName() });
     const who = await client.whoami();
     const { backupsCleared } = await writeConfig({ apiUrl, apiKey });
@@ -1461,7 +1467,10 @@ async function run(command: string, raw: string[]) {
     if (args.positionals[2] && args.values.output)
       throw new Error('Give the local file either as LOCAL or with --output, not both.');
     const outputPath = args.values.output ?? args.positionals[2];
-    const apiUrl = args.values.api ?? process.env.AGENT_DRIVE_API_URL ?? DEFAULT_API_URL;
+    // The effective configured API — flag, env, saved config, credentials bundle — is the
+    // only origin share downloads may treat as trusted; resolving it here keeps loopback
+    // development working without making the share link's own origin self-authorizing.
+    const apiUrl = (await loadConfig(args.values.api)).apiUrl ?? DEFAULT_API_URL;
     if (outputPath === '-') {
       await downloadShareToStream(shareUrl, process.stdout, { apiUrl });
       return;

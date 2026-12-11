@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { validateUrl, type AgentDriveClient } from './client.js';
+import { isValidApiToken, validateUrl, type AgentDriveClient } from './client.js';
 import { decodeDriveKey } from './crypto.js';
 import { writeFileSafely } from './safe-write.js';
 import {
@@ -100,7 +100,7 @@ export function decodeBundle(text: string): Bundle {
   } catch {
     throw bad();
   }
-  if (!value.apiKey || value.apiKey.length > 512) throw bad();
+  if (!isValidApiToken(value.apiKey) || value.apiKey.length > 512) throw bad();
   for (const [id, key] of Object.entries(value.driveKeys)) {
     if (!UUID.test(id)) throw bad();
     try {

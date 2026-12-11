@@ -225,9 +225,9 @@ describe('assertPosixTrustedDirectory', () => {
 
   it('rejects a 0755 directory owned by another user even without write bits', () => {
     // A foreign owner can chmod the directory writable later and then rename staging entries.
-    expect(() =>
-      assertPosixTrustedDirectory('/x', { uid: 9999, mode: 0o40755 }),
-    ).toThrow(/not owned by root or the current user/u);
+    expect(() => assertPosixTrustedDirectory('/x', { uid: 9999, mode: 0o40755 })).toThrow(
+      /not owned by root or the current user/u,
+    );
   });
 
   it('accepts a 0755 directory owned by root or the effective user', () => {
@@ -236,9 +236,9 @@ describe('assertPosixTrustedDirectory', () => {
   });
 
   it('rejects a sticky shared directory owned by another user', () => {
-    expect(() =>
-      assertPosixTrustedDirectory('/x', { uid: 9999, mode: 0o41777 }),
-    ).toThrow(/not owned by root or the current user/u);
+    expect(() => assertPosixTrustedDirectory('/x', { uid: 9999, mode: 0o41777 })).toThrow(
+      /not owned by root or the current user/u,
+    );
   });
 });
 
@@ -267,12 +267,24 @@ describe('ensurePrivateDirectory macOS', () => {
     const dir = await tempDir();
     const target = join(dir, 'staging');
     const { run } = darwinRunner(
-      `drwx------@ 3 user  staff  96 Jan  1 00:00 ${target}\n` +
-        ' 0: group:everyone deny delete\n',
+      `drwx------@ 3 user  staff  96 Jan  1 00:00 ${target}\n` + ' 0: group:everyone deny delete\n',
     );
     // A deny ACE still counts as a retained ACL entry: chmod -N must leave zero ACEs.
     await expect(ensurePrivateDirectory(target, { platform: 'darwin', run })).rejects.toThrow(
       /retains ACL entries/u,
+    );
+  });
+
+  it('fails closed on a numbered ACL entry the parser does not recognize', async () => {
+    const dir = await tempDir();
+    const target = join(dir, 'staging');
+    const { run } = darwinRunner(
+      `drwx------@ 3 user  staff  96 Jan  1 00:00 ${target}\n` + ' 0: user:mallory allow\n',
+    );
+    // "0: user:mallory allow" with no rights list matches neither known ACE form: an
+    // unrecognized numbered entry must reject, never be silently ignored.
+    await expect(ensurePrivateDirectory(target, { platform: 'darwin', run })).rejects.toThrow(
+      /Unrecognized ACL entry/u,
     );
   });
 });
@@ -308,6 +320,18 @@ describe('assertTrustedStagingParent macOS', () => {
         ' 2: group:staff allow list,search,readattr\n',
     );
     await assertTrustedStagingParent(dir, { platform: 'darwin', run });
+  });
+
+  it('rejects a numbered ACL entry the parser does not recognize', async () => {
+    const dir = await tempDir();
+    const { run } = darwinAclRunner(
+      `drwx------@ 4 user  staff  128 Jan  1 00:00 ${dir}\n` + ' 0: user:mallory\n',
+    );
+    // A numbered entry with no recognizable ACE form must fail closed rather than be
+    // silently skipped — an ACE this parser cannot read is an ACE it cannot clear.
+    await expect(assertTrustedStagingParent(dir, { platform: 'darwin', run })).rejects.toThrow(
+      /Unrecognized ACL entry/u,
+    );
   });
 });
 
@@ -363,8 +387,11 @@ describe('assertTrustedStagingParent Windows', () => {
   const FULL = '2032127';
   const READ_ONLY = '1179817';
 
-  // The chain script emits "DIR|<path>|<ownerSid>" then "ACE|<path>|<sid>|<type>|<rights>"
-  // per directory, leaf first. The first level's dir must equal the path under test.
+  // The chain script emits "DIR|<path>|<ownerSid>" then
+  // "ACE|<path>|<sid>|<type>|<rights>|<inheritance>|<propagation>" per directory, leaf first.
+  // The first level's dir must equal the path under test. ACE entries may be written as the
+  // short "sid|type|rights" form (defaults to inheritance=3, propagation=0 — applies to the
+  // directory itself) or the full five-field form to exercise flag handling.
   function chainFixture(levels: { dir: string; owner: string; aces: string }[]) {
     return levels
       .map(
@@ -373,7 +400,10 @@ describe('assertTrustedStagingParent Windows', () => {
           level.aces
             .split('\n')
             .filter(Boolean)
-            .map((ace) => `ACE|${level.dir}|${ace}`)
+            .map((ace) => {
+              const fields = ace.split('|').length;
+              return `ACE|${level.dir}|${fields === 3 ? `${ace}|3|0` : ace}`;
+            })
             .join('\r\n'),
       )
       .join('\r\n');
@@ -459,6 +489,65 @@ describe('assertTrustedStagingParent Windows', () => {
     const { run } = windowsRunner({ aceLines: '' });
     await expect(assertTrustedStagingParent(dir, { platform: 'win32', run })).rejects.toThrow(
       /could not be verified/u,
+    );
+  });
+
+  it('ignores inherit-only ACEs that govern children, not the directory itself', async () => {
+    const dir = await tempDir();
+    // CREATOR OWNER-style entries carry (OI)(CI)(IO): propagation=2 means they apply only to
+    // child objects, so even an untrusted-principal write ACE of that shape cannot grant
+    // write access to THIS directory's entries.
+    const { run } = windowsRunner({
+      aceLines: chainFixture([
+        {
+          dir,
+          owner: WINDOWS_SID,
+          aces: [
+            `${WINDOWS_SID}|Allow|${FULL}`,
+            'S-1-3-0|Allow|2032127|3|2', // CREATOR OWNER, inherit-only
+            'S-1-1-0|Allow|2032127|3|2', // Everyone, inherit-only
+          ].join('\n'),
+        },
+      ]),
+    });
+    await assertTrustedStagingParent(dir, { platform: 'win32', run });
+  });
+
+  it('still rejects an applicable untrusted write ACE alongside inherit-only ones', async () => {
+    const dir = await tempDir();
+    const { run } = windowsRunner({
+      aceLines: chainFixture([
+        {
+          dir,
+          owner: WINDOWS_SID,
+          aces: [
+            `${WINDOWS_SID}|Allow|${FULL}`,
+            'S-1-3-0|Allow|2032127|3|2', // inherit-only: skipped
+            'S-1-1-0|Allow|2032127|3|0', // applies to this directory: rejected
+          ].join('\n'),
+        },
+      ]),
+    });
+    await expect(assertTrustedStagingParent(dir, { platform: 'win32', run })).rejects.toThrow(
+      /shared writable/u,
+    );
+  });
+
+  it('fails closed when ACE propagation flags cannot be parsed', async () => {
+    const dir = await tempDir();
+    // Unparseable flags mean the ACE's scope is unknown: it is assumed applicable, so an
+    // untrusted write grant still rejects rather than slipping through as inherit-only.
+    const { run } = windowsRunner({
+      aceLines: chainFixture([
+        {
+          dir,
+          owner: WINDOWS_SID,
+          aces: `${WINDOWS_SID}|Allow|${FULL}\nS-1-1-0|Allow|2032127|bogus|0`,
+        },
+      ]),
+    });
+    await expect(assertTrustedStagingParent(dir, { platform: 'win32', run })).rejects.toThrow(
+      /shared writable/u,
     );
   });
 });

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { constants } from 'node:fs';
 import { link, lstat, open, realpath, rename, rm, stat } from 'node:fs/promises';
-import type { IncomingMessage } from 'node:http';
+import type { ClientRequest, IncomingMessage } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { isIP } from 'node:net';
 import { basename, dirname, join } from 'node:path';
@@ -11,7 +11,7 @@ import type { Writable } from 'node:stream';
 import { decodeDriveKey, decryptWithFileKeyStream } from './crypto.js';
 import { plaintextSize } from './crypto-format.js';
 import { DEFAULT_API_URL } from './config.js';
-import { AgentDriveApiError, readJsonCapped, validateUrl } from './client.js';
+import { AgentDriveApiError, isLoopback, readJsonCapped, validateUrl } from './client.js';
 import {
   assertDestinationUnchanged,
   destinationStat,
@@ -379,6 +379,11 @@ function lookupWithAbort(
   });
 }
 
+// Connect attempts are bounded even when DNS returned more answers: every answer is
+// validated public up front, but only the first few may be dialed — enough to ride out a
+// dead address without letting a long answer list stretch the exchange indefinitely.
+const MAX_CIPHER_CONNECT_ATTEMPTS = 4;
+
 /** HTTPS transport that connects to a single DNS-validated public address. */
 export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTransport {
   const lookupAll = deps.lookupAll ?? defaultCipherLookupAll;
@@ -394,10 +399,13 @@ export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTra
     for (const answer of answers)
       if (!isPublicCipherAddress(answer))
         throw new Error('Share download host resolves to a non-public address.');
-    const pinned = answers[0]!;
+    // Every resolved address was validated public above, so each is a safe connect target.
+    // Attempts run sequentially over that fixed set — never re-resolving, so no unvalidated
+    // address can slip in — and stop at the first response or terminal failure.
     return await new Promise<CipherReply>((resolvePromise, rejectPromise) => {
       let settled = false;
       let res: IncomingMessage | undefined;
+      let currentReq: ClientRequest | undefined;
       let onAbort: (() => void) | undefined;
       // Abort ownership is released only when the exchange is fully over — never at the
       // response headers, while the ciphertext body may still be streaming. 'close' on the
@@ -414,96 +422,210 @@ export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTra
         settled = true;
         complete();
       };
-      const options = {
-        method: 'GET',
-        // No connection pooling: a pooled socket would bypass lookup entirely and could
-        // reuse a connection opened for different resolved addresses.
-        agent: false,
-        // The socket connects to exactly the validated address; Host, SNI and certificate
-        // verification still use the URL's hostname. Node calls lookup with all:true when
-        // autoSelectFamily is in play and expects an array of candidates back; the single
-        // pinned answer must satisfy BOTH callback shapes.
-        lookup: (
-          _hostname: string,
-          lookupOptions: { all?: boolean } | undefined,
-          callback: (
-            error: NodeJS.ErrnoException | null,
-            address: string | Array<{ address: string; family: number }>,
-            family?: number,
-          ) => void,
-        ) => {
-          if (lookupOptions?.all === true) {
-            callback(null, [{ address: pinned.address, family: pinned.family }]);
-          } else {
-            callback(null, pinned.address, pinned.family);
-          }
-        },
-        ...(isIP(hostname) ? {} : { servername: hostname }),
-      };
-      const req = request(url, options as RequestOptions, (incoming) => {
-        res = incoming;
-        // Belt for the web-stream adapter: an 'error' with no listener would crash the
-        // process if the consumer already walked away; toWeb still receives every event.
-        incoming.on('error', () => undefined);
-        incoming.once('close', releaseAbort);
-        const status = incoming.statusCode ?? 0;
-        if (status >= 300 && status < 400) {
-          // Destroy rather than drain: a redirect body is unbounded and is never used, so
-          // resuming it would download attacker-controlled bytes for no reason.
-          incoming.destroy();
-          settle(() =>
-            rejectPromise(new Error('Share download URL redirected; refusing to follow.')),
-          );
+      const attempt = (index: number): void => {
+        if (settled) return;
+        if (signal?.aborted) {
+          settle(() => rejectPromise(abortReason(signal)));
+          releaseAbort();
           return;
         }
-        settle(() =>
-          resolvePromise({
-            ok: status >= 200 && status < 300,
-            status,
-            body: Readable.toWeb(incoming) as unknown as ReadableStream<Uint8Array>,
-          }),
-        );
-      });
-      req.on('error', (error) => {
-        settle(() => rejectPromise(error));
-        if (res === undefined) releaseAbort();
-      });
-      req.on('close', () => {
-        if (res === undefined) releaseAbort();
-      });
-      if (signal) {
-        if (signal.aborted) {
-          req.destroy(abortReason(signal));
-          return;
-        }
-        onAbort = () => {
-          const reason = abortReason(signal);
-          // Destroy both ends: the request socket and the response body still streaming.
-          req.destroy(reason);
-          res?.destroy(reason);
+        const pinned = answers[index]!;
+        let attemptDone = false;
+        const options = {
+          method: 'GET',
+          // No connection pooling: a pooled socket would bypass lookup entirely and could
+          // reuse a connection opened for different resolved addresses.
+          agent: false,
+          // The socket connects to exactly the validated address; Host, SNI and certificate
+          // verification still use the URL's hostname. Node calls lookup with all:true when
+          // autoSelectFamily is in play and expects an array of candidates back; the pinned
+          // answer must satisfy BOTH callback shapes.
+          lookup: (
+            _hostname: string,
+            lookupOptions: { all?: boolean } | undefined,
+            callback: (
+              error: NodeJS.ErrnoException | null,
+              address: string | Array<{ address: string; family: number }>,
+              family?: number,
+            ) => void,
+          ) => {
+            if (lookupOptions?.all === true) {
+              callback(null, [{ address: pinned.address, family: pinned.family }]);
+            } else {
+              callback(null, pinned.address, pinned.family);
+            }
+          },
+          ...(isIP(hostname) ? {} : { servername: hostname }),
         };
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-      req.end();
+        const req = request(url, options as RequestOptions, (incoming) => {
+          attemptDone = true;
+          res = incoming;
+          // Belt for the web-stream adapter: an 'error' with no listener would crash the
+          // process if the consumer already walked away; toWeb still receives every event.
+          incoming.on('error', () => undefined);
+          incoming.once('close', releaseAbort);
+          const status = incoming.statusCode ?? 0;
+          if (status >= 300 && status < 400) {
+            // Destroy rather than drain: a redirect body is unbounded and is never used, so
+            // resuming it would download attacker-controlled bytes for no reason.
+            incoming.destroy();
+            settle(() =>
+              rejectPromise(new Error('Share download URL redirected; refusing to follow.')),
+            );
+            return;
+          }
+          settle(() =>
+            resolvePromise({
+              ok: status >= 200 && status < 300,
+              status,
+              body: Readable.toWeb(incoming) as unknown as ReadableStream<Uint8Array>,
+            }),
+          );
+        });
+        currentReq = req;
+        // A request that dies before any response is a connect-level failure: fall back to
+        // the next validated answer, bounded by the answer count. Once a response arrived
+        // the exchange is settled and later socket errors belong to the body stream.
+        const failAttempt = (error: Error) => {
+          if (settled || attemptDone) return;
+          attemptDone = true;
+          if (signal?.aborted) {
+            settle(() => rejectPromise(abortReason(signal)));
+            releaseAbort();
+            return;
+          }
+          if (index + 1 < answers.length && index + 1 < MAX_CIPHER_CONNECT_ATTEMPTS) {
+            attempt(index + 1);
+            return;
+          }
+          settle(() => rejectPromise(error));
+          releaseAbort();
+        };
+        req.on('error', (error) => failAttempt(error as Error));
+        req.on('close', () => {
+          // failAttempt owns attemptDone; a request that closes before any response is a
+          // connect-level failure eligible for fallback.
+          if (attemptDone || res !== undefined || settled) return;
+          failAttempt(new Error('Share download connection closed before a response.'));
+        });
+        if (signal) {
+          if (signal.aborted) {
+            req.destroy(abortReason(signal));
+            return;
+          }
+          onAbort = () => {
+            const reason = abortReason(signal);
+            // Destroy both ends: the request socket and the response body still streaming.
+            currentReq?.destroy(reason);
+            res?.destroy(reason);
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        req.end();
+      };
+      attempt(0);
     });
   };
 }
 
 const defaultCipherTransport = createCipherTransport();
 
+// Response statuses that must carry a null body; the transport-wrapped metadata reply is
+// rebuilt as a Response so the shared JSON reader and error mapping stay identical.
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+// The origin of the explicitly configured API is the ONLY trusted destination: it alone may
+// receive plaintext-HTTP requests or access that bypasses public-address validation (e.g. a
+// loopback development server). A share link's own origin is server-supplied data and never
+// earns trust merely by being named in the URL.
+function trustedApiOriginFor(apiUrl: string | undefined): string | undefined {
+  try {
+    return validateUrl(apiUrl ?? DEFAULT_API_URL, true).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+// Trust decides whether a server-supplied URL may reach a PRIVATE destination — never
+// whether its request is DNS-pinned. An ordinary unpinned fetch is allowed only for a
+// trusted configured origin whose destination is not public HTTPS (plaintext HTTP or a
+// private/loopback host): that is exactly the case the pinned transport cannot serve,
+// since it refuses non-public addresses. A trusted PUBLIC https origin is pinned like an
+// untrusted one — being configured exempts private access, not pinning.
+function plainFetchAllowed(url: URL, trusted: boolean) {
+  return trusted && (url.protocol !== 'https:' || !isPublicDownloadHost(url.hostname));
+}
+
+async function fetchShareMetadata(
+  endpoint: string,
+  plain: boolean,
+  signal: AbortSignal | undefined,
+  transport: CipherTransport,
+): Promise<Response> {
+  if (plain) {
+    return fetch(endpoint, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      redirect: 'error',
+      ...(signal ? { signal } : {}),
+    });
+  }
+  // Every other metadata endpoint is a server-supplied URL, so it goes through the
+  // pinned-DNS transport — every resolved address is validated public before a socket
+  // opens, and no connection is reused across attempts.
+  const reply = await transport(new URL(endpoint), signal);
+  const status = reply.status >= 200 && reply.status <= 599 ? reply.status : 502;
+  return new Response(reply.body === null || NULL_BODY_STATUSES.has(status) ? null : reply.body, {
+    status,
+  });
+}
+
+function isLoopbackHttpOrigin(origin: string) {
+  try {
+    const url = new URL(origin);
+    return url.protocol === 'http:' && isLoopback(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+// An origin is trusted when it IS the configured API origin — or, in loopback development
+// (the configured API itself is an http loopback origin), any other loopback http origin:
+// the local API, MinIO, and a dev share server legitimately live on different ports of the
+// same machine. The exemption never activates for a configured remote or HTTPS API, so it
+// cannot be triggered by a share link naming its own origin.
+function originTrusted(origin: string, apiUrl: string | undefined): boolean {
+  const trustedApiOrigin = trustedApiOriginFor(apiUrl);
+  if (trustedApiOrigin === undefined) return false;
+  if (origin === trustedApiOrigin) return true;
+  return isLoopbackHttpOrigin(trustedApiOrigin) && isLoopbackHttpOrigin(origin);
+}
+
+// Returns whether the share origin is trusted. Throws when an untrusted share origin is not
+// HTTPS — a plaintext share link to anywhere else is a downgrade the configured API never
+// authorized.
+function shareOriginTrust(parsed: ParsedShareUrl, apiUrl: string | undefined): boolean {
+  const trusted = originTrusted(parsed.origin, apiUrl);
+  if (!trusted && new URL(parsed.origin).protocol !== 'https:')
+    throw new Error('Share download URL must use HTTPS.');
+  return trusted;
+}
+
 async function fetchPublicShare(
   parsed: ParsedShareUrl,
   signal?: AbortSignal,
   maxPlaintextBytes?: number,
   transport: CipherTransport = defaultCipherTransport,
+  apiUrl?: string,
 ) {
+  const shareTrusted = shareOriginTrust(parsed, apiUrl);
   const endpoint = `${parsed.origin}/api/shares/${encodeURIComponent(parsed.shareId)}`;
-  const metaResponse = await fetch(endpoint, {
-    method: 'GET',
-    headers: { accept: 'application/json' },
-    redirect: 'error',
-    ...(signal ? { signal } : {}),
-  });
+  const metaResponse = await fetchShareMetadata(
+    endpoint,
+    plainFetchAllowed(new URL(endpoint), shareTrusted),
+    signal,
+    transport,
+  );
   const body = (await readJsonCapped(metaResponse, MAX_SHARE_METADATA_BYTES)) as {
     error?: { code?: string; message?: string };
   } & Partial<PublicShareMetadata>;
@@ -517,36 +639,34 @@ async function fetchPublicShare(
   if (!body.downloadUrl || typeof body.ciphertextSize !== 'number' || !body.name) {
     throw new Error('Share API returned incomplete share metadata.');
   }
-  // The ciphertext URL is server-supplied and may point at a distinct presigned storage origin:
-  // HTTPS is allowed anywhere public, while plaintext HTTP is allowed only for exact loopback
-  // origins, and only when the share origin itself is a loopback development server — a remote
-  // share must never downgrade to HTTP. URL parsing validates the string as given; it does not
-  // resolve DNS, so it cannot by itself prevent DNS rebinding.
+  // The ciphertext URL is server-supplied and may point at a distinct presigned storage origin.
+  // Plaintext HTTP, private/loopback/link-local destinations, and unpinned requests are
+  // allowed ONLY on an explicitly trusted configured origin whose destination is not public
+  // HTTPS (loopback development). Every public-HTTPS server-supplied URL — including one on
+  // the configured API origin itself, and any origin the share link merely names — goes
+  // through the pinned-DNS transport, which validates every resolved address and connects
+  // to exactly one of them; the pin covers that lookup, not later DNS changes. URL parsing
+  // validates the string as given; it does not resolve DNS, so it cannot by itself prevent
+  // DNS rebinding.
   const cipherUrl = validateUrl(body.downloadUrl, false);
-  const shareIsHttpLoopback = new URL(parsed.origin).protocol === 'http:';
-  if (cipherUrl.protocol === 'http:' && !shareIsHttpLoopback)
-    throw new Error('Share download URL must use HTTPS.');
-  // A distinct HTTPS storage origin must be a public destination: private/loopback/link-local/
-  // unspecified/multicast/reserved IP literals and local hostname forms are rejected before
-  // ciphertext egress. The share origin itself is exempt because it is the origin the user
-  // configured. For a distinct HTTPS origin the request also goes through the pinned-DNS
-  // transport, which validates every resolved address and connects to exactly one of them;
-  // the pin covers that single lookup, not later DNS changes.
-  const distinctHttpsOrigin = cipherUrl.protocol === 'https:' && cipherUrl.origin !== parsed.origin;
-  if (distinctHttpsOrigin && !isPublicDownloadHost(cipherUrl.hostname))
-    throw new Error('Share download URL must use a public HTTPS origin.');
+  const cipherTrusted = originTrusted(cipherUrl.origin, apiUrl);
+  if (!cipherTrusted) {
+    if (cipherUrl.protocol !== 'https:') throw new Error('Share download URL must use HTTPS.');
+    if (!isPublicDownloadHost(cipherUrl.hostname))
+      throw new Error('Share download URL must use a public HTTPS origin.');
+  }
   // Validate the declared ciphertext size — and therefore the plaintext bound — before any
   // ciphertext bytes are fetched.
   const expectedPlaintextBytes = plaintextSize(body.ciphertextSize);
   if (maxPlaintextBytes !== undefined && expectedPlaintextBytes > maxPlaintextBytes)
     throw new Error('Binary or large output requires --output.');
-  const cipherResponse: CipherReply = distinctHttpsOrigin
-    ? await transport(cipherUrl, signal)
-    : await fetch(cipherUrl, {
+  const cipherResponse: CipherReply = plainFetchAllowed(cipherUrl, cipherTrusted)
+    ? await fetch(cipherUrl, {
         method: 'GET',
         redirect: 'error',
         ...(signal ? { signal } : {}),
-      });
+      })
+    : await transport(cipherUrl, signal);
   if (!cipherResponse.ok || !cipherResponse.body) {
     await cipherResponse.body?.cancel().catch(() => undefined);
     throw new Error(`Could not download shared ciphertext (${cipherResponse.status}).`);
@@ -583,6 +703,9 @@ async function assertHardLinkSupported(directory: string) {
   const probe = join(directory, `.agent-drive-linkprobe-${randomUUID()}`);
   const probeLink = `${probe}.link`;
   let created = false;
+  // Only a link THIS invocation created may be removed: when link() fails because probeLink
+  // already exists, that pathname belongs to someone else and must be left alone.
+  let linked = false;
   try {
     const handle = await open(
       probe,
@@ -593,6 +716,7 @@ async function assertHardLinkSupported(directory: string) {
     await handle.close();
     try {
       await link(probe, probeLink);
+      linked = true;
     } catch (error) {
       throw new Error(
         `Output directory does not support atomic no-replace publication: ${directory} (${(error as Error).message})`,
@@ -600,7 +724,7 @@ async function assertHardLinkSupported(directory: string) {
     }
   } finally {
     if (created) await rm(probe, { force: true }).catch(() => undefined);
-    await rm(probeLink, { force: true }).catch(() => undefined);
+    if (linked) await rm(probeLink, { force: true }).catch(() => undefined);
   }
 }
 
@@ -691,6 +815,7 @@ export async function downloadShareToFile(
     options.signal,
     undefined,
     options.cipherTransport ?? defaultCipherTransport,
+    options.apiUrl,
   );
   // Plaintext is staged in a random private directory next to the destination: the helper
   // creates it owner-only (0700 on POSIX, a current-user-only DACL on Windows) and verifies
@@ -700,8 +825,11 @@ export async function downloadShareToFile(
   const tempPath = join(stagingDir, 'payload.bin');
   let stagingReady = false;
   let stagingId: { dev: number; ino: number } | undefined;
-  // Set once the published destination is verified to be the staged inode: payload.bin is
-  // then the user's output file and must never be scrubbed, even if a later step throws.
+  // Set the moment the publication operation itself succeeds — BEFORE the pathname
+  // verification below. Once link()/rename() has run, the staged inode already has a name at
+  // the destination (or was moved there): a watcher that swaps destinationPath before the
+  // lstat must not let the catch path scrub the published inode. A publication call that
+  // throws (e.g. EEXIST) never reaches this flag, so failed publications still scrub.
   let committed = false;
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   // Node has no dirfd-relative open/rename, so the staging path can be re-resolved by another
@@ -786,6 +914,12 @@ export async function downloadShareToFile(
       // A hard link publishes a new file without replacing a path created during the download.
       await link(tempPath, destinationPath);
     }
+    // The publication operation succeeded: the staged inode is now reachable at the
+    // destination. Commit BEFORE the pathname verification — if a same-UID watcher moved or
+    // replaced destinationPath in between, the inode check below fails closed but the
+    // published plaintext must NOT be scrubbed: it is already the user's file (wherever the
+    // watcher moved it), and truncating it would destroy delivered output.
+    committed = true;
     const published = await lstat(destinationPath);
     if (
       !published.isFile() ||
@@ -797,7 +931,6 @@ export async function downloadShareToFile(
       // deleting it could destroy a file this process never created.
       throw new Error('Published file does not match the verified staged plaintext.');
     }
-    committed = true;
     // Verified publication is the commit point: from here the output file exists and is
     // correct, so a later abort must not turn it into a reported failure. The staging path
     // may still have been swapped since the last check: only remove it by path while it
@@ -994,6 +1127,7 @@ export async function downloadShareToStream(
     options.signal,
     undefined,
     options.cipherTransport ?? defaultCipherTransport,
+    options.apiUrl,
   );
   try {
     for await (const chunk of share.plaintext) {
@@ -1025,14 +1159,15 @@ export async function downloadShareToText(
       `maxBytes must be a nonnegative safe integer no larger than ${MAX_INLINE_TEXT_BYTES}.`,
     );
   const parsed = parseShareUrl(shareUrl, options.apiUrl);
+  const shareTrusted = shareOriginTrust(parsed, options.apiUrl);
   // Check size with metadataOnly=1 first so oversized inline shares fail before authorizing download egress.
   const metaEndpoint = `${parsed.origin}/api/shares/${encodeURIComponent(parsed.shareId)}?metadataOnly=1`;
-  const precheck = await fetch(metaEndpoint, {
-    method: 'GET',
-    headers: { accept: 'application/json' },
-    redirect: 'error',
-    ...(options.signal ? { signal: options.signal } : {}),
-  });
+  const precheck = await fetchShareMetadata(
+    metaEndpoint,
+    plainFetchAllowed(new URL(metaEndpoint), shareTrusted),
+    options.signal,
+    options.cipherTransport ?? defaultCipherTransport,
+  );
   const precheckBody = (await readJsonCapped(precheck, MAX_SHARE_METADATA_BYTES)) as {
     error?: { code?: string; message?: string };
     ciphertextSize?: number;
@@ -1057,6 +1192,7 @@ export async function downloadShareToText(
     options.signal,
     maxBytes,
     options.cipherTransport ?? defaultCipherTransport,
+    options.apiUrl,
   );
   const { plaintext } = share;
   const chunks: Uint8Array[] = [];

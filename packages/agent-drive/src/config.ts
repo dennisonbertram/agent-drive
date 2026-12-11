@@ -221,8 +221,7 @@ export function driveRecordEntry<T>(
   id: string,
 ): T | undefined {
   if (record === undefined) return undefined;
-  if (!DRIVE_ID_KEY.test(id))
-    return Object.hasOwn(record, id) ? record[id] : undefined;
+  if (!DRIVE_ID_KEY.test(id)) return Object.hasOwn(record, id) ? record[id] : undefined;
   const lower = id.toLowerCase();
   let found: T | undefined;
   let matched = false;
@@ -312,7 +311,15 @@ async function writeConfigUnlocked(
         ? {
             driveKeyOrigins: {
               ...savedRecords.driveKeyOrigins,
-              ...incomingRecords.driveKeyOrigins,
+              // An imported origin is only meaningful paired with an imported key for the
+              // same drive: an origin entry without its key would silently rebind the SAVED
+              // key to a different API origin. Unpaired entries are dropped so the prior
+              // binding is retained (fail closed).
+              ...Object.fromEntries(
+                Object.entries(incomingRecords.driveKeyOrigins ?? {}).filter(
+                  ([id]) => incomingRecords.driveKeys?.[id] !== undefined,
+                ),
+              ),
             },
           }
         : {}),
@@ -650,7 +657,8 @@ export function machineName() {
 export function keysForOrigin(config: AgentDriveConfig, origin: string) {
   return Object.fromEntries(
     Object.entries(config.driveKeys ?? {}).filter(
-      ([id, key]) => driveRecordEntry(config.driveKeyOrigins, id) === origin && isValidDriveKey(key),
+      ([id, key]) =>
+        driveRecordEntry(config.driveKeyOrigins, id) === origin && isValidDriveKey(key),
     ),
   );
 }

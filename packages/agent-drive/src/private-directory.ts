@@ -261,7 +261,7 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
     '  foreach ($ace in $acl.Access) {',
     '    $id = $ace.IdentityReference.Value',
     '    try { $id = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}',
-    "    'ACE|{0}|{1}|{2}|{3}' -f $p, $id, $ace.AccessControlType, [int]$ace.FileSystemRights",
+    "    'ACE|{0}|{1}|{2}|{3}|{4}|{5}' -f $p, $id, $ace.AccessControlType, [int]$ace.FileSystemRights, [int]$ace.InheritanceFlags, [int]$ace.PropagationFlags",
     '  }',
     '  $parent = Split-Path $p -Parent',
     '  if (-not $parent -or $parent -eq $p) { break }',
@@ -277,7 +277,18 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
     .split(/\r?\n/u)
     .map((line) => line.trim())
     .filter((line) => line.includes('|'));
-  type Ace = { id: string | undefined; type: string | undefined; rightsRaw: string | undefined };
+  // InheritanceFlags/PropagationFlags travel with every ACE. An ACE applies to this directory
+  // object itself unless its PropagationFlags carry InheritOnly (2) — the classic
+  // "(OI)(CI)(IO)" CREATOR OWNER entry, which governs children only and cannot grant write
+  // access to THIS directory's entries. Only a proven inherit-only ACE is excluded; when the
+  // flags cannot be parsed the ACE is assumed applicable, so evaluation stays fail closed.
+  const INHERIT_ONLY = 2;
+  type Ace = {
+    id: string | undefined;
+    type: string | undefined;
+    rightsRaw: string | undefined;
+    applicable: boolean;
+  };
   const entries = new Map<string, { owner: string | undefined; aces: Ace[] }>();
   for (const line of lines) {
     const parts = line.split('|');
@@ -285,7 +296,16 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
       entries.set(parts[1], { owner: parts[2] || undefined, aces: [] });
     } else if (parts[0] === 'ACE' && parts[1] !== undefined) {
       const entry = entries.get(parts[1]) ?? { owner: undefined, aces: [] };
-      entry.aces.push({ id: parts[2], type: parts[3], rightsRaw: parts[4] });
+      const inheritance = Number.parseInt(parts[5] ?? '', 10);
+      const propagation = Number.parseInt(parts[6] ?? '', 10);
+      entry.aces.push({
+        id: parts[2],
+        type: parts[3],
+        rightsRaw: parts[4],
+        applicable:
+          !(Number.isFinite(inheritance) && Number.isFinite(propagation)) ||
+          (propagation & INHERIT_ONLY) === 0,
+      });
       entries.set(parts[1], entry);
     }
   }
@@ -300,7 +320,9 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
     if (!trusted(entry.owner) || entry.aces.length === 0)
       throw new Error(`Staging parent DACL could not be verified: ${dir}`);
     for (const ace of entry.aces) {
-      if (ace.type !== 'Allow') continue;
+      // Inherit-only ACEs govern child objects, not this directory: they cannot grant write
+      // access to this directory's entries and are excluded. Deny ACEs cannot grant anything.
+      if (!ace.applicable || ace.type !== 'Allow') continue;
       const rights = Number.parseInt(ace.rightsRaw ?? '', 10);
       if (!Number.isFinite(rights))
         throw new Error(`Staging parent DACL could not be verified: ${dir} (${ace.rightsRaw})`);
@@ -352,9 +374,17 @@ type DarwinAce = { principal: string; allow: boolean; rights: string[] };
 function parseDarwinAcls(stdout: string): DarwinAce[] {
   const aces: DarwinAce[] = [];
   for (const line of stdout.split(/\r?\n/u)) {
-    const named = /^\s*\d+:\s+(user|group):(.+?)\s+(allow|deny)\s+(.+)$/u.exec(line);
-    const everyone = /^\s*\d+:\s+everyone\s+(allow|deny)\s+(.+)$/u.exec(line);
-    if (!named && !everyone) continue;
+    const trimmed = line.trim();
+    if (trimmed === '') continue;
+    const named = /^\d+:\s+(user|group):(.+?)\s+(allow|deny)\s+(.+)$/u.exec(trimmed);
+    const everyone = /^\d+:\s+everyone\s+(allow|deny)\s+(.+)$/u.exec(trimmed);
+    if (!named && !everyone) {
+      // A numbered entry in neither known ACE form is unrecognized ACL output: fail closed
+      // rather than silently ignoring an ACE this parser does not understand.
+      if (/^\d+:/u.test(trimmed))
+        throw new Error(`Unrecognized ACL entry in directory listing: ${trimmed.slice(0, 120)}`);
+      continue;
+    }
     const principal = named ? `${named[1]}:${named[2]}` : 'everyone';
     const action = named ? named[3] : everyone![1];
     const rightsText = named ? named[4] : everyone![2];

@@ -399,7 +399,7 @@ export class StreamSizeLimitError extends Error {
   }
 }
 
-function isLoopback(hostname: string) {
+export function isLoopback(hostname: string) {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
 }
 
@@ -420,6 +420,17 @@ export function validateUrl(value: string, api: boolean) {
     throw new TypeError('Only HTTPS or exact localhost HTTP URLs are allowed.');
   }
   return parsed;
+}
+
+// Bearer tokens are opaque header values: visible ASCII only — no whitespace, control
+// characters, or non-ASCII — non-empty, and bounded so a pathological value cannot overflow
+// request headers. This accepts every sane opaque token shape (hex, base64url, JWT, provider
+// prefixes) while rejecting values that would corrupt the Authorization header or are
+// effectively empty.
+const API_TOKEN_PATTERN = /^[\x21-\x7e]{1,8192}$/u;
+
+export function isValidApiToken(token: unknown): token is string {
+  return typeof token === 'string' && API_TOKEN_PATTERN.test(token);
 }
 
 function validatedUpgradeUrl(value: unknown) {

@@ -119,6 +119,9 @@ vi.mock('./private-directory.js', async (importOriginal) => {
 // hard-link support probe uses a different target name and is ignored by the hooks below.
 const publicationHooks = vi.hoisted(() => ({
   afterLink: undefined as undefined | ((newPath: string) => void | Promise<void>),
+  beforeLink: undefined as
+    | ((existingPath: string, newPath: string) => void | Promise<void>)
+    | undefined,
 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -129,6 +132,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       existingPath: Parameters<typeof actual.link>[0],
       newPath: Parameters<typeof actual.link>[1],
     ) => {
+      await publicationHooks.beforeLink?.(String(existingPath), String(newPath));
       await actual.link(existingPath, newPath);
       await publicationHooks.afterLink?.(String(newPath));
     }) as typeof actual.link,
@@ -143,6 +147,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   privateDirectoryHooks.afterEnsure = undefined;
   publicationHooks.afterLink = undefined;
+  publicationHooks.beforeLink = undefined;
   await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
 
@@ -297,7 +302,16 @@ describe('share download URL policy', () => {
     });
     const dir = await tempDir();
     const out = join(dir, 'out.txt');
-    await downloadShareToFile(loopbackUrl, out);
+    // The configured loopback API makes the share origin trusted; the storage origin is a
+    // different loopback port, which loopback development also trusts. Private destinations
+    // are the one case the pinned transport cannot serve, so neither hop may use it.
+    const transport: CipherTransport = async () => {
+      throw new Error('loopback development must not use the pinned transport');
+    };
+    await downloadShareToFile(loopbackUrl, out, {
+      apiUrl: 'http://127.0.0.1:3100/api',
+      cipherTransport: transport,
+    });
     expect(await readFile(out, 'utf8')).toBe('dev');
     // The same storage URL is a plaintext downgrade when the share API is remote HTTPS.
     const httpsUrl = `https://x.test/s/${SHARE_ID}#k=${fileKey}`;
@@ -416,14 +430,81 @@ describe('share download URL policy', () => {
 
   it('allows the configured share origin itself even on a loopback https origin', async () => {
     const { fileKey, ciphertext } = await fixture('secure dev');
-    // The share origin is the one the user configured; the public-destination policy only
-    // applies to distinct storage origins.
+    // The share origin is the configured API origin; private-destination policy applies only
+    // to origins outside the trusted configuration.
     const shareUrl = `https://127.0.0.1:8443/s/${SHARE_ID}#k=${fileKey}`;
     okShareFetch(ciphertext, { downloadUrl: 'https://127.0.0.1:8443/s3/key?sig=1' });
     const dir = await tempDir();
     const out = join(dir, 'out.txt');
-    await downloadShareToFile(shareUrl, out);
+    await downloadShareToFile(shareUrl, out, { apiUrl: 'https://127.0.0.1:8443/api' });
     expect(await readFile(out, 'utf8')).toBe('secure dev');
+  });
+
+  it('pins every server-supplied URL for an untrusted share origin, even its own', async () => {
+    const { fileKey, ciphertext } = await fixture('pinned all');
+    // The share link names an origin that is NOT the configured API: neither the metadata
+    // endpoint nor a ciphertext URL on that same origin may bypass the pinned transport.
+    const shareUrl = `https://untrusted-cdn.io/s/${SHARE_ID}#k=${fileKey}`;
+    const seen: string[] = [];
+    const transport: CipherTransport = async (target) => {
+      seen.push(target.href);
+      if (target.pathname.includes('/api/shares/'))
+        return {
+          ok: true,
+          status: 200,
+          body: json(
+            200,
+            metadataBody(ciphertext.length, 'https://untrusted-cdn.io/bucket/object?sig=1'),
+          ).body,
+        };
+      return { ok: true, status: 200, body: new Response(ciphertext).body };
+    };
+    stubFetch(() => {
+      throw new Error('plain fetch must not carry an untrusted share origin');
+    });
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    await downloadShareToFile(shareUrl, out, { cipherTransport: transport });
+    expect(await readFile(out, 'utf8')).toBe('pinned all');
+    expect(seen).toEqual([
+      'https://untrusted-cdn.io/api/shares/abcdefghijklmnopqrstuv',
+      'https://untrusted-cdn.io/bucket/object?sig=1',
+    ]);
+  });
+
+  it('pins requests to a trusted configured PUBLIC origin instead of plain-fetching', async () => {
+    const { fileKey, ciphertext } = await fixture('trusted public');
+    // The share origin IS the configured API origin, but it is public HTTPS: trust exempts
+    // private access only — every server-supplied URL is still DNS-pinned.
+    const shareUrl = `https://api.agentdrive.io/s/${SHARE_ID}#k=${fileKey}`;
+    const seen: string[] = [];
+    const transport: CipherTransport = async (target) => {
+      seen.push(target.href);
+      if (target.pathname.includes('/api/shares/'))
+        return {
+          ok: true,
+          status: 200,
+          body: json(
+            200,
+            metadataBody(ciphertext.length, 'https://api.agentdrive.io/bucket/object?sig=1'),
+          ).body,
+        };
+      return { ok: true, status: 200, body: new Response(ciphertext).body };
+    };
+    stubFetch(() => {
+      throw new Error('plain fetch must not carry a public-origin request');
+    });
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    await downloadShareToFile(shareUrl, out, {
+      apiUrl: 'https://api.agentdrive.io/api',
+      cipherTransport: transport,
+    });
+    expect(await readFile(out, 'utf8')).toBe('trusted public');
+    expect(seen).toEqual([
+      'https://api.agentdrive.io/api/shares/abcdefghijklmnopqrstuv',
+      'https://api.agentdrive.io/bucket/object?sig=1',
+    ]);
   });
 });
 
@@ -578,9 +659,7 @@ describe('pinned cipher transport', () => {
     expect(pinned).toEqual([[null, '93.184.216.34', 4]]);
     // Node calls lookup with all:true under autoSelectFamily and expects candidate objects.
     const allPinned: Array<[Error | null, unknown]> = [];
-    lookup('ignored.example', { all: true }, (error, address) =>
-      allPinned.push([error, address]),
-    );
+    lookup('ignored.example', { all: true }, (error, address) => allPinned.push([error, address]));
     expect(allPinned).toEqual([[null, [{ address: '93.184.216.34', family: 4 }]]]);
     // No connection pooling: a pooled socket would bypass lookup entirely.
     expect(options.agent).toBe(false);
@@ -749,6 +828,118 @@ describe('pinned cipher transport', () => {
     const req = fake.reqs[0]!;
     queueMicrotask(() => req.emit('error', new Error('socket hangup')));
     await expect(pending).rejects.toThrow(/socket hangup/u);
+  });
+
+  const pinnedOf = (options: Record<string, unknown>) => {
+    const lookup = options.lookup as (
+      host: string,
+      opts: unknown,
+      cb: (error: Error | null, address: string, family: number) => void,
+    ) => void;
+    const out: Array<[Error | null, string, number]> = [];
+    lookup('ignored.example', {}, (error, address, family) => out.push([error, address, family]));
+    return out;
+  };
+
+  it('falls back to the next validated answer when a connect attempt fails', async () => {
+    const fake = fakeRequest();
+    let lookups = 0;
+    const transport = createCipherTransport({
+      lookupAll: async () => {
+        lookups += 1;
+        return [
+          { address: '93.184.216.34', family: 4 },
+          { address: '93.184.216.35', family: 4 },
+        ];
+      },
+      request: fake.request,
+    });
+    const pending = transport(cipherUrl, undefined);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    expect(pinnedOf(fake.calls[0]!.options)).toEqual([[null, '93.184.216.34', 4]]);
+    fake.reqs[0]!.emit('error', new Error('ECONNREFUSED'));
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(2));
+    const second = fake.calls[1]!;
+    // The fallback keeps the original URL (presigned query), SNI, and no-pooling policy, and
+    // pins the SECOND validated answer — DNS is never re-resolved between attempts.
+    expect(String(second.url)).toBe(cipherUrl.href);
+    expect(second.options.servername).toBe('storage.public-cdn.io');
+    expect(second.options.agent).toBe(false);
+    expect(pinnedOf(second.options)).toEqual([[null, '93.184.216.35', 4]]);
+    fake.respond(fakeResponse(200, new Uint8Array([7])));
+    await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
+    expect(lookups).toBe(1);
+  });
+
+  it('rejects after exhausting the validated answers without re-resolving', async () => {
+    const fake = fakeRequest();
+    let lookups = 0;
+    const transport = createCipherTransport({
+      lookupAll: async () => {
+        lookups += 1;
+        return [
+          { address: '93.184.216.34', family: 4 },
+          { address: '93.184.216.35', family: 4 },
+        ];
+      },
+      request: fake.request,
+    });
+    const pending = transport(cipherUrl, undefined);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    fake.reqs[0]!.emit('error', new Error('first failure'));
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(2));
+    fake.reqs[1]!.emit('error', new Error('second failure'));
+    await expect(pending).rejects.toThrow(/second failure/u);
+    expect(fake.calls).toHaveLength(2);
+    expect(lookups).toBe(1);
+  });
+
+  it('does not start another fallback attempt after abort', async () => {
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf(
+        { address: '93.184.216.34', family: 4 },
+        { address: '93.184.216.35', family: 4 },
+        { address: '93.184.216.36', family: 4 },
+      ),
+      request: fake.request,
+    });
+    const controller = new AbortController();
+    const pending = transport(cipherUrl, controller.signal);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    fake.reqs[0]!.emit('error', new Error('ECONNREFUSED'));
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(2));
+    controller.abort();
+    await expect(pending).rejects.toThrow(/abort/iu);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it('stops fallback at the attempt cap without re-resolving', async () => {
+    const fake = fakeRequest();
+    let lookups = 0;
+    const transport = createCipherTransport({
+      lookupAll: async () => {
+        lookups += 1;
+        // Six validated public answers — far more than the connect-attempt cap.
+        return Array.from({ length: 6 }, (_, index) => ({
+          address: `93.184.216.${34 + index}`,
+          family: 4,
+        }));
+      },
+      request: fake.request,
+    });
+    const pending = transport(cipherUrl, undefined);
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    // Each request error synchronously starts the next fallback attempt; after the fourth
+    // the cap stops the chain — the fifth validated answer is never dialed.
+    for (let index = 0; index < 4; index += 1) {
+      fake.reqs[index]!.emit('error', new Error(`failure ${index}`));
+    }
+    await expect(pending).rejects.toThrow(/failure 3/u);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(fake.calls).toHaveLength(4);
+    expect(lookups).toBe(1);
   });
 });
 
@@ -925,7 +1116,12 @@ describe('downloadShareToFile publication', () => {
     };
     const dir = await tempDir();
     const out = join(dir, 'out.txt');
-    await downloadShareToFile(url, out, { cipherTransport: transport });
+    // The configured API origin makes the share origin trusted, so only the distinct
+    // ciphertext origin needs the pinned transport.
+    await downloadShareToFile(url, out, {
+      apiUrl: 'https://x.test/api',
+      cipherTransport: transport,
+    });
     expect(await readFile(out, 'utf8')).toBe('via transport');
     expect(seen).toEqual(['https://storage.public-cdn.io/bucket/object?X-Amz-Signature=abc']);
     // Only the share metadata request went through fetch; ciphertext stayed on the transport.
@@ -953,6 +1149,53 @@ describe('downloadShareToFile publication', () => {
     // Whatever sits at the destination is not ours to remove: the foreign file survives intact.
     expect(await readFile(out, 'utf8')).toBe('foreign content');
     expect((await readdir(dir)).filter((n) => n.includes('agent-drive-share'))).toHaveLength(0);
+  });
+
+  it('does not scrub the published inode when a watcher moves the destination before verification', async () => {
+    const { url, ciphertext } = await fixture('watcher move');
+    okShareFetch(ciphertext);
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    const moved = join(dir, 'moved.txt');
+    // A same-UID watcher renames the just-published destination between link() and the
+    // pathname verification: publication already succeeded, so the staged inode is the user's
+    // file at its new location and must NOT be truncated by the failure path.
+    publicationHooks.afterLink = async (newPath) => {
+      if (newPath.endsWith('out.txt')) await rename(newPath, moved);
+    };
+    try {
+      await expect(downloadShareToFile(url, out)).rejects.toThrow();
+    } finally {
+      publicationHooks.afterLink = undefined;
+    }
+    expect(await readFile(moved, 'utf8')).toBe('watcher move');
+    expect((await readdir(dir)).filter((n) => n.includes('agent-drive-share'))).toHaveLength(0);
+  });
+
+  it('never removes a pre-existing foreign probe-link path', async () => {
+    const { url, ciphertext } = await fixture('probe foreign');
+    const calls = stubFetch(() => {
+      throw new Error('fetch must not be called');
+    });
+    const dir = await tempDir();
+    const out = join(dir, 'out.txt');
+    // A foreign pathname already sits where this invocation's hard-link probe wants to link:
+    // link() fails EEXIST, and cleanup must leave that foreign entry alone.
+    let probeLinkPath: string | undefined;
+    publicationHooks.beforeLink = async (_existingPath, newPath) => {
+      if (newPath.endsWith('.link')) {
+        probeLinkPath = newPath;
+        await writeFile(probeLinkPath, 'foreign probe');
+      }
+    };
+    try {
+      await expect(downloadShareToFile(url, out)).rejects.toThrow(/atomic no-replace/u);
+    } finally {
+      publicationHooks.beforeLink = undefined;
+    }
+    expect(probeLinkPath).toBeDefined();
+    expect(await readFile(probeLinkPath!, 'utf8')).toBe('foreign probe');
+    expect(calls).toHaveLength(0);
   });
 
   it('treats verified publication as the commit point: a later abort is not a failure', async () => {

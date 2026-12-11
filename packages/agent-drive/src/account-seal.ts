@@ -312,8 +312,9 @@ async function withSealState(
 
 /** Remembers a drive as agent-only locally, so later seals skip it regardless of the listing. */
 export async function recordAgentOnlyDrive(driveId: string, origin: string) {
+  // Store the canonical spelling: readers compare against canonical lowercase targets.
+  const mark = scoped(origin, canonicalDriveId(driveId));
   await withSealState((state) => {
-    const mark = scoped(origin, driveId);
     if (state.agentOnly.includes(mark)) return { changed: false };
     state.agentOnly.push(mark);
     return { changed: true };
@@ -439,11 +440,18 @@ export async function sealDrivesToAccount(opts: {
   if (initial.kind === 'unreadable' && !opts.repin) throw new AccountSealStateUnreadable();
   const prefix = `${origin}\n`;
   // Bare ids are pre-origin marks; they apply to every origin (fail closed). Scoped marks
-  // apply only to their own origin.
+  // apply only to their own origin. The drive-id portion is canonicalized before comparison:
+  // legacy state may hold an uppercase UUID spelling while targets are canonical lowercase,
+  // and a spelling difference must not let an agent-only mark be missed.
   const localOnly = new Set(
-    (initial.kind === 'ok' ? initial.state.agentOnly : []).flatMap((mark) =>
-      mark.includes('\n') ? (mark.startsWith(prefix) ? [mark.slice(prefix.length)] : []) : [mark],
-    ),
+    (initial.kind === 'ok' ? initial.state.agentOnly : []).flatMap((mark) => {
+      const id = mark.includes('\n')
+        ? mark.startsWith(prefix)
+          ? mark.slice(prefix.length)
+          : undefined
+        : mark;
+      return id === undefined ? [] : [canonicalDriveId(id)];
+    }),
   );
   const pending = targets.filter((target) => {
     // A target key identical to the saved one IS the saved key — it may only seal to the API
@@ -459,7 +467,7 @@ export async function sealDrivesToAccount(opts: {
       result.set(target.driveId, 'wrong origin');
       return false;
     }
-    if (target.agentOnly === true || localOnly.has(target.driveId)) {
+    if (target.agentOnly === true || localOnly.has(canonicalDriveId(target.driveId))) {
       result.set(target.driveId, 'agent-only');
       return false;
     }
@@ -623,8 +631,7 @@ export async function heldSealTargets(opts: {
     if (seen.has(driveId)) continue;
     seen.add(driveId);
     let driveKey =
-      (opts.keys ? driveRecordEntry(opts.keys, driveId) : undefined) ??
-      opts.resolveKey?.(driveId);
+      (opts.keys ? driveRecordEntry(opts.keys, driveId) : undefined) ?? opts.resolveKey?.(driveId);
     if (!driveKey) {
       const envKey = process.env[driveKeyEnvironmentName(driveId)]?.trim();
       if (envKey) {
@@ -705,7 +712,11 @@ export async function autoSealHeldKeys(opts: {
     const held = Object.keys(keysForOrigin(opts.config, origin));
     // Throttle state and drive listings are keyed canonically; normalize flag spellings so
     // an uppercase --drive still hits the 24h check instead of resealing every run.
-    const early = new Set([...(opts.driveIds ?? held), ...(opts.keys ? Object.keys(opts.keys) : [])].map(canonicalDriveId));
+    const early = new Set(
+      [...(opts.driveIds ?? held), ...(opts.keys ? Object.keys(opts.keys) : [])].map(
+        canonicalDriveId,
+      ),
+    );
     if (opts.selectedDriveId) early.add(canonicalDriveId(opts.selectedDriveId));
     if (!early.size) return;
     const rawFingerprint = process.env.AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT;

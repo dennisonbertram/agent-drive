@@ -717,6 +717,24 @@ describe('deviceLogin', () => {
     expect(r.out.join('\n')).toContain(`Usable drives: ${DA}, ${DB}`);
   });
 
+  it('unseals a legacy drive key whose AAD used the original uppercase spelling', async () => {
+    const path = await setup();
+    const r = run(async (_n, publicKey) =>
+      json(200, {
+        access_token: 'adk_T',
+        drive_ids: [DA],
+        // A legacy server sealed with the drive id's original uppercase bytes as HKDF info
+        // and AES-GCM AAD: only that spelling authenticates. The saved record stays canonical.
+        sealed_drive_keys: { [DA.toUpperCase()]: await seal(publicKey, DA.toUpperCase(), K1) },
+      }),
+    );
+    await r.promise;
+    const saved = JSON.parse(await readFile(path, 'utf8')) as {
+      driveKeys: Record<string, string>;
+    };
+    expect(saved.driveKeys).toEqual({ [DA]: K1 });
+  });
+
   it('fails closed when the config holds case variants of one drive id', async () => {
     const path = await setup();
     await writeFile(
@@ -793,6 +811,12 @@ describe('deviceLogin', () => {
       {},
       { access_token: '' },
       { access_token: 42 },
+      // Tokens that cannot travel in an Authorization header are rejected before they can
+      // overwrite saved credentials.
+      { access_token: '   ' },
+      { access_token: 'has space' },
+      { access_token: 'tok\nen' },
+      { access_token: 'tok\té' },
       { access_token: 't', drive_ids: 'nope' },
       { access_token: 't', drive_ids: [DA], write_paths: 'x' },
       { access_token: 't', drive_ids: [DA], scope: 7 },
@@ -972,10 +996,13 @@ describe('deviceLogin', () => {
 
   it('adds a full 5 seconds on slow_down even beyond the old 60-second cap', async () => {
     await setup();
-    const r = run(async (n) => {
-      if (n === 0) return json(400, { error: 'slow_down' });
-      return json(200, { access_token: 't', drive_ids: [DD], new_drive_id: DD });
-    }, { started: { ...start, interval: 59, expires_in: 600 } });
+    const r = run(
+      async (n) => {
+        if (n === 0) return json(400, { error: 'slow_down' });
+        return json(200, { access_token: 't', drive_ids: [DD], new_drive_id: DD });
+      },
+      { started: { ...start, interval: 59, expires_in: 600 } },
+    );
     await r.promise;
     // 59s initial interval, then slow_down raises it to 64s — never clamped back to 60.
     expect(r.sleeps).toEqual([59_000, 64_000]);

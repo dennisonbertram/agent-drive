@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import {
   AgentDriveApiError,
+  isValidApiToken,
   readJsonCapped,
   ResponseTooLargeError,
   validateUrl,
@@ -335,8 +336,7 @@ export async function deviceLogin(options: DeviceLoginOptions) {
   // arrive for listed non-new drives — all within the API's documented bounds.
   const invalidLogin = () =>
     new Error('Agent Drive returned an invalid login response. Run `agent-drive login` again.');
-  if (typeof token.access_token !== 'string' || token.access_token.length === 0)
-    throw invalidLogin();
+  if (!isValidApiToken(token.access_token)) throw invalidLogin();
   if (
     (token.api_url !== undefined && typeof token.api_url !== 'string') ||
     (token.scope !== undefined && typeof token.scope !== 'string') ||
@@ -361,6 +361,17 @@ export async function deviceLogin(options: DeviceLoginOptions) {
     throw invalidLogin();
   const driveIds = rawDriveIds.map(canonicalUuid);
   if (new Set(driveIds).size !== driveIds.length) throw invalidLogin();
+  // Legacy servers sealed drive keys with the drive id's original (possibly uppercase) bytes
+  // as HKDF info and AES-GCM AAD. Preserve every validated spelling the response carried so
+  // unsealing can try them; stored and emitted ids stay canonical lowercase.
+  const idSpellings = new Map<string, Set<string>>();
+  const noteSpelling = (canonical: string, raw: string) => {
+    if (raw === canonical) return;
+    const set = idSpellings.get(canonical) ?? new Set<string>();
+    set.add(raw);
+    idSpellings.set(canonical, set);
+  };
+  rawDriveIds.forEach((raw, index) => noteSpelling(driveIds[index]!, raw));
   const rawNewDriveId = token.new_drive_id ?? null;
   if (
     rawNewDriveId !== null &&
@@ -383,6 +394,7 @@ export async function deviceLogin(options: DeviceLoginOptions) {
       const id = canonicalUuid(rawId);
       if (!driveIds.includes(id) || id === newDriveId || seen.has(id)) throw invalidLogin();
       seen.add(id);
+      noteSpelling(id, rawId);
       sealedKeys[id] = sealed as SealedDriveKey;
     }
   }
@@ -399,17 +411,32 @@ export async function deviceLogin(options: DeviceLoginOptions) {
       noKey.push(driveId);
       continue;
     }
-    try {
-      const key = await unsealDriveKey(privateKey, driveId, sealed);
-      if (!isValidDriveKey(key)) throw new Error('Invalid key.');
-      driveKeys[driveId] = key;
-      unsealed.push(driveId);
-    } catch {
+    // Try the canonical spelling first, then every original spelling the response carried:
+    // a legacy seal's AAD used the server's original UUID bytes, so only that spelling
+    // authenticates. A wrong spelling simply fails GCM verification and moves to the next.
+    const spellings = idSpellings.get(driveId);
+    const candidates = spellings ? [driveId, ...spellings] : [driveId];
+    let key: string | undefined;
+    for (const spelling of candidates) {
+      try {
+        const candidate = await unsealDriveKey(privateKey, spelling, sealed);
+        if (isValidDriveKey(candidate)) {
+          key = candidate;
+          break;
+        }
+      } catch {
+        // Authentication failed for this spelling; the next candidate may match.
+      }
+    }
+    if (key === undefined) {
       options.log(
         `Could not unseal the key for drive ${safeTerminalText(driveId)}; it is not saved.`,
       );
       noKey.push(driveId);
+      continue;
     }
+    driveKeys[driveId] = key;
+    unsealed.push(driveId);
   }
   if (token.api_url && token.api_url.replace(/\/+$/u, '') !== base)
     options.log(

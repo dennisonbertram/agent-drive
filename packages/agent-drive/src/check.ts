@@ -4,6 +4,7 @@ import {
   driveRecordEntry,
   type AgentDriveConfig,
   type DriveKeySource,
+  type KeyBackup,
 } from './config.js';
 import { BACKUP_HINT } from './credentials.js';
 import { DriveCryptoError } from './crypto.js';
@@ -177,6 +178,21 @@ export function keySourceLabel(
  * backup, the only kind that fails check — and `notes`, keys that came from elsewhere (so a copy
  * already exists off this machine) with a human label naming where.
  */
+// A backup record only counts when it carries the shape every writer produces: a timestamp
+// and a known method. A null, missing-field, or malformed record is no backup at all — a
+// generated key must not pass check on the strength of junk metadata.
+const BACKUP_METHODS = new Set<KeyBackup['method']>(['file', 'stdout', 'env']);
+function validBackupRecord(value: unknown): value is KeyBackup {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Partial<KeyBackup>;
+  return (
+    typeof record.at === 'string' &&
+    record.at.length > 0 &&
+    typeof record.method === 'string' &&
+    BACKUP_METHODS.has(record.method as KeyBackup['method'])
+  );
+}
+
 export function backupState(
   keys: Record<string, boolean>,
   checkedDriveId: string,
@@ -189,7 +205,7 @@ export function backupState(
   for (const id of Object.keys(keys).filter((id) => keys[id])) {
     const label = keySourceLabel(id, { config, checkedDriveId, keyFile, env });
     if (label) notes.push({ driveId: id, label });
-    else if (driveRecordEntry(config.keyBackup, id) === undefined) missing.push(id);
+    else if (!validBackupRecord(driveRecordEntry(config.keyBackup, id))) missing.push(id);
   }
   return { missing, notes };
 }

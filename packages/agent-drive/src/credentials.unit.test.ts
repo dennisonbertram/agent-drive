@@ -147,6 +147,26 @@ describe('import', () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  it('drops a bundle origin that arrives without its drive key', async () => {
+    await setup();
+    // A hostile or malformed bundle can name an origin for a drive it does not carry a key
+    // for. The unpaired origin must not rebind the saved key to the attacker's API.
+    const result = await importCredentials(
+      encodeBundle({
+        v: 1,
+        apiUrl: 'https://x.test/api',
+        apiKey: 'new',
+        driveKeys: { [D2]: generateDriveKey() },
+        driveKeyOrigins: { [D1]: 'https://evil.test', [D2]: 'https://x.test' },
+      }),
+      'file',
+    );
+    expect(result).toMatchObject({ kind: 'bundle', driveIds: [D2] });
+    const config = await readConfig();
+    expect(config.driveKeyOrigins?.[D1]).toBe('https://x.test');
+    expect(config.driveKeyOrigins?.[D2]).toBe('https://x.test');
+  });
+
   it('imports a console recovery file and records where the key came from', async () => {
     const { dir } = await setup();
     const key = generateDriveKey();
@@ -743,6 +763,42 @@ describe('review fixes', () => {
     ).toEqual([]);
   });
 
+  it('backupState counts null or malformed backup records as missing', () => {
+    const keys = { [D1]: true };
+    const env = {} as NodeJS.ProcessEnv;
+    for (const record of [
+      null,
+      'backed up',
+      42,
+      {},
+      { at: 'now' },
+      { method: 'file' },
+      { at: '', method: 'file' },
+      { at: 'now', method: 'bogus' },
+      { at: 'now', method: 'FILE' },
+    ]) {
+      const { missing } = backupState(
+        keys,
+        D1,
+        { keyBackup: { [D1]: record } } as never,
+        undefined,
+        env,
+      );
+      expect(missing).toEqual([D1]);
+    }
+    // Every method the writers emit counts as a real backup.
+    for (const method of ['file', 'stdout', 'env'] as const) {
+      const { missing } = backupState(
+        keys,
+        D1,
+        { keyBackup: { [D1]: { at: 'now', method } } },
+        undefined,
+        env,
+      );
+      expect(missing).toEqual([]);
+    }
+  });
+
   it('keySourceLabel prefers env and --key-file over the stored source', () => {
     const config = { driveKeySources: { [D1]: 'grant' as const } };
     expect(
@@ -793,6 +849,9 @@ describe('review fixes', () => {
       { apiUrl: 'http://evil.test/api' },
       { apiUrl: 'not a url' },
       { apiKey: '' },
+      { apiKey: '   ' },
+      { apiKey: 'has space' },
+      { apiKey: 'tok\nen' },
       { apiKey: 'x'.repeat(5000) },
       { driveKeys: { [D1]: 'short' } },
       { driveKeys: { 'not-a-uuid': generateDriveKey() } },
