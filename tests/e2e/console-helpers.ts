@@ -1,4 +1,5 @@
-import { expect, type Page } from '@playwright/test';
+import { expect, type BrowserContext, type Page } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import { Pool } from 'pg';
@@ -110,3 +111,57 @@ export async function cleanupUser(userId: string) {
     await database.end();
   }
 }
+
+// Inserts listing rows straight into the database: paging and counts need hundreds of files,
+// and the listing never reads the stored bytes.
+export async function seedListing(
+  driveId: string,
+  agentId: string,
+  files: { path: string; at: string }[],
+) {
+  const database = new Pool({ connectionString: process.env.DATABASE_URL });
+  try {
+    for (const { path, at } of files) {
+      const file = await database.query<{ id: string }>(
+        'INSERT INTO files (drive_id, path, created_at) VALUES ($1,$2,$3) RETURNING id',
+        [driveId, path, at],
+      );
+      const version = await database.query<{ id: string }>(
+        `INSERT INTO versions (file_id, drive_id, object_key, ciphertext_size, wrapped_key, agent_id, created_at)
+         VALUES ($1,$2,$3,50,'x',$4,$5) RETURNING id`,
+        [file.rows[0]!.id, driveId, `e2e-seed/${randomUUID()}`, agentId, at],
+      );
+      await database.query('UPDATE files SET current_version_id=$1 WHERE id=$2', [
+        version.rows[0]!.id,
+        file.rows[0]!.id,
+      ]);
+    }
+  } finally {
+    await database.end();
+  }
+}
+
+export async function seededDrive(
+  context: BrowserContext,
+  baseURL: string,
+  userId: string,
+  name: string,
+  files: { path: string; at: string }[],
+) {
+  const login = await context.request.post('/api/test-session', {
+    headers: { Authorization: `Bearer ${process.env.AGENT_DRIVE_TEST_AUTH_SECRET}` },
+    data: { userId },
+  });
+  expect(login.status()).toBe(200);
+  const post = async <T>(path: string, data: unknown) =>
+    (await (
+      await context.request.post(`/api/console/${path}`, { data, headers: { Origin: baseURL } })
+    ).json()) as T;
+  const drive = await post<{ id: string }>('drives', { name });
+  await post(`drives/${drive.id}/key-backup`, { method: 'file' });
+  const agent = await post<{ id: string }>('agents', { name: 'Seed agent' });
+  await seedListing(drive.id, agent.id, files);
+  return drive.id;
+}
+
+export const minutesAgo = (n: number) => new Date(Date.now() - n * 60_000).toISOString();
