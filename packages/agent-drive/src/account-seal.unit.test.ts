@@ -625,7 +625,10 @@ async function cli(
     driveKeys: saved.keys,
     driveKeyOrigins: saved.origins,
     keyBackup: Object.fromEntries(
-      Object.keys(saved.keys).map((id) => [id, { at: 'now', method: 'file' as const }]),
+      Object.keys(saved.keys).map((id) => [
+        id,
+        { at: '2024-01-01T00:00:00.000Z', method: 'file' as const },
+      ]),
     ),
     ...(extra?.pins ? { accountKeyPins: extra.pins } : {}),
   });

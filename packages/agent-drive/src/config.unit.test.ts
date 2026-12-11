@@ -105,7 +105,7 @@ describe('private CLI configuration', () => {
         driveKeys: { [upper]: 'key-a' },
         driveKeyOrigins: { [upper]: 'https://x.test' },
         driveKeySources: { [upper]: 'generated' },
-        keyBackup: { [upper]: { at: 'now', method: 'file' } },
+        keyBackup: { [upper]: { at: '2024-01-01T00:00:00.000Z', method: 'file' } },
       }),
     );
     await writeConfig({
@@ -309,6 +309,140 @@ describe('private CLI configuration', () => {
     await expect(readConfig()).resolves.toMatchObject({
       driveKeys: { [lower]: 'key-a' },
     });
+  });
+
+  it('reconciles case-variant keyBackup records by newest valid metadata', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    // Backup records are reconcilable metadata, not identity: two spellings of one drive id
+    // may legitimately carry different backup timestamps (written by different releases).
+    // The newest VALID record wins under a canonical lowercase key; nothing throws.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        driveKeys: { [lower]: 'key-a' },
+        keyBackup: {
+          [upper]: { at: '2024-01-01T00:00:00.000Z', method: 'env' },
+          [lower]: { at: '2024-06-01T00:00:00.000Z', method: 'file' },
+        },
+      }),
+    );
+    // Read paths reconcile too: driveRecordEntry lookups must not throw before any write.
+    const beforeWrite = await readConfig();
+    expect(driveRecordEntry(beforeWrite.keyBackup, upper)).toEqual({
+      at: '2024-06-01T00:00:00.000Z',
+      method: 'file',
+    });
+    await writeConfig({ apiKey: 'tok' });
+    const config = await readConfig();
+    expect(config.keyBackup).toEqual({
+      [lower]: { at: '2024-06-01T00:00:00.000Z', method: 'file' },
+    });
+  });
+
+  it('never lets invalid keyBackup metadata outrank a valid record', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        driveKeys: { [lower]: 'key-a' },
+        keyBackup: {
+          // Unparseable timestamp and unknown method: invalid on both counts.
+          [upper]: { at: 'not-a-date', method: 'smoke-signal' },
+          [lower]: { at: '2024-01-01T00:00:00.000Z', method: 'stdout' },
+        },
+      }),
+    );
+    await writeConfig({ apiKey: 'tok' });
+    expect((await readConfig()).keyBackup).toEqual({
+      [lower]: { at: '2024-01-01T00:00:00.000Z', method: 'stdout' },
+    });
+  });
+
+  it('drops a drive whose every backup record is invalid, on read and on write', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const other = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const valid = { at: '2024-02-02T00:00:00.000Z', method: 'file' };
+    // Aliases that are all invalid (unparseable time, non-object, unknown method, missing
+    // field) leave NO record for that drive; an unrelated valid record survives.
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        driveKeys: { [lower]: 'key-a', [other]: 'key-b' },
+        keyBackup: {
+          [upper]: { at: 'garbage', method: 'file' },
+          [lower]: 42,
+          [lower.replace('a', 'A')]: { at: '2024-01-01T00:00:00.000Z', method: 'carrier-pigeon' },
+          [other.toUpperCase()]: { method: 'file' },
+          [other]: valid,
+        },
+      }),
+    );
+    const read = await readConfig();
+    expect(read.keyBackup).toEqual({ [other]: valid });
+    expect(driveRecordEntry(read.keyBackup, lower)).toBeUndefined();
+    await writeConfig({ apiKey: 'tok' });
+    expect((await readConfig()).keyBackup).toEqual({ [other]: valid });
+    expect(
+      (JSON.parse(await readFile(configPath(), 'utf8')) as { keyBackup: unknown }).keyBackup,
+    ).toEqual({ [other]: valid });
+    // An incoming invalid record is dropped too — it never persists as "backed up".
+    await writeConfig({ keyBackup: { [lower]: { at: 'now', method: 'file' } } });
+    expect(driveRecordEntry((await readConfig()).keyBackup, lower)).toBeUndefined();
+  });
+
+  it('breaks equal-timestamp keyBackup ties deterministically', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const at = '2024-03-03T03:03:03.000Z';
+    // Same timestamp, different methods: the survivor must not depend on the order the
+    // spellings appear in the file.
+    for (const order of [0, 1]) {
+      const records =
+        order === 0
+          ? {
+              [upper]: { at, method: 'env' as const },
+              [lower]: { at, method: 'file' as const },
+            }
+          : {
+              [lower]: { at, method: 'file' as const },
+              [upper]: { at, method: 'env' as const },
+            };
+      await writeFile(
+        configPath(),
+        JSON.stringify({ driveKeys: { [lower]: 'key-a' }, keyBackup: records }),
+      );
+      await writeConfig({ apiKey: 'tok' });
+      expect((await readConfig()).keyBackup).toEqual({
+        [lower]: { at, method: 'env' },
+      });
+    }
+  });
+
+  it('still fails closed on case-variant origins and sources carrying different values', async () => {
+    await isolatedConfig();
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    for (const field of ['driveKeyOrigins', 'driveKeySources'] as const) {
+      const values =
+        field === 'driveKeyOrigins'
+          ? { upper: 'https://a.test', lower: 'https://b.test' }
+          : { upper: 'bundle', lower: 'grant' };
+      await writeFile(
+        configPath(),
+        JSON.stringify({
+          driveKeys: { [lower]: 'key-a' },
+          [field]: { [upper]: values.upper, [lower]: values.lower },
+        }),
+      );
+      await expect(writeConfig({ apiKey: 'tok' })).rejects.toThrow(/case variants/u);
+    }
   });
 
   it('does not release a live SQLite lock when a same-process writer opens the lock file', async () => {

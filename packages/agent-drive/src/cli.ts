@@ -35,6 +35,7 @@ import {
   DEFAULT_API_URL,
   driveKeyEnvironmentName,
   driveRecordEntry,
+  isValidKeyBackup,
   keysForOrigin,
   machineName,
   originOf,
@@ -1070,7 +1071,8 @@ async function run(command: string, raw: string[]) {
         drives: Object.fromEntries(
           Object.keys(config.driveKeys ?? {}).map((id) => {
             const keyFrom = keySourceLabel(id, { config, checkedDriveId: id });
-            const backup = driveRecordEntry(config.keyBackup, id);
+            const entry = driveRecordEntry(config.keyBackup, id);
+            const backup = isValidKeyBackup(entry) ? entry : undefined;
             return [
               id,
               backup
@@ -1477,21 +1479,49 @@ async function run(command: string, raw: string[]) {
       process.env.AGENT_DRIVE_API_URL ||
       (await loadConfig()).apiUrl ||
       DEFAULT_API_URL;
-    if (outputPath === '-') {
-      await downloadShareToStream(shareUrl, process.stdout, { apiUrl });
-      return;
+    // An interrupt aborts the download so its own cleanup (scrub staged plaintext, remove the
+    // verified staging directory and marker) runs before exit; a second signal exits at once.
+    const controller = new AbortController();
+    let interruptedBy: 'SIGINT' | 'SIGTERM' | undefined;
+    const onSignal = (signal: 'SIGINT' | 'SIGTERM') => {
+      if (interruptedBy) {
+        process.exit(signal === 'SIGINT' ? 130 : 143);
+        return;
+      }
+      interruptedBy = signal;
+      controller.abort(new DOMException(`Interrupted by ${signal}.`, 'AbortError'));
+    };
+    const onSigint = () => onSignal('SIGINT');
+    const onSigterm = () => onSignal('SIGTERM');
+    process.on('SIGINT', onSigint);
+    process.on('SIGTERM', onSigterm);
+    const signal = controller.signal;
+    try {
+      if (outputPath === '-') {
+        await downloadShareToStream(shareUrl, process.stdout, { apiUrl, signal });
+      } else if (outputPath) {
+        output(
+          await downloadShareToFile(shareUrl, outputPath, {
+            overwrite: Boolean(args.values.output),
+            apiUrl,
+            signal,
+          }),
+        );
+      } else {
+        const text = await downloadShareToText(shareUrl, { apiUrl, signal });
+        process.stdout.write(`${text}${text.endsWith('\n') ? '' : '\n'}`);
+      }
+    } catch (error) {
+      if (!interruptedBy) throw error;
+      // The interrupt itself needs no message; anything else — a cleanup report naming
+      // leftover plaintext or a marker — is still shown. The exit status stays conventional.
+      if (error !== signal.reason)
+        process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    } finally {
+      process.off('SIGINT', onSigint);
+      process.off('SIGTERM', onSigterm);
     }
-    if (outputPath) {
-      output(
-        await downloadShareToFile(shareUrl, outputPath, {
-          overwrite: Boolean(args.values.output),
-          apiUrl,
-        }),
-      );
-      return;
-    }
-    const text = await downloadShareToText(shareUrl, { apiUrl });
-    process.stdout.write(`${text}${text.endsWith('\n') ? '' : '\n'}`);
+    if (interruptedBy) process.exitCode = interruptedBy === 'SIGINT' ? 130 : 143;
     return;
   }
   // Validate command name, subcommand, options, positionals, paths, and numeric values BEFORE
@@ -2074,7 +2104,10 @@ async function run(command: string, raw: string[]) {
       keyBackup: Object.fromEntries(
         Object.keys(config.driveKeys ?? {})
           .filter((id) => !who.driveIds || who.driveIds.includes(id))
-          .map((id) => [id, driveRecordEntry(config.keyBackup, id) ?? null]),
+          .map((id) => {
+            const backup = driveRecordEntry(config.keyBackup, id);
+            return [id, isValidKeyBackup(backup) ? backup : null];
+          }),
       ),
     });
   }

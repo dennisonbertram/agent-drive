@@ -236,7 +236,29 @@ const FS_READ_ONLY_MASK =
   0x00000020 | // ExecuteFile / Traverse
   0x00000080 | // ReadAttributes
   0x00020000 | // ReadPermissions
-  0x00100000; // Synchronize
+  0x00100000 | // Synchronize
+  0x20000000 | // GenericExecute (maps to FILE_GENERIC_EXECUTE: traverse/read attributes only)
+  0x80000000; // GenericRead (maps to FILE_GENERIC_READ); [int] emits it as a negative number
+
+// Rights that only ADD new entries to a directory. On an ancestor that is not the staging
+// parent they cannot rename, delete, or re-permission the existing chain entry beneath it —
+// Windows' stock `C:\` "Authenticated Users:(AD)" grant is the common case — so they are
+// tolerated there. On the staging parent itself (and anything that reaches staging) every
+// write bit still rejects.
+const FS_ADD_ENTRY_MASK =
+  0x00000002 | // AddFile
+  0x00000004; // AddSubdirectory
+
+// Rights that let a principal delete, replace, or re-permission a FILE directly inside the
+// staging parent — the download's open directory marker is such a file. An ObjectInherit +
+// NoPropagateInherit grant on the staging parent lands on that marker (one hop) but never on
+// staging or its files, so only these bits make it unsafe; data/attribute writes on an
+// empty marker cannot change its identity.
+const FS_REPLACE_FILE_MASK =
+  0x00010000 | // Delete
+  0x00040000 | // ChangePermissions (WRITE_DAC)
+  0x00080000 | // TakeOwnership (WRITE_OWNER)
+  0x10000000; // GenericAll
 
 // Principals trusted to hold write-capable rights on a staging parent: SYSTEM and
 // Administrators. The current user's SID is trusted in addition to these.
@@ -252,7 +274,8 @@ const CREATOR_OWNER_SID = 'S-1-3-0';
 // requires each directory's owner plus every write-capable Allow ACE — whether it applies
 // to the directory itself or can still propagate to a staging directory — to name the
 // current user, SYSTEM, or Administrators (CREATOR OWNER additionally counts on inherited
-// rights, where it resolves to this process's user). The whole chain matters: an
+// rights, where it resolves to this process's user). Add-entry-only rights effective on a
+// non-leaf ancestor alone are tolerated (see FS_ADD_ENTRY_MASK). The whole chain matters: an
 // untrusted-writable ancestor lets another user rename the staging parent itself,
 // redirecting every path resolved beneath it. The owner check matters because an owner
 // holds implicit WRITE_DAC/WRITE_OWNER rights that never appear as ACEs — an untrusted
@@ -291,21 +314,31 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
   // InheritanceFlags/PropagationFlags travel with every ACE. An ACE applies to this directory
   // object itself unless its PropagationFlags carry InheritOnly (2) — the classic
   // "(OI)(CI)(IO)" CREATOR OWNER entry, which governs children only and cannot grant write
-  // access to THIS directory's entries. An ACE propagates to child objects whenever
-  // InheritanceFlags carry ObjectInherit (1) or ContainerInherit (2) — including inherit-
-  // only entries, which is exactly how a staging directory would inherit an Everyone/
-  // full-control grant before any icacls reset runs. Only a proven flag set is trusted;
-  // when flags cannot be parsed the ACE is assumed applicable AND inheritable, so
-  // evaluation stays fail closed.
-  const OBJECT_INHERIT = 1;
-  const CONTAINER_INHERIT = 2;
+  // access to THIS directory's entries. Whether an inherit-only ACE can still reach the
+  // staging directory (or files inside it) is modeled per Microsoft's ACE propagation
+  // rules: ContainerInherit is required to enter the directory chain at all — an
+  // ObjectInherit-only grant never applies to a subdirectory — while ObjectInherit does
+  // reach leaf objects (files) at every depth, which is exactly how a staging directory
+  // would expose plaintext to an Everyone/full-control grant before any icacls reset runs.
+  // NoPropagateInherit limits that reach to the ACE's own directory: files directly inside
+  // an ancestor are not staging content, so an (OI)(IO)(NP) grant is harmless — but a
+  // ContainerInherit grant still lands on the next directory down, which sits ON the
+  // staging path, so NP never excuses it. Only a proven flag set is trusted; when flags
+  // cannot be parsed the ACE is assumed applicable AND propagating, so evaluation stays
+  // fail closed.
+  // The script emits [int] casts of the .NET enums, whose bit order is the REVERSE of the
+  // AceFlags/icacls notation: InheritanceFlags.ContainerInherit=1, ObjectInherit=2;
+  // PropagationFlags.NoPropagateInherit=1, InheritOnly=2.
+  const CONTAINER_INHERIT = 1;
+  const OBJECT_INHERIT = 2;
+  const NO_PROPAGATE_INHERIT = 1;
   const INHERIT_ONLY = 2;
   type Ace = {
     id: string | undefined;
     type: string | undefined;
     rightsRaw: string | undefined;
-    applicable: boolean;
-    inheritable: boolean;
+    inheritance: number;
+    propagation: number;
   };
   // AreAccessRulesProtected records whether the directory's DACL inherits ACEs from its
   // parent. A protected directory cuts the chain: no ACE above it can reach the leaf, so
@@ -327,18 +360,12 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
         protected: false,
         aces: [],
       };
-      const inheritance = Number.parseInt(parts[5] ?? '', 10);
-      const propagation = Number.parseInt(parts[6] ?? '', 10);
       entry.aces.push({
         id: parts[2],
         type: parts[3],
         rightsRaw: parts[4],
-        applicable:
-          !(Number.isFinite(inheritance) && Number.isFinite(propagation)) ||
-          (propagation & INHERIT_ONLY) === 0,
-        inheritable:
-          !Number.isFinite(inheritance) ||
-          (inheritance & (OBJECT_INHERIT | CONTAINER_INHERIT)) !== 0,
+        inheritance: Number.parseInt(parts[5] ?? '', 10),
+        propagation: Number.parseInt(parts[6] ?? '', 10),
       });
       entries.set(parts[1], entry);
     }
@@ -351,12 +378,28 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
   const leaf = lines.find((line) => line.startsWith('DIR|'))?.split('|')[1];
   if (leaf !== path || entries.size === 0)
     throw new Error(`Staging parent DACL could not be verified: ${path}`);
-  // Walking leaf → root, inheritanceBlocked flips once a protected DACL is passed: every
-  // ACE above it is cut off from the leaf and can never reach a staging directory. ACEs
-  // applicable to an ancestor itself are still checked — a protected DACL does not stop
-  // someone from renaming that ancestor.
-  let inheritanceBlocked = false;
-  for (const [dir, entry] of entries) {
+  // Each Allow ACE is evaluated against every object it is effective on — never just the
+  // directory that lists it. Chain index 0 is the staging parent (leaf); higher indexes are
+  // ancestors. Targets, with the hop count h from the ACE's own directory:
+  //   - its own directory (h=0), unless InheritOnly;
+  //   - each chain directory below it (h>=1), while no directory on the way — the target
+  //     included — has a protected DACL, and only via ContainerInherit; NoPropagateInherit
+  //     strips the inherited copy's flags, so it lands on the first child container only;
+  //   - the staging directory created in the leaf (h = index+1), same rules;
+  //   - files inside staging (h = index+2): ObjectInherit reaches files through any number of
+  //     containers (as an inherit-only copy on each), but NoPropagateInherit stops it after
+  //     one hop, which is never a staging file;
+  //   - files directly inside the leaf (h = 1, leaf ACEs only): the directory marker, which
+  //     rejects untrusted delete/replace/re-permission rights (FS_REPLACE_FILE_MASK).
+  // The leaf, staging, and staging files reject ANY untrusted write bit. A non-leaf ancestor
+  // tolerates add-entry rights (FS_ADD_ENTRY_MASK): they cannot move the chain entry below
+  // it. Unparseable flags are assumed to apply everywhere with no NoPropagate cutoff.
+  // CREATOR OWNER is trusted only on inherited copies (it resolves to the object's owner,
+  // which is verified trusted on every chain directory and is this user on staging).
+  const chain = [...entries];
+  const refuse = (dir: string, id: string | undefined) =>
+    new Error(`Refusing to stage plaintext in a shared writable directory: ${dir} (${id})`);
+  for (const [index, [dir, entry]] of chain.entries()) {
     if (!trusted(entry.owner) || entry.aces.length === 0)
       throw new Error(`Staging parent DACL could not be verified: ${dir}`);
     for (const ace of entry.aces) {
@@ -365,24 +408,39 @@ async function assertWindowsTrustedParent(path: string, run: PrivateDirectoryCom
       const rights = Number.parseInt(ace.rightsRaw ?? '', 10);
       if (!Number.isFinite(rights))
         throw new Error(`Staging parent DACL could not be verified: ${dir} (${ace.rightsRaw})`);
-      if ((rights & ~FS_READ_ONLY_MASK) === 0) continue;
-      // An untrusted write grant is dangerous whether it applies to THIS directory or only
-      // propagates to children: a staging directory inherits child-targeted ACEs, so an
-      // inherit-only Everyone/full-control entry would expose plaintext the moment the
-      // directory is created — before any icacls reset can run. CREATOR OWNER is the one
-      // principal trusted on inherited rights alone (it resolves to this process's user on
-      // the staging directory itself). A child-inheritable ACE only matters while the
-      // inheritance path from its directory down to the leaf is unbroken.
-      if (ace.applicable && !trusted(ace.id))
-        throw new Error(
-          `Refusing to stage plaintext in a shared writable directory: ${dir} (${ace.id})`,
-        );
-      if (!inheritanceBlocked && !ace.applicable && ace.inheritable && !trustedForChildren(ace.id))
-        throw new Error(
-          `Refusing to stage plaintext in a shared writable directory: ${dir} (${ace.id})`,
-        );
+      const writes = (rights & ~FS_READ_ONLY_MASK) !== 0;
+      if (!writes) continue;
+      const tampersAncestor = (rights & ~(FS_READ_ONLY_MASK | FS_ADD_ENTRY_MASK)) !== 0;
+      const known = Number.isFinite(ace.inheritance) && Number.isFinite(ace.propagation);
+      const containerInherit = !known || (ace.inheritance & CONTAINER_INHERIT) !== 0;
+      const objectInherit = !known || (ace.inheritance & OBJECT_INHERIT) !== 0;
+      const noPropagate = known && (ace.propagation & NO_PROPAGATE_INHERIT) !== 0;
+      const inheritOnly = known && (ace.propagation & INHERIT_ONLY) !== 0;
+      // Effective on its own directory.
+      if (!inheritOnly && (index === 0 ? writes : tampersAncestor) && !trusted(ace.id))
+        throw refuse(dir, ace.id);
+      if (trustedForChildren(ace.id)) continue;
+      // Inherited copies on chain directories below, then staging and its files.
+      let reachesLeaf = true;
+      for (let target = index - 1; target >= 0; target--) {
+        const [targetDir, targetEntry] = chain[target]!;
+        if (targetEntry.protected) {
+          reachesLeaf = false;
+          break;
+        }
+        const hops = index - target;
+        if (!containerInherit || (noPropagate && hops > 1)) continue;
+        if (target === 0 ? writes : tampersAncestor) throw refuse(targetDir, ace.id);
+      }
+      if (!reachesLeaf) continue;
+      const stagingHops = index + 1;
+      if (containerInherit && (!noPropagate || stagingHops === 1)) throw refuse(dir, ace.id);
+      if (objectInherit && !noPropagate) throw refuse(dir, ace.id);
+      // Files directly inside the staging parent (the download's directory marker) receive
+      // the parent's own ObjectInherit ACEs even with NoPropagateInherit.
+      if (index === 0 && objectInherit && (rights & FS_REPLACE_FILE_MASK) !== 0)
+        throw refuse(dir, ace.id);
     }
-    if (entry.protected) inheritanceBlocked = true;
   }
 }
 

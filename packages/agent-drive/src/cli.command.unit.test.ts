@@ -72,7 +72,10 @@ async function cli(
         ? {}
         : {
             keyBackup: Object.fromEntries(
-              Object.keys(saved.keys).map((id) => [id, { at: 'now', method: 'file' as const }]),
+              Object.keys(saved.keys).map((id) => [
+                id,
+                { at: '2024-01-01T00:00:00.000Z', method: 'file' as const },
+              ]),
             ),
           }),
     });
@@ -1171,16 +1174,97 @@ describe('capture command', () => {
         driveKeys: saved.keys,
         driveKeyOrigins: saved.origins,
       });
+    // Synthetic API: the capture path's account-key seal must never reach the real network
+    // (an unreachable x.test once leaked "sealing skipped: fetch failed" into later tests).
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: URL | string) =>
+        new URL(String(url)).pathname.endsWith('/account-key')
+          ? Response.json({ accountKey: null })
+          : Response.json({}),
+      ),
+    );
     const err: string[] = [];
     vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     vi.spyOn(process.stderr, 'write').mockImplementation((s) => (err.push(String(s)), true));
     vi.spyOn(process, 'argv', 'get').mockReturnValue(['node', 'agent-drive', 'capture', ...argv]);
     process.exitCode = undefined;
     vi.resetModules();
-    await import('./cli.js');
-    await vi.waitFor(() => expect(process.exitCode).not.toBeUndefined(), { timeout: 15_000 });
-    return { err: err.join(''), dir, code: process.exitCode };
+    const mod = (await import('./cli.js')) as { done?: Promise<void> };
+    // `done` covers the whole command, including the seal it started, so nothing from this
+    // fixture can still be running when the next test begins.
+    await mod.done;
+    expect(process.exitCode).not.toBeUndefined();
+    return { err: err.join(''), dir, code: process.exitCode, liveErr: err };
   }
+  // Replaces only the capture seal: the child and the proxy stay real.
+  function mockSeal(seal: {
+    autoSealHeldKeys: (opts: { warn: (line: string) => void }) => Promise<unknown>;
+    deadlineAt?: () => number;
+  }) {
+    vi.doMock('./account-seal.js', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('./account-seal.js')>();
+      return {
+        ...actual,
+        autoSealHeldKeys: seal.autoSealHeldKeys,
+        sealClientWithDeadline: (...args: Parameters<typeof actual.sealClientWithDeadline>) => {
+          const real = actual.sealClientWithDeadline(...args);
+          return seal.deadlineAt ? { ...real, deadlineAt: seal.deadlineAt() } : real;
+        },
+      };
+    });
+  }
+  const exit3 = [process.execPath, '-e', 'process.exit(3)'];
+
+  it('waits for a seal that outlives the child and keeps the child exit code', async () => {
+    mockSeal({
+      // Finishes only after the child exited: the capture summary is logged after the child's
+      // exit, so waiting for it makes "the seal outlives the child" deterministic.
+      autoSealHeldKeys: async ({ warn }) => {
+        await vi.waitFor(
+          () =>
+            expect(
+              vi
+                .mocked(process.stderr.write)
+                .mock.calls.map((call) => String(call[0]))
+                .join(''),
+            ).toMatch(/capture: \d+ uploaded/u),
+          { timeout: 4_000, interval: 10 },
+        );
+        warn('test seal finished after the child');
+      },
+    });
+    try {
+      const r = await capture(['--drive', A, '--', ...exit3]);
+      expect(r.code).toBe(3);
+      // The seal settled inside the command, so its warning is part of this command's output.
+      expect(r.err).toContain('test seal finished after the child');
+    } finally {
+      vi.doUnmock('./account-seal.js');
+    }
+  });
+
+  it('stops waiting for a hung seal at its bound and mutes its later warnings', async () => {
+    let lateWarn: ((line: string) => void) | undefined;
+    mockSeal({
+      // The deadline has already passed, so only the 1s grace bounds the wait.
+      deadlineAt: () => Date.now(),
+      autoSealHeldKeys: ({ warn }) => {
+        lateWarn = warn;
+        return new Promise(() => undefined);
+      },
+    });
+    try {
+      const r = await capture(['--drive', A, '--', ...exit3]);
+      // The nonzero child exit code still reaches process.exitCode.
+      expect(r.code).toBe(3);
+      expect(lateWarn).toBeDefined();
+      lateWarn!('test seal warning after the command');
+      expect(r.liveErr.join('')).not.toContain('test seal warning after the command');
+    } finally {
+      vi.doUnmock('./account-seal.js');
+    }
+  });
   const dumpEnv = (file: string, code = 0) => [
     process.execPath,
     '-e',
@@ -1339,9 +1423,11 @@ describe('version', () => {
     const flag = await cli(['--version'], one);
     expect(flag.out).toBe(`${version}\n`);
     expect(flag.err).toBe('');
+    expect(flag.calls).toHaveLength(0);
     const command = await cli(['version'], one);
     expect(command.out).toBe(`${version}\n`);
     expect(command.err).toBe('');
+    expect(command.calls).toHaveLength(0);
   });
 });
 
@@ -1894,6 +1980,36 @@ describe('credentials status and help', () => {
     });
     const parsed = JSON.parse(r.out) as { drives: Record<string, Record<string, unknown>> };
     expect(parsed.drives[A]).toEqual({ backedUp: true, keyFrom: 'a recovery file' });
+  });
+
+  it('status never reports an all-invalid backup record as backed up', async () => {
+    const made = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const imported = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const dir = await mkdtemp(join(tmpdir(), 'agent-drive-status-'));
+    dirs.push(dir);
+    const path = join(dir, 'config.json');
+    // Written raw: every backup record (including a case alias) is invalid. The generated key
+    // has no backup; the bundle key keeps its explicit provenance.
+    await writeFile(
+      path,
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        apiKey: 'tok',
+        driveKeys: { [made]: generateDriveKey(), [imported]: generateDriveKey() },
+        driveKeyOrigins: { [made]: 'https://x.test', [imported]: 'https://x.test' },
+        driveKeySources: { [made]: 'generated', [imported]: 'bundle' },
+        driveKeyOriginsComplete: true,
+        keyBackup: {
+          [made]: { at: 'now', method: 'file' },
+          [made.toUpperCase()]: { at: '2024-01-01T00:00:00.000Z', method: 'smoke-signal' },
+          [imported]: { method: 'file' },
+        },
+      }),
+    );
+    const r = await cli(['credentials', 'status'], null, undefined, { AGENT_DRIVE_CONFIG: path });
+    const parsed = JSON.parse(r.out) as { drives: Record<string, Record<string, unknown>> };
+    expect(parsed.drives[made]).toEqual({ backedUp: false });
+    expect(parsed.drives[imported]).toEqual({ backedUp: true, keyFrom: 'a credentials bundle' });
   });
 
   it('help names AGENT_DRIVE_KEY and the recovery file import accepts', async () => {

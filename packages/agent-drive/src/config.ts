@@ -157,8 +157,10 @@ export async function readConfig(): Promise<AgentDriveConfig> {
     ...(record.driveKeySources !== undefined
       ? { driveKeySources: { ...(record.driveKeySources as Record<string, DriveKeySource>) } }
       : {}),
+    // Backup records are reconciled on read too, so read-path lookups (check, whoami, unbackedUp)
+    // never trip driveRecordEntry's strict case-variant rule on metadata the next write merges.
     ...(record.keyBackup !== undefined
-      ? { keyBackup: { ...(record.keyBackup as Record<string, KeyBackup>) } }
+      ? { keyBackup: canonicalizeKeyBackupRecord(record.keyBackup as Record<string, KeyBackup>) }
       : {}),
     ...(record.accountKeyPins !== undefined
       ? { accountKeyPins: { ...(record.accountKeyPins as Record<string, string>) } }
@@ -219,6 +221,67 @@ export function canonicalizeDriveRecord<T>(record: Record<string, T> | undefined
   return out;
 }
 
+const KEY_BACKUP_METHODS = new Set(['file', 'stdout', 'env']);
+
+// A backup record is only meaningful when it carries a parseable timestamp and a known
+// backup method; anything else is corrupt metadata. This is THE validity rule: readConfig and
+// writeConfig drop invalid records, and check uses it for keys made on this machine.
+export function isValidKeyBackup(value: unknown): value is KeyBackup {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const { at, method } = value as { at?: unknown; method?: unknown };
+  return (
+    typeof at === 'string' &&
+    !Number.isNaN(Date.parse(at)) &&
+    typeof method === 'string' &&
+    KEY_BACKUP_METHODS.has(method)
+  );
+}
+
+// JSON with object keys sorted, so ordering never depends on the field order a hand-edited
+// file happened to write its records in.
+function stableJson(value: unknown): string {
+  return (
+    JSON.stringify(value, (_key, nested) =>
+      nested !== null && typeof nested === 'object' && !Array.isArray(nested)
+        ? Object.fromEntries(
+            Object.entries(nested).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+          )
+        : nested,
+    ) ?? 'null'
+  );
+}
+
+// Orders VALID backup records best-first: a newer timestamp outranks an older one, and an
+// exact tie resolves to the lexicographically smallest stable serialization — the survivor
+// never depends on the order the spellings were written in.
+function compareKeyBackups(a: KeyBackup, b: KeyBackup): number {
+  const aTime = Date.parse(a.at);
+  const bTime = Date.parse(b.at);
+  if (aTime !== bTime) return bTime - aTime;
+  const aJson = stableJson(a);
+  const bJson = stableJson(b);
+  return aJson < bJson ? -1 : aJson > bJson ? 1 : 0;
+}
+
+// keyBackup is reconcilable metadata, not identity: case-variant spellings of one drive id
+// can legitimately carry different {at, method} records written by different releases, so
+// the strict same-value collision rule does not apply — the newest valid record wins under
+// the canonical lowercase id. Invalid records are dropped, and a drive whose every record is
+// invalid has no backup record at all: corrupt metadata must never read as "backed up".
+function canonicalizeKeyBackupRecord(record: Record<string, unknown>) {
+  const groups = new Map<string, KeyBackup[]>();
+  for (const [id, value] of Object.entries(record)) {
+    if (!isValidKeyBackup(value)) continue;
+    const key = DRIVE_ID_KEY.test(id) ? id.toLowerCase() : id;
+    const group = groups.get(key);
+    if (group) group.push(value);
+    else groups.set(key, [value]);
+  }
+  const out: Record<string, KeyBackup> = {};
+  for (const [key, values] of groups) out[key] = [...values].sort(compareKeyBackups)[0]!;
+  return out;
+}
+
 export function canonicalizeDriveRecords(config: AgentDriveConfig): AgentDriveConfig {
   const out: AgentDriveConfig = { ...config };
   if (config.driveKeys !== undefined) out.driveKeys = canonicalizeDriveRecord(config.driveKeys);
@@ -226,7 +289,7 @@ export function canonicalizeDriveRecords(config: AgentDriveConfig): AgentDriveCo
     out.driveKeyOrigins = canonicalizeDriveRecord(config.driveKeyOrigins);
   if (config.driveKeySources !== undefined)
     out.driveKeySources = canonicalizeDriveRecord(config.driveKeySources);
-  if (config.keyBackup !== undefined) out.keyBackup = canonicalizeDriveRecord(config.keyBackup);
+  if (config.keyBackup !== undefined) out.keyBackup = canonicalizeKeyBackupRecord(config.keyBackup);
   return out;
 }
 

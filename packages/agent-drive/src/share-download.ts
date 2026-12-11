@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { constants } from 'node:fs';
-import { link, lstat, open, realpath, rename, rm, stat } from 'node:fs/promises';
+import { link, lstat, open, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { isIP } from 'node:net';
+import type { TLSSocket } from 'node:tls';
 import { basename, dirname, join } from 'node:path';
-import { Readable } from 'node:stream';
 import type { Writable } from 'node:stream';
 import { decodeDriveKey, decryptWithFileKeyStream } from './crypto.js';
 import { plaintextSize } from './crypto-format.js';
@@ -330,6 +330,12 @@ export type CipherTransportOptions = {
   // trusted HTTPS destination (a configured internal API). Untrusted callers never set it,
   // so every resolved address still has to be public for them.
   allowPrivateAddresses?: boolean;
+  // Set for a request the server authorizes and meters (the share metadata GET). Without a
+  // response nobody can tell whether the server already counted it, so once an attempt MAY
+  // have transmitted — its socket connected — no other address is tried: a header timeout,
+  // socket error, or close fails the exchange. Fallback stays allowed only for attempts that
+  // never connected. Plain ciphertext GETs are safe to retry and leave this unset.
+  sendAtMostOnce?: boolean;
 };
 export type CipherTransport = (
   url: URL,
@@ -395,6 +401,17 @@ function lookupWithAbort(
 // address without letting a long answer list stretch the exchange indefinitely.
 const MAX_CIPHER_CONNECT_ATTEMPTS = 4;
 
+// Per-attempt deadlines for the pinned transport. Without a caller AbortSignal these are
+// the only bounds on a stalled exchange: connect covers TCP + TLS establishment, headers
+// covers the wait for the status line, and the body deadline is an INACTIVITY bound that runs
+// only while the consumer has a read outstanding and is waiting on the network — a slow link
+// that keeps delivering is never cut off, a consumer paused on disk or stdout backpressure is
+// never blamed for it, and a dead upstream cannot hang forever. All are unref'd so a pending
+// deadline never keeps the process alive on its own.
+export const CIPHER_CONNECT_TIMEOUT_MS = 10_000;
+export const CIPHER_RESPONSE_HEADER_TIMEOUT_MS = 30_000;
+export const CIPHER_BODY_IDLE_TIMEOUT_MS = 30_000;
+
 // DNS answers arrive in resolver order — often every IPv6 candidate before any IPv4 —
 // which could spend the whole attempt budget on one family while a working address of the
 // other family sits untried. Interleave families deterministically (stable within each
@@ -423,12 +440,88 @@ function interleaveAddressFamilies(answers: readonly CipherAddress[]): CipherAdd
   return interleaved;
 }
 
+// Adapts a response to a web stream that reads from the socket ONLY when the consumer pulls
+// (highWaterMark 0). `waitStarted`/`waitEnded` bracket exactly the time a pull is outstanding
+// with no bytes buffered — the only time an idle upstream can be told apart from a consumer
+// that simply has not asked for more.
+function pullResponseBody(
+  incoming: IncomingMessage,
+  waitStarted: () => void,
+  waitEnded: () => void,
+  onCancel: () => void,
+): ReadableStream<Uint8Array> {
+  const closedEarly = () =>
+    incoming.errored ?? new Error('Share download response closed before the body ended.');
+  return new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        return new Promise<void>((resolve, reject) => {
+          let waiting = false;
+          const stop = () => {
+            if (waiting) waitEnded();
+            waiting = false;
+            incoming.off('readable', onReadable);
+            incoming.off('end', onReadable);
+            incoming.off('error', onError);
+            incoming.off('close', onClose);
+          };
+          const deliver = (): boolean => {
+            const chunk = incoming.read() as Buffer | null;
+            if (chunk !== null) {
+              stop();
+              controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+              resolve();
+              return true;
+            }
+            if (incoming.readableEnded) {
+              stop();
+              controller.close();
+              resolve();
+              return true;
+            }
+            return false;
+          };
+          function onReadable() {
+            deliver();
+          }
+          function onError(error: Error) {
+            stop();
+            reject(error);
+          }
+          function onClose() {
+            if (deliver()) return;
+            stop();
+            reject(closedEarly());
+          }
+          if (deliver()) return;
+          if (incoming.destroyed) {
+            reject(closedEarly());
+            return;
+          }
+          incoming.on('readable', onReadable);
+          incoming.once('end', onReadable);
+          incoming.once('error', onError);
+          incoming.once('close', onClose);
+          waiting = true;
+          waitStarted();
+        });
+      },
+      cancel() {
+        waitEnded();
+        onCancel();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+}
+
 /** HTTPS transport that connects to a single DNS-validated address. */
 export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTransport {
   const lookupAll = deps.lookupAll ?? defaultCipherLookupAll;
   const request = deps.request ?? httpsRequest;
   return async (url, signal, transportOptions) => {
     const allowPrivate = transportOptions?.allowPrivateAddresses === true;
+    const sendAtMostOnce = transportOptions?.sendAtMostOnce === true;
     const hostname = url.hostname.replace(/^\[|\]$/gu, '');
     if (signal?.aborted) throw abortReason(signal);
     // Fail closed: a lookup error or an empty answer set rejects before a socket is
@@ -485,6 +578,48 @@ export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTra
         }
         const pinned = attemptOrder[index]!;
         let attemptDone = false;
+        // Becomes true once this attempt's socket connected (or arrived already connected):
+        // from then on the request may have reached the server even if no response follows.
+        let mayHaveTransmitted = false;
+        // request() and the listener/end setup can throw synchronously; route that through
+        // the same attempt-failure path so the next validated answer is tried and the
+        // shared abort listener stays owned by the exchange.
+        let req: ClientRequest | undefined;
+        // Phase deadlines for THIS attempt: connect covers socket assignment through the
+        // TLS handshake, headers covers the wait for the status line, and the body timer
+        // is an inactivity bound that runs only while a body read waits. A pre-response deadline routes
+        // through failAttempt so the next validated answer is tried; once a response
+        // arrives the exchange is settled and only the body stream can still stall.
+        let connectTimer: NodeJS.Timeout | undefined;
+        let headerTimer: NodeJS.Timeout | undefined;
+        let bodyTimer: NodeJS.Timeout | undefined;
+        const clearConnectTimers = () => {
+          if (connectTimer !== undefined) clearTimeout(connectTimer);
+          if (headerTimer !== undefined) clearTimeout(headerTimer);
+          connectTimer = undefined;
+          headerTimer = undefined;
+        };
+        const clearBodyTimer = () => {
+          if (bodyTimer !== undefined) clearTimeout(bodyTimer);
+          bodyTimer = undefined;
+        };
+        // Armed only while the consumer has a read outstanding and nothing is buffered, so
+        // a consumer paused on backpressure never trips it.
+        const armBodyTimer = () => {
+          clearBodyTimer();
+          // A finished or destroyed response can never deliver again; a timer armed then
+          // would be one nothing clears.
+          if (res === undefined || res.readableEnded || res.destroyed) return;
+          bodyTimer = setTimeout(() => {
+            const error = new Error('Share download response body stalled.');
+            // Post-response there is no fallback: the exchange settled at the headers, so
+            // the stall destroys both ends and the error propagates through the body stream
+            // to the staged-download cleanup.
+            res?.destroy(error);
+            req?.destroy(error);
+          }, CIPHER_BODY_IDLE_TIMEOUT_MS);
+          bodyTimer.unref();
+        };
         const options = {
           method: 'GET',
           // No connection pooling: a pooled socket would bypass lookup entirely and could
@@ -515,6 +650,7 @@ export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTra
         // the next validated answer, bounded by the answer count. Once a response arrived
         // the exchange is settled and later socket errors belong to the body stream.
         const failAttempt = (error: Error) => {
+          clearConnectTimers();
           if (settled || attemptDone) return;
           attemptDone = true;
           if (signal?.aborted) {
@@ -522,25 +658,39 @@ export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTra
             releaseAbort();
             return;
           }
-          if (index + 1 < attemptOrder.length && index + 1 < MAX_CIPHER_CONNECT_ATTEMPTS) {
+          // A metered, authorizing request is never sent twice: once this attempt's socket
+          // connected, a missing response (header timeout, socket error, early close) does
+          // not prove the server did not act on it, so no other address is tried.
+          const mayRetry = !(sendAtMostOnce && mayHaveTransmitted);
+          if (
+            mayRetry &&
+            index + 1 < attemptOrder.length &&
+            index + 1 < MAX_CIPHER_CONNECT_ATTEMPTS
+          ) {
             attempt(index + 1);
             return;
           }
           settle(() => rejectPromise(error));
           releaseAbort();
         };
-        // request() and the listener/end setup can throw synchronously; route that through
-        // the same attempt-failure path so the next validated answer is tried and the
-        // shared abort listener stays owned by the exchange.
-        let req: ClientRequest | undefined;
+        connectTimer = setTimeout(() => {
+          const error = new Error('Share download connection timed out.');
+          req?.destroy(error);
+          failAttempt(error);
+        }, CIPHER_CONNECT_TIMEOUT_MS);
+        connectTimer.unref();
         try {
           req = request(url, options as RequestOptions, (incoming) => {
             attemptDone = true;
+            clearConnectTimers();
             res = incoming;
             // Belt for the web-stream adapter: an 'error' with no listener would crash the
             // process if the consumer already walked away; toWeb still receives every event.
             incoming.on('error', () => undefined);
-            incoming.once('close', releaseAbort);
+            incoming.once('close', () => {
+              clearBodyTimer();
+              releaseAbort();
+            });
             const status = incoming.statusCode ?? 0;
             if (status >= 300 && status < 400) {
               // Destroy rather than drain: a redirect body is unbounded and is never used,
@@ -555,11 +705,43 @@ export function createCipherTransport(deps: CipherTransportDeps = {}): CipherTra
               resolvePromise({
                 ok: status >= 200 && status < 300,
                 status,
-                body: Readable.toWeb(incoming) as unknown as ReadableStream<Uint8Array>,
+                // The inactivity deadline runs only while a pull waits on the network; a
+                // stalled upstream destroys the request and response, and cancelling the
+                // body destroys both as well.
+                body: pullResponseBody(incoming, armBodyTimer, clearBodyTimer, () => {
+                  incoming.destroy();
+                  req?.destroy();
+                }),
               }),
             );
           });
           currentReq = req;
+          // TCP connect alone is not enough for HTTPS: the headers deadline starts only
+          // once the TLS handshake completes, so a stalled handshake still fails under the
+          // connect deadline.
+          req.on('socket', (socket) => {
+            // Anything not provably still connecting is treated as able to transmit.
+            if ((socket as TLSSocket).connecting !== true) mayHaveTransmitted = true;
+            else
+              (socket as TLSSocket).once('connect', () => {
+                mayHaveTransmitted = true;
+              });
+            (socket as TLSSocket).once('secureConnect', () => {
+              // A handshake that completes after this attempt already failed or answered
+              // must not start a headers deadline nothing would clear.
+              if (attemptDone || settled) return;
+              if (connectTimer !== undefined) {
+                clearTimeout(connectTimer);
+                connectTimer = undefined;
+              }
+              headerTimer = setTimeout(() => {
+                const error = new Error('Share download response headers timed out.');
+                req?.destroy(error);
+                failAttempt(error);
+              }, CIPHER_RESPONSE_HEADER_TIMEOUT_MS);
+              headerTimer.unref();
+            });
+          });
           req.on('error', (error) => failAttempt(error as Error));
           req.on('close', () => {
             // failAttempt owns attemptDone; a request that closes before any response is a
@@ -634,7 +816,11 @@ async function fetchShareMetadata(
   // Every other metadata endpoint is a server-supplied URL, so it goes through the
   // pinned-DNS transport — every resolved address is validated before a socket opens,
   // and no connection is reused across attempts.
-  const reply = await transport(new URL(endpoint), signal, transportOptions);
+  // The metadata GET is authorized and metered by the server, so it is sent at most once.
+  const reply = await transport(new URL(endpoint), signal, {
+    ...transportOptions,
+    sendAtMostOnce: true,
+  });
   const status = reply.status >= 200 && reply.status <= 599 ? reply.status : 502;
   // A null-body status discards the transport stream: cancel it so the underlying
   // response body and socket are released instead of leaking unread.
@@ -774,34 +960,115 @@ function parentChangedError(directory: string) {
   return new Error(`Output directory changed during download: ${directory}`);
 }
 
-// Probes that the destination directory supports hard links before any ciphertext is fetched,
-// so filesystems that cannot publish atomically fail before egress rather than after download.
-async function assertHardLinkSupported(directory: string) {
-  const probe = join(directory, `.agent-drive-linkprobe-${randomUUID()}`);
-  const probeLink = `${probe}.link`;
-  let created = false;
-  // Only a link THIS invocation created may be removed: when link() fails because probeLink
-  // already exists, that pathname belongs to someone else and must be left alone.
-  let linked = false;
+// Identities are compared as bigint: numeric Stats round 64-bit inode/device numbers above
+// 2^53 to doubles, so two distinct files could compare equal.
+type FileIdentity = { dev: bigint; ino: bigint };
+type DirectoryMarker = FileIdentity & {
+  path: string;
+  handle: Awaited<ReturnType<typeof open>>;
+};
+
+const sameIdentity = (entry: FileIdentity, id: FileIdentity) =>
+  entry.dev === id.dev && entry.ino === id.ino;
+
+// Unlinks `path` only while it still names the expected inode, so cleanup never deletes a
+// stale path that now holds someone else's file. lstat → unlink is not atomic: a same-UID
+// process can still relocate entries between the two calls (Node has no unlink-by-identity),
+// so this narrows that window rather than closing it. Returns false when the path is absent
+// (ENOENT) or names a different file — nothing is touched. Any other lstat or unlink error
+// propagates: an unreadable path is not proof the file is gone.
+async function unlinkIfSameFile(path: string, id: FileIdentity) {
+  const entry = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (!entry?.isFile() || !sameIdentity(entry, id)) return false;
+  await unlink(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  return true;
+}
+
+// Wraps the primary failure when the directory marker it would otherwise have removed is left
+// behind, naming the marker so the user can delete it; the primary error stays the cause.
+function withMarkerProblem(primary: unknown, markerProblem: string | undefined) {
+  if (markerProblem === undefined) return primary;
+  const report = new Error(
+    `${(primary as Error)?.message ?? String(primary)} Additionally, ${markerProblem}; remove it manually.`,
+  );
+  report.cause = primary;
+  return report;
+}
+
+// Creates a random marker file in the destination directory and keeps it OPEN until
+// publication. Its pathname must still resolve to the same inode immediately before publish:
+// a directory that was replaced or moved — even by a new directory that happens to reuse the
+// old inode number — no longer holds it. The open handle keeps the marker inode allocated, so
+// its number cannot be recycled for an impostor while the download runs. When publication will
+// be a hard link, the marker doubles as the link-support probe, so filesystems that cannot
+// publish atomically fail before any ciphertext egress.
+async function createDirectoryMarker(
+  directory: string,
+  probeLink: boolean,
+): Promise<DirectoryMarker> {
+  const path = join(directory, `.agent-drive-linkprobe-${randomUUID()}`);
+  const handle = await open(
+    path,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+    0o600,
+  );
+  let id: FileIdentity | undefined;
+  // Set only while a probe link WE created may still exist.
+  let linkPath: string | undefined;
   try {
-    const handle = await open(
-      probe,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
-      0o600,
-    );
-    created = true;
-    await handle.close();
-    try {
-      await link(probe, probeLink);
-      linked = true;
-    } catch (error) {
-      throw new Error(
-        `Output directory does not support atomic no-replace publication: ${directory} (${(error as Error).message})`,
-      );
+    const info = await handle.stat({ bigint: true });
+    id = { dev: info.dev, ino: info.ino };
+    if (probeLink) {
+      const candidate = `${path}.link`;
+      try {
+        await link(path, candidate);
+      } catch (error) {
+        // A link() that failed (e.g. EEXIST) created nothing: that pathname is someone
+        // else's and is never touched.
+        const unsupported = new Error(
+          `Output directory does not support atomic no-replace publication: ${directory} (${(error as Error).message})`,
+        );
+        unsupported.cause = error;
+        throw unsupported;
+      }
+      linkPath = candidate;
+      // The probe link is a second name for the marker inode; remove it only while it is.
+      // A failure here fails construction, before any egress.
+      await unlinkIfSameFile(candidate, id);
+      linkPath = undefined;
     }
-  } finally {
-    if (created) await rm(probe, { force: true }).catch(() => undefined);
-    if (linked) await rm(probeLink, { force: true }).catch(() => undefined);
+    return { path, handle, ...id };
+  } catch (error) {
+    // Construction failed before any network request. Remove what this call created, but
+    // never a path that is absent or now names another file (unlinkIfSameFile leaves those
+    // alone), and name every entry that could not be removed instead of hiding it.
+    const leftovers: string[] = [];
+    const remove = async (target: string, identity: FileIdentity) => {
+      try {
+        await unlinkIfSameFile(target, identity);
+      } catch (cleanupError) {
+        leftovers.push(`${target} (${(cleanupError as Error).message})`);
+      }
+    };
+    if (id) {
+      if (linkPath) await remove(linkPath, id);
+      await remove(path, id);
+    } else {
+      // The new marker's identity could not be read, so it cannot be removed safely.
+      leftovers.push(`${path} (its identity could not be verified)`);
+    }
+    await handle.close().catch(() => undefined);
+    if (leftovers.length === 0) throw error;
+    const report = new Error(
+      `${(error as Error)?.message ?? String(error)} Additionally, these download marker files could not be removed; remove them manually: ${leftovers.join('; ')}`,
+    );
+    report.cause = error;
+    throw report;
   }
 }
 
@@ -842,18 +1109,45 @@ export async function downloadShareToFile(
       throw new Error(`Output directory does not exist: ${outputDirectory}`);
     throw error;
   });
-  const parentInfo = await stat(parentReal);
+  const parentInfo = await stat(parentReal, { bigint: true });
+  // The open marker (see createDirectoryMarker) is the second half of the parent identity:
+  // dev/ino alone cannot tell a replaced directory from one that reused the old inode number.
+  let marker: DirectoryMarker | undefined;
   const parentUnchanged = async () => {
-    const [real, current] = await Promise.all([
+    const expectedMarker = marker;
+    const [real, current, markerEntry] = await Promise.all([
       realpath(outputDirectory).catch(() => undefined),
-      stat(parentReal).catch(() => undefined),
+      stat(parentReal, { bigint: true }).catch(() => undefined),
+      expectedMarker
+        ? lstat(expectedMarker.path, { bigint: true }).catch(() => undefined)
+        : undefined,
     ]);
     return (
       real === parentReal &&
       current !== undefined &&
-      current.dev === parentInfo.dev &&
-      current.ino === parentInfo.ino
+      sameIdentity(current, parentInfo) &&
+      (expectedMarker === undefined ||
+        (markerEntry !== undefined &&
+          markerEntry.isFile() &&
+          sameIdentity(markerEntry, expectedMarker)))
     );
+  };
+  // Removes the marker only while its path still names the marker inode (a moved parent or a
+  // substituted entry is left alone rather than deleted by a stale path), then closes it.
+  // Never throws: returns a description naming the marker when the verified marker could not
+  // be removed, so callers can report it without losing their own outcome.
+  const releaseMarker = async (): Promise<string | undefined> => {
+    const current = marker;
+    marker = undefined;
+    if (!current) return undefined;
+    let problem: string | undefined;
+    try {
+      await unlinkIfSameFile(current.path, current);
+    } catch (error) {
+      problem = `the directory marker ${current.path} could not be removed (${(error as Error).message})`;
+    }
+    await current.handle.close().catch(() => undefined);
+    return problem;
   };
   const assertParentUnchanged = async () => {
     if (!(await parentUnchanged())) throw parentChangedError(outputDirectory);
@@ -886,14 +1180,19 @@ export async function downloadShareToFile(
   // Publication is a no-replace hard link unless overwriting an existing regular file. Probe
   // link support now so unsupported filesystems fail before ciphertext egress.
   const willPublishByLink = !(overwrite && expectedDestination);
-  if (willPublishByLink) await assertHardLinkSupported(parentReal);
-  const share = await fetchPublicShare(
-    parsed,
-    options.signal,
-    undefined,
-    options.cipherTransport ?? defaultCipherTransport,
-    options.apiUrl,
-  );
+  marker = await createDirectoryMarker(parentReal, willPublishByLink);
+  let share: Awaited<ReturnType<typeof fetchPublicShare>>;
+  try {
+    share = await fetchPublicShare(
+      parsed,
+      options.signal,
+      undefined,
+      options.cipherTransport ?? defaultCipherTransport,
+      options.apiUrl,
+    );
+  } catch (error) {
+    throw withMarkerProblem(error, await releaseMarker());
+  }
   // Plaintext is staged in a random private directory next to the destination: the helper
   // creates it owner-only (0700 on POSIX, a current-user-only DACL on Windows) and verifies
   // that, so no other local user can read or swap the staged file. Every temporary path stays
@@ -901,7 +1200,7 @@ export async function downloadShareToFile(
   const stagingDir = join(parentReal, `.agent-drive-share-${randomUUID()}`);
   const tempPath = join(stagingDir, 'payload.bin');
   let stagingReady = false;
-  let stagingId: { dev: number; ino: number } | undefined;
+  let stagingId: FileIdentity | undefined;
   // Set the moment the publication operation itself succeeds — BEFORE the pathname
   // verification below. Once link()/rename() has run, the staged inode already has a name at
   // the destination (or was moved there): a watcher that swaps destinationPath before the
@@ -916,11 +1215,11 @@ export async function downloadShareToFile(
   const stagingMatches = async () => {
     const id = stagingId;
     if (id === undefined) return false;
-    const entry = await lstat(stagingDir).then(
+    const entry = await lstat(stagingDir, { bigint: true }).then(
       (s) => (s.isDirectory() && !s.isSymbolicLink() ? s : undefined),
       () => undefined,
     );
-    return entry !== undefined && entry.dev === id.dev && entry.ino === id.ino;
+    return entry !== undefined && sameIdentity(entry, id);
   };
   try {
     await assertParentUnchanged();
@@ -929,7 +1228,16 @@ export async function downloadShareToFile(
     // directory it may have created; rm() on a symlink removes only the link itself.
     stagingReady = true;
     const stagingInfo = await ensurePrivateDirectory(stagingDir);
-    stagingId = { dev: stagingInfo.dev, ino: stagingInfo.ino };
+    // The helper verified the directory with numeric stats; pin its full-precision identity,
+    // accepting it only while it is still the directory the helper verified.
+    const stagingEntry = await lstat(stagingDir, { bigint: true });
+    if (
+      !stagingEntry.isDirectory() ||
+      Number(stagingEntry.dev) !== stagingInfo.dev ||
+      Number(stagingEntry.ino) !== stagingInfo.ino
+    )
+      throw new Error('Staging directory changed during download.');
+    stagingId = { dev: stagingEntry.dev, ino: stagingEntry.ino };
     // Verify the staging path still resolves to the verified inode before creating payload.bin
     // at all — open() resolves the directory by pathname.
     if (!(await stagingMatches())) throw new Error('Staging directory changed during download.');
@@ -959,20 +1267,17 @@ export async function downloadShareToFile(
       bytesWritten += chunk.byteLength;
     }
     await handle.sync();
+    // A replaced parent makes every path below resolve elsewhere; report it as such first.
+    await assertParentUnchanged();
     // The open handle pins the verified inode: the staged path must still resolve to it, and
     // after publication the destination must be that same inode — a swapped staged entry
     // cannot be published under the verified identity. The handle stays open until after the
     // inode checks so cleanup can still scrub the plaintext if unlink cannot be verified.
-    const stagedStat = await handle.stat();
-    const stagedEntry = await lstat(tempPath);
-    if (
-      !stagedEntry.isFile() ||
-      stagedEntry.dev !== stagedStat.dev ||
-      stagedEntry.ino !== stagedStat.ino
-    )
+    const stagedStat = await handle.stat({ bigint: true });
+    const stagedEntry = await lstat(tempPath, { bigint: true });
+    if (!stagedEntry.isFile() || !sameIdentity(stagedEntry, stagedStat))
       throw new Error('Staged plaintext changed during download.');
     if (options.signal?.aborted) throw abortError(options.signal);
-    await assertParentUnchanged();
     if (!(await stagingMatches())) throw new Error('Staging directory changed during download.');
     // Recheck immediately before publication. Residual race, irreducible with Node's APIs:
     // rename(2) cannot compare-and-swap the destination inode, so a same-UID process (the
@@ -984,6 +1289,12 @@ export async function downloadShareToFile(
     // Closing this fully needs dirfd-relative or CAS rename APIs (renameat2/openat2), which
     // Node does not expose — a native addon would require owner approval.
     await assertDestinationUnchanged(destinationPath, expectedDestination);
+    // Last check before publication: the parent path, its dev/ino, AND the open marker inside
+    // it are all still the ones captured before egress. The same residual applies: a same-UID
+    // process can still relocate the parent between this check and link()/rename(); it cannot
+    // be another user (assertTrustedStagingParent), and the post-publication inode check
+    // below still proves which file was published.
+    await assertParentUnchanged();
     if (options.signal?.aborted) throw abortError(options.signal);
     if (overwrite && expectedDestination) {
       await rename(tempPath, destinationPath);
@@ -997,12 +1308,8 @@ export async function downloadShareToFile(
     // published plaintext must NOT be scrubbed: it is already the user's file (wherever the
     // watcher moved it), and truncating it would destroy delivered output.
     committed = true;
-    const published = await lstat(destinationPath);
-    if (
-      !published.isFile() ||
-      published.dev !== stagedStat.dev ||
-      published.ino !== stagedStat.ino
-    ) {
+    const published = await lstat(destinationPath, { bigint: true });
+    if (!published.isFile() || !sameIdentity(published, stagedStat)) {
       // Whatever sits at the destination is NOT the verified staged inode — it belongs to
       // another writer (or was swapped in after publication). It is not ours to remove:
       // deleting it could destroy a file this process never created.
@@ -1015,22 +1322,33 @@ export async function downloadShareToFile(
     // after publication its payload.bin is the same inode as the output file, so there is
     // no separate plaintext copy to scrub, and deleting by path could remove a foreign
     // directory.
-    const stagingIntact = await stagingMatches();
+    // Recursive removal by path needs BOTH the verified parent and the verified staging inode.
+    const stagingIntact = (await parentUnchanged()) && (await stagingMatches());
     // Publication already committed: a close error here must not report failure for a file
     // that is correctly in place.
     await handle.close().catch(() => undefined);
     handle = undefined;
-    let cleanupWarning: string | undefined;
+    const warnings: string[] = [];
     if (stagingIntact) {
       try {
         await rm(stagingDir, { recursive: true, force: true });
       } catch (cleanupError) {
-        cleanupWarning = `Downloaded file was published to ${outputPath}, but removing the plaintext staging directory ${stagingDir} failed: ${(cleanupError as Error).message}`;
+        warnings.push(
+          `removing the plaintext staging directory ${stagingDir} failed: ${(cleanupError as Error).message}`,
+        );
       }
     } else {
-      cleanupWarning = `Downloaded file was published to ${outputPath}, but the staging directory ${stagingDir} was replaced during download and could not be removed.`;
+      warnings.push(
+        `the output or staging directory changed during download, so the staging directory ${stagingDir} was not removed`,
+      );
     }
     stagingReady = false;
+    const markerProblem = await releaseMarker();
+    if (markerProblem) warnings.push(markerProblem);
+    const cleanupWarning =
+      warnings.length > 0
+        ? `Downloaded file was published to ${outputPath}, but ${warnings.join('; and ')}.`
+        : undefined;
     return {
       name: share.metadata.name,
       path: outputPath,
@@ -1039,6 +1357,8 @@ export async function downloadShareToFile(
       ...(cleanupWarning ? { cleanupWarning } : {}),
     };
   } catch (error) {
+    let failure: unknown = error;
+    let markerProblem: string | undefined;
     try {
       await share.cancel();
       if (stagingReady) {
@@ -1062,7 +1382,8 @@ export async function downloadShareToFile(
         const parentIntact = await parentUnchanged();
         let removed = false;
         if (stagingId !== undefined) {
-          if (await stagingMatches()) {
+          // Recursive deletion requires BOTH identities; either one alone is not enough.
+          if (parentIntact && (await stagingMatches())) {
             try {
               await rm(stagingDir, { recursive: true, force: true });
               removed = await lstat(stagingDir).then(
@@ -1089,17 +1410,19 @@ export async function downloadShareToFile(
               `Plaintext may remain; remove it manually. (${(error as Error).message})`,
           );
           report.cause = error;
-          throw report;
+          failure = report;
         }
       }
     } finally {
-      // The payload handle is released on EVERY failure exit — including the cleanup-
-      // failure report thrown above, which previously bypassed the close entirely. Only
-      // the pre-publication path truncates; after commit the staged inode IS the output.
+      // The payload handle is released on EVERY failure exit, including the cleanup-failure
+      // report above. Only the pre-publication path truncates; after commit the staged inode
+      // IS the output.
       if (handle) await handle.close().catch(() => undefined);
       handle = undefined;
+      // After parentIntact was computed above: the marker is removed only if it is still ours.
+      markerProblem = await releaseMarker();
     }
-    throw error;
+    throw withMarkerProblem(failure, markerProblem);
   }
 }
 

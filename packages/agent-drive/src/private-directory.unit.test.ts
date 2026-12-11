@@ -745,23 +745,247 @@ describe('assertTrustedStagingParent Windows', () => {
     const dir = await tempDir();
     const middle = join(dir, '..');
     const grandparent = join(dir, '..', '..');
+    // (OI)(IO) Everyone/FullControl on both ancestors: inherit-only, so not effective on the
+    // directory listing it, and ObjectInherit without ContainerInherit passes through each
+    // container below only as another inherit-only copy — never effective on the middle
+    // directory. Unblocked it would land on files inside staging; the leaf's protected DACL
+    // stops it. (A ContainerInherit grant would instead be EFFECTIVE on the middle directory —
+    // FullControl there lets Everyone replace the leaf — and must reject regardless; see the
+    // companion assertion below.)
+    const chain = (leafProtected: boolean, ancestorAce: string) =>
+      chainFixture([
+        {
+          dir,
+          owner: WINDOWS_SID,
+          protected: leafProtected,
+          aces: `${WINDOWS_SID}|Allow|${FULL}`,
+        },
+        { dir: middle, owner: 'S-1-5-18', aces: `S-1-5-18|Allow|2032127\n${ancestorAce}` },
+        { dir: grandparent, owner: 'S-1-5-18', aces: `S-1-5-18|Allow|2032127\n${ancestorAce}` },
+      ]);
+    const objectInheritOnly = 'S-1-1-0|Allow|2032127|2|2';
+    await assertTrustedStagingParent(dir, {
+      platform: 'win32',
+      run: windowsRunner({ aceLines: chain(true, objectInheritOnly) }).run,
+    });
+    // The same chain without the protected leaf exposes files inside staging.
+    await expect(
+      assertTrustedStagingParent(dir, {
+        platform: 'win32',
+        run: windowsRunner({ aceLines: chain(false, objectInheritOnly) }).run,
+      }),
+    ).rejects.toThrow(/shared writable/u);
+    // Protection of the leaf does not excuse a grant effective on an ancestor that can
+    // replace the leaf: grandparent (OI)(CI)(IO) FullControl is effective on the middle dir.
+    await expect(
+      assertTrustedStagingParent(dir, {
+        platform: 'win32',
+        run: windowsRunner({ aceLines: chain(true, 'S-1-1-0|Allow|2032127|3|2') }).run,
+      }),
+    ).rejects.toThrow(/shared writable/u);
+  });
+
+  it('accepts a distant inherit-only ACE whose flags cannot reach staging', async () => {
+    const dir = await tempDir();
+    const middle = join(dir, '..');
+    const grandparent = join(dir, '..', '..');
     const { run } = windowsRunner({
       aceLines: chainFixture([
-        // The leaf's own DACL is protected: nothing above it was ever inherited, so only
-        // the leaf's explicit ACEs — all trusted here — can reach a staging directory.
-        { dir, owner: WINDOWS_SID, protected: true, aces: `${WINDOWS_SID}|Allow|${FULL}` },
-        {
-          dir: middle,
-          owner: 'S-1-5-18',
-          aces: `S-1-5-18|Allow|2032127\nS-1-1-0|Allow|2032127|3|2`,
-        },
+        { dir, owner: WINDOWS_SID, aces: `${WINDOWS_SID}|Allow|${FULL}` },
+        { dir: middle, owner: 'S-1-5-18', aces: 'S-1-5-18|Allow|2032127' },
         {
           dir: grandparent,
           owner: 'S-1-5-18',
-          aces: `S-1-5-18|Allow|2032127\nS-1-1-0|Allow|2032127|3|2`,
+          aces: [
+            'S-1-5-18|Allow|2032127',
+            // (OI)(IO)(NP): ObjectInherit reaches leaf objects only, and NoPropagateInherit
+            // cuts that reach to files directly inside the grandparent — never files
+            // inside a staging subdirectory two levels down. Cannot expose plaintext.
+            'S-1-1-0|Allow|2032127|2|3',
+          ].join('\n'),
         },
       ]),
     });
     await assertTrustedStagingParent(dir, { platform: 'win32', run });
+  });
+
+  // An (OI)(IO)(NP) grant on the staging parent never reaches staging (a container) or its
+  // files (grandchildren), but it IS effective on files directly inside the parent — the
+  // download's open directory marker. Rights that can delete, replace, or re-permission that
+  // marker reject; data/attribute writes on an empty marker are harmless.
+  it.each([
+    ['FullControl', 2032127, true],
+    ['Delete', 0x10000, true],
+    ['ChangePermissions', 0x40000, true],
+    ['TakeOwnership', 0x80000, true],
+    ['GenericAll', 0x10000000, true],
+    ['Write (data and attributes only)', 278, false],
+  ] as const)(
+    'checks an ObjectInherit+NoPropagate %s ACE on the staging parent against its marker',
+    async (_label, rights, rejects) => {
+      const dir = await tempDir();
+      const { run } = windowsRunner({
+        aceLines: chainFixture([
+          {
+            dir,
+            owner: WINDOWS_SID,
+            aces: [`${WINDOWS_SID}|Allow|${FULL}`, `S-1-1-0|Allow|${rights}|2|3`].join('\n'),
+          },
+        ]),
+      });
+      const check = assertTrustedStagingParent(dir, { platform: 'win32', run });
+      if (rejects) await expect(check).rejects.toThrow(/shared writable/u);
+      else await check;
+    },
+  );
+
+  it('rejects an unbounded ObjectInherit ACE that reaches files inside staging', async () => {
+    const dir = await tempDir();
+    const middle = join(dir, '..');
+    const grandparent = join(dir, '..', '..');
+    const { run } = windowsRunner({
+      aceLines: chainFixture([
+        { dir, owner: WINDOWS_SID, aces: `${WINDOWS_SID}|Allow|${FULL}` },
+        { dir: middle, owner: 'S-1-5-18', aces: 'S-1-5-18|Allow|2032127' },
+        {
+          dir: grandparent,
+          owner: 'S-1-5-18',
+          aces: [
+            'S-1-5-18|Allow|2032127',
+            // (OI)(IO) without NP propagates to leaf objects at every depth — including
+            // files created inside the staging directory before its DACL is reset.
+            'S-1-1-0|Allow|2032127|2|2',
+          ].join('\n'),
+        },
+      ]),
+    });
+    await expect(assertTrustedStagingParent(dir, { platform: 'win32', run })).rejects.toThrow(
+      /shared writable/u,
+    );
+  });
+
+  it('rejects a ContainerInherit+NoPropagate ACE that lands on a chain directory', async () => {
+    const dir = await tempDir();
+    const middle = join(dir, '..');
+    const grandparent = join(dir, '..', '..');
+    const { run } = windowsRunner({
+      aceLines: chainFixture([
+        { dir, owner: WINDOWS_SID, aces: `${WINDOWS_SID}|Allow|${FULL}` },
+        { dir: middle, owner: 'S-1-5-18', aces: 'S-1-5-18|Allow|2032127' },
+        {
+          dir: grandparent,
+          owner: 'S-1-5-18',
+          aces: [
+            'S-1-5-18|Allow|2032127',
+            // (CI)(IO)(NP) reaches only the immediate child container — which here is a
+            // directory ON the staging path. Write rights there allow renaming the next
+            // path component, so the cutoff does not make it safe.
+            'S-1-1-0|Allow|2032127|1|3',
+          ].join('\n'),
+        },
+      ]),
+    });
+    await expect(assertTrustedStagingParent(dir, { platform: 'win32', run })).rejects.toThrow(
+      /shared writable/u,
+    );
+  });
+
+  // Rights decimals: 4 = AddSubdirectory, 64 = DeleteChild, 65536 = Delete,
+  // -1610612736 = GenericRead|GenericExecute ([int] of 0xA0000000).
+  // Flags (.NET order): inheritance 1 = ContainerInherit, 2 = ObjectInherit;
+  // propagation 1 = NoPropagateInherit, 2 = InheritOnly.
+  function threeLevel(grandparentAce: string, leafAce?: string) {
+    return (dir: string) =>
+      chainFixture([
+        {
+          dir,
+          owner: WINDOWS_SID,
+          aces: [`${WINDOWS_SID}|Allow|${FULL}`, ...(leafAce ? [leafAce] : [])].join('\n'),
+        },
+        { dir: join(dir, '..'), owner: 'S-1-5-18', aces: 'S-1-5-18|Allow|2032127' },
+        {
+          dir: join(dir, '..', '..'),
+          owner: 'S-1-5-18',
+          aces: `S-1-5-18|Allow|2032127\n${grandparentAce}`,
+        },
+      ]);
+  }
+
+  it.each([
+    ['a distant non-inheriting add-subdirectory ACE (stock C:\\ AD grant)', 'S-1-5-11|Allow|4|0|0'],
+    [
+      'an add-subdirectory ACE that NoPropagate stops on a non-leaf ancestor',
+      'S-1-1-0|Allow|4|1|3',
+    ],
+    ['inherited generic read/execute for Users', 'S-1-5-32-545|Allow|-1610612736|3|2'],
+  ])('accepts %s', async (_name, ace) => {
+    const dir = await tempDir();
+    const { run } = windowsRunner({ aceLines: threeLevel(ace)(dir) });
+    await assertTrustedStagingParent(dir, { platform: 'win32', run });
+  });
+
+  it.each([
+    ['a distant non-inheriting delete-child ACE on the ancestor itself', 'S-1-1-0|Allow|64|0|0'],
+    ['a propagated child delete ACE reaching the chain', 'S-1-1-0|Allow|65536|1|2'],
+    ['the same add-subdirectory ACE without the NoPropagate cutoff', 'S-1-1-0|Allow|4|1|2'],
+  ])('rejects %s', async (_name, ace) => {
+    const dir = await tempDir();
+    const { run } = windowsRunner({ aceLines: threeLevel(ace)(dir) });
+    await expect(assertTrustedStagingParent(dir, { platform: 'win32', run })).rejects.toThrow(
+      /shared writable/u,
+    );
+  });
+
+  it('rejects an add-subdirectory ACE effective on the staging parent itself', async () => {
+    const dir = await tempDir();
+    const { run } = windowsRunner({
+      aceLines: threeLevel('S-1-5-18|Allow|2032127|0|0', 'S-1-5-11|Allow|4|0|0')(dir),
+    });
+    await expect(assertTrustedStagingParent(dir, { platform: 'win32', run })).rejects.toThrow(
+      /shared writable/u,
+    );
+  });
+
+  it('a protected middle directory cuts off a propagating grandparent delete ACE', async () => {
+    const dir = await tempDir();
+    const { run } = windowsRunner({
+      aceLines: chainFixture([
+        { dir, owner: WINDOWS_SID, aces: `${WINDOWS_SID}|Allow|${FULL}` },
+        {
+          dir: join(dir, '..'),
+          owner: 'S-1-5-18',
+          protected: true,
+          aces: 'S-1-5-18|Allow|2032127',
+        },
+        {
+          dir: join(dir, '..', '..'),
+          owner: 'S-1-5-18',
+          aces: 'S-1-5-18|Allow|2032127\nS-1-1-0|Allow|65536|3|2',
+        },
+      ]),
+    });
+    await assertTrustedStagingParent(dir, { platform: 'win32', run });
+  });
+
+  it('rejects narrow change-permission and delete rights, not just FullControl', async () => {
+    const dir = await tempDir();
+    const { run } = windowsRunner({
+      aceLines: chainFixture([
+        {
+          dir,
+          owner: WINDOWS_SID,
+          aces: [
+            `${WINDOWS_SID}|Allow|${FULL}`,
+            // Delete (0x10000) | WriteDac (0x40000): no data-write bit, but deleting
+            // staging entries and rewriting the DACL are exactly the tampering rights
+            // the read-only mask must not excuse.
+            'S-1-1-0|Allow|327680|3|2',
+          ].join('\n'),
+        },
+      ]),
+    });
+    await expect(assertTrustedStagingParent(dir, { platform: 'win32', run })).rejects.toThrow(
+      /shared writable/u,
+    );
   });
 });

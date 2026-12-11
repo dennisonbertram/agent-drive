@@ -5,6 +5,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
@@ -12,7 +13,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { webcrypto } from 'node:crypto';
 import { EventEmitter, getEventListeners } from 'node:events';
 import { Readable, Writable } from 'node:stream';
@@ -24,6 +25,9 @@ import {
   downloadShareToStream,
   downloadShareToText,
   createCipherTransport,
+  CIPHER_BODY_IDLE_TIMEOUT_MS,
+  CIPHER_CONNECT_TIMEOUT_MS,
+  CIPHER_RESPONSE_HEADER_TIMEOUT_MS,
   parseShareUrl,
   type CipherLookupAll,
   type CipherTransport,
@@ -99,6 +103,9 @@ vi.mock('node:https', async (importOriginal) => {
 // helper's verification and share-download's open() of payload.bin. Inert unless a test
 // installs the hook.
 const privateDirectoryHooks = vi.hoisted(() => ({
+  // Fires after ciphertext egress began and the directory marker exists, immediately before
+  // the staging directory is created.
+  beforeEnsure: undefined as undefined | ((path: string) => void | Promise<void>),
   afterEnsure: undefined as undefined | ((path: string) => void | Promise<void>),
 }));
 
@@ -107,6 +114,7 @@ vi.mock('./private-directory.js', async (importOriginal) => {
   return {
     ...actual,
     ensurePrivateDirectory: async (path: string) => {
+      await privateDirectoryHooks.beforeEnsure?.(path);
       const info = await actual.ensurePrivateDirectory(path);
       await privateDirectoryHooks.afterEnsure?.(path);
       return info;
@@ -132,10 +140,50 @@ const fileHandleHooks = vi.hoisted(() => ({
     | undefined,
 }));
 
+// Deterministic barrier at a real seam: holds the FIRST plaintext write to payload.bin. When
+// `writing` resolves (with the payload path), staging is created, verified, and open, and the
+// download is blocked before publication until the test calls release(). No timing sleeps.
+function holdFirstPayloadWrite() {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let reached!: (path: string) => void;
+  const writing = new Promise<string>((resolve) => (reached = resolve));
+  fileHandleHooks.afterOpen = (path, handle) => {
+    if (!path.endsWith('payload.bin')) return;
+    const target = handle as unknown as { write: (...args: unknown[]) => Promise<unknown> };
+    const original = target.write.bind(target);
+    let held = false;
+    target.write = async (...args: unknown[]) => {
+      if (!held) {
+        held = true;
+        reached(path);
+        await released;
+      }
+      return await original(...args);
+    };
+  };
+  return { writing, release };
+}
+
+// Lets a test make one unlink() fail (e.g. the directory marker's). Inert unless armed.
+const unlinkHooks = vi.hoisted(() => ({
+  beforeUnlink: undefined as undefined | ((path: string) => void | Promise<void>),
+  // Lets a test make one lstat() fail with a non-ENOENT error. Inert unless armed.
+  beforeLstat: undefined as undefined | ((path: string) => void | Promise<void>),
+}));
+
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...actual,
+    unlink: (async (path: Parameters<typeof actual.unlink>[0]) => {
+      await unlinkHooks.beforeUnlink?.(String(path));
+      await actual.unlink(path);
+    }) as typeof actual.unlink,
+    lstat: (async (path: Parameters<typeof actual.lstat>[0], options?: { bigint?: boolean }) => {
+      await unlinkHooks.beforeLstat?.(String(path));
+      return await actual.lstat(path, options as never);
+    }) as typeof actual.lstat,
     link: (async (
       existingPath: Parameters<typeof actual.link>[0],
       newPath: Parameters<typeof actual.link>[1],
@@ -161,11 +209,15 @@ const SHARE_ID = 'abcdefghijklmnopqrstuv';
 const dirs: string[] = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
+  privateDirectoryHooks.beforeEnsure = undefined;
   privateDirectoryHooks.afterEnsure = undefined;
   publicationHooks.afterLink = undefined;
   publicationHooks.beforeLink = undefined;
   fileHandleHooks.afterOpen = undefined;
+  unlinkHooks.beforeUnlink = undefined;
+  unlinkHooks.beforeLstat = undefined;
   await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
 
@@ -361,13 +413,14 @@ describe('share download URL policy', () => {
     // refused pre-egress — the cross-port exception belongs to storage only, and only
     // behind a trusted metadata source.
     const httpsShareUrl = `https://127.0.0.1:9999/s/${SHARE_ID}#k=${fileKey}`;
-    const seen: Array<{ href: string; allowPrivate?: boolean }> = [];
+    const seen: Array<{ href: string; allowPrivate?: boolean; atMostOnce?: boolean }> = [];
     const transport: CipherTransport = async (target, _signal, options) => {
       seen.push({
         href: target.href,
         ...(options?.allowPrivateAddresses !== undefined
           ? { allowPrivate: options.allowPrivateAddresses }
           : {}),
+        ...(options?.sendAtMostOnce !== undefined ? { atMostOnce: options.sendAtMostOnce } : {}),
       });
       return {
         ok: true,
@@ -384,7 +437,10 @@ describe('share download URL policy', () => {
         cipherTransport: transport,
       }),
     ).rejects.toThrow(/public HTTPS origin/u);
-    expect(seen).toEqual([{ href: 'https://127.0.0.1:9999/api/shares/abcdefghijklmnopqrstuv' }]);
+    // The metered metadata GET is always marked send-at-most-once.
+    expect(seen).toEqual([
+      { href: 'https://127.0.0.1:9999/api/shares/abcdefghijklmnopqrstuv', atMostOnce: true },
+    ]);
   });
 
   it.each([
@@ -1290,6 +1346,259 @@ describe('pinned cipher transport', () => {
     fake.respond(fakeResponse(200, new Uint8Array([7])));
     await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
   });
+
+  it('falls back when every attempt stalls before connecting', async () => {
+    vi.useFakeTimers();
+    const fake = fakeRequest();
+    const destroyed: string[] = [];
+    const request = ((url: unknown, options: unknown, callback?: unknown) => {
+      const req = fake.request(url as never, options as never, callback as never);
+      const original = req.destroy.bind(req);
+      req.destroy = ((error?: Error) => {
+        destroyed.push('destroyed');
+        return original(error);
+      }) as typeof req.destroy;
+      return req;
+    }) as NonNullable<CipherTransportDeps['request']>;
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf(
+        { address: '93.184.216.34', family: 4 },
+        { address: '93.184.216.35', family: 4 },
+      ),
+      request,
+    });
+    const pending = transport(cipherUrl, undefined);
+    const assertion = expect(pending).rejects.toThrow(/connection timed out/u);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.calls).toHaveLength(1);
+    // The first attempt never emits socket/secureConnect/response: the connect deadline
+    // destroys it and the exchange falls back to the second validated answer, which
+    // stalls the same way and settles the rejection — bounded, no caller signal needed.
+    await vi.advanceTimersByTimeAsync(CIPHER_CONNECT_TIMEOUT_MS + 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.calls).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(CIPHER_CONNECT_TIMEOUT_MS + 1);
+    await assertion;
+    expect(destroyed).toHaveLength(2);
+  });
+
+  it('falls back when an attempt connects but never answers with headers', async () => {
+    vi.useFakeTimers();
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf(
+        { address: '93.184.216.34', family: 4 },
+        { address: '93.184.216.35', family: 4 },
+      ),
+      request: fake.request,
+    });
+    const pending = transport(cipherUrl, undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.calls).toHaveLength(1);
+    // TCP+TLS completes on the first attempt, then the server never sends a status line:
+    // the headers deadline — not the connect deadline — must fire and fall back.
+    const socket0 = new EventEmitter();
+    fake.reqs[0]!.emit('socket', socket0);
+    socket0.emit('secureConnect');
+    await vi.advanceTimersByTimeAsync(CIPHER_RESPONSE_HEADER_TIMEOUT_MS + 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.calls).toHaveLength(2);
+    const socket1 = new EventEmitter();
+    fake.reqs[1]!.emit('socket', socket1);
+    socket1.emit('secureConnect');
+    fake.respond(fakeResponse(200, new Uint8Array([3])));
+    await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
+  });
+
+  it('destroys a stalled response body instead of hanging or falling back', async () => {
+    vi.useFakeTimers();
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf({ address: '93.184.216.34', family: 4 }),
+      request: fake.request,
+    });
+    const pending = transport(cipherUrl, undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    const res = new Readable({ read() {} });
+    (res as { statusCode?: number }).statusCode = 200;
+    fake.respond(res);
+    const reply = await pending;
+    expect(reply.ok).toBe(true);
+    expect(reply.body).not.toBeNull();
+    const reader = reply.body!.getReader();
+    res.push(Buffer.from('partial-body'));
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(Buffer.from(first.value!).toString()).toBe('partial-body');
+    // A read is outstanding and no further bytes ever arrive: the inactivity deadline
+    // destroys request and response and the error surfaces through the body stream — no
+    // fallback, no hang.
+    const reqDestroyed = vi.spyOn(fake.reqs[0]!, 'destroy');
+    const stalled = expect(reader.read()).rejects.toThrow(/body stalled/u);
+    await vi.advanceTimersByTimeAsync(CIPHER_BODY_IDLE_TIMEOUT_MS + 1);
+    await stalled;
+    expect(res.destroyed).toBe(true);
+    expect(reqDestroyed).toHaveBeenCalled();
+    expect(fake.calls).toHaveLength(1);
+    // Nothing is left armed once the stall settled.
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('lets a continuously progressing body finish past the inactivity deadline', async () => {
+    vi.useFakeTimers();
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf({ address: '93.184.216.34', family: 4 }),
+      request: fake.request,
+    });
+    const pending = transport(cipherUrl, undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    const res = new Readable({ read() {} });
+    (res as { statusCode?: number }).statusCode = 200;
+    fake.respond(res);
+    const reply = await pending;
+    expect(reply.body).not.toBeNull();
+    const reader = reply.body!.getReader();
+    const received: number[] = [];
+    res.push(Buffer.from([1, 2]));
+    res.push(Buffer.from([3]));
+    // Advancing almost the full window between chunks must never fire the inactivity
+    // deadline, and the stream completes normally at EOF.
+    for (let round = 0; round < 3; round++) {
+      await vi.advanceTimersByTimeAsync(CIPHER_BODY_IDLE_TIMEOUT_MS - 1000);
+      const { done, value } = await reader.read();
+      expect(done).toBe(false);
+      received.push(...value!);
+      res.push(Buffer.from([round + 4]));
+    }
+    res.push(null);
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      received.push(...value!);
+    }
+    expect(received).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
+  it('never blames the upstream while the consumer is paused on backpressure', async () => {
+    vi.useFakeTimers();
+    const fake = fakeRequest();
+    const transport = createCipherTransport({
+      lookupAll: lookupAllOf({ address: '93.184.216.34', family: 4 }),
+      request: fake.request,
+    });
+    const pending = transport(cipherUrl, undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    const res = new Readable({ read() {} });
+    (res as { statusCode?: number }).statusCode = 200;
+    fake.respond(res);
+    const reply = await pending;
+    const reader = reply.body!.getReader();
+    res.push(Buffer.from([1]));
+    expect(Array.from((await reader.read()).value!)).toEqual([1]);
+    // The consumer stops reading (a slow disk or a blocked stdout) for several idle
+    // windows while the upstream also sends nothing: no read is outstanding, so no
+    // deadline runs and nothing is destroyed.
+    const reqDestroyed = vi.spyOn(fake.reqs[0]!, 'destroy');
+    await vi.advanceTimersByTimeAsync(CIPHER_BODY_IDLE_TIMEOUT_MS * 3);
+    expect(res.destroyed).toBe(false);
+    expect(reqDestroyed).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    // Reading resumes and the body completes normally.
+    res.push(Buffer.from([2]));
+    res.push(null);
+    const rest: number[] = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      rest.push(...value!);
+    }
+    expect(rest).toEqual([2]);
+  });
+
+  describe('sendAtMostOnce (metered metadata request)', () => {
+    const twoAnswers = lookupAllOf(
+      { address: '93.184.216.34', family: 4 },
+      { address: '93.184.216.35', family: 4 },
+    );
+    // A socket that is still connecting until the test emits 'connect'.
+    const connectingSocket = () => Object.assign(new EventEmitter(), { connecting: true });
+
+    it('is never sent to a second address after the socket connected and errored', async () => {
+      const fake = fakeRequest();
+      const transport = createCipherTransport({ lookupAll: twoAnswers, request: fake.request });
+      const pending = transport(cipherUrl, undefined, { sendAtMostOnce: true });
+      await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+      const socket = connectingSocket();
+      fake.reqs[0]!.emit('socket', socket);
+      socket.emit('connect');
+      fake.reqs[0]!.emit('error', new Error('socket hang up'));
+      await expect(pending).rejects.toThrow(/socket hang up/u);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(fake.calls).toHaveLength(1);
+    });
+
+    it.each(['error', 'close'] as const)(
+      'is never resent after a connected attempt ends by %s with no response',
+      async (ending) => {
+        const fake = fakeRequest();
+        const transport = createCipherTransport({ lookupAll: twoAnswers, request: fake.request });
+        const pending = transport(cipherUrl, undefined, { sendAtMostOnce: true });
+        await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+        // A socket handed over already connected counts as able to transmit.
+        fake.reqs[0]!.emit('socket', new EventEmitter());
+        if (ending === 'error') fake.reqs[0]!.emit('error', new Error('reset'));
+        else fake.reqs[0]!.emit('close');
+        await expect(pending).rejects.toThrow(/reset|closed before a response/u);
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(fake.calls).toHaveLength(1);
+      },
+    );
+
+    it('is never resent after a header timeout on a connected attempt', async () => {
+      vi.useFakeTimers();
+      const fake = fakeRequest();
+      const transport = createCipherTransport({ lookupAll: twoAnswers, request: fake.request });
+      const pending = transport(cipherUrl, undefined, { sendAtMostOnce: true });
+      const assertion = expect(pending).rejects.toThrow(/headers timed out/u);
+      await vi.advanceTimersByTimeAsync(0);
+      const socket = connectingSocket();
+      fake.reqs[0]!.emit('socket', socket);
+      socket.emit('connect');
+      socket.emit('secureConnect');
+      await vi.advanceTimersByTimeAsync(CIPHER_RESPONSE_HEADER_TIMEOUT_MS + 1);
+      await assertion;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fake.calls).toHaveLength(1);
+    });
+
+    it('still falls back when the first attempt failed before its socket connected', async () => {
+      const fake = fakeRequest();
+      const transport = createCipherTransport({ lookupAll: twoAnswers, request: fake.request });
+      const pending = transport(cipherUrl, undefined, { sendAtMostOnce: true });
+      await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+      fake.reqs[0]!.emit('socket', connectingSocket());
+      fake.reqs[0]!.emit('error', new Error('ECONNREFUSED'));
+      await vi.waitFor(() => expect(fake.calls).toHaveLength(2));
+      expect(pinnedOf(fake.calls[1]!.options)).toEqual([[null, '93.184.216.35', 4]]);
+      fake.respond(fakeResponse(200, new Uint8Array([1])));
+      await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
+    });
+
+    it('still falls back on a connect timeout before the socket connected', async () => {
+      vi.useFakeTimers();
+      const fake = fakeRequest();
+      const transport = createCipherTransport({ lookupAll: twoAnswers, request: fake.request });
+      const pending = transport(cipherUrl, undefined, { sendAtMostOnce: true });
+      await vi.advanceTimersByTimeAsync(0);
+      fake.reqs[0]!.emit('socket', connectingSocket());
+      await vi.advanceTimersByTimeAsync(CIPHER_CONNECT_TIMEOUT_MS + 1);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fake.calls).toHaveLength(2);
+      fake.respond(fakeResponse(200, new Uint8Array([1])));
+      await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
+    });
+  });
 });
 
 describe('downloadShareToFile publication', () => {
@@ -1363,21 +1672,194 @@ describe('downloadShareToFile publication', () => {
     expect(await readdir(real)).toHaveLength(0);
   });
 
-  it('detects the output directory being replaced during the download', async () => {
-    const { url, ciphertext } = await fixture('data');
-    const dir = await tempDir();
-    const out = join(dir, 'out.txt');
-    stubFetch(async (u) => {
-      if (u.includes('/api/shares/')) {
-        // Replace the directory (new inode) while the metadata request is in flight.
-        await rm(dir, { recursive: true, force: true });
-        await mkdir(dir);
-        return json(200, metadataBody(ciphertext.length, 'https://storage.public-cdn.io/x'));
+  // 'removed and recreated' can hand the new directory the old inode number on some
+  // filesystems — the case the dev/ino check alone missed in CI. The open marker catches both.
+  it.each(['renamed aside', 'removed and recreated'] as const)(
+    'detects the output directory being %s while plaintext is staged',
+    async (mode) => {
+      const { url, ciphertext } = await fixture('data');
+      const base = await tempDir();
+      const dir = join(base, 'out');
+      await mkdir(dir);
+      const moved = join(base, 'moved');
+      const out = join(dir, 'out.txt');
+      okShareFetch(ciphertext);
+      const gate = holdFirstPayloadWrite();
+      const pending = downloadShareToFile(url, out);
+      const assertion = expect(pending).rejects.toThrow(/changed/u);
+      await gate.writing;
+      if (mode === 'renamed aside') await rename(dir, moved);
+      else await rm(dir, { recursive: true, force: true });
+      await mkdir(dir);
+      gate.release();
+      await assertion;
+      // Nothing was published into, or left behind in, the replacement directory.
+      expect(await readdir(dir)).toEqual([]);
+      if (mode === 'renamed aside') {
+        // The original directory was not published into either, and its staged payload was
+        // scrubbed through the open handle. Its marker is left behind rather than removed
+        // through a path that no longer names it.
+        const left = await readdir(moved);
+        expect(left).not.toContain('out.txt');
+        const staged = left.find((name) => name.startsWith('.agent-drive-share-'));
+        if (staged !== undefined) {
+          const payload = await readFile(join(moved, staged, 'payload.bin')).catch(() => undefined);
+          expect(payload === undefined || payload.byteLength === 0).toBe(true);
+        }
       }
-      return new Response(ciphertext, { status: 200 });
+    },
+  );
+
+  it('removes its directory marker on success and on a pre-staging failure', async () => {
+    const { url, ciphertext } = await fixture('marker cleanup');
+    const dir = await tempDir();
+    okShareFetch(ciphertext);
+    await downloadShareToFile(url, join(dir, 'ok.txt'));
+    expect((await readdir(dir)).filter((n) => n.includes('agent-drive'))).toEqual([]);
+    stubFetch(() => {
+      throw new Error('metadata unavailable');
     });
-    await expect(downloadShareToFile(url, out)).rejects.toThrow(/changed/u);
-    expect((await readdir(dir)).filter((n) => n.includes('agent-drive'))).toHaveLength(0);
+    await expect(downloadShareToFile(url, join(dir, 'fail.txt'))).rejects.toThrow(
+      /metadata unavailable|fetch|share/iu,
+    );
+    expect((await readdir(dir)).filter((n) => n.includes('agent-drive'))).toEqual([]);
+  });
+
+  const isMarker = (name: string) =>
+    name.startsWith('.agent-drive-linkprobe-') && !name.endsWith('.link');
+  const failMarkerUnlink = () => {
+    unlinkHooks.beforeUnlink = (path) => {
+      if (isMarker(basename(path)))
+        throw Object.assign(new Error('synthetic EPERM'), { code: 'EPERM' });
+    };
+  };
+
+  it('reports a verified marker it could not remove, by location, keeping the primary cause', async () => {
+    const { url } = await fixture('unused');
+    const dir = await tempDir();
+    stubFetch(() => {
+      throw new Error('metadata unavailable');
+    });
+    failMarkerUnlink();
+    let failure = undefined as Error | undefined;
+    await downloadShareToFile(url, join(dir, 'fail.txt')).catch((error: Error) => {
+      failure = error;
+    });
+    const marker = (await readdir(dir)).find(isMarker);
+    expect(marker).toBeDefined();
+    expect(failure?.message).toContain(join(await realpath(dir), marker!));
+    expect(failure?.message).toMatch(/synthetic EPERM/u);
+    // The primary failure stays the cause (it may itself wrap the stubbed error).
+    expect(failure?.cause).toBeDefined();
+    expect(String((failure?.cause as Error).message)).toMatch(/metadata unavailable|fetch|share/iu);
+  });
+
+  it('reports a marker it could not remove after a successful download as a cleanup warning', async () => {
+    const { url, ciphertext } = await fixture('marker warning');
+    const dir = await tempDir();
+    okShareFetch(ciphertext);
+    failMarkerUnlink();
+    const result = await downloadShareToFile(url, join(dir, 'ok.txt'));
+    expect(await readFile(join(dir, 'ok.txt'), 'utf8')).toBe('marker warning');
+    const marker = (await readdir(dir)).find(isMarker);
+    expect(marker).toBeDefined();
+    expect(result.cleanupWarning).toContain(join(await realpath(dir), marker!));
+  });
+
+  it('never unlinks a marker path that was substituted during the download', async () => {
+    const { url, ciphertext } = await fixture('substituted marker');
+    const dir = await tempDir();
+    okShareFetch(ciphertext);
+    const gate = holdFirstPayloadWrite();
+    const pending = downloadShareToFile(url, join(dir, 'out.txt'));
+    const assertion = expect(pending).rejects.toThrow(/changed|could not be fully removed/u);
+    await gate.writing;
+    const marker = (await readdir(dir)).find(isMarker);
+    expect(marker).toBeDefined();
+    // Another file now holds the marker's name: it is not ours and must survive cleanup.
+    await rm(join(dir, marker!));
+    await writeFile(join(dir, marker!), 'foreign');
+    gate.release();
+    await assertion;
+    expect(await readFile(join(dir, marker!), 'utf8')).toBe('foreign');
+    await expect(stat(join(dir, 'out.txt'))).rejects.toThrow();
+  });
+
+  // Marker construction failures: each must fail before any network request, keep the
+  // original error as the cause, and name every marker file left behind.
+  const synthetic = (code: string) =>
+    Object.assign(new Error(`synthetic ${code}`), { code }) as NodeJS.ErrnoException;
+  async function failConstruction() {
+    const { url, ciphertext } = await fixture('never fetched');
+    const dir = await tempDir();
+    const calls = okShareFetch(ciphertext);
+    let failure = undefined as Error | undefined;
+    await downloadShareToFile(url, join(dir, 'out.txt')).then(
+      () => undefined,
+      (error: Error) => {
+        failure = error;
+      },
+    );
+    expect(failure).toBeDefined();
+    expect(calls).toHaveLength(0);
+    return { failure: failure!, dir, real: await realpath(dir), names: await readdir(dir) };
+  }
+
+  it('fails before egress and names the probe link it could not remove', async () => {
+    unlinkHooks.beforeUnlink = (path) => {
+      if (path.endsWith('.link')) throw synthetic('EPERM');
+    };
+    const { failure, real, names } = await failConstruction();
+    // The marker's primary name was removed; only the probe link survives, and it is named.
+    expect(names).toHaveLength(1);
+    expect(names[0]).toMatch(/^\.agent-drive-linkprobe-.*\.link$/u);
+    expect(failure.message).toContain(join(real, names[0]!));
+    expect((failure.cause as Error).message).toBe('synthetic EPERM');
+  });
+
+  it('names both the probe link and the marker when neither can be removed', async () => {
+    unlinkHooks.beforeUnlink = (path) => {
+      if (basename(path).startsWith('.agent-drive-linkprobe-')) throw synthetic('EPERM');
+    };
+    const { failure, real, names } = await failConstruction();
+    const marker = names.find(isMarker);
+    const probe = names.find((name) => name.endsWith('.link'));
+    expect(marker).toBeDefined();
+    expect(probe).toBeDefined();
+    expect(failure.message).toContain(join(real, marker!));
+    expect(failure.message).toContain(join(real, probe!));
+    expect((failure.cause as Error).message).toBe('synthetic EPERM');
+  });
+
+  it('treats a non-ENOENT lstat of the probe link as a failure, not as absent', async () => {
+    unlinkHooks.beforeLstat = (path) => {
+      if (path.endsWith('.link')) throw synthetic('EACCES');
+    };
+    const unlinked: string[] = [];
+    unlinkHooks.beforeUnlink = (path) => {
+      unlinked.push(basename(path));
+    };
+    const { failure, real, names } = await failConstruction();
+    // The unverifiable probe link was never unlinked and is named; the marker was removed.
+    expect(unlinked.some((name) => name.endsWith('.link'))).toBe(false);
+    const probe = names.find((name) => name.endsWith('.link'));
+    expect(probe).toBeDefined();
+    expect(names.find(isMarker)).toBeUndefined();
+    expect(failure.message).toContain(join(real, probe!));
+    expect(failure.message).toMatch(/synthetic EACCES/u);
+    expect((failure.cause as Error).message).toBe('synthetic EACCES');
+  });
+
+  it('keeps the link failure as the cause and removes the marker when probing fails', async () => {
+    publicationHooks.beforeLink = (_existing, newPath) => {
+      if (newPath.endsWith('.link')) throw synthetic('EXDEV');
+    };
+    const { failure, names } = await failConstruction();
+    expect(failure.message).toMatch(/does not support atomic no-replace publication/u);
+    expect((failure.cause as Error).message).toBe('synthetic EXDEV');
+    // Nothing was left behind, so nothing extra is reported.
+    expect(names).toEqual([]);
+    expect(failure.message).not.toMatch(/could not be removed/u);
   });
 
   it('reports plaintext staging cleanup failure with the primary error as cause', async () => {
@@ -1385,31 +1867,29 @@ describe('downloadShareToFile publication', () => {
     const dir = await tempDir();
     const out = join(dir, 'out.txt');
     await writeFile(out, 'old');
-    let pulls = 0;
-    // ReadableStream calls pull() eagerly to fill its queue, so the first pull runs before the
-    // staging directory exists. The second pull only fires after the ciphertext chunk was
-    // consumed — i.e. after open() — so locking the directory there fails publication and
-    // staging cleanup while leaving the primary failure as the rename error.
-    const stream = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        pulls += 1;
-        if (pulls === 1) {
-          controller.enqueue(ciphertext);
-          return;
-        }
-        await chmod(dir, 0o555);
-        controller.close();
-      },
-    });
-    okShareFetch(ciphertext, { body: () => new Response(stream, { status: 200 }) });
-    let failure: Error | undefined;
+    okShareFetch(ciphertext);
+    // Lock the directory read-only at the first plaintext write — staging exists and
+    // payload.bin is open — so publication (the rename) fails first and staging cleanup then
+    // fails too, leaving the rename error as the primary cause.
+    const gate = holdFirstPayloadWrite();
+    // Assigned in a callback, so the declared type must survive control-flow narrowing.
+    let failure = undefined as Error | undefined;
     try {
-      await downloadShareToFile(url, out, { overwrite: true });
-    } catch (error) {
-      failure = error as Error;
+      const pending = downloadShareToFile(url, out, { overwrite: true });
+      const settled = pending.then(
+        () => undefined,
+        (error: unknown) => {
+          failure = error as Error;
+        },
+      );
+      await gate.writing;
+      await chmod(dir, 0o555);
+      gate.release();
+      await settled;
     } finally {
       await chmod(dir, 0o755);
     }
+    expect(await readFile(out, 'utf8')).toBe('old');
     expect(failure?.message).toMatch(/staging directory could not be fully removed/u);
     expect(failure?.message).toContain('.agent-drive-share-');
     expect((failure as { cause?: Error } | undefined)?.cause?.message).toMatch(
@@ -1429,24 +1909,19 @@ describe('downloadShareToFile publication', () => {
     await mkdir(parent);
     const out = join(parent, 'out.txt');
     const moved = join(dir, 'parent-moved');
-    let pulls = 0;
-    const stream = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        pulls += 1;
-        if (pulls === 1) {
-          controller.enqueue(ciphertext);
-          return;
-        }
-        // The parent directory is renamed after the staging file was opened: rm() on the old
-        // staging path cannot reach the plaintext, which now lives under the moved directory.
-        await rename(parent, moved);
-        controller.close();
-      },
-    });
-    okShareFetch(ciphertext, { body: () => new Response(stream, { status: 200 }) });
-    await expect(downloadShareToFile(url, out)).rejects.toThrow(
+    okShareFetch(ciphertext);
+    // The parent is renamed at the first plaintext write, after the staging file was opened:
+    // rm() on the old staging path cannot reach the plaintext, which now lives under the
+    // moved directory.
+    const gate = holdFirstPayloadWrite();
+    const pending = downloadShareToFile(url, out);
+    const assertion = expect(pending).rejects.toThrow(
       /staging directory could not be fully removed/u,
     );
+    await gate.writing;
+    await rename(parent, moved);
+    gate.release();
+    await assertion;
     // The retained handle followed the inode: the payload inside the moved staging directory
     // was truncated to zero rather than left with plaintext.
     const staging = (await readdir(moved)).find((n) => n.includes('.agent-drive-share-'));
@@ -1632,30 +2107,15 @@ describe('downloadShareToFile publication', () => {
     // A second hard link keeps the payload inode alive past the staging rm, so the test can
     // observe whether the plaintext was zeroed before unlink.
     const survivor = join(dir, 'survivor.bin');
-    let feed: ((chunk: Uint8Array) => void) | undefined;
-    let finish: (() => void) | undefined;
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        feed = (chunk) => controller.enqueue(chunk);
-        finish = () => controller.close();
-      },
-    });
-    okShareFetch(ciphertext, { body: () => new Response(stream, { status: 200 }) });
+    okShareFetch(ciphertext);
+    const gate = holdFirstPayloadWrite();
     const promise = downloadShareToFile(url, out);
-    // Wait for payload.bin, pin its inode, then race a competitor onto the destination and
-    // finish the ciphertext: publication fails the unchanged-destination check.
-    let payloadPath: string | undefined;
-    await vi.waitFor(async () => {
-      const name = (await readdir(dir)).find((entry) => entry.startsWith('.agent-drive-share-'));
-      expect(name).toBeDefined();
-      const candidate = join(dir, name!, 'payload.bin');
-      await stat(candidate);
-      payloadPath = candidate;
-    });
-    await link(payloadPath!, survivor);
+    // Held at the first plaintext write: pin the payload inode, race a competitor onto the
+    // destination, then let the write proceed — publication fails the destination check.
+    const payloadPath = await gate.writing;
+    await link(payloadPath, survivor);
     await writeFile(out, 'competitor');
-    feed!(ciphertext);
-    finish!();
+    gate.release();
     await expect(promise).rejects.toThrow(/changed|already exists/u);
     // rm(stagingDir) succeeded, but the scrub ran first: the surviving inode is zeroed.
     expect((await stat(survivor)).size).toBe(0);
@@ -1700,12 +2160,18 @@ describe('response body cleanup', () => {
     const dir = await tempDir();
     const out = join(dir, 'out.txt');
     await writeFile(out, 'old');
-    // Overwrite mode skips the pre-egress link probe, so the read-only directory lets the
-    // download reach staging creation before failing — the ciphertext body must still be
-    // cancelled.
-    await chmod(dir, 0o555);
+    // The directory turns read-only exactly between ciphertext egress (marker created, body
+    // open) and staging creation: mkdir fails, and the open ciphertext body must be cancelled.
+    let stagingAttempted = false;
+    privateDirectoryHooks.beforeEnsure = async () => {
+      stagingAttempted = true;
+      await chmod(dir, 0o555);
+    };
     try {
-      await expect(downloadShareToFile(url, out, { overwrite: true })).rejects.toThrow();
+      await expect(downloadShareToFile(url, out, { overwrite: true })).rejects.toThrow(
+        /EACCES|permission denied/iu,
+      );
+      expect(stagingAttempted).toBe(true);
       expect(state.cancelled).toBe(true);
     } finally {
       await chmod(dir, 0o755);
@@ -2001,35 +2467,17 @@ describe('response body cleanup', () => {
     const { url, ciphertext } = await fixture('staging swap mid-write');
     const dir = await tempDir();
     const outputPath = join(dir, 'report.bin');
-    // A ciphertext body the test feeds only after the swap, so plaintext flows while the
-    // staging path resolves to the replacement directory.
-    let feed: ((chunk: Uint8Array) => void) | undefined;
-    let finish: (() => void) | undefined;
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        feed = (chunk) => controller.enqueue(chunk);
-        finish = () => controller.close();
-      },
-    });
-    const response = new Response(stream, { status: 200 });
-    okShareFetch(ciphertext, { body: () => response });
-    let stagingPath: string | undefined;
+    okShareFetch(ciphertext);
     const movedPath = join(dir, 'staging-original');
+    const gate = holdFirstPayloadWrite();
     const promise = downloadShareToFile(url, outputPath);
-    // Wait for payload.bin to exist: the staging directory was verified and the file opened.
-    await vi.waitFor(async () => {
-      const name = (await readdir(dir)).find((entry) => entry.startsWith('.agent-drive-share-'));
-      expect(name).toBeDefined();
-      stagingPath = join(dir, name!);
-      const payload = await stat(join(stagingPath, 'payload.bin')).catch(() => undefined);
-      expect(payload).toBeDefined();
-    });
-    // Swap after the file is open: the handle keeps writing to the verified inode, which now
-    // lives in the moved directory while the staging path resolves to the replacement.
-    await rename(stagingPath!, movedPath);
-    await mkdir(stagingPath!, { mode: 0o777 });
-    feed!(ciphertext);
-    finish!();
+    // Held at the first plaintext write — staging verified, payload.bin open and re-checked.
+    const stagingPath = dirname(await gate.writing);
+    // Swap during the write: the handle keeps writing to the verified inode, which now lives
+    // in the moved directory while the staging path resolves to the replacement.
+    await rename(stagingPath, movedPath);
+    await mkdir(stagingPath, { mode: 0o777 });
+    gate.release();
     await expect(promise).rejects.toThrow();
     // The moved directory keeps our 0700 inode: cleanup must not delete the replacement, and
     // the plaintext must be zeroed through the still-open handle.

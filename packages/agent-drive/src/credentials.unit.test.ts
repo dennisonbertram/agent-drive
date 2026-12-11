@@ -27,6 +27,44 @@ import {
 } from './credentials.js';
 import { backupCandidates, backupState, keySourceLabel, runCheck } from './check.js';
 
+// Deterministic barrier for the import-vs-writer race: a one-shot hook that fires after the
+// NEXT read of the config file has its bytes in hand, and holds that reader until released.
+// Pass-through otherwise; the real config lock and writeConfig are untouched.
+const readHooks = vi.hoisted(() => ({
+  afterConfigRead: undefined as undefined | (() => Promise<void>),
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    readFile: (async (
+      path: Parameters<typeof actual.readFile>[0],
+      options?: Parameters<typeof actual.readFile>[1],
+    ) => {
+      const result = await actual.readFile(path, options);
+      const hook = readHooks.afterConfigRead;
+      if (hook && String(path) === process.env.AGENT_DRIVE_CONFIG) {
+        readHooks.afterConfigRead = undefined;
+        await hook();
+      }
+      return result;
+    }) as unknown as typeof actual.readFile,
+  };
+});
+
+function holdNextConfigRead() {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let reached!: () => void;
+  const read = new Promise<void>((resolve) => (reached = resolve));
+  readHooks.afterConfigRead = async () => {
+    reached();
+    await released;
+  };
+  return { read, release };
+}
+
 const D1 = '11111111-1111-4111-8111-111111111111';
 const D2 = '22222222-2222-4222-8222-222222222222';
 const E1 = '33333333-3333-4333-8333-333333333333';
@@ -36,6 +74,7 @@ const IC = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const ID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const dirs: string[] = [];
 afterEach(async () => {
+  readHooks.afterConfigRead = undefined;
   vi.unstubAllEnvs();
   await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
@@ -306,15 +345,16 @@ describe('import', () => {
       driveKeyOrigins: {},
     });
     // importCredentials reads the config, computes origins, then queues its locked write.
-    // The concurrent writeConfig below is invoked while the import is still inside its
-    // pre-read, so it lands first under the same write lock: it saves the SAME key bytes
-    // for E1 already bound to https://a.test. The stale fallback must yield to that
-    // verified binding — deterministically, because same-process writers serialize on the
-    // config lock tail registered synchronously at each writeConfig call.
+    // The import is held right after its pre-lock read returned the OLD config; the
+    // concurrent writeConfig then completes, saving the SAME key bytes for E1 already bound to
+    // https://a.test. Released, the import's guard sees that binding under the lock and the
+    // stale fallback must yield to it.
+    const gate = holdNextConfigRead();
     const importPromise = importCredentials(bundleText, 'file');
     const rejection = expect(importPromise).rejects.toThrow(
       /changed while the bundle was being imported/u,
     );
+    await gate.read;
     await writeConfig({
       apiUrl: 'https://a.test/api',
       apiKey: 'a-token',
@@ -322,6 +362,7 @@ describe('import', () => {
       driveKeyOrigins: { [D1]: 'https://x.test', [E1]: 'https://a.test' },
       driveKeySources: { [D1]: 'generated', [E1]: 'bundle' },
     });
+    gate.release();
     await rejection;
     // The aborted write left the verified binding untouched.
     expect((await readConfig()).driveKeyOrigins?.[E1]).toBe('https://a.test');
@@ -337,6 +378,115 @@ describe('import', () => {
     expect(
       await resolveDriveKey(E1, 'https://bundle-b.test/api', undefined, config),
     ).toBeUndefined();
+  });
+
+  it('aborts when only the origin of an identical saved key is bound under the lock', async () => {
+    const { key: d1Key } = await setup();
+    const bundleKey = generateDriveKey();
+    // E1 is already saved with the SAME bytes the bundle carries, deliberately unbound (a
+    // sourced key with no origin in an authoritative origins record).
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        apiKey: 'tok',
+        driveKeys: { [D1]: d1Key, [E1]: bundleKey },
+        driveKeyOrigins: { [D1]: 'https://x.test' },
+        driveKeySources: { [D1]: 'generated', [E1]: 'bundle' },
+        driveKeyOriginsComplete: true,
+      }),
+    );
+    const bundleText = encodeBundle({
+      v: 1,
+      apiUrl: 'https://bundle-b.test/api',
+      apiKey: 'bundle-token',
+      driveKeys: { [E1]: bundleKey },
+      driveKeyOrigins: {},
+    });
+    // The import's pre-read sees E1 unbound and plans the bundle-origin fallback. The racing
+    // writer changes NOTHING about the key bytes — it only binds E1 to https://a.test. The
+    // key-change guard cannot see that; the fallback guard must.
+    const gate = holdNextConfigRead();
+    const importPromise = importCredentials(bundleText, 'file');
+    const rejection = expect(importPromise).rejects.toThrow(
+      /changed while the bundle was being imported/u,
+    );
+    await gate.read;
+    await writeConfig({
+      driveKeys: { [E1]: bundleKey },
+      driveKeyOrigins: { [E1]: 'https://a.test' },
+      driveKeySources: { [E1]: 'bundle' },
+    });
+    gate.release();
+    await rejection;
+    const unchanged = await readConfig();
+    expect(unchanged.driveKeys?.[E1]).toBe(bundleKey);
+    expect(unchanged.driveKeyOrigins?.[E1]).toBe('https://a.test');
+    expect(unchanged.apiKey).toBe('tok');
+    expect(unchanged.apiUrl).toBe('https://x.test/api');
+  });
+
+  it('aborts the whole import when a bundled drive key changed under the lock', async () => {
+    const { key: d1Key } = await setup();
+    // The saved config carries the bundled drive under an uppercase spelling — a legacy
+    // on-disk form that canonicalization must still recognize as the same drive id.
+    const staleKey = generateDriveKey();
+    const racedKey = generateDriveKey();
+    const bundleKey = generateDriveKey();
+    await writeFile(
+      configPath(),
+      JSON.stringify({
+        apiUrl: 'https://a.test/api',
+        apiKey: 'a-token',
+        driveKeys: { [D1]: d1Key, [IA.toUpperCase()]: staleKey },
+        driveKeyOrigins: { [D1]: 'https://x.test' },
+        driveKeySources: { [D1]: 'generated', [IA.toUpperCase()]: 'bundle' },
+        driveKeyOriginsComplete: true,
+      }),
+    );
+    const bundleText = encodeBundle({
+      v: 1,
+      apiUrl: 'https://bundle-b.test/api',
+      apiKey: 'bundle-token',
+      driveKeys: { [IA]: bundleKey },
+      driveKeyOrigins: {},
+    });
+    // Same held interleave as the stale-fallback test: the import holds the OLD config from
+    // its pre-lock read while the concurrent writeConfig completes — but this time the racing
+    // writer saves DIFFERENT key bytes for the same canonical drive, bound to
+    // https://a.test. Every origin decision the import computed is stale, so the whole
+    // write must abort rather than overwrite the new key and its binding.
+    const gate = holdNextConfigRead();
+    const importPromise = importCredentials(bundleText, 'file');
+    const rejection = expect(importPromise).rejects.toThrow(
+      /changed while the bundle was being imported/u,
+    );
+    await gate.read;
+    await writeConfig({
+      apiUrl: 'https://a.test/api',
+      apiKey: 'a-token',
+      driveKeys: { [D1]: d1Key, [IA]: racedKey },
+      driveKeyOrigins: { [D1]: 'https://x.test', [IA]: 'https://a.test' },
+      driveKeySources: { [D1]: 'generated', [IA]: 'bundle' },
+    });
+    gate.release();
+    await rejection;
+    // Nothing the bundle carried reached the config: key, origin, api key, and api URL
+    // all still describe the racing writer's state.
+    const unchanged = await readConfig();
+    expect(unchanged.apiKey).toBe('a-token');
+    expect(unchanged.apiUrl).toBe('https://a.test/api');
+    expect(unchanged.driveKeys?.[IA]).toBe(racedKey);
+    expect(unchanged.driveKeyOrigins?.[IA]).toBe('https://a.test');
+    // A retry re-reads fresh state: the bundle's different key for IA is then a coherent
+    // replacement, bound to the bundle's own API origin.
+    await expect(importCredentials(bundleText, 'file')).resolves.toMatchObject({
+      kind: 'bundle',
+      driveIds: [IA],
+    });
+    const retried = await readConfig();
+    expect(retried.driveKeys?.[IA]).toBe(bundleKey);
+    expect(retried.driveKeyOrigins?.[IA]).toBe('https://bundle-b.test');
   });
 
   it('imports a console recovery file and records where the key came from', async () => {
@@ -1015,7 +1165,7 @@ describe('review fixes', () => {
       backupState(
         { [D1]: true },
         D1,
-        { keyBackup: { [D1]: { at: 'now', method: 'file' } } },
+        { keyBackup: { [D1]: { at: '2024-01-01T00:00:00.000Z', method: 'file' } } },
         undefined,
         {} as NodeJS.ProcessEnv,
       ).missing,
@@ -1035,6 +1185,8 @@ describe('review fixes', () => {
       { at: '', method: 'file' },
       { at: 'now', method: 'bogus' },
       { at: 'now', method: 'FILE' },
+      // A known method with an unparseable timestamp fails the same rule config applies.
+      { at: 'now', method: 'file' },
     ]) {
       const { missing } = backupState(
         keys,
@@ -1050,7 +1202,7 @@ describe('review fixes', () => {
       const { missing } = backupState(
         keys,
         D1,
-        { keyBackup: { [D1]: { at: 'now', method } } },
+        { keyBackup: { [D1]: { at: '2024-01-01T00:00:00.000Z', method } } },
         undefined,
         env,
       );

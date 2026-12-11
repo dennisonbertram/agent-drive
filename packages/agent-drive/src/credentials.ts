@@ -666,15 +666,24 @@ export async function importCredentials(text: string, method: 'file' | 'stdout',
       ),
     },
     {
-      // Every binding above was decided against the pre-lock read: if another writer changed
-      // a key or origin it relies on, abort rather than persist a stale binding. A fallback
-      // origin is the weakest claim — it must also yield when the same key bytes have since
-      // been bound under the lock, so a racing import's verified origin is never overwritten.
+      // Every binding above was decided against the pre-lock read. If the saved key for ANY
+      // drive this bundle carries changed underneath the import — replaced by a concurrent
+      // login or import, added where none was saved, or removed — every origin decision is
+      // stale, so the whole write aborts and the caller retries against fresh state.
+      // canonicalizeDriveRecord lowercases UUID spellings, so a saved uppercase alias of a
+      // bundled id is still the same canonical entry. A fallback origin is the weakest
+      // claim — it must also yield when the same key bytes have since been bound under the
+      // lock, so a racing import's verified origin is never overwritten.
       guard: (current) => {
         const currentKeys = canonicalizeDriveRecord(current.driveKeys ?? {});
         const currentOrigins = canonicalizeDriveRecord(current.driveKeyOrigins ?? {});
+        for (const id of Object.keys(bundle.driveKeys))
+          if (currentKeys[id] !== savedKeys[id])
+            throw new Error(
+              'Agent Drive configuration changed while the bundle was being imported; retry the import.',
+            );
         for (const id of preservedFromSaved)
-          if (currentKeys[id] !== savedKeys[id] || currentOrigins[id] !== savedOrigins[id])
+          if (currentOrigins[id] !== savedOrigins[id])
             throw new Error(
               'Agent Drive configuration changed while the bundle was being imported; retry the import.',
             );

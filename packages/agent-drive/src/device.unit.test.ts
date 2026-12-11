@@ -766,7 +766,7 @@ describe('deviceLogin', () => {
         driveKeys: { [DA.toUpperCase()]: K1 },
         driveKeyOrigins: { [DA.toUpperCase()]: 'https://x.test' },
         driveKeySources: { [DA.toUpperCase()]: 'generated' },
-        keyBackup: { [DA.toUpperCase()]: { at: 'now', method: 'file' } },
+        keyBackup: { [DA.toUpperCase()]: { at: '2024-01-01T00:00:00.000Z', method: 'file' } },
       }),
     );
     const r = run(async (_n, publicKey) =>
@@ -803,6 +803,42 @@ describe('deviceLogin', () => {
       driveKeys: Record<string, string>;
     };
     expect(resaved.driveKeys).toEqual({ [DA]: K1 });
+  });
+
+  it('reconciles case-variant keyBackup metadata instead of failing the login write', async () => {
+    const path = await setup();
+    // Backup records are reconcilable metadata: two spellings of one drive id can carry
+    // different {at, method} values written by different releases. The login's writeConfig
+    // must collapse them to the newest valid record under the canonical id — not die on a
+    // case-variant collision the way identity records do.
+    await writeFile(
+      path,
+      JSON.stringify({
+        apiUrl: 'https://x.test/api',
+        apiKey: 'adk_OLD',
+        driveKeys: { [DA]: K1 },
+        driveKeyOrigins: { [DA]: 'https://x.test' },
+        driveKeySources: { [DA]: 'generated' },
+        keyBackup: {
+          [DA]: { at: '2024-01-01T00:00:00.000Z', method: 'env' },
+          [DA.toUpperCase()]: { at: '2024-06-01T00:00:00.000Z', method: 'file' },
+        },
+      }),
+    );
+    const r = run(async (_n, publicKey) =>
+      json(200, {
+        access_token: 'adk_NEW',
+        drive_ids: [DA],
+        sealed_drive_keys: { [DA]: await seal(publicKey, DA, K1) },
+      }),
+    );
+    await r.promise;
+    const saved = JSON.parse(await readFile(path, 'utf8')) as {
+      keyBackup: Record<string, { at: string; method: string }>;
+    };
+    expect(saved.keyBackup).toEqual({
+      [DA]: { at: '2024-06-01T00:00:00.000Z', method: 'file' },
+    });
   });
 
   it('rejects a token response without a usable access token or with malformed fields', async () => {

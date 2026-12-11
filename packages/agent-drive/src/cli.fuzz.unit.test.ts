@@ -33,7 +33,7 @@ async function runCli(argv: string[], options: { withConfig?: boolean; stdin?: s
       apiKey: 'tok',
       driveKeys: { [A]: generateDriveKey() },
       driveKeyOrigins: { [A]: 'https://x.test' },
-      keyBackup: { [A]: { at: 'now', method: 'file' } },
+      keyBackup: { [A]: { at: '2024-01-01T00:00:00.000Z', method: 'file' } },
     });
   }
   const fetchMock = vi.fn(async () => {

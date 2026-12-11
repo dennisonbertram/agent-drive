@@ -109,7 +109,7 @@ async function runCli(
       apiKey: 'tok',
       driveKeys: { [A]: driveKey },
       driveKeyOrigins: { [A]: 'https://x.test' },
-      keyBackup: { [A]: { at: 'now', method: 'file' } },
+      keyBackup: { [A]: { at: '2024-01-01T00:00:00.000Z', method: 'file' } },
     });
   }
   const calls: Array<{ path: string; search: string; method: string; body?: string }> = [];
@@ -548,6 +548,69 @@ describe('P0/P1/P2 CLI surface area', () => {
     } finally {
       await client.close();
       await server.close();
+    }
+  });
+});
+
+describe('share get interrupts', () => {
+  // The download is replaced by a stand-in that delivers the signal to the command's OWN
+  // handler (never to the test runner's), then behaves as the real download does.
+  function mockDownload(
+    signalName: 'SIGINT' | 'SIGTERM',
+    after: (signal: AbortSignal) => Promise<never>,
+  ) {
+    const before = new Set(process.listeners(signalName));
+    const seen: { signal?: AbortSignal | undefined } = {};
+    vi.doMock('./share-download.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('./share-download.js')>()),
+      downloadShareToFile: async (
+        _url: string,
+        _out: string,
+        options: { signal?: AbortSignal },
+      ) => {
+        seen.signal = options.signal;
+        const handlers = process.listeners(signalName).filter((l) => !before.has(l));
+        expect(handlers).toHaveLength(1);
+        (handlers[0] as (name: string) => void)(signalName);
+        return await after(options.signal!);
+      },
+    }));
+    return { before, seen };
+  }
+  const shareUrl = `https://x.test/s/${SHARE_ID}#k=${'A'.repeat(43)}`;
+
+  it('aborts the download on SIGINT, exits 130 quietly, and removes its handlers', async () => {
+    const { before, seen } = mockDownload('SIGINT', async (signal) => {
+      // The real download rejects with the abort reason once its cleanup finished.
+      throw signal.reason;
+    });
+    try {
+      const r = await runCli(['share', 'get', shareUrl, 'out.bin'], undefined, {
+        withConfig: false,
+      });
+      expect(seen.signal?.aborted).toBe(true);
+      expect(r.exitCode).toBe(130);
+      expect(r.err).toBe('');
+      expect(new Set(process.listeners('SIGINT'))).toEqual(before);
+    } finally {
+      vi.doUnmock('./share-download.js');
+    }
+  });
+
+  it('still reports a cleanup failure during SIGTERM, with exit status 143', async () => {
+    mockDownload('SIGTERM', async () => {
+      throw new Error(
+        'Download failed and the plaintext staging directory could not be fully removed: /tmp/x.',
+      );
+    });
+    try {
+      const r = await runCli(['share', 'get', shareUrl, 'out.bin'], undefined, {
+        withConfig: false,
+      });
+      expect(r.exitCode).toBe(143);
+      expect(r.err).toContain('could not be fully removed: /tmp/x.');
+    } finally {
+      vi.doUnmock('./share-download.js');
     }
   });
 });
