@@ -29,6 +29,7 @@ export type MountEntry = {
   size: number;
   mtimeMs: number;
   versionId?: string;
+  fileId?: string;
 };
 type MountRequest = {
   id: string | number;
@@ -269,6 +270,7 @@ function fileMountEntry(item: FileEntry, parent: string): MountEntry {
     size: plaintextSize(item.ciphertextSize),
     mtimeMs: mtime(item.createdAt),
     versionId: item.versionId,
+    ...(validUuid(item.fileId) ? { fileId: item.fileId.toLowerCase() } : {}),
   };
 }
 

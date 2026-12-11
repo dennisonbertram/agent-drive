@@ -1,0 +1,323 @@
+import Darwin
+import FileProvider
+import Foundation
+
+public struct ResolvedProviderItem: Sendable, Equatable {
+    public let path: String
+    public let entry: BridgeEntry?
+    public let stableFileId: String?
+
+    public init(path: String, entry: BridgeEntry?, stableFileId: String?) {
+        self.path = path
+        self.entry = entry
+        self.stableFileId = stableFileId
+    }
+}
+
+/// Maintains the mapping between stable server file UUIDs (`f:<uuid>`) and their current
+/// canonical paths, with optional atomic persistence so lookups survive extension restarts.
+public actor ItemIdentityStore {
+    private let storageURL: URL?
+    private let onLegacyIdentifierEncountered: @Sendable () -> Void
+    private var pathByFileId: [String: String] = [:]
+    private var fileIdByPath: [String: String] = [:]
+
+    public init(
+        storageURL: URL? = nil,
+        onLegacyIdentifierEncountered: @escaping @Sendable () -> Void = {}
+    ) {
+        self.storageURL = storageURL
+        self.onLegacyIdentifierEncountered = onLegacyIdentifierEncountered
+        if let storageURL, let loaded = Self.loadPersisted(from: storageURL) {
+            self.pathByFileId = loaded
+            var reverse: [String: String] = [:]
+            for (fileId, path) in loaded {
+                reverse[path] = fileId
+            }
+            self.fileIdByPath = reverse
+        }
+    }
+
+    public func cachedPath(forFileId fileId: String) -> String? {
+        pathByFileId[fileId.lowercased()]
+    }
+
+    public func cachedFileId(forPath path: String) -> String? {
+        fileIdByPath[path]
+    }
+
+    public func record(path: String, entry: BridgeEntry) {
+        guard !entry.isDirectory, let fileId = entry.stableFileId, ItemPath.isCanonical(path), path != "/" else {
+            return
+        }
+        if pathByFileId[fileId] == path && fileIdByPath[path] == fileId {
+            return
+        }
+        if let previousPath = pathByFileId[fileId], previousPath != path {
+            if fileIdByPath[previousPath] == fileId {
+                fileIdByPath.removeValue(forKey: previousPath)
+            }
+        }
+        if let previousFileId = fileIdByPath[path], previousFileId != fileId {
+            pathByFileId.removeValue(forKey: previousFileId)
+        }
+        pathByFileId[fileId] = path
+        fileIdByPath[path] = fileId
+        persistIfConfigured()
+    }
+
+    public func recordBatch(_ items: [(path: String, entry: BridgeEntry)]) {
+        var changed = false
+        for (path, entry) in items {
+            guard !entry.isDirectory, let fileId = entry.stableFileId, ItemPath.isCanonical(path), path != "/" else {
+                continue
+            }
+            if pathByFileId[fileId] == path && fileIdByPath[path] == fileId {
+                continue
+            }
+            if let previousPath = pathByFileId[fileId], previousPath != path {
+                if fileIdByPath[previousPath] == fileId {
+                    fileIdByPath.removeValue(forKey: previousPath)
+                }
+            }
+            if let previousFileId = fileIdByPath[path], previousFileId != fileId {
+                pathByFileId.removeValue(forKey: previousFileId)
+            }
+            pathByFileId[fileId] = path
+            fileIdByPath[path] = fileId
+            changed = true
+        }
+        if changed {
+            persistIfConfigured()
+        }
+    }
+
+    public func recordRename(fileId: String, from oldPath: String, to newPath: String) {
+        guard let normalized = UUID(uuidString: fileId)?.uuidString.lowercased(),
+              ItemPath.isCanonical(newPath), newPath != "/"
+        else { return }
+        if fileIdByPath[oldPath] == normalized {
+            fileIdByPath.removeValue(forKey: oldPath)
+        }
+        if let previousPath = pathByFileId[normalized], previousPath != newPath {
+            if fileIdByPath[previousPath] == normalized {
+                fileIdByPath.removeValue(forKey: previousPath)
+            }
+        }
+        if let displacedId = fileIdByPath[newPath], displacedId != normalized {
+            pathByFileId.removeValue(forKey: displacedId)
+        }
+        pathByFileId[normalized] = newPath
+        fileIdByPath[newPath] = normalized
+        persistIfConfigured()
+    }
+
+    public func recordDelete(path: String) {
+        guard ItemPath.isCanonical(path) else { return }
+        let prefix = path == "/" ? "/" : path + "/"
+        var changed = false
+        for existingPath in Array(fileIdByPath.keys) {
+            if existingPath == path || existingPath.hasPrefix(prefix) {
+                if let fileId = fileIdByPath.removeValue(forKey: existingPath) {
+                    if pathByFileId[fileId] == existingPath {
+                        pathByFileId.removeValue(forKey: fileId)
+                    }
+                }
+                changed = true
+            }
+        }
+        if changed {
+            persistIfConfigured()
+        }
+    }
+
+    /// Resolves a File Provider item identifier to its current canonical path without decoding
+    /// stable file UUIDs as paths. For cached legacy `p:` identifiers that now have stable
+    /// identities, triggers domain re-enumeration and throws `ENOENT` so macOS reconciles cleanly.
+    public func resolve(
+        identifier: NSFileProviderItemIdentifier,
+        bridge: DriveBridge,
+        maxPages: Int = 4_096
+    ) async throws -> ResolvedProviderItem {
+        try Task.checkCancellation()
+        if identifier == .rootContainer {
+            return ResolvedProviderItem(path: "/", entry: nil, stableFileId: nil)
+        }
+        let raw = identifier.rawValue
+        if let dirPath = ItemPath.directoryPath(from: raw) {
+            return ResolvedProviderItem(path: dirPath, entry: nil, stableFileId: nil)
+        }
+        if let fileId = ItemPath.stableFileId(from: raw) {
+            if let cachedPath = pathByFileId[fileId] {
+                do {
+                    let entry = try await bridge.stat(path: cachedPath)
+                    if !entry.isDirectory, entry.stableFileId == fileId {
+                        return ResolvedProviderItem(path: cachedPath, entry: entry, stableFileId: fileId)
+                    }
+                } catch {
+                    if error is CancellationError { throw error }
+                    if let bridgeError = error as? BridgeClientError,
+                       bridgeError == .unavailable || bridgeError == .rejected {
+                        throw bridgeError
+                    }
+                    // Miss or stale path: fall through to bounded drive scan.
+                }
+            }
+            if let discovered = try await scanForFileId(fileId, bridge: bridge, maxPages: maxPages) {
+                record(path: discovered.path, entry: discovered.entry)
+                return ResolvedProviderItem(
+                    path: discovered.path,
+                    entry: discovered.entry,
+                    stableFileId: fileId
+                )
+            }
+            if let stalePath = pathByFileId.removeValue(forKey: fileId) {
+                if fileIdByPath[stalePath] == fileId {
+                    fileIdByPath.removeValue(forKey: stalePath)
+                }
+                persistIfConfigured()
+            }
+            throw BridgeClientError.remote("ENOENT")
+        }
+        if ItemPath.isLegacyPathIdentifier(raw) {
+            let legacyPath = try ItemPath(identifier: raw).path
+            if legacyPath == "/" {
+                onLegacyIdentifierEncountered()
+                throw BridgeClientError.remote("ENOENT")
+            }
+            let entry = try await bridge.stat(path: legacyPath)
+            if entry.isDirectory || entry.stableFileId != nil {
+                if let fileId = entry.stableFileId {
+                    record(path: legacyPath, entry: entry)
+                    _ = fileId
+                }
+                onLegacyIdentifierEncountered()
+                throw BridgeClientError.remote("ENOENT")
+            }
+            // Compatibility window: older bridge without stable fileId.
+            return ResolvedProviderItem(path: legacyPath, entry: entry, stableFileId: nil)
+        }
+        throw BridgeClientError.invalidPath
+    }
+
+    /// Resolves a parent container identifier (`.rootContainer`, `d:...`, or legacy `p:...`)
+    /// to its canonical directory path.
+    public func resolveDirectoryPath(
+        for identifier: NSFileProviderItemIdentifier
+    ) throws -> String {
+        if identifier == .rootContainer { return "/" }
+        if let dirPath = ItemPath.directoryPath(from: identifier.rawValue) {
+            return dirPath
+        }
+        if ItemPath.isLegacyPathIdentifier(identifier.rawValue) {
+            onLegacyIdentifierEncountered()
+            throw BridgeClientError.remote("ENOENT")
+        }
+        throw BridgeClientError.invalidPath
+    }
+
+    private func scanForFileId(
+        _ targetFileId: String,
+        bridge: DriveBridge,
+        maxPages: Int
+    ) async throws -> (path: String, entry: BridgeEntry)? {
+        var queue: [String] = ["/"]
+        var visitedDirectories: Set<String> = ["/"]
+        var pagesVisited = 0
+        var discoveredBatch: [(path: String, entry: BridgeEntry)] = []
+
+        while !queue.isEmpty {
+            try Task.checkCancellation()
+            let directory = queue.removeFirst()
+            var cursor: String?
+            var seenCursors: Set<String> = []
+
+            repeat {
+                try Task.checkCancellation()
+                pagesVisited += 1
+                guard pagesVisited <= maxPages else {
+                    throw BridgeClientError.malformedResponse
+                }
+                let page = try await bridge.list(path: directory, cursor: cursor)
+                for entry in page.entries {
+                    let childPath = directory == "/" ? "/\(entry.name)" : "\(directory)/\(entry.name)"
+                    if entry.isDirectory {
+                        if visitedDirectories.insert(childPath).inserted {
+                            queue.append(childPath)
+                        }
+                    } else if let entryFileId = entry.stableFileId {
+                        discoveredBatch.append((childPath, entry))
+                        if entryFileId == targetFileId {
+                            recordBatch(discoveredBatch)
+                            return (childPath, entry)
+                        }
+                    }
+                }
+                if let nextCursor = page.nextCursor {
+                    guard seenCursors.insert(nextCursor).inserted else {
+                        throw BridgeClientError.malformedResponse
+                    }
+                    cursor = nextCursor
+                } else {
+                    cursor = nil
+                }
+            } while cursor != nil
+        }
+
+        if !discoveredBatch.isEmpty {
+            recordBatch(discoveredBatch)
+        }
+        return nil
+    }
+
+    private func persistIfConfigured() {
+        guard let storageURL else { return }
+        let directory = storageURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        guard let bytes = try? JSONEncoder().encode(pathByFileId) else { return }
+        let temporary = directory.appendingPathComponent(".\(storageURL.lastPathComponent).\(UUID().uuidString).tmp")
+        let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return }
+        let managed = ManagedFileDescriptor(descriptor: fd)
+        do {
+            try FileDescriptorIO.writeAll(bytes, to: fd)
+            try managed.syncAndClose()
+            if rename(temporary.path, storageURL.path) != 0 {
+                _ = unlink(temporary.path)
+            }
+        } catch {
+            managed.closeIfOpen()
+            _ = unlink(temporary.path)
+        }
+    }
+
+    private static func loadPersisted(from url: URL) -> [String: String]? {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size >= 0, info.st_size <= 4 * 1_048_576
+        else { return nil }
+        var data = Data(count: Int(info.st_size))
+        let readCount = data.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return 0 }
+            return Darwin.read(fd, base, raw.count)
+        }
+        guard readCount == data.count,
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data)
+        else { return nil }
+        var validated: [String: String] = [:]
+        for (rawId, path) in decoded {
+            guard let uuid = UUID(uuidString: rawId), ItemPath.isCanonical(path), path != "/" else {
+                continue
+            }
+            validated[uuid.uuidString.lowercased()] = path
+        }
+        return validated
+    }
+}
