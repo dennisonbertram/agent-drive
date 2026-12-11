@@ -920,33 +920,109 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
   )
     throw new ApiError('unauthorized', 'The checkout session account or mode does not match.');
   // Stripe webhook state machine (no DB transaction held across Stripe HTTP):
-  // 1. Pre-flight check outside tx: fast-path already-processed duplicates, deleting accounts, or
-  //    strictly older events without hitting Stripe.
+  // 1. Pre-flight snapshot outside tx: fast-path already-processed duplicates, deleting accounts,
+  //    or strictly older events without hitting Stripe, and capture the account's current
+  //    (stripe_event_created, stripe_event_id, tier_change_revision) fence before fetching.
   // 2. External Stripe calls outside tx: validatePrices + subscriptions.retrieve + item validation.
   // 3. Fenced completion tx: lock accounts + billing_accounts, recheck duplicate, deletion,
-  //    customer match, and event ordering (stripe_event_created <= event.created) so an older
-  //    in-flight webhook can never overwrite a newer event that committed first.
-  const preDuplicate = await getPool().query('SELECT 1 FROM stripe_events WHERE id = $1', [
-    event.id,
-  ]);
-  if (preDuplicate.rowCount) return { received: true };
+  //    customer match, and event ordering. If another webhook (including one with the same
+  //    event.created second) or tier change mutated the account while we were fetching, abort and
+  //    re-fetch a fresh Stripe snapshot instead of writing a stale one.
+  const MAX_WEBHOOK_RETRIES = 3;
+  for (let attempt = 1; attempt <= MAX_WEBHOOK_RETRIES; attempt++) {
+    const preDuplicate = await getPool().query('SELECT 1 FROM stripe_events WHERE id = $1', [
+      event.id,
+    ]);
+    if (preDuplicate.rowCount) return { received: true };
 
-  const preState = await getPool().query<{
-    deleting_at: Date | null;
-    stripe_event_created: string;
-  }>(
-    `SELECT a.deleting_at, ba.stripe_event_created::text AS stripe_event_created
-       FROM billing_accounts ba
-       LEFT JOIN accounts a ON a.id = ba.account_id
-      WHERE ba.account_id = $1`,
-    [accountId],
-  );
-  if (
-    !preState.rowCount ||
-    preState.rows[0]!.deleting_at ||
-    BigInt(preState.rows[0]!.stripe_event_created) > BigInt(event.created)
-  ) {
-    await withTransaction(async (db) => {
+    const preState = await getPool().query<{
+      deleting_at: Date | null;
+      stripe_event_created: string;
+      stripe_event_id: string | null;
+      tier_change_revision: string;
+    }>(
+      `SELECT a.deleting_at,
+              ba.stripe_event_created::text AS stripe_event_created,
+              ba.stripe_event_id,
+              ba.tier_change_revision::text AS tier_change_revision
+         FROM billing_accounts ba
+         LEFT JOIN accounts a ON a.id = ba.account_id
+        WHERE ba.account_id = $1`,
+      [accountId],
+    );
+    if (
+      !preState.rowCount ||
+      preState.rows[0]!.deleting_at ||
+      BigInt(preState.rows[0]!.stripe_event_created) > BigInt(event.created)
+    ) {
+      await withTransaction(async (db) => {
+        const account = await db.query<{ deleting_at: Date | null }>(
+          'SELECT deleting_at FROM accounts WHERE id=$1 FOR UPDATE',
+          [accountId],
+        );
+        if (!account.rowCount || account.rows[0]!.deleting_at) {
+          await db.query(
+            'INSERT INTO stripe_events (id, created, type) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
+            [event.id, event.created, event.type],
+          );
+          return;
+        }
+        const billing = await lockBillingAccount(db, accountId);
+        const duplicate = await db.query('SELECT 1 FROM stripe_events WHERE id = $1', [event.id]);
+        if (duplicate.rowCount) return;
+        if (BigInt(billing.stripe_event_created) > BigInt(event.created)) {
+          await db.query(
+            'INSERT INTO stripe_events (id, created, type) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
+            [event.id, event.created, event.type],
+          );
+        }
+      });
+      const recorded = await getPool().query('SELECT 1 FROM stripe_events WHERE id = $1', [
+        event.id,
+      ]);
+      if (recorded.rowCount) return { received: true };
+      continue;
+    }
+
+    const preSnapshot = preState.rows[0]!;
+    await validatePrices(client);
+    const subscription = await client.subscriptions.retrieve(subscriptionId);
+    const subscriptionCustomer =
+      typeof subscription.customer === 'string' ? subscription.customer : subscription.customer.id;
+    if (subscriptionCustomer !== customerId)
+      throw new ApiError('unauthorized', 'The Stripe subscription customer does not match.');
+    if (subscription.metadata.accountId && subscription.metadata.accountId !== accountId)
+      throw new ApiError('unauthorized', 'The Stripe subscription account does not match.');
+    const priceIds = subscription.items.data.map((item) =>
+      typeof item.price === 'string' ? item.price : item.price.id,
+    );
+    const developerPrice = process.env.STRIPE_DEVELOPER_PRICE_ID!;
+    const teamPrice = process.env.STRIPE_TEAM_PRICE_ID!;
+    const usagePrice = process.env.STRIPE_USAGE_PRICE_ID!;
+    const baseItems = subscription.items.data.filter((item) => {
+      const id = typeof item.price === 'string' ? item.price : item.price.id;
+      return id === developerPrice || id === teamPrice;
+    });
+    const usageItems = subscription.items.data.filter((item) => {
+      const id = typeof item.price === 'string' ? item.price : item.price.id;
+      return id === usagePrice;
+    });
+    const hasDeveloper = priceIds.includes(developerPrice);
+    const hasTeam = priceIds.includes(teamPrice);
+    if (
+      subscription.items.data.length !== 2 ||
+      baseItems.length !== 1 ||
+      usageItems.length !== 1 ||
+      baseItems[0]!.quantity !== 1 ||
+      hasDeveloper === hasTeam
+    )
+      throw new ApiError(
+        'validation_error',
+        'The subscription prices do not match billing configuration.',
+      );
+    const paidPlan = hasTeam ? 'team' : 'developer';
+
+    const outcome = await withTransaction(async (db) => {
       const account = await db.query<{ deleting_at: Date | null }>(
         'SELECT deleting_at FROM accounts WHERE id=$1 FOR UPDATE',
         [accountId],
@@ -956,123 +1032,83 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
           'INSERT INTO stripe_events (id, created, type) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
           [event.id, event.created, event.type],
         );
-        return;
+        return 'done' as const;
       }
       const billing = await lockBillingAccount(db, accountId);
+      if (billing.stripe_customer_id !== customerId) {
+        throw new ApiError('unauthorized', 'The Stripe subscription customer does not match.');
+      }
       const duplicate = await db.query('SELECT 1 FROM stripe_events WHERE id = $1', [event.id]);
-      if (duplicate.rowCount) return;
+      if (duplicate.rowCount) return 'done' as const;
       if (BigInt(billing.stripe_event_created) > BigInt(event.created)) {
         await db.query(
           'INSERT INTO stripe_events (id, created, type) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
           [event.id, event.created, event.type],
         );
+        return 'done' as const;
       }
+      // If another webhook (including same-second event.created) or tier change committed while
+      // we were fetching from Stripe, our fetched subscription snapshot may be stale; re-fetch.
+      if (
+        billing.stripe_event_created !== preSnapshot.stripe_event_created ||
+        billing.stripe_event_id !== preSnapshot.stripe_event_id ||
+        billing.tier_change_revision !== preSnapshot.tier_change_revision
+      ) {
+        return 'retry' as const;
+      }
+      const otherSubscriptionIsCurrent =
+        !!billing.stripe_subscription_id &&
+        billing.stripe_subscription_id !== subscription.id &&
+        !['canceled', 'incomplete_expired'].includes(billing.subscription_status ?? '');
+      if (
+        otherSubscriptionIsCurrent &&
+        (BigInt(billing.stripe_event_created) > BigInt(event.created) ||
+          ['canceled', 'incomplete_expired'].includes(subscription.status) ||
+          !['active', 'trialing'].includes(subscription.status))
+      ) {
+        await db.query(
+          'INSERT INTO stripe_events (id, created, type) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
+          [event.id, event.created, event.type],
+        );
+        return 'done' as const;
+      }
+      if (otherSubscriptionIsCurrent)
+        throw new ApiError('conflict', 'The account already has a different active subscription.');
+      await billingState(db, accountId);
+      const plan =
+        subscription.status === 'canceled' || subscription.status === 'incomplete_expired'
+          ? 'free'
+          : ['active', 'trialing'].includes(subscription.status)
+            ? paidPlan
+            : billing.plan;
+      await db.query(
+        `UPDATE billing_accounts
+            SET plan = $2, subscription_status = $3, stripe_subscription_id = $4,
+                stripe_event_created = $5, stripe_event_id = $6,
+                checkout_idempotency_key = NULL, checkout_session_id = NULL, checkout_created_at = NULL,
+                tier_change_revision = tier_change_revision + 1
+          WHERE account_id = $1 AND stripe_event_created <= $5 AND tier_change_revision = $7`,
+        [
+          accountId,
+          plan,
+          subscription.status,
+          subscription.id,
+          event.created,
+          event.id,
+          preSnapshot.tier_change_revision,
+        ],
+      );
+      await billingState(db, accountId);
+      await db.query(
+        'INSERT INTO stripe_events (id, created, type) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
+        [event.id, event.created, event.type],
+      );
+      return 'done' as const;
     });
-    const recorded = await getPool().query('SELECT 1 FROM stripe_events WHERE id = $1', [event.id]);
-    if (recorded.rowCount) return { received: true };
+    if (outcome === 'done') return { received: true };
   }
-
-  await validatePrices(client);
-  const subscription = await client.subscriptions.retrieve(subscriptionId);
-  const subscriptionCustomer =
-    typeof subscription.customer === 'string' ? subscription.customer : subscription.customer.id;
-  if (subscriptionCustomer !== customerId)
-    throw new ApiError('unauthorized', 'The Stripe subscription customer does not match.');
-  if (subscription.metadata.accountId && subscription.metadata.accountId !== accountId)
-    throw new ApiError('unauthorized', 'The Stripe subscription account does not match.');
-  const priceIds = subscription.items.data.map((item) =>
-    typeof item.price === 'string' ? item.price : item.price.id,
+  throw new ApiError(
+    'conflict',
+    'Subscription state changed concurrently while processing webhook; retry delivery.',
   );
-  const developerPrice = process.env.STRIPE_DEVELOPER_PRICE_ID!;
-  const teamPrice = process.env.STRIPE_TEAM_PRICE_ID!;
-  const usagePrice = process.env.STRIPE_USAGE_PRICE_ID!;
-  const baseItems = subscription.items.data.filter((item) => {
-    const id = typeof item.price === 'string' ? item.price : item.price.id;
-    return id === developerPrice || id === teamPrice;
-  });
-  const usageItems = subscription.items.data.filter((item) => {
-    const id = typeof item.price === 'string' ? item.price : item.price.id;
-    return id === usagePrice;
-  });
-  const hasDeveloper = priceIds.includes(developerPrice);
-  const hasTeam = priceIds.includes(teamPrice);
-  if (
-    subscription.items.data.length !== 2 ||
-    baseItems.length !== 1 ||
-    usageItems.length !== 1 ||
-    baseItems[0]!.quantity !== 1 ||
-    hasDeveloper === hasTeam
-  )
-    throw new ApiError(
-      'validation_error',
-      'The subscription prices do not match billing configuration.',
-    );
-  const paidPlan = hasTeam ? 'team' : 'developer';
-
-  await withTransaction(async (db) => {
-    const account = await db.query<{ deleting_at: Date | null }>(
-      'SELECT deleting_at FROM accounts WHERE id=$1 FOR UPDATE',
-      [accountId],
-    );
-    if (!account.rowCount || account.rows[0]!.deleting_at) {
-      await db.query(
-        'INSERT INTO stripe_events (id, created, type) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
-        [event.id, event.created, event.type],
-      );
-      return;
-    }
-    const billing = await lockBillingAccount(db, accountId);
-    if (billing.stripe_customer_id !== customerId) {
-      throw new ApiError('unauthorized', 'The Stripe subscription customer does not match.');
-    }
-    const duplicate = await db.query('SELECT 1 FROM stripe_events WHERE id = $1', [event.id]);
-    if (duplicate.rowCount) return;
-    if (BigInt(billing.stripe_event_created) > BigInt(event.created)) {
-      await db.query(
-        'INSERT INTO stripe_events (id, created, type) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
-        [event.id, event.created, event.type],
-      );
-      return;
-    }
-    const otherSubscriptionIsCurrent =
-      !!billing.stripe_subscription_id &&
-      billing.stripe_subscription_id !== subscription.id &&
-      !['canceled', 'incomplete_expired'].includes(billing.subscription_status ?? '');
-    if (
-      otherSubscriptionIsCurrent &&
-      (BigInt(billing.stripe_event_created) > BigInt(event.created) ||
-        ['canceled', 'incomplete_expired'].includes(subscription.status) ||
-        !['active', 'trialing'].includes(subscription.status))
-    ) {
-      await db.query(
-        'INSERT INTO stripe_events (id, created, type) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
-        [event.id, event.created, event.type],
-      );
-      return;
-    }
-    if (otherSubscriptionIsCurrent)
-      throw new ApiError('conflict', 'The account already has a different active subscription.');
-    await billingState(db, accountId);
-    const plan =
-      subscription.status === 'canceled' || subscription.status === 'incomplete_expired'
-        ? 'free'
-        : ['active', 'trialing'].includes(subscription.status)
-          ? paidPlan
-          : billing.plan;
-    await db.query(
-      `UPDATE billing_accounts
-          SET plan = $2, subscription_status = $3, stripe_subscription_id = $4,
-              stripe_event_created = $5, stripe_event_id = $6,
-              checkout_idempotency_key = NULL, checkout_session_id = NULL, checkout_created_at = NULL,
-              tier_change_revision = tier_change_revision + 1
-        WHERE account_id = $1 AND stripe_event_created <= $5`,
-      [accountId, plan, subscription.status, subscription.id, event.created, event.id],
-    );
-    await billingState(db, accountId);
-    await db.query(
-      'INSERT INTO stripe_events (id, created, type) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
-      [event.id, event.created, event.type],
-    );
-  });
-  return { received: true };
 }

@@ -159,11 +159,37 @@ describe('PR 8: verified alert recipients and bounded notifications', () => {
         .rowCount,
     ).toBe(0);
 
-    // 2. PATCH rejects unverified email and accepts verified email.
+    // 2. Legacy unverified alert_email must NOT block spendCapCents edits when resubmitted unchanged,
+    // while keeping alert_email_verified_at NULL and queueing zero alerts.
     expect(
       (
         await consoleRequest(userId, '/billing/settings', 'PATCH', {
-          spendCapCents: null,
+          spendCapCents: 1500,
+          alertThresholdCents: 0,
+          alertEmail: 'legacy-unverified@example.test',
+        })
+      ).status,
+    ).toBe(200);
+    const legacyAfterSpendCap = (
+      await pool.query<{ spend_cap_cents: string; alert_email_verified_at: Date | null }>(
+        'SELECT spend_cap_cents::text, alert_email_verified_at FROM billing_accounts WHERE account_id = $1',
+        [accountId],
+      )
+    ).rows[0]!;
+    expect(legacyAfterSpendCap).toEqual({
+      spend_cap_cents: '1500',
+      alert_email_verified_at: null,
+    });
+    expect(
+      (await pool.query('SELECT 1 FROM billing_notifications WHERE account_id = $1', [accountId]))
+        .rowCount,
+    ).toBe(0);
+
+    // Setting a NEW/different unverified email is still rejected with 400.
+    expect(
+      (
+        await consoleRequest(userId, '/billing/settings', 'PATCH', {
+          spendCapCents: 1500,
           alertThresholdCents: 0,
           alertEmail: 'other-unverified@example.test',
         })
@@ -710,6 +736,106 @@ describe('PR 8: Stripe tier-change and webhook state machines', () => {
       stripe_event_id: newerEventId,
     });
   });
+
+  it('re-fetches instead of overwriting with a stale snapshot when two webhooks share the same event.created second', async () => {
+    configureStripeEnv();
+    const pool = getPool();
+    const accountId = (
+      await pool.query<{ id: string }>('INSERT INTO accounts (name) VALUES ($1) RETURNING id', [
+        `pr8-same-sec-${randomUUID()}`,
+      ])
+    ).rows[0]!.id;
+    cleanupAccountIds.push(accountId);
+    const customerId = `cus_ss_${randomUUID().slice(0, 8)}`;
+    const subId = `sub_ss_${randomUUID().slice(0, 8)}`;
+    await pool.query(
+      `INSERT INTO billing_accounts (account_id, plan, stripe_customer_id) VALUES ($1, 'free', $2)`,
+      [accountId, customerId],
+    );
+
+    const eventAId = `evt_ss_a_${randomUUID()}`;
+    const eventBId = `evt_ss_b_${randomUUID()}`;
+    cleanupEventIds.push(eventAId, eventBId);
+
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolveGate) => {
+      releaseA = resolveGate;
+    });
+    let aEnteredStripe!: () => void;
+    const aReady = new Promise<void>((resolveReady) => {
+      aEnteredStripe = resolveReady;
+    });
+    let fetchCalls = 0;
+
+    stripeMocks.constructEvent.mockImplementation((rawBody: string) => JSON.parse(rawBody));
+    mockStripeValidation(async () => {
+      fetchCalls += 1;
+      if (fetchCalls === 1) {
+        // Event A fetches an older 'developer' snapshot and pauses.
+        aEnteredStripe();
+        await gateA;
+        return {
+          id: subId,
+          customer: customerId,
+          status: 'active',
+          metadata: { accountId },
+          items: {
+            data: [
+              { id: 'si_b', price: 'price_dev_pr8', quantity: 1 },
+              { id: 'si_u', price: 'price_usage_pr8', quantity: 1 },
+            ],
+          },
+        };
+      }
+      // Event B (call 2) and Event A's retry re-fetch (call 3) both observe the fresh 'team' state.
+      return {
+        id: subId,
+        customer: customerId,
+        status: 'active',
+        metadata: { accountId },
+        items: {
+          data: [
+            { id: 'si_b', price: 'price_team_pr8', quantity: 1 },
+            { id: 'si_u', price: 'price_usage_pr8', quantity: 1 },
+          ],
+        },
+      };
+    });
+
+    const sameTimestamp = 1_700_000_500;
+    const payloadA = JSON.stringify({
+      id: eventAId,
+      created: sameTimestamp,
+      livemode: false,
+      type: 'customer.subscription.updated',
+      data: { object: { id: subId, customer: customerId } },
+    });
+    const payloadB = JSON.stringify({
+      id: eventBId,
+      created: sameTimestamp,
+      livemode: false,
+      type: 'customer.subscription.updated',
+      data: { object: { id: subId, customer: customerId } },
+    });
+
+    const promiseA = processStripeWebhook(payloadA, 'sig_test');
+    await aReady;
+    // Event B arrives in the same second and commits 'team' first.
+    await processStripeWebhook(payloadB, 'sig_test');
+    releaseA();
+    await promiseA;
+
+    // Event A detected the concurrent revision change and re-fetched (3 total retrieves),
+    // so the final plan remains 'team' rather than regressing to the stale 'developer' snapshot!
+    expect(fetchCalls).toBe(3);
+    const finalPlan = (
+      await pool.query<{ plan: string }>(
+        'SELECT plan FROM billing_accounts WHERE account_id = $1',
+        [accountId],
+      )
+    ).rows[0]!.plan;
+    expect(finalPlan).toBe('team');
+  });
 });
 
 describe('PR 8: S3 upload cleanup lease/fencing state machine', () => {
@@ -988,6 +1114,20 @@ describe('PR 8: truly read-only scoped usage and bounded partner usage', () => {
     expect(page2Res.status).toBe(200);
     const page2 = (await page2Res.json()) as { accounts: { total: number } };
     expect(page2.accounts.total).toBe(1);
+
+    // Unfiltered request returns full partner totals without truncation.
+    const fullRes = await handlePartnerUsageRequest(
+      new Request('https://api.test/api/partner/usage', {
+        headers: { authorization: `Bearer ${secret}` },
+      }),
+    );
+    expect(fullRes.status).toBe(200);
+    const full = (await fullRes.json()) as {
+      accounts: { total: number };
+      pagination: { limit: number | null; next_cursor: string | null };
+    };
+    expect(full.accounts.total).toBeGreaterThanOrEqual(2);
+    expect(full.pagination).toEqual({ limit: null, next_cursor: null });
 
     // Invalid limit rejected with 400.
     const badRes = await handlePartnerUsageRequest(

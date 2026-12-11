@@ -790,28 +790,6 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
-        },
-        "audit_events_api_key_created_idx": {
-          "name": "audit_events_api_key_created_idx",
-          "columns": [
-            {
-              "expression": "api_key_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"audit_events\".\"api_key_id\" IS NOT NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
         }
       },
       "foreignKeys": {

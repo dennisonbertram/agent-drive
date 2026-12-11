@@ -269,12 +269,12 @@ WITH bounds AS (
      AND deleting_at IS NULL
      AND ($2::text IS NULL OR external_partner_user_id > $2::text)
    ORDER BY external_partner_user_id ASC
-   LIMIT $3 + 1
+   LIMIT CASE WHEN $3::int IS NULL THEN NULL ELSE $3::int + 1 END
 ), p AS MATERIALIZED (
   SELECT id, external_partner_user_id, partner_drive_id, created_at
     FROM p_window
    ORDER BY external_partner_user_id ASC
-   LIMIT $3
+   LIMIT $3::int
 ), pd AS MATERIALIZED (
   SELECT p.id AS account_id, p.external_partner_user_id AS partner_user_id, d.id AS drive_id
     FROM p
@@ -340,7 +340,7 @@ WITH bounds AS (
 SELECT
   (SELECT generated_at FROM bounds) AS generated_at,
   (SELECT count(*) FROM p)::int AS total,
-  (SELECT CASE WHEN (SELECT count(*) FROM p_window) > $3
+  (SELECT CASE WHEN $3::int IS NOT NULL AND (SELECT count(*) FROM p_window) > $3::int
                THEN (SELECT max(external_partner_user_id) FROM p)
                ELSE NULL END) AS next_cursor,
   (SELECT json_agg(json_build_object('date', to_char(s.day, 'YYYY-MM-DD'), 'count', COALESCE(signups.n, 0))
@@ -367,7 +367,15 @@ SELECT
 
 function parsePartnerUsagePage(url: URL) {
   const rawLimit = url.searchParams.get('limit');
-  let limit = DEFAULT_PARTNER_USAGE_LIMIT;
+  const rawCursor = url.searchParams.get('cursor');
+  let cursor: string | null = null;
+  if (rawCursor !== null) {
+    if (!PARTNER_USER_ID.test(rawCursor)) {
+      throw new ApiError('validation_error', 'cursor is invalid.');
+    }
+    cursor = rawCursor;
+  }
+  let limit: number | null = cursor !== null ? DEFAULT_PARTNER_USAGE_LIMIT : null;
   if (rawLimit !== null) {
     if (!/^\d+$/u.test(rawLimit)) {
       throw new ApiError(
@@ -382,14 +390,6 @@ function parsePartnerUsagePage(url: URL) {
         `limit must be an integer between 1 and ${MAX_PARTNER_USAGE_LIMIT}.`,
       );
     }
-  }
-  const rawCursor = url.searchParams.get('cursor');
-  let cursor: string | null = null;
-  if (rawCursor !== null) {
-    if (!PARTNER_USER_ID.test(rawCursor)) {
-      throw new ApiError('validation_error', 'cursor is invalid.');
-    }
-    cursor = rawCursor;
   }
   return { limit, cursor };
 }

@@ -2160,27 +2160,60 @@ async function consoleEndpoint(
       throw new ApiError('validation_error', 'alertEmail must be a valid email address.');
     if (alertThresholdCents !== null && !alertEmail)
       throw new ApiError('validation_error', 'alertEmail is required with alertThresholdCents.');
+    let alertEmailVerified = false;
     if (alertEmail) {
-      const verified = auth.userId ? await isVerifiedConsoleEmail(auth.userId, alertEmail) : false;
-      if (!verified) {
-        throw new ApiError(
-          'validation_error',
-          'alertEmail must be a verified email address on your account.',
+      alertEmailVerified = auth.userId
+        ? await isVerifiedConsoleEmail(auth.userId, alertEmail)
+        : false;
+      if (!alertEmailVerified) {
+        // Allow resubmitting an unchanged legacy unverified alertEmail (e.g. when the billing UI
+        // form only edits spendCapCents), keeping alert_email_verified_at NULL so alerts never
+        // queue or deliver to it. Reject any new or changed unverified address.
+        const existing = await getPool().query<{
+          alert_email: string | null;
+          alert_email_verified_at: Date | null;
+        }>(
+          'SELECT alert_email, alert_email_verified_at FROM billing_accounts WHERE account_id = $1',
+          [auth.accountId],
         );
+        const row = existing.rows[0];
+        const unchangedLegacyUnverified =
+          !!row &&
+          row.alert_email !== null &&
+          row.alert_email.trim().toLowerCase() === alertEmail &&
+          row.alert_email_verified_at === null;
+        if (!unchangedLegacyUnverified) {
+          throw new ApiError(
+            'validation_error',
+            'alertEmail must be a verified email address on your account.',
+          );
+        }
       }
     }
     await withTransaction(async (client) => {
-      await lockBillingAccount(client, auth.accountId);
+      const billing = await lockBillingAccount(client, auth.accountId);
+      if (alertEmail && !alertEmailVerified) {
+        const stillUnchangedLegacy =
+          billing.alert_email !== null &&
+          billing.alert_email.trim().toLowerCase() === alertEmail &&
+          billing.alert_email_verified_at === null;
+        if (!stillUnchangedLegacy) {
+          throw new ApiError(
+            'validation_error',
+            'alertEmail must be a verified email address on your account.',
+          );
+        }
+      }
       await client.query(
         `UPDATE billing_accounts
             SET spend_cap_cents = $2,
                 alert_threshold_cents = $3,
                 alert_email = $4,
-                alert_email_verified_at = CASE WHEN $4::text IS NULL THEN NULL ELSE now() END
+                alert_email_verified_at = CASE WHEN $5::boolean THEN now() ELSE NULL END
           WHERE account_id = $1`,
-        [auth.accountId, spendCapCents, alertThresholdCents, alertEmail],
+        [auth.accountId, spendCapCents, alertThresholdCents, alertEmail, alertEmailVerified],
       );
-      if (alertEmail === null) {
+      if (alertEmail === null || !alertEmailVerified) {
         await client.query(
           `DELETE FROM billing_notifications
             WHERE account_id = $1 AND sent_at IS NULL

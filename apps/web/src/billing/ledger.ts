@@ -23,6 +23,7 @@ type BillingAccount = {
   stripe_subscription_id: string | null;
   subscription_status: string | null;
   stripe_event_created: string;
+  stripe_event_id: string | null;
   spend_cap_cents: string | null;
   alert_threshold_cents: string | null;
   alert_email: string | null;

@@ -493,9 +493,10 @@ export const auditEvents = pgTable(
   },
   (table) => [
     index('audit_events_account_created_idx').on(table.accountId, table.createdAt),
-    index('audit_events_api_key_created_idx')
-      .on(table.apiKeyId, table.createdAt)
-      .where(sql`${table.apiKeyId} IS NOT NULL`),
+    // Note: audit_events_api_key_created_idx (api_key_id, created_at) WHERE api_key_id IS NOT NULL
+    // is built out-of-transaction via `ensureAuditEventsApiKeyIndex` (CREATE INDEX CONCURRENTLY)
+    // in `apps/web/src/db/concurrent-index.ts` so transactional Drizzle migrations never block
+    // live audit_events writes.
     check('audit_events_outcome_check', sql`${table.outcome} IN ('pending', 'success', 'failure')`),
   ],
 );
