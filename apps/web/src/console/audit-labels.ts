@@ -39,6 +39,7 @@ const LABELS: Record<string, string> = {
   'console.oauth.request': 'Viewed an assistant connection request',
   'console.oauth.approve': 'Connected a drive to an assistant',
   'oauth.token': 'Signed in an assistant',
+  'mcp.recovery_kit': 'Exported a drive recovery kit',
   'console.deletions.list': 'Viewed deletion requests',
   'console.audit.list': 'Viewed activity',
   'console.session.read': 'Opened the console',
