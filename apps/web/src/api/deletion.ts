@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import {
   DeleteObjectsCommand,
   ListObjectsV2Command,
@@ -48,6 +49,17 @@ async function renewClaim(job: Pick<DeletionJob, 'id' | 'lease_until'>) {
   );
   if (!claim.rows[0]) throw new Error('Deletion claim expired.');
   job.lease_until = claim.rows[0].lease_until;
+}
+
+// Locks the job row and fails unless this worker still holds its exact live lease.
+async function assertLiveClaim(client: PoolClient, job: Pick<DeletionJob, 'id' | 'lease_until'>) {
+  const claim = await client.query(
+    `SELECT 1 FROM deletion_jobs
+      WHERE id=$1 AND lease_until=$2::timestamptz AND completed_at IS NULL
+        AND lease_until > clock_timestamp() FOR UPDATE`,
+    [job.id, job.lease_until],
+  );
+  if (!claim.rowCount) throw new Error('Deletion claim expired.');
 }
 
 async function assertSweepClaim(job: Pick<DeletionJob, 'id' | 'lease_until'>) {
@@ -208,14 +220,15 @@ async function purgeDrive(store: S3Client, job: DeletionJob) {
           AND a.deleting_at IS NULL FOR UPDATE OF a,d`,
       [job.target_id, job.account_id],
     );
-    if (!locked.rowCount) throw new Error('Deletion target is not marked for deletion.');
-    const claim = await client.query(
-      `SELECT 1 FROM deletion_jobs
-        WHERE id=$1 AND lease_until=$2::timestamptz AND completed_at IS NULL
-          AND lease_until > clock_timestamp() FOR UPDATE`,
-      [job.id, job.lease_until],
-    );
-    if (!claim.rowCount) throw new Error('Deletion claim expired.');
+    if (!locked.rowCount) {
+      // Idempotent completion: a drive already removed is done, provided this
+      // worker still holds the lease. A drive that still exists unmarked is an error.
+      const exists = await client.query('SELECT 1 FROM drives WHERE id=$1', [job.target_id]);
+      if (exists.rowCount) throw new Error('Deletion target is not marked for deletion.');
+      await assertLiveClaim(client, job);
+      return;
+    }
+    await assertLiveClaim(client, job);
     await client.query(
       `INSERT INTO billing_egress_attributions (object_key_hash,account_id,agent_id)
        SELECT encode(sha256(convert_to(v.object_key,'UTF8')),'hex'),$2,v.agent_id
@@ -350,18 +363,16 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
     if (identity) {
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [identity]);
     }
-    const locked = await client.query(
-      'SELECT id FROM accounts WHERE id=$1 AND deleting_at IS NOT NULL FOR UPDATE',
+    const locked = await client.query<{ deleting_at: Date | null }>(
+      'SELECT deleting_at FROM accounts WHERE id=$1 FOR UPDATE',
       [targetId],
     );
-    if (!locked.rowCount) return;
-    const claim = await client.query(
-      `SELECT 1 FROM deletion_jobs
-        WHERE id=$1 AND lease_until=$2::timestamptz AND completed_at IS NULL
-          AND lease_until > clock_timestamp() FOR UPDATE`,
-      [job.id, job.lease_until],
-    );
-    if (!claim.rowCount) throw new Error('Deletion claim expired.');
+    // Idempotent completion: an account already removed is done, provided this
+    // worker still holds the lease. A live account without deleting_at is an error.
+    if (locked.rows[0] && !locked.rows[0].deleting_at)
+      throw new Error('Deletion target is not marked for deletion.');
+    await assertLiveClaim(client, job);
+    if (!locked.rowCount) return true;
     const periods = await client.query<{ period_start: Date }>(
       'SELECT period_start FROM billing_periods WHERE account_id=$1 ORDER BY period_start',
       [targetId],

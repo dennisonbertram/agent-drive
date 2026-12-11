@@ -93,3 +93,25 @@ export async function cleanupDeviceAuthorizations() {
   const legacy = await deleteSpentLegacyKeys();
   return (removed.rowCount ?? 0) + (codes.rowCount ?? 0) + legacy;
 }
+
+// Cron hygiene for the token and webhook limiters' expired partner_rate_limits
+// buckets (billing limiter keys are left alone). Candidates are locked SKIP
+// LOCKED and expiry is rechecked in the DELETE, so a bucket being renewed is
+// never erased. ponytail: filters with a scan of partner_rate_limits (no
+// window_start index); the table holds only buckets touched in the last hour
+// because each run deletes the rest. Add an index if that stops being small.
+export async function cleanupPartnerRateLimits(limit = 1000) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10000) {
+    throw new RangeError('Cleanup limit must be an integer between 1 and 10000.');
+  }
+  const stale = `(partner LIKE 'oauth-token:%' OR partner LIKE 'webhook:%')
+    AND window_start < now() - interval '1 hour'`;
+  const removed = await getPool().query(
+    `DELETE FROM partner_rate_limits
+      WHERE partner IN (SELECT partner FROM partner_rate_limits WHERE ${stale}
+                         LIMIT $1 FOR UPDATE SKIP LOCKED)
+        AND ${stale}`,
+    [limit],
+  );
+  return removed.rowCount ?? 0;
+}

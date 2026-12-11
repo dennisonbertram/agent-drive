@@ -528,6 +528,19 @@ export function actionFor(method: string, parts: string[], bearer = false) {
   return 'unknown';
 }
 
+// Safe server log for unauthenticated, unreserved failures: action, status, and
+// error code only — never headers, tokens, or request bodies.
+function logUnaudited(context: RequestContext) {
+  console.warn(
+    JSON.stringify({
+      event: 'request.unaudited',
+      action: context.action,
+      status: context.status,
+      errorCode: context.errorCode ?? null,
+    }),
+  );
+}
+
 async function audit(
   context: RequestContext,
   client: PoolClient | ReturnType<typeof getPool> = getPool(),
@@ -3828,7 +3841,12 @@ async function handleRequest(request: Request, mode: RequestMode) {
     context.errorCode = mapped.code;
   }
   try {
-    await audit(context);
+    // Unauthenticated failures that never reserved a metering row must not write
+    // one audit_events row per request; they get a safe structured log instead.
+    // A reserved pending row (context.auditId) is always finalized, and every
+    // authenticated outcome — including rate-limit rejections — keeps its row.
+    if (context.auth || context.auditId) await audit(context);
+    else logUnaudited(context);
   } catch {
     return responseForError(
       new ApiError('internal_error', 'The audit record could not be written.'),

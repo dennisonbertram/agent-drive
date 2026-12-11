@@ -1,12 +1,18 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  generateDeviceKeyPair,
+  sealDriveKey,
+  unsealDriveKey,
+} from '../../../../packages/agent-drive/src/seal.ts';
 import { handleApiRequest, handleConsoleApiRequest } from './handler';
 import { cleanupDeviceAuthorizations } from './upload-cleanup';
-import { handleOAuthRequest, startDeviceAuthorization } from './device';
+import { generateUserCode, handleOAuthRequest, startDeviceAuthorization } from './device';
+import { SLOT_VECTOR } from '../console/account-key.vectors';
 
 const pool = new Pool({
   connectionString:
@@ -45,7 +51,7 @@ function oauth(
       method: 'POST',
       headers: {
         'content-type': form ? 'application/x-www-form-urlencoded' : 'application/json',
-        'x-forwarded-for': `${ip}, 10.0.0.1`,
+        'x-forwarded-for': ip,
         ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
       },
       body: form
@@ -130,6 +136,12 @@ afterAll(async () => {
   await pool.end();
 });
 
+// The suite runs off-Vercel, where x-forwarded-for is untrusted; the tests
+// exercise the Vercel-ingress contract, so the runtime signal is stubbed.
+beforeEach(() => {
+  vi.stubEnv('VERCEL', '1');
+});
+
 describe('device authorization', () => {
   it('runs the full approve flow and issues the key exactly once', async () => {
     const started = await start();
@@ -171,7 +183,7 @@ describe('device authorization', () => {
       public_key: publicKey,
     });
 
-    const sealed = { [driveId]: { epk: 'AAAA', iv: 'BBBB', ct: 'CCCC' } };
+    const sealed = { [driveId]: { ...SLOT_VECTOR.sealed } };
     const approve = await consoleCall(ownerUser, `/device/${started.user_code}/approve`, 'POST', {
       driveIds: [driveId],
       scopes: ['read', 'write'],
@@ -1134,7 +1146,7 @@ describe('one-click connect (contract v2)', () => {
 });
 
 describe('grant by an existing agent (handoff a)', () => {
-  const blob = { epk: 'AAAA', iv: 'BBBB', ct: 'CCCC' };
+  const blob = { ...SLOT_VECTOR.sealed };
   type Granter = { user: string; account: string; token: string; keyId: string; drive: string };
 
   // An approved agent holding all scopes plus delegate on its own new drive.
@@ -1457,6 +1469,25 @@ describe('grant by an existing agent (handoff a)', () => {
     });
   }
 
+  it('rejects a malformed sealedDriveKey before granting', async () => {
+    const g = await makeGranter();
+    const started = await start({ client_name: 'sealed-target' });
+    const offCurve = Buffer.concat([Buffer.from([4]), Buffer.alloc(32), Buffer.alloc(32)]).toString(
+      'base64url',
+    );
+    for (const sealedDriveKey of [
+      { ...blob, extra: 'x' },
+      { ...blob, iv: Buffer.alloc(11).toString('base64url') },
+      { ...blob, epk: offCurve },
+      { epk: blob.epk, iv: blob.iv },
+    ]) {
+      expect((await offer(g, started.user_code, { sealedDriveKey })).status).toBe(400);
+    }
+    // The request stays pending and a well-formed offer still works.
+    const ok = await offer(g, started.user_code);
+    expect([200, 201]).toContain(ok.status);
+  });
+
   it('rejects insecure HTTP in production and oversized form bodies on /api/oauth/*', async () => {
     const previousEnv = process.env.NODE_ENV;
     (process.env as Record<string, string | undefined>).NODE_ENV = 'production';
@@ -1482,5 +1513,684 @@ describe('grant by an existing agent (handoff a)', () => {
     const tooLarge = await handleOAuthRequest(oversized);
     expect(tooLarge.status).toBe(400);
     expect((await json(tooLarge)).error).toBe('invalid_request');
+  });
+});
+
+describe('sealed drive key validation', () => {
+  const sealedFor = (drive: string, over: Record<string, unknown> = {}) => ({
+    [drive]: { ...SLOT_VECTOR.sealed, ...over },
+  });
+  // The approve attempts below share the console device budget with the rest of
+  // this file; reopen the window so counts stay deterministic.
+  const reopenConsoleBudget = () =>
+    pool.query(
+      "UPDATE device_console_limits SET window_start = now() - interval '12 minutes' WHERE account_id = $1",
+      [ownerAccountId],
+    );
+
+  it('rejects malformed sealedDriveKeys on approval and keeps the request pending', async () => {
+    await reopenConsoleBudget();
+    const started = await start();
+    const path = `/device/${started.user_code}/approve`;
+    const wrongPrefix = Buffer.concat([Buffer.from([2]), Buffer.alloc(64, 1)]).toString(
+      'base64url',
+    );
+    const offCurve = Buffer.concat([Buffer.from([4]), Buffer.alloc(32), Buffer.alloc(32)]).toString(
+      'base64url',
+    );
+    const cases: Record<string, unknown>[] = [
+      { extra: 'x' },
+      { iv: Buffer.alloc(11).toString('base64url') },
+      { ct: Buffer.alloc(60).toString('base64url') },
+      { epk: wrongPrefix },
+      { epk: offCurve },
+      { ct: `${SLOT_VECTOR.sealed.ct}=` },
+    ];
+    for (const over of cases) {
+      const response = await consoleCall(ownerUser, path, 'POST', {
+        driveIds: [driveId],
+        scopes: ['read'],
+        sealedDriveKeys: sealedFor(driveId, over),
+      });
+      expect(response.status).toBe(400);
+    }
+    const missing = await consoleCall(ownerUser, path, 'POST', {
+      driveIds: [driveId],
+      scopes: ['read'],
+      sealedDriveKeys: {
+        [driveId]: { epk: SLOT_VECTOR.sealed.epk, iv: SLOT_VECTOR.sealed.iv },
+      },
+    });
+    expect(missing.status).toBe(400);
+    // The request is still pending and the real fixture is accepted and stored verbatim.
+    const approved = await consoleCall(ownerUser, path, 'POST', {
+      driveIds: [driveId],
+      scopes: ['read'],
+      sealedDriveKeys: sealedFor(driveId),
+    });
+    expect(approved.status).toBe(200);
+    const stored = await pool.query(
+      'SELECT sealed_drive_keys FROM device_authorizations WHERE user_code = $1',
+      [started.user_code],
+    );
+    expect(stored.rows[0].sealed_drive_keys).toEqual(sealedFor(driveId));
+  });
+
+  it('returns sealed keys only for the live approved drives at exchange', async () => {
+    await reopenConsoleBudget();
+    const second = (
+      await pool.query('INSERT INTO drives (account_id,name) VALUES ($1,$2) RETURNING id', [
+        ownerAccountId,
+        `sealed-second-${suffix}`,
+      ])
+    ).rows[0].id as string;
+    const started = await start({ client_name: `sealed-filter-${suffix}` });
+    const approve = await consoleCall(ownerUser, `/device/${started.user_code}/approve`, 'POST', {
+      driveIds: [driveId, second],
+      scopes: ['read'],
+      sealedDriveKeys: { ...sealedFor(driveId), ...sealedFor(second) },
+    });
+    expect(approve.status).toBe(200);
+    // The second drive starts deleting after approval but before the agent polls.
+    await pool.query('UPDATE drives SET deleting_at = now() WHERE id = $1', [second]);
+    await allowPoll(started.device_code);
+    const issued = await poll(started.device_code);
+    expect(issued.status).toBe(200);
+    const token = await json(issued);
+    // drive_ids is already filtered to live drives; sealed_drive_keys must be a
+    // strict subset of it or the CLI's subset validation rejects the token.
+    expect(token.drive_ids).toEqual([driveId]);
+    expect(token.new_drive_id).toBeNull();
+    expect(token.sealed_drive_keys).toEqual(sealedFor(driveId));
+  });
+
+  it('returns null new_drive_id when the approved new drive is deleting at exchange', async () => {
+    await reopenConsoleBudget();
+    // Approving newDriveName adds a drive row; lift the shared account off the
+    // free plan's drive cap so prior tests' drives cannot make this flaky.
+    await pool.query(
+      "UPDATE billing_accounts SET plan='developer', subscription_status='active' WHERE account_id=$1",
+      [ownerAccountId],
+    );
+    try {
+      const started = await start({ client_name: `sealed-newdrive-${suffix}` });
+      const approve = await consoleCall(ownerUser, `/device/${started.user_code}/approve`, 'POST', {
+        driveIds: [driveId],
+        newDriveName: `sealed-new-${suffix}`,
+        scopes: ['read'],
+        sealedDriveKeys: sealedFor(driveId),
+      });
+      expect(approve.status).toBe(200);
+      const created = (
+        await pool.query<{ new_drive_id: string | null }>(
+          'SELECT new_drive_id FROM device_authorizations WHERE user_code=$1',
+          [started.user_code],
+        )
+      ).rows[0]!.new_drive_id;
+      expect(created).toBeTruthy();
+      // The drive the approval just created starts deleting before the agent polls.
+      await pool.query('UPDATE drives SET deleting_at=now() WHERE id=$1', [created]);
+      await allowPoll(started.device_code);
+      const issued = await poll(started.device_code);
+      expect(issued.status).toBe(200);
+      const token = await json(issued);
+      expect(token.drive_ids).toEqual([driveId]);
+      expect(token.new_drive_id).toBeNull();
+      expect(token.sealed_drive_keys).toEqual(sealedFor(driveId));
+    } finally {
+      await pool.query(
+        "UPDATE billing_accounts SET plan='free', subscription_status=NULL WHERE account_id=$1",
+        [ownerAccountId],
+      );
+    }
+  });
+
+  it('denies a stored sealed key whose casing differs from the canonical drive id', async () => {
+    await reopenConsoleBudget();
+    const pair = await generateDeviceKeyPair();
+    const driveKey = randomBytes(32).toString('base64url');
+    const started = await start({
+      client_name: `sealed-case-${suffix}`,
+      public_key: pair.publicKey,
+    });
+    const approve = await consoleCall(ownerUser, `/device/${started.user_code}/approve`, 'POST', {
+      driveIds: [driveId],
+      scopes: ['read'],
+      deviceVerification: verify(pair.publicKey),
+      sealedDriveKeys: sealedFor(driveId),
+    });
+    expect(approve.status).toBe(200);
+    // A row persisted before key canonicalization can hold a seal made under a
+    // noncanonical AAD: the drive id is the AES-GCM additional data, so the
+    // ciphertext can never unseal under the canonical lowercase id the token
+    // would emit. Exchange must refuse rather than rebind it.
+    const upper = driveId.toUpperCase();
+    const upperSealed = await sealDriveKey(pair.publicKey, upper, driveKey);
+    await expect(unsealDriveKey(pair.privateKey, driveId, upperSealed)).rejects.toThrow();
+    await pool.query(
+      `UPDATE device_authorizations SET sealed_drive_keys = $2::jsonb WHERE user_code = $1`,
+      [started.user_code, JSON.stringify({ [upper]: upperSealed })],
+    );
+    await allowPoll(started.device_code);
+    const issued = await poll(started.device_code);
+    expect(issued.status).toBe(400);
+    expect((await json(issued)).error).toBe('access_denied');
+    const auth = await pool.query<{ status: string; agent_id: string }>(
+      'SELECT status, agent_id FROM device_authorizations WHERE user_code = $1',
+      [started.user_code],
+    );
+    expect(auth.rows[0]!.status).toBe('denied');
+    expect(
+      (await pool.query('SELECT 1 FROM api_keys WHERE agent_id = $1', [auth.rows[0]!.agent_id]))
+        .rowCount,
+    ).toBe(0);
+  });
+
+  it('fails closed on a noncanonical sealed-key id and unseals a canonical one end to end', async () => {
+    await reopenConsoleBudget();
+    const pair = await generateDeviceKeyPair();
+    const driveKey = randomBytes(32).toString('base64url');
+    const started = await start({
+      client_name: `seal-real-${suffix}`,
+      public_key: pair.publicKey,
+    });
+    const path = `/device/${started.user_code}/approve`;
+    const verification = verify(pair.publicKey);
+    // The seal binds the exact drive id as AES-GCM AAD: a key sealed under an
+    // uppercase id can never unseal under the canonical lowercase id the token
+    // emits, so approval must refuse the noncanonical map key outright.
+    const upperSealed = await sealDriveKey(pair.publicKey, driveId.toUpperCase(), driveKey);
+    const rejected = await consoleCall(ownerUser, path, 'POST', {
+      driveIds: [driveId],
+      scopes: ['read'],
+      deviceVerification: verification,
+      sealedDriveKeys: { [driveId.toUpperCase()]: upperSealed },
+    });
+    expect(rejected.status).toBe(400);
+    // The request stays pending; the canonical submission then works end to end.
+    const lowerSealed = await sealDriveKey(pair.publicKey, driveId, driveKey);
+    const approved = await consoleCall(ownerUser, path, 'POST', {
+      driveIds: [driveId],
+      scopes: ['read'],
+      deviceVerification: verification,
+      sealedDriveKeys: { [driveId]: lowerSealed },
+    });
+    expect(approved.status).toBe(200);
+    await allowPoll(started.device_code);
+    const issued = await poll(started.device_code);
+    expect(issued.status).toBe(200);
+    const token = await json(issued);
+    await expect(
+      unsealDriveKey(pair.privateKey, driveId, token.sealed_drive_keys[driveId]),
+    ).resolves.toBe(driveKey);
+  });
+
+  it('fails closed when persisted sealed_drive_keys are malformed', async () => {
+    await reopenConsoleBudget();
+    const started = await start({ client_name: `sealed-bad-${suffix}` });
+    const approve = await consoleCall(ownerUser, `/device/${started.user_code}/approve`, 'POST', {
+      driveIds: [driveId],
+      scopes: ['read'],
+      sealedDriveKeys: sealedFor(driveId),
+    });
+    expect(approve.status).toBe(200);
+    // Corrupt the stored entry directly, as a row written before the strict
+    // validator could hold it; exchange must refuse rather than issue a token
+    // the CLI cannot unwrap.
+    await pool.query(
+      `UPDATE device_authorizations
+          SET sealed_drive_keys = jsonb_set(sealed_drive_keys, ARRAY[$2]::text[], $3::jsonb)
+        WHERE user_code = $1`,
+      [
+        started.user_code,
+        driveId,
+        JSON.stringify({
+          epk: SLOT_VECTOR.sealed.epk,
+          iv: SLOT_VECTOR.sealed.iv,
+          ct: 'AAAA',
+        }),
+      ],
+    );
+    await allowPoll(started.device_code);
+    const issued = await poll(started.device_code);
+    expect(issued.status).toBe(400);
+    expect((await json(issued)).error).toBe('access_denied');
+    const auth = await pool.query<{ status: string; agent_id: string }>(
+      'SELECT status, agent_id FROM device_authorizations WHERE user_code = $1',
+      [started.user_code],
+    );
+    expect(auth.rows[0]!.status).toBe('denied');
+    expect(
+      (await pool.query('SELECT 1 FROM api_keys WHERE agent_id = $1', [auth.rows[0]!.agent_id]))
+        .rowCount,
+    ).toBe(0);
+  });
+});
+
+describe('client address trust', () => {
+  it('hashes only a single trusted address and shares one fallback bucket', async () => {
+    // These requests are anonymous (account_id stays NULL), so the suite's
+    // account-scoped afterAll cleanup can never reach them; track the exact
+    // rows and delete them itself.
+    const createdCodes: string[] = [];
+    const startFrom = async (xff?: string) => {
+      const response = await handleOAuthRequest(
+        new Request(`${origin}/api/oauth/device_authorization`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            ...(xff === undefined ? {} : { 'x-forwarded-for': xff }),
+          },
+          body: JSON.stringify({
+            client_name: `xff-${randomUUID()}`,
+            public_key: publicKey,
+          }),
+        }),
+      );
+      const body = await json(response);
+      createdCodes.push(body.user_code as string);
+      return { status: response.status, body };
+    };
+    try {
+      const ipHashOf = async (started: {
+        status: number;
+        body: Awaited<ReturnType<typeof json>>;
+      }) => {
+        expect(started.status).toBe(200);
+        const row = await pool.query(
+          'SELECT ip_hash FROM device_authorizations WHERE user_code = $1',
+          [started.body.user_code],
+        );
+        return row.rows[0].ip_hash as string;
+      };
+      expect(await ipHashOf(await startFrom('203.0.113.50'))).toBe(
+        createHash('sha256').update('203.0.113.50').digest('hex'),
+      );
+      expect(await ipHashOf(await startFrom('198.51.100.9, 10.0.0.1'))).toBe(
+        createHash('sha256').update('unknown').digest('hex'),
+      );
+      expect(await ipHashOf(await startFrom())).toBe(
+        createHash('sha256').update('unknown').digest('hex'),
+      );
+      // Off Vercel the header is caller-supplied and proves nothing: even a
+      // single valid address shares the coarse bucket.
+      vi.stubEnv('VERCEL', '0');
+      expect(await ipHashOf(await startFrom('203.0.113.50'))).toBe(
+        createHash('sha256').update('unknown').digest('hex'),
+      );
+    } finally {
+      await pool.query('DELETE FROM device_authorizations WHERE user_code = ANY($1::text[])', [
+        createdCodes,
+      ]);
+    }
+  });
+});
+
+describe('canonical lock order', () => {
+  // Canonical order: billing account → agent → request/code row → key rows.
+  // Each race below holds a real row lock on a dedicated connection, fires both
+  // operations, and proves via pg_stat_activity that both are blocked on a lock
+  // before the barrier is released — a forced interleaving, not a timing hope.
+  //
+  // Forced here: approval vs device exchange (request row), device exchange vs
+  // agent revoke (agent row), drive deletion vs drive write (account row).
+  // Covered in oauth.integration.test.ts: authorization-code exchange vs agent
+  // revoke and vs per-key revoke (agent row).
+  // Not forced: approval vs agent revoke on a pending request — pending rows
+  // carry no agent_id, so revoke's deny pass cannot contend for that row; and
+  // account deletion, which serializes on its advisory lock instead.
+  const liveKeys = async (agentId: string) =>
+    Number(
+      (
+        await pool.query(
+          'SELECT count(*)::int AS n FROM api_keys WHERE agent_id = $1 AND revoked_at IS NULL',
+          [agentId],
+        )
+      ).rows[0].n,
+    );
+
+  const holdLock = async (sql: string, params: unknown[]) => {
+    const client = await pool.connect();
+    await client.query('BEGIN');
+    await client.query(sql, params);
+    return client;
+  };
+  // Polls pg_stat_activity until `expected` backends are observed waiting on a lock.
+  // This waits on the real blocked state rather than sleeping a fixed interval.
+  const waitForLockWaiters = async (queryMarker: string, expected: number) => {
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      const { rows } = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE wait_event_type = 'Lock' AND state = 'active' AND query ILIKE $1`,
+        [queryMarker],
+      );
+      if (Number(rows[0]!.n) >= expected) return;
+      await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+    }
+    throw new Error(`timed out waiting for ${expected} lock waiter(s) matching ${queryMarker}`);
+  };
+
+  it('forces approval and device exchange to serialize on the request row lock', async () => {
+    await pool.query(
+      "UPDATE device_console_limits SET window_start = now() - interval '12 minutes' WHERE account_id = $1",
+      [ownerAccountId],
+    );
+    const started = await start({ client_name: `race-${randomUUID()}` });
+    const locker = await holdLock(
+      'SELECT id FROM device_authorizations WHERE user_code = $1 FOR UPDATE',
+      [started.user_code],
+    );
+    try {
+      const approveReq = consoleCall(ownerUser, `/device/${started.user_code}/approve`, 'POST', {
+        driveIds: [driveId],
+        scopes: ['read'],
+      });
+      await waitForLockWaiters('%device_authorizations%', 1);
+      const pollReq = poll(started.device_code);
+      await waitForLockWaiters('%device_authorizations%', 2);
+      await locker.query('COMMIT');
+      const [approved, firstPoll] = await Promise.all([approveReq, pollReq]);
+      expect(approved.status).toBe(200);
+      expect([200, 400]).toContain(firstPoll.status);
+      // Whoever won the row lock, the auth is consumed by exactly one issuance.
+      const auth = await pool.query<{ status: string }>(
+        'SELECT status FROM device_authorizations WHERE user_code = $1',
+        [started.user_code],
+      );
+      let issued = firstPoll;
+      if (auth.rows[0]!.status === 'approved') {
+        await allowPoll(started.device_code);
+        issued = await poll(started.device_code);
+      }
+      expect(auth.rows[0]!.status).not.toBe('pending');
+      expect(issued.status).toBe(200);
+      const issuedBody = await json(issued);
+      const key = await pool.query<{ agent_id: string }>(
+        'SELECT agent_id FROM api_keys WHERE token_hash = $1',
+        [createHash('sha256').update(issuedBody.access_token).digest('hex')],
+      );
+      expect(await liveKeys(key.rows[0]!.agent_id)).toBe(1);
+    } finally {
+      await locker.query('ROLLBACK').catch(() => undefined);
+      locker.release();
+    }
+  });
+
+  it('refuses approval when the request expires while waiting on the row lock', async () => {
+    await pool.query(
+      "UPDATE device_console_limits SET window_start = now() - interval '12 minutes' WHERE account_id = $1",
+      [ownerAccountId],
+    );
+    const started = await start({ client_name: `expiry-${randomUUID()}` });
+    // The peek sees the request pending; the locked re-read must judge expiry
+    // by the wall clock after the lock wait, not the transaction's start time.
+    await pool.query(
+      `UPDATE device_authorizations
+          SET expires_at = clock_timestamp() + interval '2 seconds'
+        WHERE user_code = $1`,
+      [started.user_code],
+    );
+    const locker = await holdLock(
+      'SELECT id FROM device_authorizations WHERE user_code = $1 FOR UPDATE',
+      [started.user_code],
+    );
+    try {
+      const approveReq = consoleCall(ownerUser, `/device/${started.user_code}/approve`, 'POST', {
+        driveIds: [driveId],
+        scopes: ['read'],
+      });
+      // Only the locked re-read takes FOR UPDATE on the request row; observing
+      // it waiting proves the approve is inside the lock wait, not merely slow.
+      await waitForLockWaiters('%device_authorizations%FOR UPDATE%', 1);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 2500));
+      await locker.query('COMMIT');
+      const approved = await approveReq;
+      expect(approved.status).toBe(404);
+      const auth = await pool.query<{ status: string }>(
+        'SELECT status FROM device_authorizations WHERE user_code = $1',
+        [started.user_code],
+      );
+      expect(auth.rows[0]!.status).toBe('pending');
+    } finally {
+      await locker.query('ROLLBACK').catch(() => undefined);
+      locker.release();
+    }
+  });
+
+  it('forces device exchange against agent revoke on the agent row lock', async () => {
+    await pool.query(
+      "UPDATE device_console_limits SET window_start = now() - interval '12 minutes' WHERE account_id = $1",
+      [ownerAccountId],
+    );
+    for (let round = 0; round < 4; round += 1) {
+      // A fresh agent per round keeps live-key assertions scoped.
+      const started = await start({ client_name: `rev-${randomUUID()}` });
+      const approved = await consoleCall(
+        ownerUser,
+        `/device/${started.user_code}/approve`,
+        'POST',
+        { driveIds: [driveId], scopes: ['read'] },
+      );
+      expect(approved.status).toBe(200);
+      const agentId = (
+        await pool.query<{ agent_id: string }>(
+          'SELECT agent_id FROM device_authorizations WHERE user_code = $1',
+          [started.user_code],
+        )
+      ).rows[0]!.agent_id as string;
+      await allowPoll(started.device_code);
+      const locker = await holdLock('SELECT id FROM agents WHERE id = $1 FOR UPDATE', [agentId]);
+      try {
+        // Exchange locks account → agent → request; revoke locks agent first.
+        // Both are proven blocked on the agent row before the barrier lifts.
+        const pollReq = poll(started.device_code);
+        await waitForLockWaiters('%agents%', 1);
+        const revokeReq = consoleCall(ownerUser, `/agents/${agentId}/revoke`, 'POST');
+        await waitForLockWaiters('%agents%', 2);
+        await locker.query('COMMIT');
+        const [polled, revoked] = await Promise.all([pollReq, revokeReq]);
+        expect(revoked.status).toBe(200);
+        expect([200, 400]).toContain(polled.status);
+        if (polled.status === 200) {
+          // Exchange won: it minted, then revoke's key pass took the key back.
+          const issued = await json(polled);
+          const key = await pool.query<{ revoked_at: Date | null }>(
+            'SELECT revoked_at FROM api_keys WHERE token_hash = $1',
+            [createHash('sha256').update(issued.access_token).digest('hex')],
+          );
+          expect(key.rows[0]!.revoked_at).not.toBeNull();
+        } else {
+          // Revoke won: it denied the approved request before the poll arrived.
+          expect((await json(polled)).error).toBe('access_denied');
+        }
+      } finally {
+        await locker.query('ROLLBACK').catch(() => undefined);
+        locker.release();
+      }
+      const auth = await pool.query<{ status: string }>(
+        'SELECT status FROM device_authorizations WHERE user_code = $1',
+        [started.user_code],
+      );
+      expect(['denied', 'consumed']).toContain(auth.rows[0]!.status);
+      expect(await liveKeys(agentId)).toBe(0);
+    }
+  });
+
+  it('forces drive deletion against a drive write on the account row lock', async () => {
+    // A fresh drive keeps the shared 'owner-drive' fixture usable for other tests.
+    const drive = await pool.query(
+      'INSERT INTO drives (account_id,name) VALUES ($1,$2) RETURNING id',
+      [ownerAccountId, `race-drive-${randomUUID()}`],
+    );
+    const targetId = drive.rows[0].id as string;
+    const targetName = (await pool.query('SELECT name FROM drives WHERE id = $1', [targetId]))
+      .rows[0].name as string;
+    const agent = await pool.query(
+      "INSERT INTO agents (account_id,name) VALUES ($1,'__console__') ON CONFLICT DO NOTHING RETURNING id",
+      [ownerAccountId],
+    );
+    const agentId =
+      agent.rows[0]?.id ??
+      (
+        await pool.query("SELECT id FROM agents WHERE account_id=$1 AND name='__console__'", [
+          ownerAccountId,
+        ])
+      ).rows[0].id;
+    const manageToken = `adk_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+    await pool.query(
+      `INSERT INTO api_keys (account_id,agent_id,label,token_hash,drive_ids,scopes)
+       VALUES ($1,$2,'lock-race',$3,$4::uuid[],ARRAY['manage','read','write']::text[])`,
+      [ownerAccountId, agentId, createHash('sha256').update(manageToken).digest('hex'), [targetId]],
+    );
+    const apiCall = (path: string, method: string, body?: unknown) =>
+      handleApiRequest(
+        new Request(`${origin}/api/v1${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${manageToken}`,
+            ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+          },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        }),
+      );
+    const locker = await holdLock('SELECT id FROM accounts WHERE id = $1 FOR UPDATE', [
+      ownerAccountId,
+    ]);
+    try {
+      // Drive deletion is a console route; mkdir is the bearer file API. Both
+      // take the billing-account lock first, so the account row is the barrier.
+      const deleteReq = consoleCall(ownerUser, `/drives/${targetId}`, 'DELETE', {
+        confirmation: targetName,
+      });
+      await waitForLockWaiters('%accounts%', 1);
+      const mkdirReq = apiCall(`/drives/${targetId}/mkdir`, 'POST', { path: '/race-dir' });
+      await waitForLockWaiters('%accounts%', 2);
+      await locker.query('COMMIT');
+      const [deleted, made] = await Promise.all([deleteReq, mkdirReq]);
+      // Drive deletion always wins the job; the write either committed first
+      // (both succeed, the purge collects it) or sees the deleted drive.
+      expect(deleted.status).toBe(202);
+      const driveRow = await pool.query<{ deleting_at: Date | null }>(
+        'SELECT deleting_at FROM drives WHERE id = $1',
+        [targetId],
+      );
+      expect(driveRow.rows[0]!.deleting_at).not.toBeNull();
+      const job = await pool.query(
+        "SELECT 1 FROM deletion_jobs WHERE kind='drive' AND target_id=$1",
+        [targetId],
+      );
+      expect(job.rowCount).toBe(1);
+      if (made.status === 404) {
+        const dir = await pool.query(
+          'SELECT 1 FROM drive_directories WHERE drive_id = $1 AND path = $2',
+          [targetId, '/race-dir'],
+        );
+        expect(dir.rowCount).toBe(0);
+      } else {
+        expect([200, 201]).toContain(made.status);
+      }
+    } finally {
+      await locker.query('ROLLBACK').catch(() => undefined);
+      locker.release();
+      await pool.query('DELETE FROM deletion_jobs WHERE target_id = $1', [targetId]);
+      await pool.query('DELETE FROM drive_directories WHERE drive_id = $1', [targetId]);
+      await pool.query('DELETE FROM drives WHERE id = $1', [targetId]);
+    }
+  });
+
+  it('refuses approval when the pending candidate changes before the row lock', async () => {
+    await pool.query(
+      "UPDATE device_console_limits SET window_start = now() - interval '12 minutes' WHERE account_id = $1",
+      [ownerAccountId],
+    );
+    // Two pending rows share one user_code — reachable only by direct insert;
+    // startDeviceAuthorization's advisory lock prevents it through the API.
+    // The older row is a different identity (client_name and key) that a
+    // newest-pending re-scan could silently approve in place of the verified one.
+    const code = generateUserCode();
+    const keyA = Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 3)]).toString('base64url');
+    const keyB = Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 4)]).toString('base64url');
+    const hashA = createHash('sha256').update(`dc-a-${randomUUID()}`).digest('hex');
+    const hashB = createHash('sha256').update(`dc-b-${randomUUID()}`).digest('hex');
+    await pool.query(
+      `INSERT INTO device_authorizations
+         (device_code_hash, user_code, client_name, machine, public_key, ip_hash, expires_at,
+          created_at)
+       VALUES ($1,$2,'Verified','laptop',$3,'ip-a', now() + interval '10 minutes', now()),
+              ($4,$2,'Other','laptop',$5,'ip-a', now() + interval '10 minutes',
+               now() - interval '1 second')`,
+      [hashA, code, keyA, hashB, keyB],
+    );
+    // Hold the verified (newest) candidate so the approval's FOR UPDATE re-read
+    // blocks; deciding it meanwhile must fail the approval, never fall through
+    // to the older pending row.
+    const locker = await holdLock(
+      `SELECT id FROM device_authorizations WHERE user_code = $1 AND client_name = 'Verified'
+        FOR UPDATE`,
+      [code],
+    );
+    try {
+      const approveReq = consoleCall(ownerUser, `/device/${code}/approve`, 'POST', {
+        driveIds: [driveId],
+        scopes: ['read'],
+        deviceVerification: verify(keyA),
+      });
+      await waitForLockWaiters('%device_authorizations%', 1);
+      await locker.query(
+        `UPDATE device_authorizations SET status = 'denied', decided_at = now()
+          WHERE user_code = $1 AND client_name = 'Verified'`,
+        [code],
+      );
+      await locker.query('COMMIT');
+      const approved = await approveReq;
+      expect(approved.status).toBe(404);
+      const rows = await pool.query<{ client_name: string; status: string }>(
+        'SELECT client_name, status FROM device_authorizations WHERE user_code = $1 ORDER BY created_at',
+        [code],
+      );
+      expect(rows.rows.map((row) => [row.client_name, row.status])).toEqual([
+        ['Other', 'pending'],
+        ['Verified', 'denied'],
+      ]);
+    } finally {
+      await locker.query('ROLLBACK').catch(() => undefined);
+      locker.release();
+      await pool.query('DELETE FROM device_authorizations WHERE user_code = $1', [code]);
+    }
+  });
+
+  it('forces approval and denial to serialize on the account row lock', async () => {
+    await pool.query(
+      "UPDATE device_console_limits SET window_start = now() - interval '12 minutes' WHERE account_id = $1",
+      [ownerAccountId],
+    );
+    const started = await start({ client_name: `deny-race-${randomUUID()}` });
+    const locker = await holdLock('SELECT id FROM accounts WHERE id = $1 FOR UPDATE', [
+      ownerAccountId,
+    ]);
+    try {
+      // Both approve and deny take the billing-account lock before touching the
+      // request row; denial's UPDATE also sets account_id, whose FK check needs
+      // the same account row. Holding it proves both queue on the account lock.
+      const approveReq = consoleCall(ownerUser, `/device/${started.user_code}/approve`, 'POST', {
+        driveIds: [driveId],
+        scopes: ['read'],
+      });
+      await waitForLockWaiters('%accounts%', 1);
+      const denyReq = consoleCall(ownerUser, `/device/${started.user_code}/deny`, 'POST');
+      await waitForLockWaiters('%accounts%', 2);
+      await locker.query('COMMIT');
+      const [approved, denied] = await Promise.all([approveReq, denyReq]);
+      // Exactly one decision lands; the loser finds no pending request.
+      expect([approved.status, denied.status].sort()).toEqual([200, 404]);
+      const auth = await pool.query<{ status: string }>(
+        'SELECT status FROM device_authorizations WHERE user_code = $1',
+        [started.user_code],
+      );
+      expect(auth.rows[0]!.status).toBe(approved.status === 200 ? 'approved' : 'denied');
+    } finally {
+      await locker.query('ROLLBACK').catch(() => undefined);
+      locker.release();
+    }
   });
 });

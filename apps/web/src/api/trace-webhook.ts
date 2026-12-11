@@ -7,6 +7,7 @@ import { tracePath, traceTags } from '../../../../packages/agent-drive/src/trace
 import { enforceOperationBudget, enforceWriteBudget, lockBillingAccount } from '../billing/ledger';
 import { getPool, TransactionCommitUnknownError, withTransaction } from '../db/client';
 import { ApiError } from './errors';
+import { hitRateWindow } from './rate-window';
 import { deleteObject, putObject } from './storage';
 import { secureTransportAllowed } from './validation';
 import { checkDriveQuota, commitPut, putConflict } from './versions';
@@ -121,6 +122,28 @@ async function authenticate(driveId: string, headers: Headers) {
 }
 
 export type WebhookAuth = Awaited<ReturnType<typeof authenticate>>;
+
+/**
+ * Per-token+drive burst guard, enforced after authorization and before the
+ * request body is read or buffered. The limiter key is a hash of the token's
+ * stored hash and canonical drive id — never the raw credential.
+ */
+export async function enforceOpenRouterBurstLimit(input: { driveId: string; auth: WebhookAuth }) {
+  const raw = process.env.OPENROUTER_WEBHOOK_REQUESTS_PER_MINUTE ?? '120';
+  if (!/^\d{1,5}$/u.test(raw) || Number(raw) < 1 || Number(raw) > 10000)
+    throw new ApiError('internal_error', 'The webhook rate limit is not configured correctly.');
+  const partner = `webhook:${createHash('sha256')
+    .update(`${input.auth.token_hash}:${input.auth.drive_id}`)
+    .digest('hex')}`;
+  const retryAfter = await hitRateWindow(partner, Number(raw));
+  if (retryAfter)
+    throw new ApiError(
+      'rate_limited',
+      'This webhook has reached its request limit. Retry shortly.',
+      429,
+      { retryAfter },
+    );
+}
 
 /** HTTPS, drive id and token checks. The route runs this before it reads the body. */
 export async function authorizeOpenRouterWebhook(input: {
