@@ -60,15 +60,61 @@ const bodyOf = (result: unknown) =>
 afterEach(() => vi.unstubAllGlobals());
 
 describe('share_get MCP tool', () => {
-  it('is listed locally and absent from the hosted server', async () => {
+  it('is listed locally with outputPath and on the hosted server with url only', async () => {
     const local = await connect(false);
     const remote = await connect(true);
+    const schemaOf = async (c: Client) =>
+      (await c.listTools()).tools.find((t) => t.name === 'share_get')?.inputSchema.properties;
     try {
-      expect((await local.client.listTools()).tools.map((t) => t.name)).toContain('share_get');
-      expect((await remote.client.listTools()).tools.map((t) => t.name)).not.toContain('share_get');
+      expect(Object.keys((await schemaOf(local.client)) ?? {})).toEqual(['url', 'outputPath']);
+      expect(Object.keys((await schemaOf(remote.client)) ?? {})).toEqual(['url']);
     } finally {
       await local.close();
       await remote.close();
+    }
+  });
+
+  it('hosted: refuses a link from another origin before any request, without echoing it', async () => {
+    const { key } = await stubShare('elsewhere');
+    const foreign = `https://evil.example/s/${SHARE_ID}#k=${key}`;
+    const { client, close } = await connect(true);
+    try {
+      const result = await client.callTool({ name: 'share_get', arguments: { url: foreign } });
+      expect(result.isError).toBe(true);
+      const text = (result.content as { text: string }[])[0]!.text;
+      expect(text).toContain('only links from this Agent Drive service');
+      expect(text).not.toContain(key);
+      expect(text).not.toContain('evil.example');
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      await close();
+    }
+  });
+
+  it('hosted: returns small same-origin text inline', async () => {
+    const { url } = await stubShare('hello hosted');
+    const { client, close } = await connect(true);
+    try {
+      const result = await client.callTool({ name: 'share_get', arguments: { url } });
+      expect(result.isError).toBeFalsy();
+      expect(bodyOf(result)).toEqual({ text: 'hello hosted' });
+    } finally {
+      await close();
+    }
+  });
+
+  it('hosted: points large shares at the CLI or a browser', async () => {
+    const { url, key } = await stubShare('x'.repeat(70 * 1024));
+    const { client, close } = await connect(true);
+    try {
+      const result = await client.callTool({ name: 'share_get', arguments: { url } });
+      expect(result.isError).toBe(true);
+      const text = (result.content as { text: string }[])[0]!.text;
+      expect(text).toContain('agent-drive share get');
+      expect(text).not.toContain('outputPath');
+      expect(text).not.toContain(key);
+    } finally {
+      await close();
     }
   });
 

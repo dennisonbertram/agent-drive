@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **`share_get` MCP tool**: agents can open an Agent Drive share link through the local MCP server, with no API key. It returns small text inline or saves any file to a new `outputPath`.
+- **`share_get` MCP tool**: agents can open an Agent Drive share link through the local MCP server, with no API key. It returns small text inline or saves any file to a new `outputPath`. Assistants connected to the hosted `/mcp` server get it too, for text up to 64 KiB from links on the same service.
 
 ## 0.6.4 (2026-12-11)
 

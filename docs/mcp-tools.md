@@ -303,7 +303,7 @@ The full share URL is a bearer secret: its fragment holds the file decryption ke
 
 ### share_get
 
-Opens an Agent Drive share link and decrypts it on your machine. It needs no API key and is available only in the local `agent-drive mcp` server, not the hosted one.
+Opens an Agent Drive share link and decrypts it on your machine. It needs no API key. The hosted server also offers it, with `url` only: it opens links from its own service and returns text (see [Remote MCP](remote-mcp.md#what-the-assistant-can-do)).
 
 | Argument     | Type             | Notes                                                                   |
 | ------------ | ---------------- | ----------------------------------------------------------------------- |
