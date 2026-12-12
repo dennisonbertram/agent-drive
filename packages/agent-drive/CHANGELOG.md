@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`share_get` MCP tool**: agents can open an Agent Drive share link through the local MCP server, with no API key. It returns small text inline or saves any file to a new `outputPath`.
+
 ## 0.6.4 (2026-12-11)
 
 - **Safer share downloads**: `share get` follows only trusted HTTPS destinations, refuses private and link-local addresses, times out stalled responses, never replaces an existing file unless asked, and cleans up after an interrupted download. It now saves into shared folders (with a warning) and onto filesystems without hard links.

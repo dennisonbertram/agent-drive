@@ -527,6 +527,32 @@ exports[`MCP tool contract > keeps the sorted tool names, descriptions, schemas,
   },
   {
     "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false,
+    },
+    "description": "Open an Agent Drive share link (https://<host>/s/<id>#k=<key>) and decrypt it locally; no API key is needed. The URL is a secret: its fragment is the decryption key, so never log or repeat it. Without outputPath, returns printable UTF-8 text up to 64 KiB. With outputPath, writes any file to a new local path and refuses to overwrite an existing file.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "outputPath": {
+          "minLength": 1,
+          "type": "string",
+        },
+        "url": {
+          "minLength": 1,
+          "type": "string",
+        },
+      },
+      "required": [
+        "url",
+      ],
+      "type": "object",
+    },
+    "name": "share_get",
+  },
+  {
+    "annotations": {
       "openWorldHint": true,
       "readOnlyHint": true,
     },

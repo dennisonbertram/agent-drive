@@ -15,6 +15,7 @@ import { consoleFolderUrl } from './console-link.js';
 import { DriveCryptoError } from './crypto.js';
 import { getFile, putFile } from './node-transfer.js';
 import { recoveryKit } from './recovery-kit.js';
+import { downloadShareToFile, downloadShareToText } from './share-download.js';
 
 // Resolves to the package root from both src/ and dist/.
 const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
@@ -763,6 +764,44 @@ export function createMcpServer(
     },
     async (args) => safely(() => client.revokeShare(drive(args.driveId), args.shareId)),
   );
+  if (!remote)
+    server.registerTool(
+      'share_get',
+      {
+        description:
+          'Open an Agent Drive share link (https://<host>/s/<id>#k=<key>) and decrypt it locally; no API key is needed. The URL is a secret: its fragment is the decryption key, so never log or repeat it. Without outputPath, returns printable UTF-8 text up to 64 KiB. With outputPath, writes any file to a new local path and refuses to overwrite an existing file.',
+        inputSchema: { url: z.string().min(1), outputPath: z.string().min(1).optional() },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+      },
+      async (args, extra) =>
+        safely(async () => {
+          try {
+            if (args.outputPath) {
+              const result = await downloadShareToFile(args.url, args.outputPath, {
+                overwrite: false,
+                apiUrl: client.apiOrigin,
+                signal: extra.signal,
+              });
+              return { ...result, outputPath: args.outputPath };
+            }
+            return {
+              text: await downloadShareToText(args.url, {
+                apiUrl: client.apiOrigin,
+                maxBytes: 64 * 1024,
+                signal: extra.signal,
+              }),
+            };
+          } catch (error) {
+            // share-download throws plain Errors with curated messages that never include the key.
+            if (!(error instanceof Error) || error.constructor !== Error) throw error;
+            throw new McpInputError(
+              error.message.includes('--output')
+                ? 'This share is binary or larger than 64 KiB. Call share_get again with outputPath.'
+                : error.message,
+            );
+          }
+        }),
+    );
   server.registerTool(
     'trash',
     {
