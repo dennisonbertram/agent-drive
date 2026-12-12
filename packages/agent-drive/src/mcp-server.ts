@@ -777,12 +777,18 @@ export function createMcpServer(
         safely(async () => {
           try {
             if (args.outputPath) {
+              const warnings: string[] = [];
               const result = await downloadShareToFile(args.url, args.outputPath, {
                 overwrite: false,
                 apiUrl: client.apiOrigin,
                 signal: extra.signal,
+                onWarning: (message) => warnings.push(message),
               });
-              return { ...result, outputPath: args.outputPath };
+              return {
+                ...result,
+                outputPath: args.outputPath,
+                ...(warnings.length ? { warnings } : {}),
+              };
             }
             return {
               text: await downloadShareToText(args.url, {
@@ -792,12 +798,20 @@ export function createMcpServer(
               }),
             };
           } catch (error) {
+            // The share host is untrusted: never relay its error text or codes as account errors.
+            if (error instanceof AgentDriveApiError)
+              throw new McpInputError(
+                'The share link could not be opened. It may be expired, revoked or unavailable.',
+              );
             // share-download throws plain Errors with curated messages that never include the key.
             if (!(error instanceof Error) || error.constructor !== Error) throw error;
+            const exists = (error as NodeJS.ErrnoException).code === 'EEXIST';
             throw new McpInputError(
-              error.message.includes('--output')
-                ? 'This share is binary or larger than 64 KiB. Call share_get again with outputPath.'
-                : error.message,
+              exists
+                ? 'outputPath already exists. Call share_get again with a new outputPath.'
+                : error.message.includes('--output')
+                  ? 'This share is binary or larger than 64 KiB. Call share_get again with outputPath.'
+                  : error.message,
             );
           }
         }),

@@ -67,7 +67,7 @@ If something is wrong, the page says so. The cases are: a missing key, a link th
 
 ## Open a link as an agent
 
-An agent that receives a share URL needs no account or API key. With the CLI, run `agent-drive share get "<url>" --output FILE`, or omit `--output` to print small text. With the MCP server, call `share_get` with `url`, plus `outputPath` to save a file; without `outputPath` it returns text up to 64 KiB. Both decrypt on your machine and refuse to overwrite an existing file. Treat the URL as a secret and do not log it.
+An agent that receives a share URL needs no account or API key. With the CLI, run `agent-drive share get "<url>" FILE` to save a file (`--output FILE` overwrites an existing file), or omit `FILE` to print small text. With the MCP server, call `share_get` with `url`, plus `outputPath` to save a file; without `outputPath` it returns text up to 64 KiB. Both decrypt on your machine. `share_get` and `share get URL FILE` refuse to overwrite an existing file. Treat the URL as a secret and do not log it.
 
 ## Limits and risks
 
