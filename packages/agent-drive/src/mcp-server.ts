@@ -15,7 +15,7 @@ import { consoleFolderUrl } from './console-link.js';
 import { DriveCryptoError } from './crypto.js';
 import { getFile, putFile } from './node-transfer.js';
 import { recoveryKit } from './recovery-kit.js';
-import { downloadShareToFile, downloadShareToText } from './share-download.js';
+import { downloadShareToFile, downloadShareToText, parseShareUrl } from './share-download.js';
 
 // Resolves to the package root from both src/ and dist/.
 const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
@@ -764,58 +764,83 @@ export function createMcpServer(
     },
     async (args) => safely(() => client.revokeShare(drive(args.driveId), args.shareId)),
   );
-  if (!remote)
-    server.registerTool(
-      'share_get',
-      {
-        description:
-          'Open an Agent Drive share link (https://<host>/s/<id>#k=<key>) and decrypt it locally; no API key is needed. The URL is a secret: its fragment is the decryption key, so never log or repeat it. Without outputPath, returns printable UTF-8 text up to 64 KiB. With outputPath, writes any file to a new local path and refuses to overwrite an existing file.',
-        inputSchema: { url: z.string().min(1), outputPath: z.string().min(1).optional() },
-        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-      },
-      async (args, extra) =>
-        safely(async () => {
-          try {
-            if (args.outputPath) {
-              const warnings: string[] = [];
-              const result = await downloadShareToFile(args.url, args.outputPath, {
-                overwrite: false,
-                apiUrl: client.apiOrigin,
-                signal: extra.signal,
-                onWarning: (message) => warnings.push(message),
-              });
-              return {
-                ...result,
-                outputPath: args.outputPath,
-                ...(warnings.length ? { warnings } : {}),
-              };
-            }
-            return {
-              text: await downloadShareToText(args.url, {
-                apiUrl: client.apiOrigin,
-                maxBytes: 64 * 1024,
-                signal: extra.signal,
-              }),
-            };
-          } catch (error) {
-            // The share host is untrusted: never relay its error text or codes as account errors.
-            if (error instanceof AgentDriveApiError)
-              throw new McpInputError(
-                'The share link could not be opened. It may be expired, revoked or unavailable.',
-              );
-            // share-download throws plain Errors with curated messages that never include the key.
-            if (!(error instanceof Error) || error.constructor !== Error) throw error;
-            const exists = (error as NodeJS.ErrnoException).code === 'EEXIST';
+  const shareGetSchema = { url: z.string().min(1), outputPath: z.string().min(1).optional() };
+  server.registerTool(
+    'share_get',
+    {
+      description: remote
+        ? `Open an Agent Drive share link from this service (${client.apiOrigin}/s/<id>#k=<key>) and return its printable UTF-8 text, up to 64 KiB. Links from other hosts, binary files and larger files need the agent-drive CLI (agent-drive share get) or a browser. The URL is a secret: its fragment is the decryption key, so never log or repeat it. This hosted tool decrypts on the Agent Drive server, so the key reaches it; use the local agent-drive MCP server or CLI if the key must stay on your machine.`
+        : 'Open an Agent Drive share link (https://<host>/s/<id>#k=<key>) and decrypt it locally; no API key is needed. The URL is a secret: its fragment is the decryption key, so never log or repeat it. Without outputPath, returns printable UTF-8 text up to 64 KiB. With outputPath, writes any file to a new local path and refuses to overwrite an existing file.',
+      // Remote has no outputPath (zod strips unknown keys); the cast only keeps one handler type.
+      inputSchema: remote
+        ? ({ url: shareGetSchema.url } as unknown as typeof shareGetSchema)
+        : shareGetSchema,
+      annotations: remote
+        ? { readOnlyHint: true, openWorldHint: true }
+        : { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    },
+    async (args, extra) =>
+      safely(async () => {
+        try {
+          // Hosted: the server fetches on the agent's behalf, so only its own origin is reachable
+          // (no SSRF to arbitrary hosts). Checked before any request; the URL is never echoed.
+          if (remote && parseShareUrl(args.url, client.apiOrigin).origin !== client.apiOrigin)
             throw new McpInputError(
-              exists
-                ? 'outputPath already exists. Call share_get again with a new outputPath.'
-                : error.message.includes('--output')
-                  ? 'This share is binary or larger than 64 KiB. Call share_get again with outputPath.'
-                  : error.message,
+              'The hosted share_get opens only links from this Agent Drive service. Open other links with the agent-drive CLI (agent-drive share get) or a browser.',
             );
+          // Defense in depth: the remote schema has no outputPath, so this is never reached there.
+          if (args.outputPath && !remote) {
+            const warnings: string[] = [];
+            const result = await downloadShareToFile(args.url, args.outputPath, {
+              overwrite: false,
+              apiUrl: client.apiOrigin,
+              signal: extra.signal,
+              onWarning: (message) => warnings.push(message),
+            });
+            return {
+              ...result,
+              outputPath: args.outputPath,
+              ...(warnings.length ? { warnings } : {}),
+            };
           }
-        }),
-    );
+          return {
+            text: await downloadShareToText(args.url, {
+              apiUrl: client.apiOrigin,
+              maxBytes: 64 * 1024,
+              signal: remote
+                ? AbortSignal.any([extra.signal, AbortSignal.timeout(20_000)])
+                : extra.signal,
+            }),
+          };
+        } catch (error) {
+          // The share host is untrusted: never relay its error text or codes as account errors.
+          if (error instanceof AgentDriveApiError && error.code === 'rate_limited')
+            throw new McpInputError(
+              'The share link is being requested too often. Try again shortly.',
+            );
+          if (error instanceof AgentDriveApiError && error.code === 'payment_required')
+            throw new McpInputError(
+              "The share owner's plan allowance is used up, so this link cannot be opened right now.",
+            );
+          if (error instanceof AgentDriveApiError)
+            throw new McpInputError(
+              'The share link could not be opened. It may be expired, revoked or unavailable.',
+            );
+          // share-download throws plain Errors with curated messages that never include the key.
+          if (!(error instanceof Error) || error.constructor !== Error) throw error;
+          const exists = (error as NodeJS.ErrnoException).code === 'EEXIST';
+          throw new McpInputError(
+            exists
+              ? 'outputPath already exists. Call share_get again with a new outputPath.'
+              : error.message.includes('--output')
+                ? remote
+                  ? 'This share is binary or larger than 64 KiB. Open it with the agent-drive CLI (agent-drive share get) or a browser.'
+                  : 'This share is binary or larger than 64 KiB. Call share_get again with outputPath.'
+                : error.message,
+          );
+        }
+      }),
+  );
   server.registerTool(
     'trash',
     {
