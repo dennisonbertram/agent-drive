@@ -65,6 +65,10 @@ The temporary origin-private file contains plaintext. Agent Drive removes it aft
 
 If something is wrong, the page says so. The cases are: a missing key, a link that was not found, a revoked link, an expired link, a file that is no longer available, and a key that does not match the file. A link with less than one second left cannot start a download.
 
+## Open a link as an agent
+
+An agent that receives a share URL needs no account or API key. With the CLI, run `agent-drive share get "<url>" FILE` to save a file (`--output FILE` overwrites an existing file), or omit `FILE` to print small text. With the MCP server, call `share_get` with `url`, plus `outputPath` to save a file; without `outputPath` it returns text up to 64 KiB. Both decrypt on your machine. `share_get` and `share get URL FILE` refuse to overwrite an existing file. Treat the URL as a secret and do not log it.
+
 ## Limits and risks
 
 - The service enforces expiry. After it, the page shows "Share link expired".

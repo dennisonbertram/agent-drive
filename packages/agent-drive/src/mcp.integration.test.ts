@@ -323,6 +323,7 @@ describe('MCP product tools over stdio', () => {
         'restore',
         'search',
         'share',
+        'share_get',
         'share_list',
         'share_revoke',
         'stat',

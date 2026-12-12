@@ -213,7 +213,7 @@ An upstream producer can fail after writing bytes that `put -` commits. `pipefai
 ## MCP tools
 
 `whoami`, `put` (text or `localPath`), `get` (small text inline), `download` (new local file at `outputPath`, never overwrites), `list`, `move`,
-`copy`, `delete`, `versions`, `restore`, `search`, `recent`, `share`. `driveId` is optional when exactly one drive key is saved for the current API; otherwise pass it (`whoami` lists the IDs).
+`copy`, `delete`, `versions`, `restore`, `search`, `recent`, `share`, `share_get` (open a share URL; no API key; `outputPath` saves to a new local file). `driveId` is optional when exactly one drive key is saved for the current API; otherwise pass it (`whoami` lists the IDs).
 
 ## Working with other agents on one drive
 

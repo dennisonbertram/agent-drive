@@ -1,6 +1,6 @@
 # MCP server and tools
 
-This page helps you connect an MCP client to Agent Drive and look up every tool the server offers, with its arguments, results and approval settings. The server is the `agent-drive mcp` command from the CLI, and it exposes 20 tools (`whoami`, `account`, `list_drives`, `stat`, `put`, `put_many`, `get`, `download`, `list`, `move`, `copy`, `delete`, `versions`, `restore`, `trash`, `search`, `recent`, `share`, `share_list`, `share_revoke`).
+This page helps you connect an MCP client to Agent Drive and look up every tool the server offers, with its arguments, results and approval settings. The server is the `agent-drive mcp` command from the CLI, and it exposes 21 tools (`whoami`, `account`, `list_drives`, `stat`, `put`, `put_many`, `get`, `download`, `list`, `move`, `copy`, `delete`, `versions`, `restore`, `trash`, `search`, `recent`, `share`, `share_list`, `share_revoke`, `share_get`).
 
 Hosted assistants that cannot run a command (Claude, ChatGPT, OpenAI dots, Grok Bot) connect to `https://agentdrive.xyz/mcp` instead; see [Remote MCP for hosted assistants](remote-mcp.md). That server adds three tools: `recovery_code`, `unlock` and `recovery_kit`.
 
@@ -34,7 +34,7 @@ Every tool except `whoami` takes an optional `driveId`. Leave it out when exactl
 
 ## Codex approval
 
-Codex asks for approval before any MCP tool that is not read-only. Under `codex exec` the approval policy is `never`, so those calls fail with "MCP tool call requires approval, but approval policy is never". The refused tools are `put`, `put_many`, `download`, `move`, `copy`, `delete`, `restore` and `share`. The read-only tools (`whoami`, `get`, `list`, `versions`, `search`, `recent`) need no approval.
+Codex asks for approval before any MCP tool that is not read-only. Under `codex exec` the approval policy is `never`, so those calls fail with "MCP tool call requires approval, but approval policy is never". The refused tools are `put`, `put_many`, `download`, `move`, `copy`, `delete`, `restore`, `share` and `share_get`. The read-only tools (`whoami`, `get`, `list`, `versions`, `search`, `recent`) need no approval.
 
 Approve the tools your agent needs, one by one:
 
@@ -65,8 +65,10 @@ Most MCP tools match a CLI command. Four have different names:
 | `get`                                                      | `get` (inline text) and `download` (any file, to a new local path) |
 | `put`, `whoami`, `versions`, `restore`, `search`, `recent` | same name                                                          |
 | `share PATH`                                               | `share`                                                            |
+| `share get URL`                                            | `share_get`                                                        |
+| `share list`, `share revoke`                               | `share_list`, `share_revoke`                                       |
 
-These CLI commands have no MCP tool: `login`, `check`, `agent create`, `drive create`, `key create`, `key revoke`, `mount`, `connect`, `mounts ...`, `jobs ...`, `sync`, `backup`, `grant`, `credentials ...`, `account seal`, `skill install`, `capture`, `share list`, `share revoke` and `version`. See the [CLI reference](cli.md).
+These CLI commands have no MCP tool: `login`, `check`, `agent create`, `drive create`, `key create`, `key revoke`, `mount`, `connect`, `mounts ...`, `jobs ...`, `sync`, `backup`, `grant`, `credentials ...`, `account seal`, `skill install`, `capture` and `version`. See the [CLI reference](cli.md).
 
 ## Tool reference
 
@@ -298,6 +300,17 @@ Creates an expiring encrypted share link for a file.
 | `expiresAt` | string, ISO 8601 date-time, optional | Expiry.             |
 
 The full share URL is a bearer secret: its fragment holds the file decryption key. Never share a file that contains secrets, and ask the user first. See [Share links](sharing.md). Annotations: `readOnlyHint: false`, `destructiveHint: false`.
+
+### share_get
+
+Opens an Agent Drive share link and decrypts it on your machine. It needs no API key and is available only in the local `agent-drive mcp` server, not the hosted one.
+
+| Argument     | Type             | Notes                                                                   |
+| ------------ | ---------------- | ----------------------------------------------------------------------- |
+| `url`        | string           | Required. The full link, `https://<host>/s/<id>#k=<key>`.               |
+| `outputPath` | string, optional | Write the file to this new path. Refuses to overwrite an existing file. |
+
+Without `outputPath`, the result is `{ text }` for printable UTF-8 up to 64 KiB. For a larger or binary file the tool returns an error that asks you to pass `outputPath`. With `outputPath`, any size and type works and the result describes the saved file. The URL is a bearer secret and its fragment is the decryption key, so never log or repeat it. Annotations: `readOnlyHint: false`, `destructiveHint: false`.
 
 ## Traces and large files
 
