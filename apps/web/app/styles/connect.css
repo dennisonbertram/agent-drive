@@ -569,6 +569,21 @@
   .connect-held .cf-folder-error {
     grid-area: auto;
   }
+  /* use my drive: the unlock form spans the card; with one drive the folder does too */
+  .connect-vault > form,
+  .connect-vault > div,
+  .connect-vault > .connect-link,
+  .connect-vault:not(:has(.cf-drive)) .cf-folder,
+  .connect-vault:not(:has(.cf-drive)) .cf-folder-error,
+  .connect-vault:not(:has(.cf-check)) .cf-back {
+    grid-column: 1 / -1;
+  }
+  .connect-vault .cf-check {
+    grid-area: 3 / 1;
+  }
+  .connect-vault .cf-back {
+    grid-row: 3;
+  }
 }
 
 /* one-line summary; the key/value table sits in a closed <details> */

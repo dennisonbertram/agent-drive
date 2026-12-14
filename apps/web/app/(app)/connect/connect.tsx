@@ -453,10 +453,12 @@ export default function Connect({
   }, [fieldError]);
 
   // Only a request that would create a new drive (no offer, no previous permissions, no held
-  // key) is offered a drive from the account vault.
+  // key) in an account that already has drives is offered a drive from the account vault. A
+  // first agent never waits for the vault check.
   function vaultPick(req: DeviceRequest) {
     const eligible =
       req.creates_drive === true &&
+      req.account_has_drives === true &&
       !req.offer &&
       !req.scopes &&
       heldOf(req).length === 0 &&

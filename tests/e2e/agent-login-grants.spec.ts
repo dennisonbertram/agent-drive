@@ -667,6 +667,16 @@ test.describe('agent device login: grants and UI', () => {
       await expect(
         other.getByText('Unlock your account to connect this agent to one of your drives.'),
       ).toBeVisible();
+      for (const [width, height] of [
+        [1440, 900],
+        [390, 844],
+      ] as const) {
+        await other.setViewportSize({ width, height });
+        await other.screenshot({
+          path: `test-results/spec-connect-vault/unlock-${width}.png`,
+          fullPage: true,
+        });
+      }
       await other.locator('#connect-verify').fill(third.verify);
       await expect(other.getByRole('button', { name: 'Approve agent' })).toBeDisabled();
       await other.getByLabel('Passphrase', { exact: true }).fill(passphrase);
