@@ -29,11 +29,157 @@ private struct UncheckedSendableBox<Value>: @unchecked Sendable {
     let value: Value
 }
 
+/// This enumerator's own listing of a folder: only a listing that started at page one here
+/// collects items, and only it publishes a snapshot when its last page arrives.
 private struct PendingEnumerationPass {
+    let listingId: UUID
+    var nextStep = 0
     var items: [String: FileProviderItem] = [:]
-    var seenCursors: Set<String> = []
-    var expectedCursor: String?
-    var pageCount: Int = 0
+}
+
+/// Finder's page tokens for paged listings, shared by every enumerator of a domain.
+///
+/// macOS does not ask for page 2 on the enumerator that served page 1: it recreates enumerators
+/// and can start another listing meanwhile. Finder also keeps page tokens of at most 500 bytes
+/// (NSFileProviderEnumerating.h), and a bridge cursor can be longer (the API cursor holds a full
+/// path). So Finder gets a short random token, bound to one folder, that maps to the cursor; the
+/// listing it belongs to keeps the page count and cursor history across enumerators.
+public final class PageTokenTable: @unchecked Sendable {
+    struct Page {
+        let items: [FileProviderItem]
+        let next: NSFileProviderPage?
+    }
+
+    struct Request {
+        let token: String?
+        let listingId: UUID
+        let step: Int
+        let cursor: String?
+        /// The answer to an earlier request for this token: served again, never refetched.
+        let replay: Page?
+    }
+
+    enum Outcome {
+        case page(Page)
+        case failed(NSError)
+    }
+
+    private struct Listing {
+        let folder: Data
+        var seen: Set<String> = []
+        var nextStep = 0
+        var tokens: [String] = []
+    }
+
+    private struct Entry {
+        let listingId: UUID
+        let folder: Data
+        let step: Int
+        let cursor: String
+        var replay: Page?
+    }
+
+    private let maxTokens: Int
+    private let maxListings: Int
+    private let lock = NSLock()
+    private var listings: [UUID: Listing] = [:]
+    private var listingOrder: [UUID] = []
+    private var tokens: [String: Entry] = [:]
+    private var tokenOrder: [String] = []
+
+    public init(maxTokens: Int = 1_024, maxListings: Int = 128) {
+        self.maxTokens = max(1, maxTokens)
+        self.maxListings = max(1, maxListings)
+    }
+
+    /// The number of tokens held, for tests.
+    var tokenCount: Int { lock.withLock { tokens.count } }
+
+    func start(folder: Data) -> Request {
+        lock.withLock {
+            let id = UUID()
+            listings[id] = Listing(folder: folder)
+            listingOrder.append(id)
+            evict()
+            return Request(token: nil, listingId: id, step: 0, cursor: nil, replay: nil)
+        }
+    }
+
+    /// A later page, or nil when the token is unknown, released, evicted, or from another folder.
+    /// Folders compare by their bytes: Swift `String ==` would match `é` with `e` + accent.
+    func resume(_ token: String, folder: Data) -> Request? {
+        lock.withLock {
+            guard let entry = tokens[token], entry.folder == folder, listings[entry.listingId] != nil
+            else { return nil }
+            return Request(
+                token: token, listingId: entry.listingId, step: entry.step,
+                cursor: entry.cursor, replay: entry.replay
+            )
+        }
+    }
+
+    func complete(
+        _ request: Request,
+        items: [FileProviderItem],
+        nextCursor: String?,
+        maxPages: Int
+    ) -> Outcome {
+        lock.withLock {
+            guard var listing = listings[request.listingId] else { return .failed(Self.pageExpired) }
+            // Another request for this token answered first: give the same answer.
+            if let token = request.token, let replay = tokens[token]?.replay { return .page(replay) }
+            guard listing.nextStep == request.step else { return .failed(Self.pageExpired) }
+            let step = request.step + 1
+            guard let nextCursor else {
+                end(request.listingId)
+                return .page(Page(items: items, next: nil))
+            }
+            guard nextCursor != request.cursor, !listing.seen.contains(nextCursor), step < maxPages else {
+                end(request.listingId)
+                return .failed(providerError(BridgeClientError.malformedResponse))
+            }
+            let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            listing.seen.insert(nextCursor)
+            listing.nextStep = step
+            listing.tokens.append(token)
+            listings[request.listingId] = listing
+            tokens[token] = Entry(listingId: request.listingId, folder: listing.folder, step: step, cursor: nextCursor)
+            tokenOrder.append(token)
+            let page = Page(items: items, next: NSFileProviderPage(rawValue: Data(token.utf8)))
+            if let answered = request.token { tokens[answered]?.replay = page }
+            evict()
+            return .page(page)
+        }
+    }
+
+    private static var pageExpired: NSError {
+        NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.pageExpired.rawValue)
+    }
+
+    /// A finished or failed listing releases every token it handed out.
+    private func end(_ id: UUID) {
+        guard let listing = listings.removeValue(forKey: id) else { return }
+        for token in listing.tokens { tokens[token] = nil }
+    }
+
+    /// Answered tokens go first (they only serve repeats), then whole listings, oldest first, so
+    /// a live listing keeps its next page for as long as possible.
+    private func evict() {
+        while listings.count > maxListings, !listingOrder.isEmpty {
+            end(listingOrder.removeFirst())
+        }
+        if tokens.count > maxTokens {
+            tokenOrder.removeAll { tokens[$0] == nil }
+            for token in tokenOrder where tokens.count > maxTokens && tokens[token]?.replay != nil {
+                tokens[token] = nil
+            }
+        }
+        while tokens.count > maxTokens, !listingOrder.isEmpty {
+            end(listingOrder.removeFirst())
+        }
+        listingOrder.removeAll { listings[$0] == nil }
+        tokenOrder.removeAll { tokens[$0] == nil }
+    }
 }
 
 /// The last published snapshot and anchor per folder, shared by every enumerator the extension
@@ -64,6 +210,7 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
     private let listsTrash: Bool
     private let onFilesRemoved: @Sendable () -> Void
     private let stateCache: EnumerationStateCache?
+    private let pageTokens: PageTokenTable
     private static let workingSetKey = "\u{0}working-set"
     private static let trashKey = "\u{0}trash"
     /// This enumerator's entry in the shared state cache.
@@ -82,8 +229,10 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         maxPages: Int = ProviderEnumerationState.defaultMaxPages,
         listsTrash: Bool = false,
         onFilesRemoved: @escaping @Sendable () -> Void = {},
-        stateCache: EnumerationStateCache? = nil
+        stateCache: EnumerationStateCache? = nil,
+        pageTokens: PageTokenTable = PageTokenTable()
     ) {
+        self.pageTokens = pageTokens
         self.onFilesRemoved = onFilesRemoved
         self.path = path
         self.connectionState = connectionState
@@ -152,42 +301,43 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
             observer.finishEnumerating(upTo: nil)
             return
         }
-        let cursor: String?
+        let pageExpired = NSError(
+            domain: NSFileProviderErrorDomain,
+            code: NSFileProviderError.pageExpired.rawValue
+        )
+        let cancelled = NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+        // A later page is a token from the shared table, whichever enumerator issued it. A token
+        // that is malformed, unknown, released or from another folder expires the page with no
+        // bridge call, so Finder starts over at page one.
+        let folder = Data(cacheKey.utf8)
+        let token: String?
         do {
-            cursor = try ProviderEnumerationState.cursor(for: page)
+            token = try ProviderEnumerationState.cursor(for: page)
         } catch {
-            observer.finishEnumeratingWithError(
-                NSError(
-                    domain: NSFileProviderErrorDomain,
-                    code: NSFileProviderError.pageExpired.rawValue
-                )
-            )
+            observer.finishEnumeratingWithError(pageExpired)
             return
         }
-
-        let startError: NSError? = lock.withLock {
-            if isInvalidated {
-                return NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+        let request: PageTokenTable.Request
+        if let token {
+            guard let resumed = pageTokens.resume(token, folder: folder) else {
+                observer.finishEnumeratingWithError(pageExpired)
+                return
             }
-            if cursor == nil {
-                pendingPass = PendingEnumerationPass()
-                return nil
-            }
-            guard let pass = pendingPass, pass.expectedCursor == cursor else {
-                pendingPass = nil
-                return NSError(
-                    domain: NSFileProviderErrorDomain,
-                    code: NSFileProviderError.pageExpired.rawValue
-                )
-            }
-            if pass.pageCount >= maxPages {
-                pendingPass = nil
-                return providerError(BridgeClientError.malformedResponse)
-            }
-            return nil
+            request = resumed
+        } else {
+            request = pageTokens.start(folder: folder)
         }
-        if let startError {
-            observer.finishEnumeratingWithError(startError)
+        let started: Bool = lock.withLock {
+            guard !isInvalidated else { return false }
+            if token == nil { pendingPass = PendingEnumerationPass(listingId: request.listingId) }
+            return true
+        }
+        guard started else {
+            observer.finishEnumeratingWithError(cancelled)
+            return
+        }
+        if let replay = request.replay {
+            deliver(replay, for: request, to: observer)
             return
         }
 
@@ -202,81 +352,32 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
             do {
                 try Task.checkCancellation()
                 let result = try await self.connectionState.withSession { session in
-                    try await self.fetchPage(session, cursor: cursor)
+                    try await self.fetchPage(session, cursor: request.cursor)
                 }
                 try Task.checkCancellation()
 
-                let items = result.items
                 if self.listsTrash {
                     await self.identityStore.recordTrashedBatch(result.batch)
                 } else {
                     await self.identityStore.recordBatch(result.batch)
                 }
-
-                enum PageOutcome {
-                    case cancelled
-                    case failed(NSError)
-                    case continueNext(NSFileProviderPage)
-                    case finished
-                }
-
-                let outcome: PageOutcome = self.lock.withLock {
-                    guard !self.isInvalidated else { return .cancelled }
-                    guard var pass = self.pendingPass else {
-                        return .failed(NSError(
-                            domain: NSFileProviderErrorDomain,
-                            code: NSFileProviderError.pageExpired.rawValue
-                        ))
-                    }
-                    pass.pageCount += 1
-                    if pass.pageCount > self.maxPages {
-                        self.pendingPass = nil
-                        return .failed(providerError(BridgeClientError.malformedResponse))
-                    }
-                    for item in items {
-                        pass.items[item.itemIdentifier.rawValue] = item
-                    }
-                    if let nextCursor = result.nextCursor {
-                        if nextCursor == cursor || !pass.seenCursors.insert(nextCursor).inserted {
-                            self.pendingPass = nil
-                            return .failed(providerError(BridgeClientError.malformedResponse))
-                        }
-                        if pass.pageCount >= self.maxPages {
-                            self.pendingPass = nil
-                            return .failed(providerError(BridgeClientError.malformedResponse))
-                        }
-                        pass.expectedCursor = nextCursor
-                        self.pendingPass = pass
-                        return .continueNext(NSFileProviderPage(rawValue: Data(nextCursor.utf8)))
-                    } else {
-                        // Final page succeeded: atomically publish completed snapshot + new anchor.
-                        self.publishedSnapshot = pass.items
-                        self.publishedAnchor = Data(UUID().uuidString.utf8)
-                        self.stateCache?.publish(
-                            self.cacheKey, snapshot: pass.items, anchor: self.publishedAnchor
-                        )
-                        self.pendingPass = nil
-                        return .finished
-                    }
-                }
-
-                switch outcome {
-                case .cancelled:
-                    observer.finishEnumeratingWithError(
-                        NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
-                    )
+                switch self.pageTokens.complete(
+                    request, items: result.items, nextCursor: result.nextCursor, maxPages: self.maxPages
+                ) {
                 case .failed(let error):
                     observer.finishEnumeratingWithError(error)
-                case .continueNext(let nextPage):
-                    observer.didEnumerate(items)
-                    observer.finishEnumerating(upTo: nextPage)
-                case .finished:
-                    observer.didEnumerate(items)
-                    observer.finishEnumerating(upTo: nil)
+                case .page(let page):
+                    self.deliver(page, for: request, to: observer)
                 }
             } catch {
-                self.lock.withLock { self.pendingPass = nil }
-                observer.finishEnumeratingWithError(providerError(error))
+                // A failed page leaves its listing as it was, so Finder can ask for it again.
+                // A later page whose cursor the bridge no longer knows (an expired Trash
+                // cursor, a stale API cursor) expires so Finder starts over at page one.
+                if request.cursor != nil, Self.isStaleCursor(error) {
+                    observer.finishEnumeratingWithError(pageExpired)
+                } else {
+                    observer.finishEnumeratingWithError(providerError(error))
+                }
             }
         }
 
@@ -287,6 +388,50 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         }
         if shouldCancel {
             task.cancel()
+        }
+    }
+
+    /// Sends a page to Finder. Only this enumerator's own listing, at the step it expects,
+    /// collects the items; its last page publishes the snapshot and a new anchor. A page of a
+    /// listing that started elsewhere is only served: it never publishes and never deletes.
+    private func deliver(
+        _ page: PageTokenTable.Page,
+        for request: PageTokenTable.Request,
+        to observer: NSFileProviderEnumerationObserver
+    ) {
+        let delivered: Bool = lock.withLock {
+            guard !isInvalidated else { return false }
+            guard var pass = pendingPass, pass.listingId == request.listingId,
+                  pass.nextStep == request.step
+            else { return true }
+            for item in page.items {
+                pass.items[item.itemIdentifier.rawValue] = item
+            }
+            guard page.next == nil else {
+                pass.nextStep = request.step + 1
+                pendingPass = pass
+                return true
+            }
+            // Final page of this enumerator's own listing: publish snapshot + new anchor.
+            publishedSnapshot = pass.items
+            publishedAnchor = Data(UUID().uuidString.utf8)
+            stateCache?.publish(cacheKey, snapshot: pass.items, anchor: publishedAnchor)
+            pendingPass = nil
+            return true
+        }
+        guard delivered else {
+            observer.finishEnumeratingWithError(NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError))
+            return
+        }
+        observer.didEnumerate(page.items)
+        observer.finishEnumerating(upTo: page.next)
+    }
+
+    private static func isStaleCursor(_ error: Error) -> Bool {
+        switch error as? BridgeClientError {
+        case .remote("ESTALE"), .remote("EINVAL"): return true
+        case .remoteFailure(let failure): return failure.errno == "ESTALE" || failure.errno == "EINVAL"
+        default: return false
         }
     }
 

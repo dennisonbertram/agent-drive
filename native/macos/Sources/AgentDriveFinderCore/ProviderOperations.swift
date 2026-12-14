@@ -11,6 +11,8 @@ public final class ProviderCore: Sendable {
     private let maxPages: Int
     /// Shared by every enumerator so a recreated one keeps the anchor macOS already has.
     private let enumerationState = EnumerationStateCache()
+    /// Page tokens outlive the enumerators macOS recreates between pages.
+    private let pageTokens = PageTokenTable()
     private let onLegacyIdentifierEncountered: @Sendable () -> Void
     private let onConflictRefresh: @Sendable (NSFileProviderItemIdentifier) -> Void
 
@@ -45,7 +47,8 @@ public final class ProviderCore: Sendable {
                 connectionState: connectionState,
                 identityStore: identityStore,
                 maxPages: maxPages,
-                listsTrash: true
+                listsTrash: true,
+                pageTokens: pageTokens
             )
         }
         let path: String?
@@ -76,7 +79,8 @@ public final class ProviderCore: Sendable {
             // A file that vanished from a folder was usually deleted elsewhere (CLI, console,
             // another agent); refresh Finder's Trash so it shows up there.
             onFilesRemoved: { onConflictRefresh(.trashContainer) },
-            stateCache: enumerationState
+            stateCache: enumerationState,
+            pageTokens: pageTokens
         )
     }
 
