@@ -459,7 +459,12 @@ export async function enforceClaimRateLimit(userId: string) {
   }
 }
 
-export async function enforceShareRateLimit(client: PoolClient, accountId: string) {
+/** Per-account limit on public link requests. Shares and file requests are counted separately. */
+export async function enforceShareRateLimit(
+  client: PoolClient,
+  accountId: string,
+  action: 'share.access' | 'request.access' = 'share.access',
+) {
   const limit = requestLimitPerMinute(
     process.env.SHARE_REQUESTS_PER_MINUTE ?? '60',
     'The share rate limit is not configured correctly.',
@@ -470,15 +475,17 @@ export async function enforceShareRateLimit(client: PoolClient, accountId: strin
             GREATEST(1, CEIL(EXTRACT(EPOCH FROM (MIN(created_at) + interval '1 minute' - now()))))::int AS retry_after
        FROM audit_events
       WHERE account_id = $1
-        AND action = 'share.access'
+        AND action = $2
         AND created_at > now() - interval '1 minute'`,
-    [accountId],
+    [accountId, action],
   );
   const row = result.rows[0];
   if (row && row.requests >= limit) {
     throw new ApiError(
       'rate_limited',
-      'This share link has reached its request limit. Retry shortly.',
+      action === 'share.access'
+        ? 'This share link has reached its request limit. Retry shortly.'
+        : 'This link is busy. Wait a minute and try again.',
       429,
       { retryAfter: row.retry_after || 60 },
     );

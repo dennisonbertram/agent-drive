@@ -60,6 +60,8 @@ import { maybeCleanupExpiredUploads } from './upload-cleanup';
 import { renameFile } from './mount-rename';
 import { inboxRecordDigest } from './trace-webhook';
 import { sealTraceInboxChallenge } from '../../../../packages/agent-drive/src/trace-inbox.ts';
+import { REQUEST_ID_PATTERN, REQUEST_LIMITS, sanitizeRequestFileName } from '../share/request';
+import { formatMetered } from '../format/bytes';
 import { bearerDeviceEndpoint, consoleDeviceEndpoint } from './device';
 import { consoleOAuthEndpoint } from './oauth';
 import {
@@ -164,6 +166,8 @@ const quotaControlledActions = new Set([
   'drive.copy',
   'drive.restore',
   'share.create',
+  'request.create',
+  'drive.trace_inbox.create',
 ]);
 // Reads the console user makes just by looking at a page. GET audit?consoleReads=0 hides them.
 export const consoleReadActions = [
@@ -506,7 +510,8 @@ export function actionFor(method: string, parts: string[], bearer = false) {
   };
   if (parts.length === 3 && parts[0] === 'drives' && parts[2] === 'trace-inbox') {
     if (method === 'GET') return 'drive.trace_inbox.read';
-    if (method === 'POST') return 'console.drive.trace_inbox.create';
+    if (method === 'POST')
+      return bearer ? 'drive.trace_inbox.create' : 'console.drive.trace_inbox.create';
   }
   if (
     parts.length === 4 &&
@@ -523,6 +528,10 @@ export function actionFor(method: string, parts: string[], bearer = false) {
   if (parts.length === 3 && parts[0] === 'drives' && parts[2] === 'shares')
     return `share.${method === 'POST' ? 'create' : method === 'GET' ? 'list' : 'unknown'}`;
   if (parts.length === 4 && parts[0] === 'drives' && parts[2] === 'shares') return 'share.revoke';
+  if (parts.length === 3 && parts[0] === 'drives' && parts[2] === 'requests')
+    return `request.${method === 'POST' ? 'create' : method === 'GET' ? 'list' : 'unknown'}`;
+  if (parts.length === 4 && parts[0] === 'drives' && parts[2] === 'requests')
+    return 'request.revoke';
   if (parts.length === 3 && parts[0] === 'drives' && parts[2] === 'key-backup' && method === 'POST')
     return 'drive.key_backup';
   if (parts.length === 3 && parts[0] === 'drives')
@@ -598,8 +607,8 @@ async function reserveOperation(context: RequestContext) {
   const accountId = context.auth?.accountId ?? context.accountId;
   if (!accountId) throw new Error('An account is required to reserve an operation.');
   context.auditId = await withTransaction(async (client) => {
-    if (context.action === 'share.access') {
-      await enforceShareRateLimit(client, accountId);
+    if (context.action === 'share.access' || context.action === 'request.access') {
+      await enforceShareRateLimit(client, accountId, context.action);
     }
     await enforceOperationBudget(client, accountId);
     return audit(context, client, true);
@@ -2322,6 +2331,36 @@ async function consoleEndpoint(
   return undefined;
 }
 
+/** `expiresAt` for a share or file request link: 60 seconds to 30 days ahead, default 7 days. */
+function linkExpiry(body: Record<string, unknown>) {
+  const expiryInput =
+    body.expiresAt === undefined
+      ? undefined
+      : stringField(body, 'expiresAt', { required: true, max: 64 })!;
+  if (
+    expiryInput !== undefined &&
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/u.test(expiryInput)
+  ) {
+    throw new ApiError('validation_error', 'expiresAt must be an ISO timestamp.');
+  }
+  const requestedExpiry =
+    expiryInput === undefined
+      ? new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+      : new Date(expiryInput);
+  const now = Date.now();
+  if (
+    Number.isNaN(requestedExpiry.getTime()) ||
+    requestedExpiry.getTime() < now + 60 * 1000 ||
+    requestedExpiry.getTime() > now + 30 * 24 * 60 * 60 * 1000
+  ) {
+    throw new ApiError(
+      'validation_error',
+      'expiresAt must be between 60 seconds and 30 days from now.',
+    );
+  }
+  return requestedExpiry;
+}
+
 async function shareEndpoint(
   request: Request,
   auth: Auth,
@@ -2339,31 +2378,7 @@ async function shareEndpoint(
       body.versionId === undefined
         ? undefined
         : uuid(typeof body.versionId === 'string' ? body.versionId : undefined, 'versionId');
-    const expiryInput =
-      body.expiresAt === undefined
-        ? undefined
-        : stringField(body, 'expiresAt', { required: true, max: 64 })!;
-    if (
-      expiryInput !== undefined &&
-      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/u.test(expiryInput)
-    ) {
-      throw new ApiError('validation_error', 'expiresAt must be an ISO timestamp.');
-    }
-    const requestedExpiry =
-      expiryInput === undefined
-        ? new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
-        : new Date(expiryInput);
-    const now = Date.now();
-    if (
-      Number.isNaN(requestedExpiry.getTime()) ||
-      requestedExpiry.getTime() < now + 60 * 1000 ||
-      requestedExpiry.getTime() > now + 30 * 24 * 60 * 60 * 1000
-    ) {
-      throw new ApiError(
-        'validation_error',
-        'expiresAt must be between 60 seconds and 30 days from now.',
-      );
-    }
+    const requestedExpiry = linkExpiry(body);
     const id = randomBytes(16).toString('base64url');
     const userId = auth.userId ?? optionalString(body, 'userId', 256) ?? null;
     const { file, result } = await withTransaction(async (client) => {
@@ -2487,6 +2502,179 @@ async function revokeShare(request: Request, auth: Auth, driveId: string, shareI
     [shareId, driveId, auth.accountId],
   );
   if (!result.rows[0]) throw new ApiError('not_found', 'Share not found.');
+  return response({ id: result.rows[0].id, revokedAt: result.rows[0].revoked_at });
+}
+
+// ---- File request links (docs/plans/file-requests.md) ----
+// Senders seal each file in the browser to the drive's trace inbox (envelope v2), so uploads open
+// with the normal drive key and the service never holds a key that reads them.
+
+function requestLimit(body: Record<string, unknown>, name: keyof typeof REQUEST_LIMITS) {
+  const value = body[name];
+  const { default: fallback, max } = REQUEST_LIMITS[name];
+  if (value === undefined) return fallback;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > max)
+    throw new ApiError('validation_error', `${name} must be an integer from 1 to ${max}.`);
+  return value;
+}
+
+/** Where uploads land. Never under /jobs (submissions there can start work) or a .agent-drive folder. */
+function requestFolder(value: unknown) {
+  const folder = value === undefined ? '/inbox' : canonicalPath(value);
+  if (folder.length > 800) throw new ApiError('validation_error', 'path is too long.');
+  if (
+    folder === '/jobs' ||
+    folder.startsWith('/jobs/') ||
+    folder.split('/').includes('.agent-drive')
+  )
+    throw new ApiError(
+      'validation_error',
+      'File requests cannot write under /jobs or .agent-drive.',
+    );
+  return folder;
+}
+
+function fileRequestOutput(row: Row) {
+  return {
+    id: row.id,
+    path: row.folder,
+    maxFiles: row.max_files,
+    maxFileBytes: Number(row.max_file_bytes),
+    maxTotalBytes: Number(row.max_total_bytes),
+    filesReceived: row.files_received,
+    bytesReceived: Number(row.bytes_received),
+    expiresAt: row.expires_at,
+    revokedAt: row.revoked_at,
+    createdAt: row.created_at,
+  };
+}
+
+async function fileRequestEndpoint(request: Request, auth: Auth, driveId: string, url: URL) {
+  await ensureDrive(auth, driveId);
+  need(auth, 'share', driveId);
+  if (request.method === 'POST') {
+    need(auth, 'write', driveId);
+    need(auth, 'read', driveId);
+    const body = await jsonBody(request);
+    onlyFields(body, [
+      'path',
+      'expiresAt',
+      'maxFiles',
+      'maxFileBytes',
+      'maxTotalBytes',
+      'inbox',
+      'userId',
+    ]);
+    const folder = requestFolder(body.path);
+    needWritePath(auth, folder);
+    const expiresAt = linkExpiry(body);
+    const maxFiles = requestLimit(body, 'maxFiles');
+    const maxFileBytes = requestLimit(body, 'maxFileBytes');
+    const maxTotalBytes = requestLimit(body, 'maxTotalBytes');
+    if (!body.inbox || typeof body.inbox !== 'object' || Array.isArray(body.inbox))
+      throw new ApiError('validation_error', 'The verified drive inbox record is required.');
+    const inboxBody = body.inbox as Record<string, unknown>;
+    onlyFields(inboxBody, ['keyId', 'publicKey', 'wrappedPrivateKey'], 'inbox');
+    const expected = parseTraceInboxRecord(inboxBody);
+    const id = randomBytes(16).toString('base64url');
+    const userId = auth.userId ?? optionalString(body, 'userId', 256) ?? null;
+    const created = await withTransaction(async (client) => {
+      await lockBillingAccount(client, auth.accountId);
+      await lockVaultDrive(client, auth.accountId, driveId);
+      const inbox = await client.query(
+        'SELECT key_id, public_key, wrapped_private_key FROM drive_trace_inboxes WHERE drive_id = $1 FOR SHARE',
+        [driveId],
+      );
+      const record = inbox.rows[0] as Row | undefined;
+      if (!record) throw new ApiError('conflict', 'Create the drive inbox first.');
+      if (
+        expected.keyId !== record.key_id ||
+        expected.publicKey !== record.public_key ||
+        expected.wrappedPrivateKey !== record.wrapped_private_key
+      )
+        throw new ApiError('conflict', 'The drive inbox changed. Run the command again.');
+      const ancestors = folder
+        .split('/')
+        .slice(1)
+        .map((_, index, parts) => `/${parts.slice(0, index + 1).join('/')}`);
+      const blocking = await client.query(
+        'SELECT path FROM files WHERE drive_id = $1 AND deleted_at IS NULL AND path = ANY($2::text[]) LIMIT 1',
+        [driveId, ancestors],
+      );
+      if (blocking.rowCount)
+        throw new ApiError(
+          'conflict',
+          `A file already exists at ${blocking.rows[0].path}. Choose another folder.`,
+        );
+      const inserted = await client.query(
+        `INSERT INTO file_requests
+           (id, account_id, drive_id, folder, api_key_id, user_id, inbox_key_id, inbox_record_hash,
+            max_files, max_file_bytes, max_total_bytes, expires_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+         RETURNING *`,
+        [
+          id,
+          auth.accountId,
+          driveId,
+          folder,
+          auth.keyId,
+          userId,
+          record.key_id,
+          inboxRecordDigest(record.key_id, record.public_key, record.wrapped_private_key),
+          maxFiles,
+          maxFileBytes,
+          maxTotalBytes,
+          expiresAt,
+        ],
+      );
+      return inserted.rows[0] as Row;
+    });
+    return response(fileRequestOutput(created), 201);
+  }
+  if (request.method === 'GET') {
+    const { limit, cursor } = page(url);
+    const decoded = decodeCursor(cursor, 'share');
+    const params: unknown[] = [driveId];
+    let where = 'r.drive_id = $1';
+    if (decoded) {
+      params.push(decoded.value, decoded.id);
+      where += ` AND (r.created_at, r.id) > ($2::timestamptz, $3)`;
+    }
+    params.push(limit + 1);
+    const rows = await getPool().query(
+      `SELECT r.*, r.created_at::text AS cursor_created_at,
+              CASE WHEN r.revoked_at IS NOT NULL THEN 'revoked'
+                   WHEN r.expires_at <= now() THEN 'expired'
+                   WHEN r.files_received >= r.max_files OR r.bytes_received >= r.max_total_bytes THEN 'full'
+                   WHEN i.key_id IS DISTINCT FROM r.inbox_key_id THEN 'unavailable'
+                   ELSE 'active' END AS status
+         FROM file_requests r
+         LEFT JOIN drive_trace_inboxes i ON i.drive_id = r.drive_id
+        WHERE ${where}
+        ORDER BY r.created_at, r.id
+        LIMIT $${params.length}`,
+      params,
+    );
+    const output = collection(rows.rows as Row[], limit, (row) => row.cursor_created_at);
+    return response({
+      items: output.items.map((row) => ({ ...fileRequestOutput(row), status: row.status })),
+      nextCursor: output.nextCursor,
+    });
+  }
+  throw new ApiError('not_found', 'Endpoint not found.');
+}
+
+async function revokeFileRequest(auth: Auth, driveId: string, requestId: string) {
+  await ensureDrive(auth, driveId);
+  need(auth, 'share', driveId);
+  const result = await getPool().query(
+    `UPDATE file_requests
+        SET revoked_at = COALESCE(revoked_at, now())
+      WHERE id = $1 AND drive_id = $2 AND account_id = $3
+      RETURNING id, revoked_at`,
+    [requestId, driveId, auth.accountId],
+  );
+  if (!result.rows[0]) throw new ApiError('not_found', 'File request not found.');
   return response({ id: result.rows[0].id, revokedAt: result.rows[0].revoked_at });
 }
 
@@ -2856,6 +3044,31 @@ async function traceEndpoint(
       driveId,
     ]);
     return response(traceInboxOutput(result.rows[0]));
+  }
+  if (!console && operation === 'trace-inbox' && method === 'POST') {
+    // File request links seal to this inbox. A key that may create request links (read, write and
+    // share on the drive) may create the drive's inbox once. Create-only: an existing inbox is never
+    // replaced, and the creating client checks the pair under its drive key before using it.
+    need(auth, 'read', driveId);
+    need(auth, 'write', driveId);
+    need(auth, 'share', driveId);
+    await ensureDrive(auth, driveId);
+    const body = await jsonBody(request);
+    onlyFields(body, ['keyId', 'publicKey', 'wrappedPrivateKey']);
+    const record = parseTraceInboxRecord(body);
+    const created = await withTransaction(async (client) => {
+      await lockVaultDrive(client, auth.accountId, driveId);
+      const inserted = await client.query(
+        `INSERT INTO drive_trace_inboxes (drive_id, account_id, key_id, public_key, wrapped_private_key)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT DO NOTHING
+         RETURNING *`,
+        [driveId, auth.accountId, record.keyId, record.publicKey, record.wrappedPrivateKey],
+      );
+      return inserted.rows[0] as Row | undefined;
+    });
+    if (!created) throw new ApiError('conflict', 'A trace inbox already exists for this drive.');
+    return response(traceInboxOutput(created), 201);
   }
   if (!console) throw new ApiError('not_found', 'Endpoint not found.');
   // Enrolling the inbox and issuing a token are strict routes: only a session that recently
@@ -3897,6 +4110,25 @@ async function handleRequest(request: Request, mode: RequestMode) {
       uuid(relative[1], 'drive id');
       output = await shareEndpoint(request, auth, relative[1]!, relative[2]!, url);
     } else if (
+      mode.kind === 'bearer' &&
+      relative[0] === 'drives' &&
+      relative[2] === 'requests' &&
+      relative.length === 3
+    ) {
+      uuid(relative[1], 'drive id');
+      output = await fileRequestEndpoint(request, auth, relative[1]!, url);
+    } else if (
+      mode.kind === 'bearer' &&
+      relative[0] === 'drives' &&
+      relative[2] === 'requests' &&
+      relative.length === 4 &&
+      request.method === 'DELETE'
+    ) {
+      uuid(relative[1], 'drive id');
+      if (!REQUEST_ID_PATTERN.test(relative[3]!))
+        throw new ApiError('validation_error', 'request id is invalid.');
+      output = await revokeFileRequest(auth, relative[1]!, relative[3]!);
+    } else if (
       relative[0] === 'drives' &&
       relative.length === 4 &&
       relative[2] === 'trace-inbox' &&
@@ -4052,4 +4284,320 @@ export async function handlePublicShareRequest(shareId: string, metadataOnly = f
     }
   }
   return output;
+}
+
+// ---- Public file request endpoints: /api/requests/:id[/uploads[/:uploadId]] ----
+
+const REQUEST_UPLOAD_TTL_SECONDS = 600;
+const FILE_REQUEST_AGENT = 'file-request';
+const UPLOAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+
+/** Loads a request that accepts uploads, or throws the error the sender sees. */
+async function activeFileRequest(
+  client: PoolClient | ReturnType<typeof getPool>,
+  id: string,
+  lock = false,
+) {
+  const result = await client.query(
+    `SELECT r.*, now() AS db_now,
+            i.key_id AS current_key_id, i.public_key AS current_public_key,
+            i.wrapped_private_key AS current_wrapped_key
+       FROM file_requests r
+       JOIN drives d ON d.id = r.drive_id AND d.deleting_at IS NULL
+       JOIN accounts a ON a.id = r.account_id AND a.deleting_at IS NULL
+       LEFT JOIN drive_trace_inboxes i ON i.drive_id = r.drive_id
+      WHERE r.id = $1${lock ? ' FOR UPDATE OF r' : ''}`,
+    [id],
+  );
+  const row = result.rows[0] as Row | undefined;
+  if (!row) throw new ApiError('not_found', 'This file request link does not exist.');
+  if (row.revoked_at)
+    throw new ApiError('request_revoked', 'This file request link has been turned off.');
+  if (new Date(row.expires_at).getTime() <= new Date(row.db_now).getTime())
+    throw new ApiError('request_expired', 'This file request link has expired.');
+  // The link works only while the drive's inbox is the exact record the owner verified.
+  if (
+    row.current_key_id !== row.inbox_key_id ||
+    row.current_public_key === null ||
+    inboxRecordDigest(row.current_key_id, row.current_public_key, row.current_wrapped_key) !==
+      row.inbox_record_hash
+  )
+    throw new ApiError('request_revoked', 'This file request link no longer works.');
+  if (
+    row.files_received >= row.max_files ||
+    Number(row.bytes_received) >= Number(row.max_total_bytes)
+  )
+    throw new ApiError('request_limit', 'This link has received all the files it accepts.');
+  return row;
+}
+
+/** Same audit and rate-limit rules as share links: only valid, active links are audited. */
+async function publicFileRequest(id: string, work: (row: Row) => Promise<Response>) {
+  const context: RequestContext = { action: 'request.access', status: 500 };
+  let auditEligible = false;
+  let output: Response;
+  try {
+    if (!REQUEST_ID_PATTERN.test(id))
+      throw new ApiError('not_found', 'This file request link does not exist.');
+    const row = await activeFileRequest(getPool(), id);
+    context.accountId = row.account_id as string;
+    auditEligible = true;
+    await reserveOperation(context);
+    output = await work(row);
+    context.status = output.status;
+  } catch (error) {
+    const mapped = error instanceof ApiError ? error : errorFromDatabase(error);
+    if (mapped.code === 'rate_limited' && !context.auditId) auditEligible = false;
+    output = responseForError(mapped);
+    context.status = mapped.status;
+    context.errorCode = mapped.code;
+  }
+  if (auditEligible) {
+    try {
+      await audit(context);
+    } catch {
+      return responseForError(
+        new ApiError('internal_error', 'The audit record could not be written.'),
+      );
+    }
+  }
+  return output;
+}
+
+export function handlePublicFileRequest(id: string) {
+  return publicFileRequest(id, async (row) =>
+    response({
+      driveId: row.drive_id,
+      keyId: row.inbox_key_id,
+      publicKey: row.current_public_key,
+      expiresAt: row.expires_at,
+      maxFileBytes: Number(row.max_file_bytes),
+      filesRemaining: row.max_files - row.files_received,
+      bytesRemaining: Number(row.max_total_bytes) - Number(row.bytes_received),
+    }),
+  );
+}
+
+/** A canonical envelope v2 (183 characters, version 2, uncompressed ephemeral point). */
+function requestEnvelope(value: unknown) {
+  const invalid = () => new ApiError('validation_error', 'wrappedKey must be an inbox envelope.');
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{183}$/u.test(value)) throw invalid();
+  const bytes = Buffer.from(value, 'base64url');
+  if (bytes.length !== 137 || bytes.toString('base64url') !== value) throw invalid();
+  if (bytes[0] !== 2 || bytes[1] !== 4) throw invalid();
+  return value;
+}
+
+/** `<folder>/<name>`, or `<folder>/<stem>-<6 hex><ext>` when anything already uses that path. */
+async function freeRequestPath(client: PoolClient, row: Row, name: string) {
+  const preferred = `${row.folder}/${name}`;
+  const taken = await client.query(
+    `SELECT 1 FROM files WHERE drive_id = $1 AND (path = $2 OR path LIKE $3 ESCAPE '\\')
+     UNION ALL SELECT 1 FROM drive_directories WHERE drive_id = $1 AND path = $2
+     UNION ALL SELECT 1 FROM file_request_uploads
+       WHERE request_id = $4 AND path = $2 AND committed_version_id IS NULL AND expires_at > now()
+     LIMIT 1`,
+    [row.drive_id, preferred, `${escapeLikeLiteral(preferred)}/%`, row.id],
+  );
+  if (!taken.rowCount) return preferred;
+  const dot = name.lastIndexOf('.');
+  const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+  return `${row.folder}/${stem}-${randomBytes(3).toString('hex')}${ext}`;
+}
+
+export function handlePublicFileRequestUpload(id: string, request: Request) {
+  return publicFileRequest(id, async (row) => {
+    const body = await jsonBody(request);
+    onlyFields(body, ['name', 'ciphertextSize', 'wrappedKey']);
+    if (typeof body.name !== 'string' || body.name.length === 0 || body.name.length > 1024)
+      throw new ApiError('validation_error', 'name must be a file name.');
+    const name = sanitizeRequestFileName(body.name);
+    const ciphertextSize = boundedSize(body.ciphertextSize, 'ciphertextSize');
+    let plainBytes: number;
+    try {
+      plainBytes = plaintextSize(ciphertextSize);
+    } catch {
+      throw new ApiError('validation_error', 'ciphertextSize is not a valid encrypted size.');
+    }
+    if (plainBytes > Number(row.max_file_bytes))
+      throw new ApiError(
+        'request_limit',
+        `This file is larger than the ${formatMetered(Number(row.max_file_bytes))} this link accepts.`,
+      );
+    const wrappedKey = requestEnvelope(body.wrappedKey);
+    const uploadId = randomUUID();
+    const stagingKey = `staging/${row.account_id}/${row.drive_id}/${uploadId}`;
+    const created = await withTransaction(async (client) => {
+      await lockBillingAccount(client, row.account_id);
+      const locked = await activeFileRequest(client, id, true);
+      const drive = await client.query(
+        'SELECT quota_bytes FROM drives WHERE id = $1 AND account_id = $2 AND deleting_at IS NULL FOR UPDATE',
+        [locked.drive_id, locked.account_id],
+      );
+      if (!drive.rows[0]) throw new ApiError('not_found', 'This file request link does not exist.');
+      const pending = await client.query<{ files: number; bytes: string }>(
+        `SELECT count(*)::int AS files, COALESCE(sum(ciphertext_size),0)::text AS bytes
+           FROM file_request_uploads
+          WHERE request_id = $1 AND committed_version_id IS NULL AND expires_at > now()`,
+        [id],
+      );
+      const { files, bytes } = pending.rows[0]!;
+      if (
+        locked.files_received + files + 1 > locked.max_files ||
+        Number(locked.bytes_received) + Number(bytes) + ciphertextSize >
+          Number(locked.max_total_bytes)
+      )
+        throw new ApiError(
+          'request_limit',
+          files > 0
+            ? 'This link is full while other uploads finish. Try again in a few minutes.'
+            : 'This file would go over what this link accepts.',
+        );
+      await enforceWriteBudget(client, locked.account_id, {
+        bytes: BigInt(ciphertextSize),
+        reserveOnly: true,
+      });
+      await checkDriveQuotaWithReservations(
+        client,
+        locked.drive_id,
+        ciphertextSize,
+        BigInt(drive.rows[0].quota_bytes),
+      );
+      const path = await freeRequestPath(client, locked, name);
+      const inserted = await client.query(
+        `INSERT INTO file_request_uploads
+           (id, request_id, path, staging_key, ciphertext_size, wrapped_key, expires_at)
+         VALUES ($1,$2,$3,$4,$5,$6, now() + ($7 * interval '1 second'))
+         RETURNING path, expires_at`,
+        [uploadId, id, path, stagingKey, ciphertextSize, wrappedKey, REQUEST_UPLOAD_TTL_SECONDS],
+      );
+      return inserted.rows[0] as Row;
+    });
+    try {
+      const uploadUrl = await presignedUpload(stagingKey, ciphertextSize);
+      const path = String(created.path);
+      return response(
+        {
+          uploadId,
+          uploadUrl,
+          name: path.slice(path.lastIndexOf('/') + 1),
+          expiresAt: created.expires_at,
+        },
+        201,
+      );
+    } catch (error) {
+      await getPool().query('DELETE FROM file_request_uploads WHERE id = $1', [uploadId]);
+      throw error;
+    }
+  });
+}
+
+export function handlePublicFileRequestCommit(id: string, uploadId: string) {
+  return publicFileRequest(id, async (row) => {
+    const missing = () =>
+      new ApiError('not_found', 'This upload was not found. Send the file again.');
+    if (!UPLOAD_ID.test(uploadId)) throw missing();
+    const found = await getPool().query(
+      'SELECT * FROM file_request_uploads WHERE id = $1 AND request_id = $2',
+      [uploadId, id],
+    );
+    const upload = found.rows[0] as Row | undefined;
+    if (!upload) throw missing();
+    const name = String(upload.path).slice(String(upload.path).lastIndexOf('/') + 1);
+    if (upload.committed_version_id) return response({ name });
+    const late = () => new ApiError('conflict', 'This upload took too long. Send the file again.');
+    if (new Date(upload.expires_at).getTime() < Date.now()) throw late();
+    const staging = await objectInfo(upload.staging_key).catch(() => null);
+    if (!staging || staging.size !== Number(upload.ciphertext_size) || !staging.etag)
+      throw new ApiError('conflict', 'The file did not finish uploading. Send it again.');
+    const versionId = randomUUID();
+    const finalKey = `objects/${row.account_id}/${row.drive_id}/${versionId}`;
+    let copied = false;
+    let copyReferenced = false;
+    try {
+      // The destination ends in a fresh random version id, so the copy can run unlocked.
+      await copyObject(upload.staging_key, finalKey, staging.etag);
+      copied = true;
+      const result = await withTransaction(async (client) => {
+        await lockBillingAccount(client, row.account_id);
+        const locked = await activeFileRequest(client, id, true);
+        const drive = await client.query(
+          'SELECT quota_bytes FROM drives WHERE id = $1 AND account_id = $2 AND deleting_at IS NULL FOR UPDATE',
+          [locked.drive_id, locked.account_id],
+        );
+        if (!drive.rows[0])
+          throw new ApiError('not_found', 'This file request link does not exist.');
+        const lockedUpload = (
+          await client.query(
+            'SELECT * FROM file_request_uploads WHERE id = $1 AND request_id = $2 FOR UPDATE',
+            [uploadId, id],
+          )
+        ).rows[0] as Row | undefined;
+        if (!lockedUpload) throw missing();
+        if (lockedUpload.committed_version_id) return 'already';
+        if (new Date(lockedUpload.expires_at).getTime() < Date.now()) throw late();
+        const size = Number(lockedUpload.ciphertext_size);
+        if (
+          locked.files_received + 1 > locked.max_files ||
+          Number(locked.bytes_received) + size > Number(locked.max_total_bytes)
+        )
+          throw new ApiError('request_limit', 'This file would go over what this link accepts.');
+        await enforceWriteBudget(client, locked.account_id, { bytes: BigInt(size) });
+        // Create-only: never overwrites or restores an owner file, or nests under one.
+        const mode: PutMode = { allowTrashedCreate: true, baseVersionId: null };
+        const file = await putConflict(client, locked.drive_id, lockedUpload.path, mode);
+        await checkDriveQuota(client, locked.drive_id, size, Number(drive.rows[0].quota_bytes));
+        const agent = await client.query(
+          `INSERT INTO agents (account_id, name) VALUES ($1, $2)
+           ON CONFLICT (account_id, name) DO UPDATE SET name = EXCLUDED.name
+           RETURNING id`,
+          [locked.account_id, FILE_REQUEST_AGENT],
+        );
+        copyReferenced = true;
+        await commitPut(client, {
+          accountId: locked.account_id,
+          driveId: locked.drive_id,
+          path: lockedUpload.path,
+          objectKey: finalKey,
+          ciphertextSize: size,
+          wrappedKey: lockedUpload.wrapped_key,
+          agentId: agent.rows[0].id,
+          machineId: null,
+          userId: null,
+          tags: [FILE_REQUEST_AGENT],
+          description: null,
+          mode,
+          versionId,
+          prechecked: { file },
+        });
+        await client.query(
+          `UPDATE file_requests
+              SET files_received = files_received + 1, bytes_received = bytes_received + $2
+            WHERE id = $1`,
+          [id, size],
+        );
+        await client.query(
+          'UPDATE file_request_uploads SET committed_version_id = $1 WHERE id = $2',
+          [versionId, uploadId],
+        );
+        return 'committed';
+      });
+      if (result === 'already') {
+        // A concurrent commit won; this copy is an orphan.
+        await deleteObject(finalKey).catch(() => undefined);
+        return response({ name });
+      }
+      void deleteObject(upload.staging_key).catch(() => undefined);
+      return response({ name }, 201);
+    } catch (error) {
+      if (copied && !(error instanceof TransactionCommitUnknownError && copyReferenced))
+        await deleteObject(finalKey).catch(() => undefined);
+      if (error instanceof ApiError && error.details.state)
+        throw new ApiError(
+          'conflict',
+          'A file with this name arrived at the same time. Send it again.',
+        );
+      throw error;
+    }
+  });
 }

@@ -22,15 +22,16 @@ const nextConfig: NextConfig = {
   },
   async headers() {
     return [
-      {
-        source: '/s/:path*',
+      // Share and file request links carry key material in the fragment.
+      ...['/s/:path*', '/r/:path*'].map((source) => ({
+        source,
         headers: [
           { key: 'Referrer-Policy', value: 'no-referrer' },
           { key: 'Cache-Control', value: 'no-store' },
           { key: 'X-Robots-Tag', value: 'noindex' },
           { key: 'Strict-Transport-Security', value: 'max-age=31536000' },
         ],
-      },
+      })),
       // The claim token rides in the fragment; keep the page out of caches and Referer headers anyway.
       {
         source: '/claim',
@@ -50,10 +51,10 @@ const nextConfig: NextConfig = {
           { key: 'X-Robots-Tag', value: 'noindex' },
         ],
       },
-      {
-        source: '/api/shares/:path*',
+      ...['/api/shares/:path*', '/api/requests/:path*'].map((source) => ({
+        source,
         headers: [{ key: 'Strict-Transport-Security', value: 'max-age=31536000' }],
-      },
+      })),
       // The HTML twins differ by Accept, so caches must key on it.
       ...['/', ...TWIN_PAGES].map((source) => ({
         source,

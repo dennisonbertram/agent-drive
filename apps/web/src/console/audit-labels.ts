@@ -5,6 +5,7 @@ const LABELS: Record<string, string> = {
   'drive.commit_job_claim': 'Claimed a submitted job',
   'drive.get': 'Downloaded a file',
   'drive.trace_inbox.read': 'Read the trace inbox',
+  'drive.trace_inbox.create': 'Created the trace inbox',
   'drive.list': 'Listed files',
   'drive.versions': 'Listed file versions',
   'drive.recent': 'Listed recent files',
@@ -25,6 +26,10 @@ const LABELS: Record<string, string> = {
   'share.list': 'Listed share links',
   'share.revoke': 'Revoked a share link',
   'share.access': 'Opened a share link',
+  'request.create': 'Created a file request link',
+  'request.list': 'Listed file request links',
+  'request.revoke': 'Revoked a file request link',
+  'request.access': 'Used a file request link',
   'agents.list': 'Listed agents',
   'agents.create': 'Created an agent',
   'agents.revoke': 'Revoked an agent',
@@ -101,6 +106,9 @@ const ERROR_LABELS: Record<string, string> = {
   share_revoked: 'link was revoked',
   share_expired: 'link expired',
   share_unavailable: 'link unavailable',
+  request_revoked: 'link was revoked',
+  request_expired: 'link expired',
+  request_limit: 'link limit reached',
   internal_error: 'server error',
 };
 

@@ -36,26 +36,31 @@ describe('share proxy transport branch', () => {
 
   afterEach(() => vi.unstubAllEnvs());
 
-  it.each(['/s/share-id', '/api/shares/share-id'])(
-    'bypasses Clerk for allowed %s',
+  it.each([
+    ['/s/share-id', '/s/:path*'],
+    ['/api/shares/share-id', '/api/shares/:path*'],
+    ['/r/request-id', '/r/:path*'],
+    ['/api/requests/request-id/uploads', '/api/requests/:path*'],
+  ])('bypasses Clerk for allowed %s', async (path, matcher) => {
+    const { default: proxy, config } = await import('../../proxy');
+    expect(config.matcher).toContain(matcher);
+    const response = await proxy(new NextRequest(`https://example.test${path}`), {} as never);
+    if (!response) throw new Error('Proxy did not return a response.');
+    expect(response.status).toBe(200);
+    expect(clerkMock.handler).not.toHaveBeenCalled();
+  });
+
+  it.each(['/s/share-id', '/r/request-id', '/api/requests/request-id'])(
+    'returns the specified no-store 403 for insecure %s without calling Clerk',
     async (path) => {
-      const { default: proxy, config } = await import('../../proxy');
-      expect(config.matcher).toContain(path.startsWith('/s') ? '/s/:path*' : '/api/shares/:path*');
-      const response = await proxy(new NextRequest(`https://example.test${path}`), {} as never);
+      const { default: proxy } = await import('../../proxy');
+      const response = await proxy(new NextRequest(`http://example.test${path}`), {} as never);
       if (!response) throw new Error('Proxy did not return a response.');
-      expect(response.status).toBe(200);
+      expect(response.status).toBe(403);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(response.headers.get('content-type')).toContain('text/plain');
+      expect(await response.text()).toBe('HTTPS is required for share and file request links.');
       expect(clerkMock.handler).not.toHaveBeenCalled();
     },
   );
-
-  it('returns the specified no-store 403 for insecure share requests without calling Clerk', async () => {
-    const { default: proxy } = await import('../../proxy');
-    const response = await proxy(new NextRequest('http://example.test/s/share-id'), {} as never);
-    if (!response) throw new Error('Proxy did not return a response.');
-    expect(response.status).toBe(403);
-    expect(response.headers.get('cache-control')).toBe('no-store');
-    expect(response.headers.get('content-type')).toContain('text/plain');
-    expect(await response.text()).toBe('HTTPS is required for share links.');
-    expect(clerkMock.handler).not.toHaveBeenCalled();
-  });
 });

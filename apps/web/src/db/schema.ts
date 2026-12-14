@@ -428,6 +428,77 @@ export const shares = pgTable(
   ],
 );
 
+// File request links: anyone with the link can add files under `folder`, sealed in the browser to
+// the drive's trace inbox (envelope v2). Bound to the exact inbox record the owner verified, like
+// webhook tokens. See docs/plans/file-requests.md.
+export const fileRequests = pgTable(
+  'file_requests',
+  {
+    id: text('id').primaryKey(),
+    accountId: uuid('account_id').notNull(),
+    driveId: uuid('drive_id').notNull(),
+    folder: text('folder').notNull(),
+    apiKeyId: uuid('api_key_id').references(() => apiKeys.id, { onDelete: 'set null' }),
+    userId: text('user_id'),
+    inboxKeyId: uuid('inbox_key_id').notNull(),
+    inboxRecordHash: text('inbox_record_hash').notNull(),
+    maxFiles: integer('max_files').notNull(),
+    maxFileBytes: bigint('max_file_bytes', { mode: 'number' }).notNull(),
+    maxTotalBytes: bigint('max_total_bytes', { mode: 'number' }).notNull(),
+    filesReceived: integer('files_received').notNull().default(0),
+    bytesReceived: bigint('bytes_received', { mode: 'number' }).notNull().default(0),
+    expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }).notNull(),
+    revokedAt: timestamp('revoked_at', { withTimezone: true, mode: 'date' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (table) => [
+    foreignKey({
+      name: 'file_requests_drive_account_fk',
+      columns: [table.driveId, table.accountId],
+      foreignColumns: [drives.id, drives.accountId],
+    }).onDelete('cascade'),
+    index('file_requests_drive_created_idx').on(table.driveId, table.createdAt, table.id),
+    check(
+      'file_requests_expires_after_created_check',
+      sql`${table.expiresAt} > ${table.createdAt}`,
+    ),
+    check(
+      'file_requests_limits_check',
+      sql`${table.maxFiles} > 0 AND ${table.maxFileBytes} > 0 AND ${table.maxTotalBytes} > 0`,
+    ),
+    check(
+      'file_requests_received_check',
+      sql`${table.filesReceived} >= 0 AND ${table.filesReceived} <= ${table.maxFiles} AND ${table.bytesReceived} >= 0`,
+    ),
+  ],
+);
+
+// One row per upload slot a sender asked for. Committed rows point at the version they created;
+// uncommitted rows expire with their presigned URL (the `staging/` lifecycle rule removes objects).
+export const fileRequestUploads = pgTable(
+  'file_request_uploads',
+  {
+    id: uuid('id').primaryKey(),
+    requestId: text('request_id')
+      .notNull()
+      .references(() => fileRequests.id, { onDelete: 'cascade' }),
+    path: text('path').notNull(),
+    stagingKey: text('staging_key').notNull(),
+    ciphertextSize: bigint('ciphertext_size', { mode: 'number' }).notNull(),
+    wrappedKey: text('wrapped_key').notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }).notNull(),
+    committedVersionId: uuid('committed_version_id').references(() => versions.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('file_request_uploads_staging_key_unique').on(table.stagingKey),
+    index('file_request_uploads_request_created_idx').on(table.requestId, table.createdAt),
+    check('file_request_uploads_size_positive', sql`${table.ciphertextSize} > 0`),
+  ],
+);
+
 export const uploadIntents = pgTable(
   'upload_intents',
   {
