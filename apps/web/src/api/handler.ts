@@ -2521,7 +2521,7 @@ function requestLimit(body: Record<string, unknown>, name: keyof typeof REQUEST_
 /** Where uploads land. Never under /jobs (submissions there can start work) or a .agent-drive folder. */
 function requestFolder(value: unknown) {
   const folder = value === undefined ? '/inbox' : canonicalPath(value);
-  if (folder.length > 800) throw new ApiError('validation_error', 'path is too long.');
+  if (folder.length > 700) throw new ApiError('validation_error', 'path is too long.');
   if (
     folder === '/jobs' ||
     folder.startsWith('/jobs/') ||
