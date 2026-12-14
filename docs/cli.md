@@ -21,12 +21,13 @@ The Linux npm package includes native mount helpers for x64 and arm64. The CLI d
 
 ### Mount in Finder on macOS
 
-Finder mounts need macOS 13 or later and the separate Agent Drive Finder app. The CLI package does not install the app. Download the signed app from the release ZIP in step 2 below. The [macOS builder workflow](https://github.com/dennisonbertram/agent-drive/actions/workflows/mount-macos.yml) only checks that the source compiles; its build is unsigned and is for development only. To build and sign the app yourself, see the [macOS build and signing instructions](https://github.com/dennisonbertram/agent-drive/blob/main/native/macos/README.md).
+On macOS 13 or later, after [login](connect-an-agent.md), run:
 
-1. Complete [CLI login and drive-key setup](connect-an-agent.md).
-2. Download [Agent Drive Finder 0.3.1](https://github.com/dennisonbertram/agent-drive/releases/download/finder-v0.3.1/Agent-Drive-Finder-0.3.1.zip) and open the ZIP to extract `Agent Drive.app`.
-3. Drag `Agent Drive.app` to `/Applications`.
-4. In Terminal, run `agent-drive mount "$HOME/AgentDrive"`. Add `--drive DRIVE_ID` if more than one drive key is configured. You do not need to open the app: opening it shows no window, and Finder adds the location when the CLI starts the mount. Finder may name it `Agent Drive` or add the first 8 characters of the drive ID; use the mountpoint you passed to identify it.
+```sh
+agent-drive mount
+```
+
+The first run installs the signed Agent Drive app for Finder into `~/Applications`, turns on its Finder extension, mounts your drive at `~/AgentDrive` and opens it in Finder. If Finder asks you to enable Agent Drive, click it in the sidebar and choose **Enable**; the mount continues by itself.
 
 The default API URL is `https://agentdrive.xyz/api`. Override it per command with `--api URL`, or with `AGENT_DRIVE_API_URL`. Commands that read a drive key also accept `--key-file PATH`.
 
@@ -132,9 +133,11 @@ Drive commands accept an optional `--drive ID`. If you leave it out, the CLI use
 ## Mount a drive
 
 ```sh
-agent-drive mount MOUNTPOINT [--drive ID] [--read-only]
+agent-drive mount [MOUNTPOINT] [--drive ID] [--read-only] [--no-open]
 agent-drive mount --name NAME [--read-only]
 ```
+
+On macOS, `MOUNTPOINT` defaults to `~/AgentDrive`. Linux requires it.
 
 For example:
 
@@ -144,9 +147,8 @@ agent-drive mount "$HOME/AgentDrive" --drive DRIVE_ID
 agent-drive mount "$HOME/AgentDrive" --drive DRIVE_ID --read-only
 ```
 
-You can omit `--drive` only when exactly one drive key is saved for the selected API origin. If
-there are no saved keys or the choice is ambiguous, the CLI exits with an error; pass the intended
-drive ID explicitly.
+You can omit `--drive` when exactly one drive key is saved for the selected API origin. With
+several, the CLI lists their IDs and names; pass one with `--drive`.
 
 The API key needs read access to the selected drive. The CLI checks its granted scopes before
 starting the mount. A key with `write` scope is writable by
@@ -265,34 +267,13 @@ recover any pending local edits.
 
 ### macOS requirements and unmounting
 
-Install the CLI and signed `Agent Drive.app` on the same Mac. macOS 13 or later is required; the app was tested on macOS 15.7.7. If needed, download [Agent Drive Finder 0.3.1](https://github.com/dennisonbertram/agent-drive/releases/download/finder-v0.3.1/Agent-Drive-Finder-0.3.1.zip), open the ZIP to extract `Agent Drive.app`, and drag it to `/Applications`. Opening the app from Finder does not open a window; the Finder location appears when the CLI starts a mount.
+macOS 13 or later is required. Run `agent-drive mount`; nothing else is needed. The CLI uses `Agent Drive.app` from `/Applications` or `~/Applications` only when its signature matches the official Agent Drive Developer ID. Otherwise it downloads the pinned release, checks its SHA-256 checksum, signature and team ID, requires Gatekeeper to report it as notarized, and installs it into `~/Applications`. It refuses to install anything that fails a check and never replaces an existing app. It registers the Finder extension on each mount and turns it on only right after installing it, so if you turn the extension off later, it stays off.
 
-Before mounting, complete [login and drive-key setup](connect-an-agent.md). The CLI needs saved API credentials and a local drive key for the selected drive. With one drive key configured for the current API, run this copyable command:
+If Finder shows "Agent Drive is not enabled", click Agent Drive in the sidebar and choose **Enable**. The CLI waits up to two minutes and continues by itself.
 
-```sh
-agent-drive mount "$HOME/AgentDrive"
-```
+After mounting, the CLI prints `Mounted <drive> at ~/AgentDrive` and opens the folder in Finder. Pass `--no-open` to skip opening Finder; it never opens when output is not a terminal or `CI` is set. The mount stays in the foreground. Press Ctrl+C once and wait for it to disconnect.
 
-If multiple drive keys are configured, add `--drive ID`; add `--read-only` to mount without write access. The CLI launches the Finder helper from `/Applications/Agent Drive.app/Contents/MacOS/AgentDriveFinder`; if the app is elsewhere, set `AGENT_DRIVE_FINDER_HELPER` to its absolute executable path. For source builds, see the [macOS build and signing instructions](https://github.com/dennisonbertram/agent-drive/blob/main/native/macos/README.md).
-
-If macOS does not discover the extension after you open the app, register the bundled extension once, then rerun the mount command. The example uses the default `/Applications` location; if the app is elsewhere, change `APP_PATH` to its installed path:
-
-```sh
-APP_PATH="/Applications/Agent Drive.app"
-# Set APP_PATH to the installed app location if it is elsewhere.
-/usr/bin/pluginkit -a "$APP_PATH/Contents/PlugIns/AgentDriveFileProvider.appex"
-```
-
-On a new mount, Finder adds the provider under **Locations**. Match the Finder location to the mountpoint path you passed to `agent-drive mount MOUNTPOINT`. The Finder row may read `Agent
-Drive`; when multiple drives are registered, macOS may include the first 8 characters of the drive
-ID in the row name. If mount startup fails and Finder shows the banner "Agent Drive is not enabled.
-To access Agent Drive click Enable.", open the Agent Drive row in the sidebar, click **Enable**, and
-run the mount command again.
-
-Use an absolute mountpoint path, such as `"$HOME/AgentDrive"`. Finder chooses the actual provider
-location. When the requested path differs and is free, the CLI creates a symlink there and removes
-only that link when the command exits. Press Ctrl+C once and wait for it to disconnect the Finder
-domain and return.
+A custom `MOUNTPOINT` must be an absolute path. Finder chooses the actual provider location under **Locations**. When the requested path differs and is free, the CLI creates a symlink there and removes only that link when the command exits. Development and QA builds are not signed with the official team, so the CLI refuses them; to use one, set `AGENT_DRIVE_FINDER_HELPER` to the absolute path of its `Contents/MacOS/AgentDriveFinder`. That path is trusted as given; see the [macOS build and signing instructions](https://github.com/dennisonbertram/agent-drive/blob/main/native/macos/README.md).
 
 ### Reads, saves, and recovery
 

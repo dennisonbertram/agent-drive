@@ -115,4 +115,4 @@ Other MCP clients run the command `agent-drive` with the argument `mcp`. See [MC
 - [Files, versions and sync](files-and-sync.md): work with files, versions and folders.
 - [Using Agent Drive in sandboxes](sandboxes.md): keep a drive across sandboxes that are deleted.
 - [The console](console.md): browse, preview (text, images, video, PDF), restore and share files in the browser, submit mounted jobs, and manage billing and your account. Set up passphrase or passkey unlock there and drives open with no pasted secret — `agent-drive account seal --drive <drive id>` adds one that was missed.
-- [CLI reference](cli.md): mount drives in macOS Finder or Linux FUSE, connect live Instabox workspaces, and run mounted jobs.
+- [CLI reference](cli.md): mount drives in macOS Finder (`agent-drive mount`) or Linux FUSE, connect live Instabox workspaces, and run mounted jobs.

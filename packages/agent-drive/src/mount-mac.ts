@@ -4,8 +4,15 @@ import { constants } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { dirname, isAbsolute, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  childEnvironment,
+  defaultFinderSetupDeps,
+  ensureFinderHelper,
+  throwIfAborted,
+  type FinderSetupDeps,
+} from './mount-mac-install.js';
 
-const DEFAULT_HELPER = '/Applications/Agent Drive.app/Contents/MacOS/AgentDriveFinder';
 const MAX_METADATA_BODY_BYTES = 64 * 1024;
 const MAX_REQUEST_BODY_BYTES = 1536 * 1024;
 const MAX_WRITE_BYTES = 1024 * 1024;
@@ -33,7 +40,7 @@ const SAFE_HELPER_STARTUP_DIAGNOSTICS = new Map<string, string>([
   ],
   [
     'file-provider-registration-failed [bootstrap:6]',
-    'macOS could not register the Agent Drive File Provider. Open Agent Drive.app from /Applications and retry.',
+    'macOS could not register the Agent Drive File Provider. Run `agent-drive mount` again.',
   ],
   [
     'invalid-startup-connection [bridge:invalid-connection]',
@@ -51,14 +58,45 @@ const SAFE_HELPER_STARTUP_DIAGNOSTICS = new Map<string, string>([
     'file-provider-server-unreachable [FileProviderErrorDomain:-1004]',
     'macOS cannot reach the Agent Drive File Provider. Check the extension in System Settings and retry.',
   ],
-  ...([-2001, -2002, -2003, -2004, -2014] as const).map(
+  ...([-2001, -2014] as const).map(
     (code) =>
       [
         `file-provider-extension-unavailable [FileProviderErrorDomain:${code}]`,
         'macOS could not start the Agent Drive File Provider extension. Enable it in System Settings, then retry.',
       ] as [string, string],
   ),
+  [
+    'file-provider-registration-failed [FileProviderErrorDomain:-2011]',
+    'The Agent Drive File Provider extension is disabled. Enable it in System Settings, then retry.',
+  ],
+  [
+    'file-provider-extension-unavailable [FileProviderErrorDomain:-2002]',
+    'macOS is running Agent Drive.app from a temporary location; move it to /Applications or ~/Applications and run `agent-drive mount` again.',
+  ],
+  ...([-2003, -2004] as const).map(
+    (code) =>
+      [
+        `file-provider-extension-unavailable [FileProviderErrorDomain:${code}]`,
+        'A different version of the Agent Drive extension is running; restart your Mac or reinstall Agent Drive.app, then run `agent-drive mount` again.',
+      ] as [string, string],
+  ),
 ]);
+
+/**
+ * Startup states that clear by themselves or once the user clicks Enable: a disabled domain
+ * (the helper's own check, or FileProvider -2011) and an extension macOS has not yet
+ * discovered after install (-2001, -2014). The mount retries meanwhile.
+ */
+const WAIT_FOR_ENABLE_DIAGNOSTICS = new Set([
+  'file-provider-domain-disabled-in-system-settings [bootstrap:5]',
+  'file-provider-registration-failed [FileProviderErrorDomain:-2011]',
+  'file-provider-extension-unavailable [FileProviderErrorDomain:-2001]',
+  'file-provider-extension-unavailable [FileProviderErrorDomain:-2014]',
+]);
+const ENABLE_WAIT_MS = 120_000;
+const ENABLE_RETRY_DELAY_MS = 2_000;
+const ENABLE_PROMPT =
+  'Click Agent Drive in the Finder sidebar and choose Enable; the mount will continue by itself.';
 
 export type MacMountExit = { code: number | null; signal: NodeJS.Signals | null };
 
@@ -73,6 +111,11 @@ export type StartMacMountOptions = {
   driveId: string;
   requestedMountpoint: string;
   dispatch(request: unknown, signal?: AbortSignal): Promise<unknown>;
+  /** Cancels setup, the Enable wait and helper launch; rejects with an AbortError. */
+  signal?: AbortSignal;
+  setup?: FinderSetupDeps;
+  enableWaitMs?: number;
+  enableRetryDelayMs?: number;
 };
 
 type FlushOperation = {
@@ -103,8 +146,10 @@ function safeEqual(expected: string, received: string | undefined): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
+type HelperStartupDiagnostic = { message: string; waitForEnable: boolean };
+
 type HelperStartupDiagnosticCapture = {
-  read(): string | undefined;
+  read(): HelperStartupDiagnostic | undefined;
   stop(): void;
 };
 
@@ -122,7 +167,9 @@ function collectSafeHelperStartupDiagnostic(child: ChildProcess): HelperStartupD
       const line = output.replace(/\r?\n$/u, '');
       output = '';
       const match = /^Agent Drive Finder could not connect \(([^()\r\n]{1,192})\)\.$/u.exec(line);
-      return match ? SAFE_HELPER_STARTUP_DIAGNOSTICS.get(match[1] ?? '') : undefined;
+      const key = match?.[1] ?? '';
+      const message = SAFE_HELPER_STARTUP_DIAGNOSTICS.get(key);
+      return message ? { message, waitForEnable: WAIT_FOR_ENABLE_DIAGNOSTICS.has(key) } : undefined;
     },
     stop() {
       output = '';
@@ -134,26 +181,6 @@ function collectSafeHelperStartupDiagnostic(child: ChildProcess): HelperStartupD
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function childEnvironment(): NodeJS.ProcessEnv {
-  const env: Record<string, string> = {};
-  for (const key of [
-    'PATH',
-    'HOME',
-    'TMPDIR',
-    'USER',
-    'LOGNAME',
-    'LANG',
-    '__CF_USER_TEXT_ENCODING',
-  ]) {
-    const value = process.env[key];
-    if (value !== undefined) env[key] = value;
-  }
-  for (const [key, value] of Object.entries(process.env)) {
-    if (/^LC_[A-Z0-9_]+$/.test(key) && value !== undefined) env[key] = value;
-  }
-  return env as NodeJS.ProcessEnv;
 }
 
 async function readLimited(request: IncomingMessage): Promise<Buffer> {
@@ -405,17 +432,16 @@ async function prepareAlias(
   }
 }
 
-async function readHelperPath(): Promise<string> {
+async function readHelperPath(setup: FinderSetupDeps, signal?: AbortSignal): Promise<string> {
   const configured = process.env.AGENT_DRIVE_FINDER_HELPER;
-  const helper = configured ?? DEFAULT_HELPER;
+  if (configured === undefined) return await ensureFinderHelper(setup, signal);
+  const helper = configured;
   if (!isAbsolute(helper)) throw new Error('Finder helper override must be an absolute path');
   const normalized = resolve(helper);
   const metadata = await stat(normalized).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error;
     throw new Error(
-      configured
-        ? `The Finder helper set in AGENT_DRIVE_FINDER_HELPER was not found: ${normalized}.`
-        : 'Agent Drive.app is not installed in /Applications. Download Agent Drive Finder (steps: https://agentdrive.xyz/docs/cli#mount-in-finder-on-macos), drag Agent Drive.app to /Applications, then run your `agent-drive mount <mountpoint>` command again.',
+      `The Finder helper set in AGENT_DRIVE_FINDER_HELPER was not found: ${normalized}.`,
     );
   });
   if (!metadata.isFile()) throw new Error('Finder helper is not a regular file');
@@ -489,7 +515,10 @@ async function receiveHelperPath(
     const exitedBeforeReady = (code: number | null) => {
       const message = `Finder helper exited before reporting its mount path (code ${code ?? 'unknown'})${pipeNote()}`;
       const diagnostic = startupDiagnostic.read();
-      return new Error(diagnostic ? `${message}: ${diagnostic}` : message);
+      if (!diagnostic) return new Error(message);
+      return Object.assign(new Error(`${message}: ${diagnostic.message}`), {
+        waitForEnable: diagnostic.waitForEnable,
+      });
     };
     const onClose = (code: number | null) => finish(exitedBeforeReady(code));
     const timer = setTimeout(
@@ -550,7 +579,34 @@ export async function startMacMount(options: StartMacMountOptions): Promise<MacM
   if (!isAbsolute(options.requestedMountpoint))
     throw new Error('Requested mountpoint must be absolute');
   const requestedPath = resolve(options.requestedMountpoint);
-  const helper = await readHelperPath();
+  const setup = options.setup ?? defaultFinderSetupDeps();
+  const helper = await readHelperPath(setup, options.signal);
+  // A fresh install starts with the extension off; keep retrying (bounded) while the user turns it on.
+  const deadline = Date.now() + (options.enableWaitMs ?? ENABLE_WAIT_MS);
+  let prompted = false;
+  for (;;) {
+    throwIfAborted(options.signal);
+    try {
+      return await startHelper(options, requestedPath, helper);
+    } catch (error) {
+      throwIfAborted(options.signal);
+      if (!isRecord(error) || error.waitForEnable !== true || Date.now() >= deadline) throw error;
+      if (!prompted) {
+        prompted = true;
+        setup.progress(ENABLE_PROMPT);
+      }
+      await delay(options.enableRetryDelayMs ?? ENABLE_RETRY_DELAY_MS, undefined, {
+        signal: options.signal,
+      }).catch(() => throwIfAborted(options.signal));
+    }
+  }
+}
+
+async function startHelper(
+  options: StartMacMountOptions,
+  requestedPath: string,
+  helper: string,
+): Promise<MacMountHandle> {
   const token = randomBytes(32).toString('base64url');
   const server = createServer({ maxHeaderSize: 8 * 1024 }, (request, response) => {
     void handleRequest(request, response).catch(() => {

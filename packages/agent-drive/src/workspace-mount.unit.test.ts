@@ -108,6 +108,34 @@ process.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, proto
     expect(await handle.waitForExit()).toMatchObject({ code: 0 });
     await expect(lstat(requestedMountpoint)).rejects.toMatchObject({ code: 'ENOENT' });
   }, 20_000);
+
+  it('stops waiting for the Finder Enable click when its signal aborts', async () => {
+    const directory = await fixture();
+    const helper = await writeHelper(
+      directory,
+      'AgentDriveFinder.mjs',
+      `process.stderr.write('Agent Drive Finder could not connect (file-provider-domain-disabled-in-system-settings [bootstrap:5]).\\n'); process.exit(1);`,
+    );
+    vi.stubEnv('AGENT_DRIVE_FINDER_HELPER', helper);
+    const controller = new AbortController();
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => {
+      setTimeout(() => controller.abort(new Error('stop')), 50);
+      return true;
+    });
+    try {
+      await expect(
+        startWorkspaceMount({
+          workspaceId: WORKSPACE_A,
+          mountPoint: join(directory, 'requested-mount'),
+          dispatch: async () => ({}),
+          platform: 'darwin',
+          signal: controller.signal,
+        }),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+    } finally {
+      stderr.mockRestore();
+    }
+  }, 20_000);
 });
 
 describe('workspace mount on Linux', () => {

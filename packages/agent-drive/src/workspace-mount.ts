@@ -116,6 +116,7 @@ async function startMacWorkspaceMount(
     driveId: domainId,
     requestedMountpoint: options.mountPoint,
     dispatch,
+    ...(options.signal ? { signal: options.signal } : {}),
   });
   const onAbort = () => {
     void mount.close();

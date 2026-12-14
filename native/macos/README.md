@@ -6,15 +6,22 @@ The CLI holds the drive key. The extension connects to it over an authenticated 
 
 ## Install the released app
 
-Requires macOS 13 or later; tested on macOS 15.7.7. Download [Agent Drive Finder 0.3.1](https://github.com/dennisonbertram/agent-drive/releases/download/finder-v0.3.1/Agent-Drive-Finder-0.3.1.zip). Open the ZIP to extract `Agent Drive.app` and drag it to `/Applications`. Opening the app from Finder does not open a window; Finder adds the provider location when the CLI starts a mount.
-
-Install the CLI and complete [login and drive-key setup](../../docs/connect-an-agent.md) first. Mounting requires API credentials and a drive key for the selected drive in the CLI config. The standard login approval can provision a drive key for the new agent. With one configured drive, run this command from Terminal:
+Requires macOS 13 or later. After [login](../../docs/connect-an-agent.md), run:
 
 ```sh
-agent-drive mount "$HOME/AgentDrive"
+agent-drive mount
 ```
 
-If multiple drive keys are configured, add `--drive ID`. Finder may list the provider as `Agent Drive` or include the first 8 characters of the drive ID when multiple drives are registered; use the mountpoint you passed to the command to identify the requested drive.
+The CLI uses an installed app only if its signature matches the official team; otherwise it installs the released app into `~/Applications` and turns on the extension. It then mounts at `~/AgentDrive`. Locally signed builds are refused unless `AGENT_DRIVE_FINDER_HELPER` points at their `Contents/MacOS/AgentDriveFinder`.
+
+### Publishing a new release
+
+The CLI pins the release in `FINDER_APP_RELEASE` (`packages/agent-drive/src/mount-mac-install.ts`): the zip URL, its SHA-256, and the signing team ID. After publishing a new notarized zip, update all three in one CLI release:
+
+```sh
+shasum -a 256 Agent-Drive-Finder-X.Y.Z.zip
+codesign -dv "Agent Drive.app" 2>&1 | grep TeamIdentifier
+```
 
 For development or building a new version from source, use the instructions below. The [macOS builder workflow](https://github.com/dennisonbertram/agent-drive/actions/workflows/mount-macos.yml) compiles the app but does not sign, notarize, or publish it.
 
