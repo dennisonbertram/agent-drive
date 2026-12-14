@@ -77,8 +77,8 @@ Sync & Backup:
                                         One-way upload of new/changed local files to /backups/<machine> (or --prefix). Supports --gitignore, --exclude, and --dry-run.
 
 Mounts & Live Workspaces:
-  mount MOUNTPOINT [--drive ID] [--read-only]
-                                        Mount an encrypted drive locally; write scope enables edits
+  mount [MOUNTPOINT] [--drive ID] [--read-only]
+                                        Mount an encrypted drive locally (macOS default: ~/AgentDrive)
   mount --name NAME [--read-only]       Mount a saved drive or live workspace from mounts.json
   connect NAME MOUNTPOINT --sandbox ID --root PATH [--read-only] [--wake-on-access | --no-wake-on-access] [--persist]
                                         Save and start a live Instabox workspace mount (no Agent Drive credentials needed)
@@ -836,20 +836,22 @@ Output: Plain text ("would upload ..." lines on --dry-run, then "backup uploaded
   [
     'mount',
     `Usage:
-  agent-drive mount MOUNTPOINT [--drive ID] [--read-only] [--api URL] [--key-file PATH]
+  agent-drive mount [MOUNTPOINT] [--drive ID] [--read-only] [--no-open] [--api URL] [--key-file PATH]
   agent-drive mount --name NAME [--read-only] [--drive ID] [--api URL] [--key-file PATH]
 
 Mount an encrypted Agent Drive (or a saved mount/live workspace from mounts.json) into the local filesystem.
 Runs in the foreground until interrupted (Ctrl+C / SIGINT / SIGTERM) or unmounted. Write scope enables edits unless --read-only is passed.
+On macOS, MOUNTPOINT defaults to ~/AgentDrive and the first run installs the Agent Drive app for Finder into ~/Applications.
 
 Options:
   --name NAME       Mount a saved entry from mounts.json (drive or live workspace)
   --drive ID        Drive ID (optional when one drive key is configured)
   --read-only       Force read-only mode
+  --no-open         macOS: do not open the mounted folder in Finder
   --api URL         Override the API base URL
   --key-file PATH   Read the drive key from PATH
 
-Output: Runs in the foreground with no stdout; errors go to stderr.
+Output: On macOS, prints "Mounted <drive> at <path>" once mounted; otherwise no stdout. Errors go to stderr.
 `,
   ],
   [

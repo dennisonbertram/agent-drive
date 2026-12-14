@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -121,6 +123,7 @@ function parse(raw: string[]) {
       version: { type: 'string' },
       'expires-in': { type: 'string' },
       'no-browser': { type: 'boolean' },
+      'no-open': { type: 'boolean' },
       'dry-run': { type: 'boolean' },
       exclude: { type: 'string', multiple: true },
       gitignore: { type: 'boolean' },
@@ -302,6 +305,16 @@ async function sealSavedConnectionAfterKeyChange() {
     // command failure. The saved keys remain safe to seal with their saved connection.
   }
   sealAfterKeyChange({ apiUrl: saved.apiUrl, apiKey: saved.apiKey, config });
+}
+
+/** Drive names by canonical id for messages; empty when the key cannot list drives. */
+async function driveNames(client: AgentDriveClient): Promise<Map<string, string>> {
+  try {
+    const page = await client.listDrives(100);
+    return new Map(page.items.map((drive) => [canonicalDriveId(drive.id), drive.name]));
+  } catch {
+    return new Map();
+  }
 }
 
 function requiredDrive(args: ReturnType<typeof parse>) {
@@ -708,9 +721,16 @@ async function run(command: string, raw: string[]) {
     }
     args.values['read-only'] = (args.values['read-only'] ?? false) || registryMount.readOnly;
   }
+  // On macOS the mountpoint defaults to ~/AgentDrive; Linux still requires one.
+  const macDefaultMountpoint =
+    command === 'mount' &&
+    registryMount === undefined &&
+    process.platform === 'darwin' &&
+    args.positionals.length === 0;
   if (
     command === 'mount' &&
     registryMount === undefined &&
+    !macDefaultMountpoint &&
     (args.positionals.length !== 1 || !args.positionals[0]?.trim())
   )
     throw new Error('Usage: mount MOUNTPOINT [--drive ID] [--read-only] | mount --name NAME');
@@ -1543,10 +1563,15 @@ async function run(command: string, raw: string[]) {
   // loading credentials or making any network request.
   switch (command) {
     case 'mount':
-      validateCommandOptions('mount', args, ['name', 'drive', 'read-only', 'api', 'key-file'], {
-        singleDrive: true,
-        helpTopic: 'mount',
-      });
+      validateCommandOptions(
+        'mount',
+        args,
+        ['name', 'drive', 'read-only', 'no-open', 'api', 'key-file'],
+        {
+          singleDrive: true,
+          helpTopic: 'mount',
+        },
+      );
       break;
     case 'whoami':
       validateCommandOptions('whoami', args, ['api', 'key-file'], { helpTopic: 'whoami' });
@@ -1982,8 +2007,24 @@ async function run(command: string, raw: string[]) {
     requireDriveKey: (command === 'put' && args.positionals[0] === '-') || command === 'mount',
   });
   if (command === 'mount') {
+    if (!args.values.drive?.length && !defaultDrive) {
+      const origin = originOf(connection.apiUrl);
+      const ids = Object.keys(connection.config.driveKeys ?? {}).filter(
+        (id) => driveRecordEntry(connection.config.driveKeyOrigins, id) === origin,
+      );
+      if (ids.length > 1) {
+        const names = await driveNames(client);
+        throw new Error(
+          `Several drives have keys on this machine; add --drive with one of: ${ids
+            .map((id) => (names.get(id) ? `${id} (${names.get(id)})` : id))
+            .join(', ')}.`,
+        );
+      }
+    }
     const driveId = requiredDrive(args);
-    const mountPoint = registryMount?.mountpoint ?? args.positionals[0]!;
+    const mountPoint =
+      registryMount?.mountpoint ??
+      (macDefaultMountpoint ? join(homedir(), 'AgentDrive') : args.positionals[0]!);
     const mountIdentity = await client.whoami();
     if (
       !Array.isArray(mountIdentity.scopes) ||
@@ -2085,9 +2126,22 @@ async function run(command: string, raw: string[]) {
             driveId,
             requestedMountpoint: mountPoint,
             dispatch: bridge.request,
+            signal: controller.signal,
           });
           closeMacMount = () => mount.close();
           if (controller.signal.aborted) await closeMacMount();
+          else {
+            const name = (await driveNames(client)).get(driveId) ?? driveId;
+            const home = homedir();
+            const shown = mountPoint.startsWith(`${home}/`)
+              ? `~${mountPoint.slice(home.length)}`
+              : mountPoint;
+            process.stdout.write(`Mounted ${name} at ${shown}\n`);
+            if (process.stdout.isTTY && !args.values['no-open'] && !process.env.CI) {
+              const { revealInFinder } = await import('./mount-mac-install.js');
+              await revealInFinder(mountPoint);
+            }
+          }
           await mount.waitForExit();
         } finally {
           try {

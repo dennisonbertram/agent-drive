@@ -11,6 +11,7 @@ import {
   unlink,
   writeFile,
 } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -74,8 +75,86 @@ describe('macOS Finder mount bridge', () => {
         driveId: 'synthetic-drive',
         requestedMountpoint: join(directory, 'requested-mount'),
         dispatch: async () => ({}),
+        enableWaitMs: 0,
       }),
     ).rejects.toThrow(/File Provider extension is disabled.*System Settings/u);
+  }, 20_000);
+
+  it('waits for the user to turn the extension on, then mounts by itself', async () => {
+    const directory = await fixture();
+    const actualPath = join(directory, 'finder-root');
+    await mkdir(actualPath);
+    const attempts = join(directory, 'attempts');
+    const helper = await writeHelper(
+      directory,
+      `
+import { appendFileSync, readFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(attempts)}, 'x');
+if (readFileSync(${JSON.stringify(attempts)}, 'utf8').length < 3) {
+  process.stderr.write('Agent Drive Finder could not connect (file-provider-domain-disabled-in-system-settings [bootstrap:5]).\\n');
+  process.exit(1);
+}
+${waitForSignal}
+process.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, protocolVersion: 2 }) + '\\n');
+`,
+    );
+    vi.stubEnv('AGENT_DRIVE_FINDER_HELPER', helper);
+    const progress = vi.fn();
+    const exec = vi.fn(async () => ({ code: 0, stdout: '', stderr: '' }));
+    const handle = await startMacMount({
+      driveId: 'synthetic-drive',
+      requestedMountpoint: join(directory, 'requested-mount'),
+      dispatch: async () => ({}),
+      enableRetryDelayMs: 10,
+      setup: { fetch, exec, home: directory, systemApplications: directory, progress },
+    });
+    expect(await readFile(attempts, 'utf8')).toBe('xxx');
+    expect(progress).toHaveBeenCalledExactlyOnceWith(
+      'Click Agent Drive in the Finder sidebar and choose Enable; the mount will continue by itself.',
+    );
+    expect(exec).not.toHaveBeenCalled();
+    await handle.close();
+  }, 20_000);
+
+  it('installs the Finder app when it is missing and starts the mount with it', async () => {
+    const directory = await fixture();
+    const actualPath = join(directory, 'finder-root');
+    await mkdir(actualPath);
+    const home = join(directory, 'home');
+    await mkdir(home);
+    vi.stubEnv('AGENT_DRIVE_FINDER_HELPER', undefined);
+    const zip = Buffer.from('synthetic zip');
+    const helperSource = `#!${process.execPath}\n${waitForSignal}\nprocess.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, protocolVersion: 2 }) + '\\n');\n`;
+    const exec = vi.fn(async (file: string, args: string[]) => {
+      if (file === '/usr/bin/ditto') {
+        const macos = join(args[3]!, 'Agent Drive.app', 'Contents', 'MacOS');
+        await mkdir(macos, { recursive: true });
+        await writeFile(join(macos, 'AgentDriveFinder'), helperSource, { mode: 0o700 });
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    });
+    const handle = await startMacMount({
+      driveId: 'synthetic-drive',
+      requestedMountpoint: join(directory, 'requested-mount'),
+      dispatch: async () => ({}),
+      setup: {
+        fetch: (async () => new Response(zip)) as typeof fetch,
+        exec,
+        home,
+        systemApplications: join(directory, 'no-system-apps'),
+        progress: () => {},
+        release: {
+          url: 'https://github.com/synthetic/finder.zip',
+          sha256: createHash('sha256').update(zip).digest('hex'),
+          teamId: 'ZJGVG56S32',
+        },
+      },
+    });
+    expect(handle.actualPath).toBe(actualPath);
+    await access(
+      join(home, 'Applications', 'Agent Drive.app', 'Contents', 'MacOS', 'AgentDriveFinder'),
+    );
+    await handle.close();
   }, 20_000);
 
   it.each([

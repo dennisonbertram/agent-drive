@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **`agent-drive mount` sets itself up on macOS**: with no arguments it mounts your only drive at `~/AgentDrive`. The first run downloads the Agent Drive app for Finder, verifies its pinned checksum, Developer ID signature and notarization, installs it into `~/Applications`, and enables its Finder extension. If macOS needs you to click Enable, the mount waits and continues by itself. When it is ready it prints `Mounted <drive> at ~/AgentDrive` and opens Finder (skip with `--no-open`).
+- With several saved drive keys, `mount` lists the drive IDs and names to choose from.
+
 ## 0.6.5 (2026-12-13)
 
 - **`share_get` MCP tool**: agents can open an Agent Drive share link through the local MCP server, with no API key. It returns small text inline or saves any file to a new `outputPath`. Assistants connected to the hosted `/mcp` server get it too, for text up to 64 KiB from links on the same service.

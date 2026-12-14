@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import { randomUUID, webcrypto } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateDriveKey } from './crypto.js';
@@ -475,11 +475,73 @@ describe('binary stdin size validation', () => {
 });
 
 describe('mount command validation', () => {
-  it('requires a nonempty mountpoint before connecting to the API', async () => {
-    const result = await cli(['mount'], one);
+  async function onPlatform<T>(platform: NodeJS.Platform, run: () => Promise<T>) {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { configurable: true, value: platform });
+    try {
+      return await run();
+    } finally {
+      Object.defineProperty(process, 'platform', original);
+    }
+  }
+
+  function mockMacMount() {
+    const startMacMount = vi.fn(async (options: { requestedMountpoint: string }) => ({
+      requestedPath: options.requestedMountpoint,
+      close: vi.fn(async () => {}),
+      waitForExit: vi.fn(async () => ({ code: 0, signal: null })),
+    }));
+    vi.doMock('./mount.js', () => ({
+      MOUNT_MAX_READ_BYTES: 1024 * 1024,
+      MOUNT_MAX_WRITE_BYTES: 1024 * 1024,
+      createMountBridge: vi.fn(async () => ({
+        request: vi.fn(async () => ({})),
+        close: vi.fn(async () => {}),
+      })),
+      resolveMountHelper: () => '/synthetic/agent-drive-mount',
+      runLinuxMount: vi.fn(async () => {}),
+    }));
+    vi.doMock('./mount-mac.js', () => ({ startMacMount }));
+    return startMacMount;
+  }
+
+  const mountIdentity = (path: string) =>
+    path === 'whoami'
+      ? { accountId: 'account', agentId: 'agent', keyId: 'key', scopes: ['read'], driveIds: [A] }
+      : path === 'drives'
+        ? { items: [{ id: A, name: 'Research' }], nextCursor: null }
+        : {};
+
+  it('requires a nonempty mountpoint on Linux before connecting to the API', async () => {
+    const result = await onPlatform('linux', () => cli(['mount'], one));
     expect(result.exitCode).toBe(1);
     expect(result.err).toContain('Usage: mount MOUNTPOINT [--drive ID] [--read-only]');
     expect(result.calls).toEqual([]);
+  });
+
+  it('mounts the only saved drive at ~/AgentDrive on macOS with no arguments', async () => {
+    const startMacMount = mockMacMount();
+    const result = await onPlatform('darwin', () => cli(['mount'], one, mountIdentity));
+    expect(result.exitCode).toBeUndefined();
+    expect(startMacMount).toHaveBeenCalledOnce();
+    expect(startMacMount.mock.calls[0]![0]).toMatchObject({
+      driveId: A,
+      requestedMountpoint: join(homedir(), 'AgentDrive'),
+    });
+    expect(result.out).toBe('Mounted Research at ~/AgentDrive\n');
+  });
+
+  it('lists drive IDs with names when several drive keys are saved', async () => {
+    mockMacMount();
+    const two: Saved = {
+      keys: { [A]: generateDriveKey(), [B]: generateDriveKey() },
+      origins: { [A]: 'https://x.test', [B]: 'https://x.test' },
+    };
+    const result = await onPlatform('darwin', () => cli(['mount'], two, mountIdentity));
+    expect(result.exitCode).toBe(1);
+    expect(result.err).toContain(
+      `Several drives have keys on this machine; add --drive with one of: ${A} (Research), ${B}.`,
+    );
   });
 
   it.each([
