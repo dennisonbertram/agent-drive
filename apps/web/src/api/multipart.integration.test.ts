@@ -19,17 +19,26 @@ const accountIds: string[] = [];
 let accountId = '';
 let driveId = '';
 let token = '';
+let otherDriveId = '';
+let otherWriterToken = '';
 
 const MiB = 1024 * 1024;
 const tokenHash = (value: string) => createHash('sha256').update(value).digest('hex');
 const key = () => `adk_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
-async function post(operation: string, body: unknown) {
+async function post(
+  operation: string,
+  body: unknown,
+  as: { token?: string; driveId?: string } = {},
+) {
   return handleApiRequest(
-    new Request(`${root}/drives/${driveId}/${operation}`, {
+    new Request(`${root}/drives/${as.driveId ?? driveId}/${operation}`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      headers: {
+        authorization: `Bearer ${as.token ?? token}`,
+        'content-type': 'application/json',
+      },
       body: JSON.stringify(body),
     }),
   );
@@ -93,12 +102,23 @@ beforeAll(async () => {
       'multipart-drive',
     ])
   ).rows[0].id as string;
+  otherDriveId = (
+    await pool.query('INSERT INTO drives (account_id,name) VALUES ($1,$2) RETURNING id', [
+      accountId,
+      'multipart-other-drive',
+    ])
+  ).rows[0].id as string;
   token = key();
-  await pool.query(
-    `INSERT INTO api_keys (account_id,agent_id,label,token_hash,drive_ids,scopes)
-     VALUES ($1,$2,$3,$4,$5::uuid[],$6::text[])`,
-    [accountId, agentId, 'multipart', tokenHash(token), [driveId], ['read', 'write']],
-  );
+  otherWriterToken = key();
+  for (const [label, value] of [
+    ['multipart', token],
+    ['multipart-second-writer', otherWriterToken],
+  ] as const)
+    await pool.query(
+      `INSERT INTO api_keys (account_id,agent_id,label,token_hash,drive_ids,scopes)
+       VALUES ($1,$2,$3,$4,$5::uuid[],$6::text[])`,
+      [accountId, agentId, label, tokenHash(value), [driveId, otherDriveId], ['read', 'write']],
+    );
 });
 
 afterAll(async () => {
@@ -115,7 +135,7 @@ afterAll(async () => {
 
 describe('multipart uploads', () => {
   it('uploads parts, retries one with the same bytes, assembles them and commits', async () => {
-    const first = randomBytes(5 * MiB);
+    const first = randomBytes(8 * MiB);
     const last = randomBytes(1234);
     const intentId = await intent('/multipart/big.bin', first.byteLength + last.byteLength);
 
@@ -220,7 +240,7 @@ describe('multipart uploads', () => {
   it('cleanup aborts the unfinished multipart upload of an expired intent', async () => {
     const intentId = await intent('/multipart/abandoned.bin', 6 * MiB);
     const one = await putPart(intentId, 1);
-    await sendPart(one.body.uploadUrl, randomBytes(5 * MiB));
+    await sendPart(one.body.uploadUrl, randomBytes(6 * MiB));
     const stagingKey = (
       await pool.query('SELECT staging_key FROM upload_intents WHERE id = $1', [intentId])
     ).rows[0].staging_key as string;
@@ -234,5 +254,70 @@ describe('multipart uploads', () => {
     expect(
       (await pool.query('SELECT 1 FROM upload_intents WHERE id = $1', [intentId])).rowCount,
     ).toBe(0);
+  });
+
+  it('starts one upload per intent: a repeated start returns the same upload', async () => {
+    const intentId = await intent('/multipart/idempotent.bin', 10);
+    const first = await putPart(intentId, 1);
+    const again = await putPart(intentId, 1);
+    expect(again.status).toBe(200);
+    expect(again.body.uploadId).toBe(first.body.uploadId);
+    expect(first.body.contentLength).toBe(10);
+  });
+
+  it('signs each part length: storage refuses more bytes than the intent reserved', async () => {
+    const intentId = await intent('/multipart/bounded.bin', 10);
+    const one = await putPart(intentId, 1);
+    const oversized = await fetch(one.body.uploadUrl, {
+      method: 'PUT',
+      body: randomBytes(11) as Uint8Array<ArrayBuffer>,
+    });
+    expect(oversized.ok).toBe(false);
+    expect((await putPart(intentId, 2, one.body.uploadId)).status).toBe(400);
+    const complete = await post('put-complete', {
+      intentId,
+      uploadId: one.body.uploadId,
+      parts: [
+        { partNumber: 1, etag: 'a' },
+        { partNumber: 2, etag: 'b' },
+      ],
+    });
+    expect(complete.status).toBe(400);
+  });
+
+  it("refuses another writer, another drive, and another intent's upload id", async () => {
+    const intentId = await intent('/multipart/boundary.bin', 10);
+    const own = await putPart(intentId, 1);
+    // A second key with write access to the same drive cannot touch this intent.
+    const secondWriter = await post(
+      'put-part',
+      { intentId, partNumber: 1 },
+      { token: otherWriterToken },
+    );
+    expect(secondWriter.status).toBe(404);
+    const secondComplete = await post(
+      'put-complete',
+      { intentId, uploadId: own.body.uploadId, parts: [{ partNumber: 1, etag: 'x' }] },
+      { token: otherWriterToken },
+    );
+    expect(secondComplete.status).toBe(404);
+    // The same key, through another drive it can write, cannot reach this drive's intent.
+    const otherDrive = await post(
+      'put-part',
+      { intentId, partNumber: 1 },
+      { driveId: otherDriveId },
+    );
+    expect(otherDrive.status).toBe(404);
+    // An upload id that belongs to another intent's staging key is rejected.
+    const otherIntent = await intent('/multipart/boundary-other.bin', 10);
+    const foreign = await putPart(otherIntent, 1);
+    expect(foreign.body.uploadId).not.toBe(own.body.uploadId);
+    expect((await putPart(intentId, 1, foreign.body.uploadId)).status).toBe(409);
+    const foreignComplete = await post('put-complete', {
+      intentId,
+      uploadId: foreign.body.uploadId,
+      parts: [{ partNumber: 1, etag: 'x' }],
+    });
+    expect(foreignComplete.status).toBe(409);
   });
 });

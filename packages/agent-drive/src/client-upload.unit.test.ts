@@ -108,7 +108,14 @@ describe('upload rate limit', () => {
 type Event = { kind: string; partNumber?: number; size?: number; hash?: string; body?: unknown };
 
 /** A fake API + S3 that speaks put-part / put-complete and records every step. */
-function multipartServer(options: { dropPart?: number; oldServer?: boolean } = {}) {
+function multipartServer(
+  options: {
+    dropPart?: number;
+    oldServer?: boolean;
+    startFailures?: number;
+    missingIntent?: boolean;
+  } = {},
+) {
   const events: Event[] = [];
   let dropped = false;
   const fetcher = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -138,6 +145,19 @@ function multipartServer(options: { dropPart?: number; oldServer?: boolean } = {
           { error: { code: 'not_found', message: 'Endpoint not found.' } },
           { status: 404 },
         );
+      if (options.missingIntent)
+        return Response.json(
+          { error: { code: 'not_found', message: 'Upload intent not found.' } },
+          { status: 404 },
+        );
+      if (options.startFailures && options.startFailures > 0) {
+        options.startFailures -= 1;
+        events.push({ kind: 'start-503' });
+        return Response.json(
+          { error: { code: 'internal_error', message: 'Storage is busy.', retryAfter: 1 } },
+          { status: 503 },
+        );
+      }
       const body = JSON.parse(String(init?.body)) as { partNumber: number; uploadId?: string };
       events.push({ kind: 'put-part', partNumber: body.partNumber, body });
       return Response.json({
@@ -261,5 +281,61 @@ describe('multipart upload', () => {
     expect(server.events.filter((event) => event.kind === 'part')).toHaveLength(1);
     // The cap applied to the part body: 6 MiB at 16 KiB/s is about 384 s.
     expect(time / 1000).toBeGreaterThan(380);
+  });
+
+  it('retries a start that storage answered with 503', async () => {
+    const server = multipartServer({ startFailures: 1 });
+    const client = new AgentDriveClient({
+      apiUrl: 'http://localhost:3000',
+      apiKey: 'token',
+      driveKey,
+      fetch: server.fetcher,
+    });
+    await client.putStream('d', '/big', plaintext(65 * MiB), 65 * MiB);
+    expect(server.events[0]!.kind).toBe('start-503');
+    expect(server.events.at(-1)!.kind).toBe('commit');
+  });
+
+  it('fails, without falling back to one PUT, when the intent itself is not found', async () => {
+    const server = multipartServer({ missingIntent: true });
+    const client = new AgentDriveClient({
+      apiUrl: 'http://localhost:3000',
+      apiKey: 'token',
+      driveKey,
+      fetch: server.fetcher,
+    });
+    await expect(
+      client.putStream('d', '/big', plaintext(65 * MiB), 65 * MiB),
+    ).rejects.toMatchObject({ status: 404, message: 'Upload intent not found.' });
+    expect(server.events).toEqual([]);
+  });
+
+  it('sends a small file part by part at the 16 KiB/s cap so the intent cannot expire', async () => {
+    const server = multipartServer();
+    let time = 0;
+    const clock: RateClock = { now: () => time, sleep: async (ms) => void (time += ms) };
+    const client = new AgentDriveClient({
+      apiUrl: 'http://localhost:3000',
+      apiKey: 'token',
+      driveKey,
+      fetch: server.fetcher,
+      uploadRateLimiter: new RateLimiter(16 * 1024, clock),
+    });
+    await client.putStream('d', '/two-mib', plaintext(2 * MiB), 2 * MiB);
+    expect(server.events.some((event) => event.kind === 'single')).toBe(false);
+    expect(server.events.filter((event) => event.kind === 'part')).toHaveLength(1);
+  });
+
+  it('uploads a large in-memory buffer (put) part by part too', async () => {
+    const server = multipartServer();
+    const client = new AgentDriveClient({
+      apiUrl: 'http://localhost:3000',
+      apiKey: 'token',
+      driveKey,
+      fetch: server.fetcher,
+    });
+    await client.put('d', '/buffer', new Uint8Array(65 * MiB), { mode: 'overwrite' });
+    expect(server.events.filter((event) => event.kind === 'part')).toHaveLength(9);
+    expect(server.events.some((event) => event.kind === 'single')).toBe(false);
   });
 });

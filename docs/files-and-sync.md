@@ -54,7 +54,7 @@ With `--size`, the CLI creates the upload intent before it reads stdin. The inte
 
 ### Large files
 
-Above 64 MiB of ciphertext (or when `--limit-rate` would keep a single upload open for more than five minutes), `put`, `sync`, `backup` and mount saves upload in 8 MiB parts. If a part fails or the connection drops, the CLI waits and sends that same part again, so the upload continues where it stopped instead of starting over. Each part keeps the upload intent alive, so a long upload is not cut off at 10 minutes. Only the part being sent is held in memory.
+Above 64 MiB of ciphertext (or when `--limit-rate` would keep a single upload open for more than a minute), `put`, `sync`, `backup` and mount saves upload in 8 MiB parts. If a part fails or the connection drops, the CLI waits and sends that same part again, so the upload continues where it stopped instead of starting over. The CLI keeps the upload intent alive while parts are sent, even when one part takes many minutes at a low `--limit-rate`, so a long upload is not cut off at 10 minutes (an upload in parts can run for up to 12 hours). Only the part being sent is held in memory.
 
 Resuming works within one run of the command. If the process itself stops (Ctrl-C, a crash, a reboot), run the command again: it starts that file from the beginning.
 

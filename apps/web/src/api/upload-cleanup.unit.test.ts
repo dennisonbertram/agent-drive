@@ -6,7 +6,7 @@ import {
 } from './upload-cleanup';
 
 const db = vi.hoisted(() => ({
-  claimed: [] as { id: string; staging_key: string }[],
+  claimed: [] as { id: string; staging_key: string; stop_retrying_abort?: boolean }[],
   statements: [] as string[],
 }));
 vi.mock('../db/client', () => {
@@ -140,8 +140,9 @@ describe('expired multipart uploads', () => {
     expect(db.statements.at(-1)).toBe('DELETE');
   });
 
-  it('still deletes the staged object and intent when the abort is refused', async () => {
-    db.claimed = [{ id: 'i2', staging_key: 'staging/a/d/i2' }];
+  it('keeps the intent for a later retry when the abort fails', async () => {
+    db.claimed = [{ id: 'i2', staging_key: 'staging/a/d/i2', stop_retrying_abort: false }];
+    db.statements = [];
     const warn = vi.fn();
     const deleted: string[] = [];
     const removed = await cleanupExpiredUploads(1, undefined, {
@@ -151,8 +152,24 @@ describe('expired multipart uploads', () => {
       deleteObject: async (key) => void deleted.push(key),
       warn,
     });
-    expect(removed).toBe(1);
-    expect(deleted).toEqual(['staging/a/d/i2']);
+    expect(removed).toBe(0);
+    expect(deleted).toEqual([]);
+    expect(db.statements).not.toContain('DELETE');
+    expect(db.statements.at(-1)).toBe('UPDATE');
     expect(warn).toHaveBeenCalledOnce();
+  });
+
+  it('gives up retrying the abort a week after expiry and removes the intent', async () => {
+    db.claimed = [{ id: 'i3', staging_key: 'staging/a/d/i3', stop_retrying_abort: true }];
+    const deleted: string[] = [];
+    const removed = await cleanupExpiredUploads(1, undefined, {
+      abortMultipartUploads: async () => {
+        throw new Error('AccessDenied');
+      },
+      deleteObject: async (key) => void deleted.push(key),
+      warn: vi.fn(),
+    });
+    expect(removed).toBe(1);
+    expect(deleted).toEqual(['staging/a/d/i3']);
   });
 });

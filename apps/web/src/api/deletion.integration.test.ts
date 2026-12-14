@@ -2,14 +2,17 @@ import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import {
   CreateBucketCommand,
+  CreateMultipartUploadCommand,
   DeleteBucketCommand,
   DeleteObjectsCommand,
   DeleteObjectCommand,
   HeadObjectCommand,
+  ListMultipartUploadsCommand,
   ListObjectVersionsCommand,
   PutBucketVersioningCommand,
   PutObjectCommand,
   S3Client,
+  UploadPartCommand,
 } from '@aws-sdk/client-s3';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { drizzle } from 'drizzle-orm/node-postgres';
@@ -354,6 +357,20 @@ describe('deletion lifecycle', () => {
     await putVersionedObject(secondObjectKey, 'replayed ciphertext');
     await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: secondObjectKey }));
     await putVersionedObject(stagingKey, 'uncommitted ciphertext');
+    // An unfinished multipart upload: invisible to object listings, billed until aborted.
+    const multipartKey = `${stagingKey}-multipart`;
+    const multipart = await s3.send(
+      new CreateMultipartUploadCommand({ Bucket: bucket, Key: multipartKey }),
+    );
+    await s3.send(
+      new UploadPartCommand({
+        Bucket: bucket,
+        Key: multipartKey,
+        UploadId: multipart.UploadId!,
+        PartNumber: 1,
+        Body: 'part bytes',
+      }),
+    );
     const neighborKey = `objects/${fixture.accountId}/${neighborDriveId}/${randomUUID()}`;
     await putVersionedObject(neighborKey, 'neighbor survives');
 
@@ -413,6 +430,13 @@ describe('deletion lifecycle', () => {
       );
       expect([...(versions.Versions ?? []), ...(versions.DeleteMarkers ?? [])]).toHaveLength(0);
     }
+    const leftover = await s3.send(
+      new ListMultipartUploadsCommand({
+        Bucket: bucket,
+        Prefix: `staging/${fixture.accountId}/${fixture.driveId}/`,
+      }),
+    );
+    expect(leftover.Uploads ?? []).toHaveLength(0);
     expect((await pool.query('SELECT 1 FROM drives WHERE id=$1', [fixture.driveId])).rowCount).toBe(
       0,
     );

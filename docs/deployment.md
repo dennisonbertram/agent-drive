@@ -37,13 +37,16 @@ it never expires committed `objects/` data. Bucket retention protects against ac
 deletion; deleting a CloudFormation stack is not an account-erasure procedure.
 
 Large CLI uploads use S3 multipart uploads on `staging/` keys (`put-part`, `put-complete`).
-`s3:PutObject` covers creating, uploading and completing them. Expired-intent cleanup also aborts
-unfinished uploads on the intent's key, which needs `s3:AbortMultipartUpload` on `staging/*` and
-`s3:ListBucketMultipartUploads` on the bucket. The managed policy in `infra/storage.cfn.json` does
-not grant those two yet; until it does, cleanup logs a warning and the existing
-`AbortIncompleteMultipartUpload` lifecycle rule (1 day on `staging/`) removes the parts. R2 API
-tokens with object read/write already allow both. Intents being uploaded in parts stay alive for at
-most 12 hours, inside that lifecycle window.
+Besides `s3:PutObject` (create, upload and complete), the runtime role needs
+`s3:ListBucketMultipartUploads` on the bucket (to find an intent's upload), and
+`s3:ListMultipartUploadParts` and `s3:AbortMultipartUpload` on `staging/*` (to check parts before
+completing and to abort abandoned uploads). The managed policy in `infra/storage.cfn.json` does
+not grant these three yet: add them before deploying multipart to AWS, or large uploads fail at
+`put-part`, drive and account deletion stay retryable instead of completing, and expired-intent
+cleanup keeps such intents and retries the abort hourly for a week before leaving the parts to the
+`AbortIncompleteMultipartUpload` lifecycle rule (1 day on `staging/`). R2 API tokens with object
+read/write already allow all three. Intents being uploaded in parts stay alive for at most 12
+hours, inside that lifecycle window.
 
 For AWS S3, server access logs are delayed/best-effort and contain operational metadata. Keep them
 private; their retention is independent of account deletion. Verify actual log arrival and egress

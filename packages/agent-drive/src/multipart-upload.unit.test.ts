@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AgentDriveApiError } from './client.js';
 import { splitParts, uploadParts, type MultipartDeps } from './multipart-upload.js';
 
@@ -146,5 +146,72 @@ describe('uploadParts', () => {
       'user cancelled',
     );
     expect(h.sends).toHaveLength(1);
+  });
+
+  it('uses the target from the start request for part 1 instead of asking again', async () => {
+    const h = harness(() => undefined);
+    await uploadParts(source([8]), h.deps, {
+      partBytes: 4,
+      first: { uploadId: 'started', uploadUrl: 'https://s.test/started/1' },
+    });
+    expect(h.requests).toEqual([[2, 'started']]);
+    expect(h.sends.map((send) => send.url)).toEqual([
+      'https://s.test/started/1',
+      'https://s.test/started/2',
+    ]);
+  });
+
+  it('refuses to send a part whose size differs from the length the server signed', async () => {
+    const h = harness(() => undefined);
+    const requestPart = h.deps.requestPart;
+    h.deps.requestPart = async (n, id) => ({ ...(await requestPart(n, id)), contentLength: 3 });
+    await expect(uploadParts(source([4]), h.deps, { partBytes: 4 })).rejects.toMatchObject({
+      status: 400,
+    });
+    expect(h.sends).toEqual([]);
+  });
+
+  it('keeps the intent alive while a slow part is in flight', async () => {
+    vi.useFakeTimers();
+    try {
+      let finish!: () => void;
+      const keepAlives: number[] = [];
+      const upload = uploadParts(
+        source([4]),
+        {
+          requestPart: async () => ({ uploadId: 'u', uploadUrl: 'https://s.test/u/1' }),
+          sendPart: () =>
+            new Promise<string>((resolve) => {
+              finish = () => resolve('"e"');
+            }),
+          keepAlive: async (partNumber) => void keepAlives.push(partNumber),
+        },
+        { partBytes: 4 },
+      );
+      // 17 minutes for one part, as at 16 KiB/s shared by two uploads: well past the
+      // 10-minute intent lifetime without a keepalive.
+      await vi.advanceTimersByTimeAsync(17 * 60_000);
+      finish();
+      await expect(upload).resolves.toMatchObject({ uploadId: 'u' });
+      expect(keepAlives).toEqual([1, 1, 1, 1]);
+      // The keepalive stops with the part.
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(keepAlives).toHaveLength(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejects at once on abort even while the source is stalled', async () => {
+    const controller = new AbortController();
+    async function* stalled(): AsyncGenerator<Uint8Array> {
+      yield new Uint8Array(2);
+      await new Promise(() => undefined);
+    }
+    const h = harness(() => undefined);
+    h.deps.signal = controller.signal;
+    const upload = uploadParts(stalled(), h.deps, { partBytes: 4 });
+    setTimeout(() => controller.abort(new Error('stop now')), 5);
+    await expect(upload).rejects.toThrow('stop now');
   });
 });

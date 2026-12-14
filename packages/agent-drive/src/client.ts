@@ -1307,27 +1307,36 @@ export class AgentDriveClient {
   ) {
     const signalInit = signal ? { signal } : {};
     const requestPart = async (partNumber: number, uploadId: string | undefined) => {
-      const target = await this.request<{ uploadId?: unknown; uploadUrl?: unknown }>(
-        `drives/${encode(driveId)}/put-part`,
-        {
-          method: 'POST',
-          body: JSON.stringify(
-            uploadId === undefined ? { intentId, partNumber } : { intentId, partNumber, uploadId },
-          ),
-          ...signalInit,
-        },
-      );
+      const target = await this.request<{
+        uploadId?: unknown;
+        uploadUrl?: unknown;
+        contentLength?: unknown;
+      }>(`drives/${encode(driveId)}/put-part`, {
+        method: 'POST',
+        body: JSON.stringify(
+          uploadId === undefined ? { intentId, partNumber } : { intentId, partNumber, uploadId },
+        ),
+        ...signalInit,
+      });
       if (
         typeof target.uploadId !== 'string' ||
         !target.uploadId ||
         typeof target.uploadUrl !== 'string'
       )
         throw new AgentDriveApiError('storage_error', 502, 'The part upload URL was missing.');
-      return { uploadId: target.uploadId, uploadUrl: target.uploadUrl };
+      return {
+        uploadId: target.uploadId,
+        uploadUrl: target.uploadUrl,
+        ...(Number.isSafeInteger(target.contentLength)
+          ? { contentLength: target.contentLength as number }
+          : {}),
+      };
     };
+    const retry = signal ? { signal } : {};
     let first: PartTarget;
     try {
-      first = await requestPart(1, undefined);
+      // Starting is idempotent on the server, so a lost response is safe to retry.
+      first = await withRetry(() => requestPart(1, undefined), retry);
     } catch (error) {
       if (
         error instanceof AgentDriveApiError &&
@@ -1355,11 +1364,16 @@ export class AgentDriveClient {
       if (!etag) throw new AgentDriveApiError('storage_error', 502, 'Storage returned no ETag.');
       return etag;
     };
-    const retry = signal ? { signal } : {};
     const { uploadId, parts } = await uploadParts(
       ciphertext,
-      { requestPart, sendPart, ...retry },
-      { uploadId: first.uploadId },
+      {
+        requestPart,
+        sendPart,
+        // A part request also moves the intent's expiry, so it doubles as the keepalive.
+        keepAlive: (partNumber, id) => requestPart(partNumber, id),
+        ...retry,
+      },
+      { first },
     );
     await withRetry(
       () =>
@@ -1456,6 +1470,19 @@ export class AgentDriveClient {
       body: JSON.stringify(body),
       ...(options.signal ? { signal: options.signal } : {}),
     });
+    // A large buffer resumes part by part too, copying one part at a time.
+    if (
+      ciphertext.byteLength > MULTIPART_THRESHOLD &&
+      (await this.uploadMultipart(
+        driveId,
+        intent.intentId,
+        (async function* () {
+          yield ciphertext;
+        })(),
+        options.signal,
+      ))
+    )
+      return this.replayCommit(driveId, intent.intentId, options);
     await this.storage(intent.uploadUrl, {
       method: 'PUT',
       body: ciphertext,

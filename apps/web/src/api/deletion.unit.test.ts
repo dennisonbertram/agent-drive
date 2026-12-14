@@ -1,5 +1,7 @@
 import {
+  AbortMultipartUploadCommand,
   DeleteObjectsCommand,
+  ListMultipartUploadsCommand,
   ListObjectsV2Command,
   ListObjectVersionsCommand,
   S3Client,
@@ -10,6 +12,39 @@ import { purgePrefix } from './deletion';
 afterEach(() => vi.restoreAllMocks());
 
 describe('deletion prefix cleanup', () => {
+  it('aborts unfinished multipart uploads under a staging prefix before reporting it empty', async () => {
+    const store = new S3Client({});
+    const send = vi.spyOn(store, 'send');
+    send.mockImplementation(async (command) => {
+      if (command instanceof ListMultipartUploadsCommand)
+        return {
+          Uploads: [
+            { Key: 'staging/a/d/1', UploadId: 'u1' },
+            { Key: 'staging/a/d/2', UploadId: 'u2' },
+          ],
+        } as never;
+      if (command instanceof AbortMultipartUploadCommand) return {} as never;
+      if (command instanceof ListObjectVersionsCommand) return {} as never;
+      throw new Error(`Unexpected command: ${command.constructor.name}`);
+    });
+    await expect(purgePrefix(store, 'staging/a/d/')).resolves.toBe(true);
+    expect(
+      send.mock.calls.flatMap(([command]) =>
+        command instanceof AbortMultipartUploadCommand ? [command.input.UploadId] : [],
+      ),
+    ).toEqual(['u1', 'u2']);
+  });
+
+  it('stays retryable when a multipart abort fails', async () => {
+    const store = new S3Client({});
+    vi.spyOn(store, 'send').mockImplementation(async (command) => {
+      if (command instanceof ListMultipartUploadsCommand)
+        return { Uploads: [{ Key: 'staging/a/d/1', UploadId: 'u1' }] } as never;
+      throw new Error('AccessDenied');
+    });
+    await expect(purgePrefix(store, 'staging/a/d/')).rejects.toThrow('AccessDenied');
+  });
+
   it('uses version listing and deletes versions for AWS-compatible storage', async () => {
     const store = new S3Client({});
     const send = vi.spyOn(store, 'send');

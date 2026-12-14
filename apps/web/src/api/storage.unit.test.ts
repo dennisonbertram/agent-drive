@@ -72,9 +72,10 @@ describe('multipart uploads', () => {
     vi.stubEnv('S3_SECRET_ACCESS_KEY', 'fixture-secret-key');
   });
 
-  it('presigns a path-style UploadPart URL for the exact key, upload and part, without checksums', async () => {
+  it('presigns a path-style UploadPart URL for the exact key, upload, part and length, without checksums', async () => {
     const { presignedUploadPart } = await import('./storage');
-    const url = new URL(await presignedUploadPart('staging/a/d/i', 'upload-1', 3));
+    const url = new URL(await presignedUploadPart('staging/a/d/i', 'upload-1', 3, 8388608));
+    expect(url.searchParams.get('X-Amz-SignedHeaders')?.split(';')).toContain('content-length');
     expect(url.pathname).toBe('/agent-drive-fixture/staging/a/d/i');
     expect(url.searchParams.get('uploadId')).toBe('upload-1');
     expect(url.searchParams.get('partNumber')).toBe('3');
@@ -120,5 +121,53 @@ describe('multipart uploads', () => {
       Bucket: 'agent-drive-fixture',
       Prefix: 'staging/a/d/i',
     });
+  });
+
+  function fakeStore(uploads: { Key: string; UploadId: string; Initiated: Date }[]) {
+    const calls: { name: string; input: Record<string, unknown> }[] = [];
+    const send = async (command: {
+      constructor: { name: string };
+      input: Record<string, unknown>;
+    }) => {
+      calls.push({ name: command.constructor.name, input: command.input });
+      if (command.constructor.name === 'ListMultipartUploadsCommand')
+        return { Uploads: [...uploads] };
+      if (command.constructor.name === 'CreateMultipartUploadCommand') {
+        // A concurrent start already created an older upload on the same key.
+        uploads.push({ Key: 'staging/k', UploadId: 'mine', Initiated: new Date(2000) });
+        uploads.push({ Key: 'staging/k', UploadId: 'theirs', Initiated: new Date(1000) });
+        return { UploadId: 'mine' };
+      }
+      return {};
+    };
+    return { calls, send };
+  }
+
+  it('reuses the upload already started on the key instead of creating a second', async () => {
+    const storage = await import('./storage');
+    const store = fakeStore([{ Key: 'staging/k', UploadId: 'first', Initiated: new Date(1) }]);
+    vi.spyOn(storage.storageClient(), 'send').mockImplementation(store.send as never);
+    await expect(storage.startMultipartUpload('staging/k')).resolves.toBe('first');
+    expect(store.calls.map((call) => call.name)).toEqual(['ListMultipartUploadsCommand']);
+  });
+
+  it('converges racing starts on the oldest upload and aborts the other', async () => {
+    const storage = await import('./storage');
+    const store = fakeStore([]);
+    vi.spyOn(storage.storageClient(), 'send').mockImplementation(store.send as never);
+    await expect(storage.startMultipartUpload('staging/k')).resolves.toBe('theirs');
+    const aborts = store.calls.filter((call) => call.name === 'AbortMultipartUploadCommand');
+    expect(aborts.map((call) => call.input.UploadId)).toEqual(['mine']);
+  });
+
+  it('aborts every upload under a prefix when asked', async () => {
+    const storage = await import('./storage');
+    const store = fakeStore([
+      { Key: 'staging/a/d/x', UploadId: 'u1', Initiated: new Date(1) },
+      { Key: 'staging/a/d/y', UploadId: 'u2', Initiated: new Date(1) },
+    ]);
+    vi.spyOn(storage.storageClient(), 'send').mockImplementation(store.send as never);
+    await expect(storage.abortMultipartUploads('staging/a/d/', { under: true })).resolves.toBe(2);
+    await expect(storage.abortMultipartUploads('staging/a/d/')).resolves.toBe(0);
   });
 });

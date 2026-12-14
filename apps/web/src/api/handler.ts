@@ -38,15 +38,18 @@ import {
   assertDelegation,
 } from './validation';
 import {
+  abortMultipartUploads,
   completeMultipartUpload,
   copyObject,
-  createMultipartUpload,
+  currentMultipartUpload,
   deleteObject,
+  listParts,
   objectInfo,
   presignedDownload,
   presignedRangeDownload,
   presignedUpload,
   presignedUploadPart,
+  startMultipartUpload,
 } from './storage';
 import {
   checkDriveQuota,
@@ -153,6 +156,8 @@ const quotaControlledActions = new Set([
   'drive.put',
   'drive.commit',
   'drive.commit_job_claim',
+  'drive.put_part',
+  'drive.put_complete',
   'drive.mkdir',
   'drive.rmdir',
   'drive.get',
@@ -2647,9 +2652,63 @@ async function refreshUploadingIntent(auth: Auth, driveId: string, intentId: str
   throw new ApiError('conflict', 'The upload intent has expired.');
 }
 
-// Large uploads go to the intent's staging key as an S3 multipart upload. The first part request
-// (without uploadId) starts it; the client sends the returned uploadId with every later part and
-// with put-complete. S3 binds an upload id to its key, so a foreign id cannot reach another key.
+// Every multipart part but the last is exactly this size; the server derives each part's length
+// from the intent's declared size and signs it into the part URL, so storage never holds more
+// than the intent reserved.
+const UPLOAD_PART_BYTES = 8 * 1024 * 1024;
+
+function partLayout(ciphertextSize: number) {
+  const count = Math.max(1, Math.ceil(ciphertextSize / UPLOAD_PART_BYTES));
+  return {
+    count,
+    length: (partNumber: number) =>
+      partNumber < count ? UPLOAD_PART_BYTES : ciphertextSize - (count - 1) * UPLOAD_PART_BYTES,
+  };
+}
+
+function storageStatus(error: unknown) {
+  return typeof error === 'object' && error !== null && '$metadata' in error
+    ? (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
+    : undefined;
+}
+
+/** A network failure or 5xx from storage is worth retrying; the client backs off and retries. */
+function storageUnavailable(error: unknown) {
+  const status = storageStatus(error);
+  if (status !== undefined && status < 500) return error;
+  return new ApiError(
+    'internal_error',
+    'Storage is temporarily unavailable. Retry the request.',
+    503,
+    { retryAfter: 5 },
+  );
+}
+
+const unquote = (etag: string | undefined) => (etag ?? '').replaceAll('"', '').toLowerCase();
+
+/**
+ * True only when the staged object is provably the assembly of exactly these parts: its size is
+ * the declared size and its ETag is the multipart ETag of these part ETags (MD5 of the part MD5s,
+ * "-N"). Where part ETags are not MD5s, the "-N" shape with N parts is the best available proof.
+ */
+function assembledFrom(
+  staged: { size: number; etag?: string | undefined } | undefined,
+  parts: { etag: string }[],
+  ciphertextSize: number,
+) {
+  if (!staged || staged.size !== ciphertextSize) return false;
+  const digests = parts.map((part) => unquote(part.etag));
+  if (digests.every((digest) => /^[0-9a-f]{32}$/u.test(digest))) {
+    const md5 = createHash('md5');
+    for (const digest of digests) md5.update(Buffer.from(digest, 'hex'));
+    return unquote(staged.etag) === `${md5.digest('hex')}-${parts.length}`;
+  }
+  return unquote(staged.etag).endsWith(`-${parts.length}`);
+}
+
+// Large uploads go to the intent's staging key as one S3 multipart upload. The first part request
+// (without uploadId) starts it, or finds the one already started, so a retry never strands a
+// second upload; every later request must name that same upload.
 async function putPart(request: Request, auth: Auth, driveId: string) {
   need(auth, 'write', driveId);
   const body = await jsonBody(request);
@@ -2659,9 +2718,33 @@ async function putPart(request: Request, auth: Auth, driveId: string) {
   const requestedUploadId = uploadIdField(body, false);
   const intent = await refreshUploadingIntent(auth, driveId, intentId);
   const stagingKey = String(intent.staging_key);
-  const uploadId = requestedUploadId ?? (await createMultipartUpload(stagingKey));
-  const uploadUrl = await presignedUploadPart(stagingKey, uploadId, partNumber);
-  return response({ uploadId, partNumber, uploadUrl, expiresAt: intent.expires_at });
+  const layout = partLayout(Number(intent.ciphertext_size));
+  if (partNumber > layout.count)
+    throw new ApiError(
+      'validation_error',
+      `partNumber must be at most ${layout.count} for this upload's size.`,
+    );
+  const contentLength = layout.length(partNumber);
+  try {
+    let uploadId: string;
+    if (requestedUploadId === undefined) uploadId = await startMultipartUpload(stagingKey);
+    else {
+      if ((await currentMultipartUpload(stagingKey)) !== requestedUploadId)
+        throw new ApiError('conflict', "uploadId is not this intent's multipart upload.");
+      uploadId = requestedUploadId;
+    }
+    const uploadUrl = await presignedUploadPart(stagingKey, uploadId, partNumber, contentLength);
+    return response({
+      uploadId,
+      partNumber,
+      contentLength,
+      uploadUrl,
+      expiresAt: intent.expires_at,
+    });
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw storageUnavailable(error);
+  }
 }
 
 async function putComplete(request: Request, auth: Auth, driveId: string) {
@@ -2684,21 +2767,51 @@ async function putComplete(request: Request, auth: Auth, driveId: string) {
   });
   const intent = await refreshUploadingIntent(auth, driveId, intentId);
   const stagingKey = String(intent.staging_key);
+  const ciphertextSize = Number(intent.ciphertext_size);
+  const layout = partLayout(ciphertextSize);
+  if (parts.length !== layout.count)
+    throw new ApiError(
+      'validation_error',
+      `parts must list all ${layout.count} parts of this upload.`,
+    );
+  const done = () => response({ intentId, completed: true });
   try {
-    await completeMultipartUpload(stagingKey, uploadId, parts);
-  } catch (error) {
-    // A retry after a lost acknowledgement finds the upload already assembled.
-    const staged = await objectInfo(stagingKey).catch(() => undefined);
-    if (staged?.size !== Number(intent.ciphertext_size)) {
-      const status =
-        typeof error === 'object' && error !== null && '$metadata' in error
-          ? (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
-          : undefined;
-      if (status !== undefined && status >= 500) throw error;
-      throw new ApiError('conflict', 'The uploaded parts could not be assembled.');
+    const current = await currentMultipartUpload(stagingKey);
+    if (current === undefined) {
+      // An earlier attempt whose acknowledgement was lost may have assembled these parts.
+      if (assembledFrom(await objectInfo(stagingKey).catch(() => undefined), parts, ciphertextSize))
+        return done();
+      throw new ApiError('conflict', 'The multipart upload is not available. Start again.');
     }
+    if (current !== uploadId)
+      throw new ApiError('conflict', "uploadId is not this intent's multipart upload.");
+    // Storage's own record must add up to exactly the declared size before anything completes.
+    const stored = await listParts(stagingKey, uploadId);
+    const oversized = stored.some(
+      (part) => part.partNumber > layout.count || part.size > layout.length(part.partNumber),
+    );
+    if (oversized) {
+      await abortMultipartUploads(stagingKey).catch(() => undefined);
+      throw new ApiError('conflict', 'The uploaded parts exceed the declared size. Start again.');
+    }
+    const matches =
+      stored.length === layout.count &&
+      stored.reduce((sum, part) => sum + part.size, 0) === ciphertextSize &&
+      stored.every(
+        (part, index) =>
+          part.partNumber === index + 1 && unquote(part.etag) === unquote(parts[index]!.etag),
+      );
+    if (!matches) throw new ApiError('conflict', 'The uploaded parts could not be assembled.');
+    await completeMultipartUpload(stagingKey, uploadId, parts);
+    return done();
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    if (assembledFrom(await objectInfo(stagingKey).catch(() => undefined), parts, ciphertextSize))
+      return done();
+    const status = storageStatus(error);
+    if (status === undefined || status >= 500) throw storageUnavailable(error);
+    throw new ApiError('conflict', 'The uploaded parts could not be assembled.');
   }
-  return response({ intentId, completed: true });
 }
 
 async function commitIntent(request: Request, auth: Auth, driveId: string) {
