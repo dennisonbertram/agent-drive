@@ -22,9 +22,9 @@ import { join } from 'node:path';
  * from the published release asset (`shasum -a 256`, `codesign -dv`).
  */
 export const FINDER_APP_RELEASE = {
-  version: '0.3.1',
-  url: 'https://github.com/dennisonbertram/agent-drive/releases/download/finder-v0.3.1/Agent-Drive-Finder-0.3.1.zip',
-  sha256: 'e3e92e5d8a5cc90b51804475cbc9314ebf75bb1ba32532152e10915d22f71a5f',
+  version: '0.4.0',
+  url: 'https://github.com/dennisonbertram/agent-drive/releases/download/finder-v0.4.0/Agent-Drive-Finder-0.4.0.zip',
+  sha256: '92ab470744183857104e793eadf3e683834ce7791ec12964018c612944a549f4',
   teamId: 'ZJGVG56S32',
 } as const;
 
