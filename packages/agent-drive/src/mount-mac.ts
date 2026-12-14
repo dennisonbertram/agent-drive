@@ -94,8 +94,15 @@ const WAIT_FOR_ENABLE_DIAGNOSTICS = new Set([
   'file-provider-extension-unavailable [FileProviderErrorDomain:-2001]',
   'file-provider-extension-unavailable [FileProviderErrorDomain:-2014]',
 ]);
+/** The states that mean the user turned the extension off; only these ask for Enable at once. */
+const DISABLED_DIAGNOSTICS = new Set([
+  'file-provider-domain-disabled-in-system-settings [bootstrap:5]',
+  'file-provider-registration-failed [FileProviderErrorDomain:-2011]',
+]);
 const ENABLE_WAIT_MS = 120_000;
 const ENABLE_RETRY_DELAY_MS = 2_000;
+/** An unavailable extension (-2001, -2014) usually clears within seconds; ask only after this. */
+const ENABLE_PROMPT_GRACE_MS = 5_000;
 
 export type MacMountExit = { code: number | null; signal: NodeJS.Signals | null };
 
@@ -125,6 +132,7 @@ export type StartMacMountOptions = {
   setup?: FinderSetupDeps;
   enableWaitMs?: number;
   enableRetryDelayMs?: number;
+  enablePromptGraceMs?: number;
 };
 
 type FlushOperation = {
@@ -155,7 +163,12 @@ function safeEqual(expected: string, received: string | undefined): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-type HelperStartupDiagnostic = { message: string; waitForEnable: boolean; unsupported?: boolean };
+type HelperStartupDiagnostic = {
+  message: string;
+  waitForEnable: boolean;
+  disabled?: boolean;
+  unsupported?: boolean;
+};
 
 /** The released 0.3.1 helper's answer to any command but `connect`. */
 const UNSUPPORTED_COMMAND = 'unsupported-command [bootstrap:1]';
@@ -183,7 +196,13 @@ function collectSafeHelperStartupDiagnostic(child: ChildProcess): HelperStartupD
       if (key === UNSUPPORTED_COMMAND)
         return { message: 'Agent Drive.app is too old.', waitForEnable: false, unsupported: true };
       const message = SAFE_HELPER_STARTUP_DIAGNOSTICS.get(key);
-      return message ? { message, waitForEnable: WAIT_FOR_ENABLE_DIAGNOSTICS.has(key) } : undefined;
+      return message
+        ? {
+            message,
+            waitForEnable: WAIT_FOR_ENABLE_DIAGNOSTICS.has(key),
+            disabled: DISABLED_DIAGNOSTICS.has(key),
+          }
+        : undefined;
     },
     stop() {
       output = '';
@@ -550,6 +569,7 @@ async function receiveHelperPath(
       if (!diagnostic) return new Error(message);
       return Object.assign(new Error(`${message}: ${diagnostic.message}`), {
         waitForEnable: diagnostic.waitForEnable,
+        extensionDisabled: diagnostic.disabled === true,
         ...(diagnostic.unsupported ? { code: 'EFINDERAPPOLD' } : {}),
       });
     };
@@ -618,6 +638,7 @@ export async function startMacMount(options: StartMacMountOptions): Promise<MacM
   // A fresh install starts with the extension off; keep retrying (bounded) while the user turns it on.
   const deadline = Date.now() + (options.enableWaitMs ?? ENABLE_WAIT_MS);
   let prompted = false;
+  let firstFailure: number | undefined;
   for (;;) {
     throwIfAborted(options.signal);
     try {
@@ -625,7 +646,14 @@ export async function startMacMount(options: StartMacMountOptions): Promise<MacM
     } catch (error) {
       throwIfAborted(options.signal);
       if (!isRecord(error) || error.waitForEnable !== true || Date.now() >= deadline) throw error;
-      if (!prompted) {
+      firstFailure ??= Date.now();
+      // A just-registered extension is briefly unavailable; ask for Enable only when it is
+      // turned off or stays unavailable past the grace period.
+      if (
+        !prompted &&
+        (error.extensionDisabled === true ||
+          Date.now() - firstFailure >= (options.enablePromptGraceMs ?? ENABLE_PROMPT_GRACE_MS))
+      ) {
         prompted = true;
         setup.progress(ENABLE_PROMPT);
       }

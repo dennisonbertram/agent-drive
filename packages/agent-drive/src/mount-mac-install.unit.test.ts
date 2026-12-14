@@ -256,6 +256,7 @@ describe('Finder app self-setup', () => {
       ['/usr/bin/codesign', '--verify'],
       ['/usr/sbin/spctl', '--assess'],
       ['/usr/bin/plutil', '-extract'],
+      [LSREGISTER, '-f'],
       ['/usr/bin/pluginkit', '-a'],
       [LSREGISTER, '-f'],
       ['/usr/bin/pluginkit', '-m'],
@@ -298,12 +299,13 @@ describe('Finder app self-setup', () => {
     expect(helper.startsWith(await realpath(mac.systemApplications))).toBe(true);
     expect(mac.fetch).not.toHaveBeenCalled();
     expect(mac.progress).not.toHaveBeenCalled();
-    // Verified before use, then registered; never re-enabled on later mounts.
+    // Verified before use, found unregistered, then registered; never re-enabled on later mounts.
     expect(mac.exec.mock.calls.map(([file, args]) => [file, args[0]])).toEqual([
       ['/usr/bin/codesign', '--verify'],
       ['/usr/bin/codesign', '--verify'],
       ['/usr/sbin/spctl', '--assess'],
       ['/usr/bin/plutil', '-extract'],
+      ['/usr/bin/pluginkit', '-m'],
       [LSREGISTER, '-f'],
       ['/usr/bin/pluginkit', '-m'],
       ['/usr/bin/pluginkit', '-a'],
@@ -932,7 +934,95 @@ describe('Finder extension registration', () => {
     mac.exec.mockClear();
     await ensureLatestFinderApp(mac.deps);
     expect(ran(mac.exec, '-r')).toEqual([]);
+    expect(ran(mac.exec, '-a')).toEqual([]);
     expect(mac.progress).not.toHaveBeenCalled();
+  });
+
+  /** Calls that change what macOS has registered. */
+  const registrations = (exec: { mock: { calls: [string, string[]][] } }) =>
+    exec.mock.calls.filter(
+      ([file, args]) =>
+        file === LSREGISTER || (file === '/usr/bin/pluginkit' && ['-a', '-r'].includes(args[0]!)),
+    );
+
+  it.each(['+', '-', ' '])(
+    'registers nothing again when the selected copy is already the only one registered (marker %j)',
+    async (marker) => {
+      const mac = await fakeMac({ pinned: NEW });
+      const app = await makeApp(userApps(mac.home), undefined, NEW);
+      await mac.register(app, marker);
+      const before = structuredClone(mac.registry);
+      await ensureLatestFinderApp(mac.deps);
+      expect(registrations(mac.exec)).toEqual([]);
+      expect(ran(mac.exec, '-e')).toEqual([]);
+      expect(mac.registry).toEqual(before);
+      expect(mac.progress).not.toHaveBeenCalled();
+    },
+  );
+
+  it('registers the selected copy when macOS has not registered it', async () => {
+    const mac = await fakeMac({ pinned: NEW, trap: true });
+    const app = await realpath(await makeApp(userApps(mac.home), undefined, NEW));
+    await ensureLatestFinderApp(mac.deps);
+    expect(mac.exec).toHaveBeenCalledWith(LSREGISTER, ['-f', app]);
+    expect(ran(mac.exec, '-a')).toEqual([['/usr/bin/pluginkit', ['-a', appexOf(app)]]]);
+    expect(mac.registry.map(({ path, version }) => [path, version])).toEqual([[appexOf(app), NEW]]);
+  });
+
+  it('registers again when the registration at the same path lists another version', async () => {
+    const mac = await fakeMac({ pinned: NEW });
+    const app = await realpath(await makeApp(userApps(mac.home), undefined, NEW));
+    await mac.register(app);
+    mac.registry[0]!.version = OLD;
+    await ensureLatestFinderApp(mac.deps);
+    expect(mac.exec).toHaveBeenCalledWith(LSREGISTER, ['-f', app]);
+    expect(ran(mac.exec, '-a')).toEqual([['/usr/bin/pluginkit', ['-a', appexOf(app)]]]);
+    expect(mac.registry).toEqual([{ path: appexOf(app), version: NEW, marker: ' ' }]);
+  });
+
+  it('runs the full routine when another registered row cannot be parsed', async () => {
+    const mac = await fakeMac({ pinned: NEW });
+    const app = await realpath(await makeApp(userApps(mac.home), undefined, NEW));
+    await mac.register(app, '+');
+    mac.deps.exec = async (file, args) => {
+      const result = await mac.exec(file, args);
+      return file === '/usr/bin/pluginkit' && args.includes('-D')
+        ? {
+            ...result,
+            stdout: `     xyz.agentdrive.finder.fileprovider(0.3.1)\tU\tD\t/tmp/a\tb/Agent Drive.app/Contents/PlugIns/AgentDriveFileProvider.appex\n${result.stdout}`,
+          }
+        : result;
+    };
+    await ensureLatestFinderApp(mac.deps);
+    expect(mac.exec).toHaveBeenCalledWith(LSREGISTER, ['-f', app]);
+  });
+
+  it('runs the full routine when the registered copies cannot be listed', async () => {
+    const mac = await fakeMac({ pinned: NEW });
+    const app = await realpath(await makeApp(userApps(mac.home), undefined, NEW));
+    await mac.register(app, '+');
+    let failed = false;
+    mac.deps.exec = async (file, args) => {
+      if (!failed && file === '/usr/bin/pluginkit' && args.includes('-D')) {
+        failed = true;
+        return { code: 1, stdout: '', stderr: 'pluginkit failed' };
+      }
+      return mac.exec(file, args);
+    };
+    await ensureLatestFinderApp(mac.deps);
+    expect(failed).toBe(true);
+    expect(mac.exec).toHaveBeenCalledWith(LSREGISTER, ['-f', app]);
+    expect(ran(mac.exec, '-a')).toEqual([['/usr/bin/pluginkit', ['-a', appexOf(app)]]]);
+  });
+
+  it('always registers right after installing', async () => {
+    const mac = await fakeMac({ pinned: NEW });
+    const app = await makeApp(userApps(mac.home), undefined, OLD);
+    await mac.register(app, '+');
+    const found = await ensureLatestFinderApp(mac.deps);
+    expect(found).toMatchObject({ version: NEW, installed: true });
+    expect(mac.exec).toHaveBeenCalledWith(LSREGISTER, ['-f', found.app]);
+    expect(ran(mac.exec, '-a').length).toBeGreaterThanOrEqual(2);
   });
 
   it('repairs a previous failed switch at the start of the next mount', async () => {

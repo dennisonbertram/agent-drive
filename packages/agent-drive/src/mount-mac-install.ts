@@ -473,6 +473,8 @@ async function installFinderApp(
           'IntegrityError',
           'The installed Agent Drive.app failed verification; nothing was installed.',
         );
+      // LaunchServices first: a later mount skips registering a copy pluginkit already lists.
+      await deps.exec(LSREGISTER, ['-f', installed.app]).catch(() => undefined);
       const registered = await registerFinderExtension(installed.app, deps);
       // Keep the old copy until macOS has accepted the new extension.
       if (!registered && backup)
@@ -601,6 +603,30 @@ export async function electedFinderExtension(selected: Selected, deps: FinderSet
         compareAppVersions(elected.version, selected.version) === 0
       : (await compareRegistered(elected, selected, deps)) === 'same');
   return { elected, serves };
+}
+
+/**
+ * True when the selected copy is the only registered one, at its own version, with a plain
+ * election: nothing to switch or repair. Registering it again would give it a new pluginkit UUID
+ * and make the File Provider briefly report the extension as unavailable.
+ */
+async function onlyRegisteredCopy(selected: Selected, deps: FinderSetupDeps) {
+  const result = await deps
+    .exec('/usr/bin/pluginkit', ['-m', '-D', '-v', '-i', EXTENSION_BUNDLE_ID])
+    .catch(() => undefined);
+  if (result?.code !== 0) return false;
+  // Every row naming the extension must parse, so an unreadable second copy is never missed.
+  const rows = result.stdout.split('\n').filter((line) => line.includes(EXTENSION_BUNDLE_ID));
+  const listing = parseExtensionListing(result.stdout);
+  const entry = rows.length === 1 && listing.length === 1 ? listing[0] : undefined;
+  return (
+    entry !== undefined &&
+    entry.path === join(selected.app, EXTENSION_IN_APP) &&
+    ['+', '-', ' '].includes(entry.marker) &&
+    entry.version !== undefined &&
+    selected.version !== undefined &&
+    compareAppVersions(entry.version, selected.version) === 0
+  );
 }
 
 const shellQuote = (path: string) => `'${path.replaceAll("'", `'\\''`)}'`;
@@ -825,9 +851,10 @@ export async function ensureLatestFinderApp(
   await recoverInterruptedUpdate(deps);
   throwIfAborted(signal);
   const { verified, best, replace, blocked } = await surveyFinderApps(deps, signal);
-  // Every mount re-checks which copy macOS runs, which also repairs an earlier failed switch.
+  // Every mount re-checks which copy macOS runs, which also repairs an earlier failed switch;
+  // a copy that is already the only one registered is left as it is. Installs always register.
   const use = async (found: FinderApp) => {
-    await switchFinderExtension(found, deps, signal);
+    if (!(await onlyRegisteredCopy(found, deps))) await switchFinderExtension(found, deps, signal);
     throwIfAborted(signal);
     return plain(found);
   };
