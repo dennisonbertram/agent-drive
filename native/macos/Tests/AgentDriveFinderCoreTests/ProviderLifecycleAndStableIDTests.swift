@@ -532,6 +532,338 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         XCTAssertNil(followUpChanges.error)
     }
 
+    // MARK: - 3b. Paged listings across recreated enumerators and short page tokens
+
+    /// A folder served page by page like the bridge: `pages[cursor]` (the first page under "")
+    /// gives the entry indexes and the next cursor. Unknown cursors fail with `EINVAL`.
+    private final class PagedFolderStub: @unchecked Sendable {
+        let pages: [String: (range: Range<Int>, next: String?)]
+        let removed = ThreadSafeBox<Set<Int>>([])
+        /// The cursor of every list call ("" for the first page).
+        let calls = ThreadSafeBox<[String]>([])
+        /// Cursors whose next call fails once with this errno.
+        let failOnce = ThreadSafeBox<[String: String]>([:])
+        let trash: Bool
+
+        init(pages: [String: (range: Range<Int>, next: String?)], trash: Bool = false) {
+            self.pages = pages
+            self.trash = trash
+        }
+
+        static func fileId(_ index: Int) -> String {
+            String(format: "00000000-0000-4000-8000-%012d", index)
+        }
+    }
+
+    private func installPagedFolder(_ stub: PagedFolderStub) {
+        let version = version1
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            let op = sent["op"] as? String
+            if op == "capabilities" {
+                var capabilities = Self.fullCapabilitiesJSON()
+                if stub.trash {
+                    capabilities["trash"] = true
+                    capabilities["ops"] = (capabilities["ops"] as! [String]) + ["trash", "restore"]
+                }
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!, json: ["id": id, "ok": true, "capabilities": capabilities]
+                )
+            }
+            let cursor = sent["cursor"] as? String ?? ""
+            stub.calls.modify { $0.append(cursor) }
+            if let errno = stub.failOnce.modify({ $0.removeValue(forKey: cursor) }) {
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!, json: ["id": id, "ok": false, "errno": errno]
+                )
+            }
+            guard let page = stub.pages[cursor] else {
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!, json: ["id": id, "ok": false, "errno": "EINVAL"]
+                )
+            }
+            let removed = stub.removed.value
+            let entries = page.range.filter { !removed.contains($0) }.map { index -> [String: Any] in
+                var entry: [String: Any] = [
+                    "name": "file-\(index).png", "kind": "file", "size": index, "mtimeMs": 1,
+                    "versionId": version, "fileId": PagedFolderStub.fileId(index),
+                ]
+                if op == "trash" { entry["path"] = "/assets/file-\(index).png" }
+                return entry
+            }
+            return try LifecycleStubURLProtocol.jsonResponse(
+                url: request.url!,
+                json: ["id": id, "ok": true, "entries": entries, "nextCursor": page.next ?? NSNull()]
+            )
+        }
+    }
+
+    /// 56 files served 50 per page, like the API.
+    private static let twoPages: [String: (range: Range<Int>, next: String?)] = [
+        "": (0..<50, "page-2"),
+        "page-2": (50..<56, nil),
+    ]
+
+    private func withPagedMount(
+        port: Int,
+        _ stub: PagedFolderStub,
+        _ body: (ProviderConnectionState) async throws -> Void
+    ) async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: port, token: "token-1")
+        let mountSession = try store.startSession(try MountDescriptor(connection: conn, sessionId: session1Id))
+        defer { try? mountSession.close() }
+        installPagedFolder(stub)
+        try await body(ProviderConnectionState(store: store, driveId: driveId, session: LifecycleStubURLProtocol.makeSession()))
+    }
+
+    private func enumeratePage(
+        _ enumerator: NSFileProviderEnumerator,
+        _ page: NSFileProviderPage
+    ) async -> (items: [FileProviderItem], next: NSFileProviderPage?, error: Error?) {
+        await withCheckedContinuation { continuation in
+            enumerator.enumerateItems(for: CollectingEnumerationObserver(continuation: continuation), startingAt: page)
+        }
+    }
+
+    private func syncAnchor(_ enumerator: NSFileProviderEnumerator) async -> NSFileProviderSyncAnchor {
+        await withCheckedContinuation { continuation in
+            enumerator.currentSyncAnchor! { continuation.resume(returning: $0!) }
+        }
+    }
+
+    private static let firstPage = NSFileProviderPage.initialPageSortedByName as NSFileProviderPage
+
+    private func assertPageExpired(_ error: Error?, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual((error as NSError?)?.domain, NSFileProviderErrorDomain, file: file, line: line)
+        XCTAssertEqual((error as NSError?)?.code, NSFileProviderError.pageExpired.rawValue, file: file, line: line)
+    }
+
+    private func makeCore(_ state: ProviderConnectionState, maxPages: Int = ProviderEnumerationState.defaultMaxPages) -> ProviderCore {
+        ProviderCore(
+            connectionState: state,
+            identityStore: ItemIdentityStore(),
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { FileManager.default.temporaryDirectory },
+            maxPages: maxPages
+        )
+    }
+
+    private func firstPageToken(_ enumerator: NSFileProviderEnumerator) async throws -> NSFileProviderPage {
+        let page = await enumeratePage(enumerator, Self.firstPage)
+        return try XCTUnwrap(page.next)
+    }
+
+    private func folder(_ path: String) -> NSFileProviderItemIdentifier {
+        NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: path))
+    }
+
+    /// macOS asks a new enumerator for page 2. It is served; the new enumerator did not see page
+    /// 1, so it publishes nothing and leaves the snapshot and anchor as they were.
+    func testRecreatedEnumeratorServesPage2AndPublishesNothing() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        try await withPagedMount(port: 41016, stub) { state in
+            let core = makeCore(state)
+            let first = try core.enumerator(for: folder("/assets"))
+            let page1 = await enumeratePage(first, Self.firstPage)
+            XCTAssertEqual(page1.items.count, 50)
+            first.invalidate()
+
+            let recreated = try core.enumerator(for: folder("/assets"))
+            let page2 = await enumeratePage(recreated, try XCTUnwrap(page1.next))
+            XCTAssertNil(page2.error, "page 2 on a recreated enumerator must not expire")
+            XCTAssertEqual(page2.items.count, 6)
+            XCTAssertNil(page2.next)
+            XCTAssertEqual(stub.calls.value, ["", "page-2"])
+            XCTAssertTrue(recreated.currentPublishedSnapshot.isEmpty)
+            XCTAssertEqual(recreated.currentPublishedAnchorData, ProviderEnumerationState.initialSyncAnchor)
+        }
+    }
+
+    /// Finder keeps page tokens of at most 500 bytes; the API cursor can be far longer.
+    func testLongBridgeCursorIsNeverHandedToFinder() async throws {
+        let longCursor = String(repeating: "c", count: 3_000)
+        let stub = PagedFolderStub(pages: ["": (0..<50, longCursor), longCursor: (50..<56, nil)])
+        try await withPagedMount(port: 41020, stub) { state in
+            let enumerator = try makeCore(state).enumerator(for: folder("/assets"))
+            let page1 = await enumeratePage(enumerator, Self.firstPage)
+            let token = try XCTUnwrap(page1.next)
+            XCTAssertLessThanOrEqual(token.rawValue.count, 500)
+            let page2 = await enumeratePage(enumerator, token)
+            XCTAssertNil(page2.error)
+            XCTAssertEqual(page2.items.count, 6)
+            XCTAssertEqual(stub.calls.value, ["", longCursor])
+            XCTAssertEqual(enumerator.currentPublishedSnapshot.count, 56)
+        }
+    }
+
+    /// A token belongs to one folder; folders compare by their bytes, so `café` written with a
+    /// composed `é` and with `e` + combining accent are different folders.
+    func testPageTokenFromAnotherFolderIsRefused() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        try await withPagedMount(port: 41026, stub) { state in
+            let core = makeCore(state)
+            let composed = try core.enumerator(for: folder("/caf\u{e9}"))
+            let token = try await firstPageToken(composed)
+            for other in ["/cafe\u{301}", "/assets"] {
+                let result = await enumeratePage(try core.enumerator(for: folder(other)), token)
+                assertPageExpired(result.error)
+            }
+            XCTAssertEqual(stub.calls.value, [""])
+            let page2 = await enumeratePage(try core.enumerator(for: folder("/caf\u{e9}")), token)
+            XCTAssertNil(page2.error)
+            XCTAssertEqual(page2.items.count, 6)
+        }
+    }
+
+    /// A second request for a page gets the first answer again, without asking the bridge.
+    func testDuplicateRequestReplaysTheFirstAnswer() async throws {
+        let stub = PagedFolderStub(pages: ["": (0..<50, "c2"), "c2": (50..<100, "c3"), "c3": (100..<106, nil)])
+        try await withPagedMount(port: 41021, stub) { state in
+            let enumerator = try makeCore(state).enumerator(for: folder("/assets"))
+            let page2Token = try await firstPageToken(enumerator)
+            let page2 = await enumeratePage(enumerator, page2Token)
+            let replay = await enumeratePage(enumerator, page2Token)
+            XCTAssertNil(replay.error)
+            XCTAssertEqual(replay.items.map(\.itemIdentifier), page2.items.map(\.itemIdentifier))
+            XCTAssertEqual(replay.next, page2.next)
+            XCTAssertEqual(stub.calls.value, ["", "c2"])
+
+            let page3 = await enumeratePage(enumerator, try XCTUnwrap(page2.next))
+            XCTAssertNil(page3.error)
+            XCTAssertNil(page3.next)
+            XCTAssertEqual(enumerator.currentPublishedSnapshot.count, 106)
+        }
+    }
+
+    /// A failed page does not end the listing: asking again continues it.
+    func testFailedPageDoesNotEndTheListing() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        try await withPagedMount(port: 41027, stub) { state in
+            let enumerator = try makeCore(state).enumerator(for: folder("/assets"))
+            let token = try await firstPageToken(enumerator)
+            stub.failOnce.set(["page-2": "EIO"])
+            let failed = await enumeratePage(enumerator, token)
+            XCTAssertNotNil(failed.error)
+            let retried = await enumeratePage(enumerator, token)
+            XCTAssertNil(retried.error, "a failure must not clear the live listing")
+            XCTAssertEqual(retried.items.count, 6)
+            XCTAssertEqual(enumerator.currentPublishedSnapshot.count, 56)
+        }
+    }
+
+    /// A finished listing releases its tokens: asking for one of its pages again expires.
+    func testFinishedListingReleasesItsTokens() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        try await withPagedMount(port: 41028, stub) { state in
+            let table = PageTokenTable()
+            let enumerator = ProviderDirectoryEnumerator(
+                path: "/assets", connectionState: state, identityStore: ItemIdentityStore(), pageTokens: table
+            )
+            let token = try await firstPageToken(enumerator)
+            XCTAssertEqual(table.tokenCount, 1)
+            _ = await enumeratePage(enumerator, token)
+            XCTAssertEqual(table.tokenCount, 0)
+            assertPageExpired(await enumeratePage(enumerator, token).error)
+            XCTAssertEqual(stub.calls.value, ["", "page-2"])
+        }
+    }
+
+    /// Under load, answered tokens and old listings go first; the newest listing keeps its page.
+    func testEvictionKeepsTheNewestListingsNextPage() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        try await withPagedMount(port: 41029, stub) { state in
+            let table = PageTokenTable(maxTokens: 2, maxListings: 2)
+            let make = {
+                ProviderDirectoryEnumerator(
+                    path: "/assets", connectionState: state, identityStore: ItemIdentityStore(), pageTokens: table
+                )
+            }
+            var tokens: [NSFileProviderPage] = []
+            for _ in 0..<3 {
+                tokens.append(try await firstPageToken(make()))
+            }
+            XCTAssertLessThanOrEqual(table.tokenCount, 2)
+            assertPageExpired(await enumeratePage(make(), tokens[0]).error)
+            let newest = await enumeratePage(make(), tokens[2])
+            XCTAssertNil(newest.error)
+            XCTAssertEqual(newest.items.count, 6)
+        }
+    }
+
+    func testInvalidOrUnknownPageTokenExpiresWithoutBridgeCalls() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        try await withPagedMount(port: 41018, stub) { state in
+            let enumerator = try makeCore(state).enumerator(for: folder("/assets"))
+            // Not a page token (not UTF-8, empty, too long), or a token this extension never issued.
+            for raw in [Data([0xff, 0xfe]), Data(), Data(repeating: 0x61, count: 4_097), Data("page-2".utf8)] {
+                let result = await enumeratePage(enumerator, NSFileProviderPage(rawValue: raw))
+                assertPageExpired(result.error)
+                XCTAssertTrue(result.items.isEmpty)
+            }
+            XCTAssertEqual(stub.calls.value, [])
+        }
+    }
+
+    /// Page count and cursor history stay with the listing: a two-cursor cycle is caught even
+    /// when every page goes to a new enumerator.
+    func testCursorCycleAcrossRecreatedEnumeratorsFailsWithBoundedCalls() async throws {
+        let stub = PagedFolderStub(pages: ["": (0..<1, "c1"), "c1": (1..<2, "c2"), "c2": (2..<3, "c1")])
+        try await withPagedMount(port: 41024, stub) { state in
+            let core = makeCore(state)
+            var page: NSFileProviderPage? = Self.firstPage
+            var error: Error?
+            for _ in 0..<10 {
+                guard let current = page else { break }
+                let enumerator = try core.enumerator(for: folder("/assets"))
+                let result = await enumeratePage(enumerator, current)
+                enumerator.invalidate()
+                page = result.next
+                error = result.error
+                if error != nil { break }
+            }
+            XCTAssertNotNil(error)
+            XCTAssertEqual(stub.calls.value, ["", "c1", "c2"])
+        }
+    }
+
+    /// The page limit also holds across enumerators.
+    func testPageLimitHoldsAcrossRecreatedEnumerators() async throws {
+        var pages: [String: (range: Range<Int>, next: String?)] = ["": (0..<1, "p1")]
+        for index in 1..<20 { pages["p\(index)"] = (index..<(index + 1), "p\(index + 1)") }
+        let stub = PagedFolderStub(pages: pages)
+        try await withPagedMount(port: 41025, stub) { state in
+            let core = makeCore(state, maxPages: 4)
+            var page: NSFileProviderPage? = Self.firstPage
+            var error: Error?
+            for _ in 0..<20 {
+                guard let current = page else { break }
+                let result = await enumeratePage(try core.enumerator(for: folder("/assets")), current)
+                page = result.next
+                error = result.error
+                if error != nil { break }
+            }
+            XCTAssertNotNil(error)
+            XCTAssertEqual(stub.calls.value.count, 4)
+        }
+    }
+
+    /// The bridge forgets Trash cursors; a stale one must expire the page so Finder restarts.
+    func testExpiredTrashCursorExpiresThePage() async throws {
+        let stub = PagedFolderStub(pages: ["": (0..<2, "t-2")], trash: true)
+        try await withPagedMount(port: 41022, stub) { state in
+            let trash = try makeCore(state).enumerator(for: .trashContainer)
+            let page1 = await enumeratePage(trash, Self.firstPage)
+            XCTAssertNil(page1.error)
+            stub.failOnce.set(["t-2": "ESTALE"])
+            let page2 = await enumeratePage(trash, try XCTUnwrap(page1.next))
+            assertPageExpired(page2.error)
+        }
+    }
+
     // MARK: - 4. Cursor Cycles in All Three Loops
 
     func testCursorCyclesFailOnceInItemEnumerationChangeEnumerationAndRecursiveDelete() async throws {
