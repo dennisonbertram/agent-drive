@@ -249,21 +249,67 @@ test.describe('agent device login: grants and UI', () => {
     await expect(page.getByRole('status')).toContainText('Approval saved');
   }
 
-  // Records every browser request (URL, headers, body) so tests can prove secrets never left it.
-  function recordRequests(page: Page) {
-    const seen: string[] = [];
-    page.on('request', (r) => {
-      seen.push(`${r.method()} ${r.url()}\n${JSON.stringify(r.headers())}\n${r.postData() ?? ''}`);
-    });
-    return async (secrets: string[]) => {
-      const storage = await page.evaluate(() =>
-        JSON.stringify([{ ...localStorage }, { ...sessionStorage }]),
+  // Records every request (method, URL, all headers including Cookie, body) and every response's
+  // headers (including Set-Cookie) of a browser context, plus snapshots of its cookies,
+  // localStorage, sessionStorage and IndexedDB values, so tests can prove secrets never left it.
+  function recordContext(context: BrowserContext) {
+    const seen: Promise<string>[] = [];
+    context.on('request', (r) => {
+      const line = `${r.method()} ${r.url()}\n${r.postData() ?? ''}`;
+      seen.push(
+        r
+          .allHeaders()
+          .then((headers) => `${line}\n${JSON.stringify(headers)}`)
+          .catch(() => line),
       );
+    });
+    context.on('response', (r) => {
+      seen.push(
+        r
+          .allHeaders()
+          .then((headers) => `${r.url()}\n${JSON.stringify(headers)}`)
+          .catch(() => r.url()),
+      );
+    });
+    const snapshots: string[] = [];
+    async function sample(page: Page) {
+      snapshots.push(
+        await page.evaluate(async () => {
+          const stores: unknown[] = [];
+          for (const info of await indexedDB.databases()) {
+            if (!info.name) continue;
+            const db = await new Promise<IDBDatabase>((done, fail) => {
+              const open = indexedDB.open(info.name!);
+              open.onsuccess = () => done(open.result);
+              open.onerror = () => fail(open.error);
+            });
+            for (const name of Array.from(db.objectStoreNames)) {
+              const values = await new Promise<unknown[]>((done, fail) => {
+                const all = db.transaction(name).objectStore(name).getAll();
+                all.onsuccess = () => done(all.result);
+                all.onerror = () => fail(all.error);
+              });
+              stores.push({ db: info.name, name, values });
+            }
+            db.close();
+          }
+          return JSON.stringify([
+            { ...localStorage },
+            { ...sessionStorage },
+            document.cookie,
+            stores,
+          ]);
+        }),
+        JSON.stringify(await context.cookies()),
+      );
+    }
+    async function assertNone(secrets: string[]) {
+      const texts = [...(await Promise.all(seen)), ...snapshots];
       expect(seen.length).toBeGreaterThan(0);
-      for (const secret of secrets) {
-        for (const text of [...seen, storage]) expect(text).not.toContain(secret);
-      }
-    };
+      expect(snapshots.length).toBeGreaterThan(0);
+      for (const secret of secrets) for (const text of texts) expect(text).not.toContain(secret);
+    }
+    return { sample, assertNone };
   }
 
   type Config = {
@@ -608,9 +654,13 @@ test.describe('agent device login: grants and UI', () => {
     // One click: the existing drive is the default, with no key field and no new-drive banner.
     const envB = cliEnv(baseURL!, root, 'vault-b', 'm-vault-b');
     const second = await startLogin(envB, 'vault-b-bot');
-    const assertNoSecrets = recordRequests(page);
-    await page.goto(second.path);
+    const recordB = recordContext(context);
+    const response = await page.goto(second.path);
+    // The page that can release a drive key cannot be framed by another site.
+    expect(response!.headers()['x-frame-options']).toBe('DENY');
+    expect(response!.headers()['content-security-policy']).toContain("frame-ancestors 'none'");
     await expect(page.locator('.connect-summary')).toContainText('vault-a-bot · full access');
+    await recordB.sample(page);
     await expect(page.getByText(/opens this drive’s key with your account/)).toBeVisible();
     await expect(page.getByRole('button', { name: 'Use a new drive instead' })).toBeVisible();
     await expect(page.locator('input[type="password"], input[type="file"], select')).toHaveCount(0);
@@ -639,8 +689,10 @@ test.describe('agent device login: grants and UI', () => {
     expect(Object.keys(sent.sealedDriveKeys ?? {})).toEqual([driveId]);
     await expect(page.getByRole('status')).toContainText('Approval saved');
     await expect(page.getByRole('status')).toContainText('vault-a-bot');
-    // No request URL, header or body, and no web storage, ever carried the plaintext drive key.
-    await assertNoSecrets([driveKey, passphrase, passphrase.replaceAll(' ', '')]);
+    // No request or response seen, and no sampled cookie or storage, carried the drive key or
+    // the passphrase.
+    await recordB.sample(page);
+    await recordB.assertNone([driveKey, passphrase, passphrase.replaceAll(' ', '')]);
 
     const resultB = await second.login.done;
     expect(resultB.status, resultB.stderr).toBe(0);
@@ -659,13 +711,27 @@ test.describe('agent device login: grants and UI', () => {
     // A browser without the kept key: Approve waits for the unlock, then the same drive is used.
     const fresh = await browser.newContext({ baseURL: baseURL! });
     try {
+      const recordC = recordContext(fresh);
       await signIn(fresh, userId);
       const other = await fresh.newPage();
       const envC = cliEnv(baseURL!, root, 'vault-c', 'm-vault-c');
       const third = await startLogin(envC, 'vault-c-bot');
       await other.goto(third.path);
+      // The account key is never unwrapped before the request's code is verified: no unlock form
+      // until the typed code matches, and a wrong code keeps it hidden.
       await expect(
-        other.getByText('Unlock your account to connect this agent to one of your drives.'),
+        other.getByText(
+          'Type the verification code below, then unlock your account to connect this agent to one of your drives.',
+        ),
+      ).toBeVisible();
+      await expect(other.getByLabel('Passphrase', { exact: true })).toHaveCount(0);
+      await other.locator('#connect-verify').fill('0000 0000 0000 0000');
+      await expect(other.getByLabel('Passphrase', { exact: true })).toHaveCount(0);
+      await other.locator('#connect-verify').fill(third.verify);
+      await expect(
+        other.getByText('Unlock your account to connect this agent to one of your drives.', {
+          exact: true,
+        }),
       ).toBeVisible();
       for (const [width, height] of [
         [1440, 900],
@@ -677,16 +743,19 @@ test.describe('agent device login: grants and UI', () => {
           fullPage: true,
         });
       }
-      await other.locator('#connect-verify').fill(third.verify);
       await expect(other.getByRole('button', { name: 'Approve agent' })).toBeDisabled();
       await other.getByLabel('Passphrase', { exact: true }).fill(passphrase);
-      await other.getByLabel('Keep this browser unlocked').uncheck();
+      // On /connect the browser is not kept unlocked unless the user asks.
+      await expect(other.getByLabel('Keep this browser unlocked')).not.toBeChecked();
       await other.getByRole('button', { name: 'Unlock', exact: true }).click();
       await expect(other.locator('.connect-summary')).toContainText('vault-a-bot', {
         timeout: 60_000,
       });
+      await recordC.sample(other);
       await other.getByRole('button', { name: 'Approve agent' }).click();
       await expect(other.getByRole('status')).toContainText('Approval saved');
+      await recordC.sample(other);
+      await recordC.assertNone([driveKey, passphrase, passphrase.replaceAll(' ', '')]);
       const resultC = await third.login.done;
       expect(resultC.status, resultC.stderr).toBe(0);
       expect((await readConfig(envC)).driveKeys).toEqual({ [driveId]: driveKey });

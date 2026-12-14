@@ -624,22 +624,37 @@ A second machine of the same person needs no key paste when the account vault al
 drive key (agents seal their keys to the account; see `docs/keys-and-recovery.md`).
 
 - `/connect` builds the same `Vault` as the console. For a request that would create a new drive
-  (`creates_drive`, no offer, no previous permissions, no held key), the default choice becomes
-  the user's existing drive: every listed drive that is not agent-only and has a slot in the
-  unlocked vault, newest first, with a picker when there is more than one. Agent-only drives
-  have no slot and are never offered.
+  in an account that already has drives (`creates_drive`, `account_has_drives`, no offer, no
+  previous permissions, no held key), the default choice becomes the user's existing drive:
+  every drive that is not agent-only and has a slot in the unlocked vault, newest first, with a
+  picker when there is more than one. The page follows the drive-list cursor (at most 20 pages
+  of 100) before it chooses. Agent-only drives have no slot and are never offered. An explicit
+  "Use a new drive instead" or "Use a recovery file instead" always wins over the vault.
 - A key kept by "Keep this browser unlocked" opens the vault with no prompt. A locked vault shows
   the console's passphrase form (or its passkey form, when the account has a passkey this
-  browser can use) inline; Approve waits for the unlock. "Use a new drive instead" and "Use a
-  recovery file instead" fall back to the unchanged new-drive and paste flows (§12). No
-  passphrase, a vault that fails to load, or an unlocked vault with no slotted drive also fall
-  back.
+  browser can use) inline, but only after the typed verification code matches the request's
+  `public_key` (§15). Before that, no unlock form is shown and the unlock handler refuses, so
+  the account private key is never unwrapped for an unverified request. On `/connect`, "Keep
+  this browser unlocked" starts unticked. Approve waits for the unlock. No passphrase, a vault
+  that fails to load, or an unlocked vault with no slotted drive fall back to the new-drive and
+  paste flows (§12).
 - On Approve the verification code is checked first (§15), exactly as before. Then the browser
   opens the drive key from its slot (`slotKey`), checks it against the drive with
   `verifyDriveKey` (§12), seals it to the request's `public_key` with `sealDriveKey` (§4), and
-  posts the §12 approve body (`driveIds`, `scopes`, `sealedDriveKeys`, `writePaths`). The
-  plaintext key lives only in a local variable of the approval call: never in React state, a
-  URL, storage, a log or a request. After approval the page drops the account private key and
-  slots it loaded.
-- The e2e test records every browser request URL, header and body, plus local and session
-  storage, and checks that neither the drive key nor the passphrase appears in any of them.
+  posts the §12 approve body (`driveIds`, `scopes`, `sealedDriveKeys`, `writePaths`). The vault
+  epoch is captured at `slotKey` and checked after each await and right before the POST: a lock
+  in any tab, or leaving the page, aborts the approval and nothing is sent. When the drive has no
+  file or trace inbox to check against (`unverifiable`), nothing is sealed until the user ticks
+  "Connect anyway". The plaintext key lives only in a local variable of the approval call: never
+  in React state, a URL, storage, a log or a request.
+- The page drops the account private key and slots from memory and cancels a pending unlock on
+  approval, Deny, "Use a new drive instead", "Use a recovery file instead", a new code, the
+  request's expiry and leaving the page. A key the user chose to keep in this browser stays in
+  IndexedDB and is restored for the next request.
+- `/connect`, `/console` and `/authorize` send `X-Frame-Options: DENY` and
+  `Content-Security-Policy: frame-ancestors 'none'`.
+- The e2e test records, in both browser contexts it uses (the one kept unlocked and the one where
+  the passphrase is typed), every request's method, URL, headers (`allHeaders`, including
+  `Cookie`) and body, and every response's headers (including `Set-Cookie`). It samples cookies,
+  localStorage, sessionStorage and IndexedDB values before and after approval, and checks that
+  neither the drive key nor the passphrase appears in any of them.

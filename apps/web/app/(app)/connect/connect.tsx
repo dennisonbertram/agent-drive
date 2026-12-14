@@ -14,7 +14,14 @@ import {
 import { driveKeyFromBundle, BUNDLE_PREFIX } from '@/src/console/credentials-bundle';
 import { parseRecoveryFile, sealDriveKey, type SealedKey } from '@/src/device/seal';
 import { verifyDriveKey, type DriveKeyCheck } from '@/src/device/verify-key';
-import { vaultChoice, type AccountDrive } from '@/src/device/vault-drives';
+import {
+  codeMatches,
+  loadAllDrives,
+  vaultChoice,
+  vaultEligible,
+  type AccountDrive,
+  type DrivePage,
+} from '@/src/device/vault-drives';
 import { Vault } from '@/src/console/vault';
 import { persistedAccountKey, vaultLockPeers } from '@/src/console/persisted-key';
 import { detectPasskey } from '@/src/console/passkey';
@@ -121,6 +128,9 @@ const VAULT_FAILED =
   'Your account could not open this drive’s key. Use a new drive, or its recovery file.';
 const VAULT_MISMATCH =
   'Your account’s copy of this key does not open the drive. Use a new drive, or its recovery file.';
+const VAULT_LOCKED =
+  'Your account was locked before the key was sent. Unlock it and approve again.';
+const UNCHECKED = 'Agent Drive could not check this key against any file. Connect anyway?';
 
 const BAD_KEY =
   'This is not a valid drive key. Paste the key from the console, or choose a recovery file or credentials bundle.';
@@ -252,6 +262,19 @@ export default function Connect({
   const [vaultDriveId, setVaultDriveId] = useState('');
   const [unlockMode, setUnlockMode] = useState<'passphrase' | 'passkey'>('passkey');
   const [passkeyCapable, setPasskeyCapable] = useState(false);
+  // The account key is unwrapped only after the typed code matches this request's public key.
+  const [codeOk, setCodeOk] = useState(false);
+  // A drive whose key nothing could check: sealing it needs an explicit "Connect anyway".
+  const [uncheckedDrive, setUncheckedDrive] = useState('');
+  const [connectUnchecked, setConnectUnchecked] = useState(false);
+
+  // Drop the account key and slots from memory and cancel any pending unlock. A key the user
+  // chose to keep in this browser comes back through vault.load() when a request needs it.
+  function forgetVault() {
+    // While the vault is still loading no unlock is pending, and cancelling would abort the load.
+    if (vault.status !== 'loading') vault.cancelUnlock();
+    if (vault.status === 'unlocked') vault.lock('manual');
+  }
 
   async function load(raw: string) {
     if (busyRef.current) return;
@@ -261,6 +284,7 @@ export default function Connect({
     refetches.current = 0;
     refetchStopped.current = false;
     clearKey();
+    forgetVault();
     setVerifyText('');
     setPhase('entry');
     setProblem(null);
@@ -288,10 +312,14 @@ export default function Connect({
       setNewInstead(false);
       setVaultDeclined(false);
       setVaultDriveId('');
+      setUncheckedDrive('');
+      setConnectUnchecked(false);
       setAccountDrives([]);
       setDriveCursor(null);
       setDrivesError('');
       if (found.creates_drive) void loadDrives(startedAt);
+      // Restores a key kept by "Keep this browser unlocked" after an earlier request locked it.
+      if (vault.status === 'locked') void vault.load();
     } catch (error) {
       if (!live()) return;
       setPhase('entry');
@@ -320,7 +348,10 @@ export default function Connect({
     setDrivesLoading(true);
     setDrivesError('');
     try {
-      const page: { items: Drive[]; nextCursor: string | null } = await api('drives?limit=100');
+      // Every page (bounded), so the newest drive the vault opens is offered; the list is by name.
+      const page = await loadAllDrives((cursor) =>
+        api<DrivePage>(`drives?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
+      );
       if (startedAt !== generation.current) return;
       setAccountDrives(page.items);
       setDriveCursor(page.nextCursor);
@@ -367,6 +398,32 @@ export default function Connect({
       vault.clear();
     };
   }, [vault]);
+
+  // The unlock forms open only once the typed code matches this request's public key.
+  const shownKey = request?.public_key;
+  useEffect(() => {
+    let active = true;
+    void codeMatches(verifyText, shownKey).then((ok) => {
+      if (active) setCodeOk(ok);
+    });
+    return () => {
+      active = false;
+    };
+  }, [verifyText, shownKey]);
+
+  // An expired request can no longer be approved: drop the account key it unlocked.
+  const expiresAt = request?.expires_at;
+  useEffect(() => {
+    if (!expiresAt) return;
+    const timer = setTimeout(
+      () => {
+        if (vault.status !== 'loading') vault.cancelUnlock();
+        if (vault.status === 'unlocked') vault.lock('manual');
+      },
+      Math.max(0, Date.parse(expiresAt) - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [expiresAt, vault]);
 
   useEffect(() => {
     // Load the prefilled code once on mount.
@@ -456,14 +513,12 @@ export default function Connect({
   // key) in an account that already has drives is offered a drive from the account vault. A
   // first agent never waits for the vault check.
   function vaultPick(req: DeviceRequest) {
-    const eligible =
-      req.creates_drive === true &&
-      req.account_has_drives === true &&
-      !req.offer &&
-      !req.scopes &&
-      heldOf(req).length === 0 &&
-      !vaultDeclined &&
-      !existing;
+    const eligible = vaultEligible(req, {
+      declined: vaultDeclined,
+      existing,
+      newInstead,
+      held: heldOf(req).length,
+    });
     const choice = eligible
       ? vaultChoice(vault.status, accountDrives, (id) => vault.hasSlot(id), drivesLoading)
       : { kind: 'none' as const, drives: [] };
@@ -472,8 +527,14 @@ export default function Connect({
   }
 
   async function unlockVault(run: () => Promise<boolean>) {
+    // The account private key is never unwrapped for a request whose code was not verified.
+    if (!(await codeMatches(verifyText, request?.public_key)))
+      return 'Type the verification code from your agent’s terminal first.';
+    const startedAt = generation.current;
     try {
       await run();
+      // The request changed while the unlock ran: it was for another request, so drop it.
+      if (startedAt !== generation.current) forgetVault();
       return '';
     } catch (error) {
       return error instanceof Error ? error.message : 'Your account could not be unlocked.';
@@ -539,6 +600,7 @@ export default function Connect({
         ? { delegate: true, offerRevision, deviceVerification }
         : { offerRevision, deviceVerification };
       let uncheckedKey = false;
+      let vaultStillOpen: (() => boolean) | null = null;
       // The agent already holds these drives' keys: approve them explicitly, sealing nothing.
       const heldIds = (newInstead ? [] : heldOf(requested)).map((d) => d.id);
       if (!existing && heldIds.length > 0) {
@@ -555,14 +617,28 @@ export default function Connect({
         // sealed to the agent here, and only the sealed blob is posted. The key is never stored
         // in state, the URL or the request.
         const target = pick.target.id;
+        // A lock in any tab (or leaving the page) bumps the vault epoch: from then on the key
+        // taken from the slot must not be checked, sealed or posted.
+        const epoch = vault.epochNow;
+        const unlocked = () => vault.epochNow === epoch && vault.status === 'unlocked';
+        vaultStillOpen = unlocked;
         const key = await vault.slotKey(target);
         if (!key) throw new CheckError(VAULT_FAILED);
+        if (!unlocked()) throw new CheckError(VAULT_LOCKED);
         if (!requested.public_key) throw new Error('This request has no agent key. Start again.');
         const check = await checkDriveKey(target, key);
+        if (!unlocked()) throw new CheckError(VAULT_LOCKED);
         if (check === 'mismatch') throw new CheckError(VAULT_MISMATCH);
+        if (check === 'unverifiable' && !(connectUnchecked && uncheckedDrive === target)) {
+          // Nothing proved this key opens the drive: never seal it without an explicit yes.
+          setUncheckedDrive(target);
+          setConnectUnchecked(false);
+          throw new CheckError(UNCHECKED);
+        }
         uncheckedKey = check === 'unverifiable';
         const sealed = await sealDriveKey(requested.public_key, target, key);
         if (!live()) return;
+        if (!unlocked()) throw new CheckError(VAULT_LOCKED);
         body = {
           driveIds: [target],
           scopes: [...(readOnly ? ['read'] : DEFAULT_SCOPES), ...(delegate ? ['delegate'] : [])],
@@ -620,6 +696,7 @@ export default function Connect({
         };
       }
       if (!live()) return;
+      if (vaultStillOpen && !vaultStillOpen()) throw new CheckError(VAULT_LOCKED);
       const receipt = await api<Receipt>(
         `device/${encodeURIComponent(requested.user_code)}/approve`,
         'POST',
@@ -688,6 +765,8 @@ export default function Connect({
     if (!request || busyRef.current) return;
     const requested = request;
     busyRef.current = true;
+    // Refusing ends the need for the account key, whether or not the server call succeeds.
+    forgetVault();
     setFormError('');
     setFieldError(null);
     setPhase('approving');
@@ -911,7 +990,9 @@ export default function Connect({
       : pick.kind === 'checking'
         ? 'Checking your drives…'
         : pick.kind === 'unlock'
-          ? 'Unlock your account to connect this agent to one of your drives.'
+          ? codeOk
+            ? 'Unlock your account to connect this agent to one of your drives.'
+            : 'Type the verification code below, then unlock your account to connect this agent to one of your drives.'
           : fromVault
             ? 'Your browser opens this drive’s key with your account and seals it to this agent; Agent Drive never sees it.'
             : held.length > 0
@@ -1045,8 +1126,10 @@ export default function Connect({
       {vaultMode && (
         <div className="connect-existing connect-vault">
           {pick.kind === 'unlock' &&
+            codeOk &&
             (passkeyReady && unlockMode === 'passkey' ? (
               <PasskeyUnlockForm
+                keepUnlockedDefault={false}
                 onUnlock={(keep) => unlockVault(() => vault.unlockWithPasskey(keep))}
                 onPassphrase={() => setUnlockMode('passphrase')}
               />
@@ -1054,8 +1137,10 @@ export default function Connect({
               <>
                 <PassphraseForm
                   email={account}
+                  keepUnlockedDefault={false}
                   onUnlock={(passphrase, keep) => unlockVault(() => vault.unlock(passphrase, keep))}
                   onRecovery={() => {
+                    forgetVault();
                     setVaultDeclined(true);
                     setExisting(true);
                   }}
@@ -1088,11 +1173,25 @@ export default function Connect({
             </label>
           )}
           {fromVault && limits}
+          {fromVault && uncheckedDrive === fromVault.id && (
+            <label className="connect-check cf-unchecked">
+              <input
+                type="checkbox"
+                checked={connectUnchecked}
+                disabled={busy}
+                onChange={(event) => setConnectUnchecked(event.target.checked)}
+              />
+              Connect anyway
+            </label>
+          )}
           <button
             type="button"
             className="button secondary connect-branch cf-back"
             disabled={busy}
-            onClick={() => setVaultDeclined(true)}
+            onClick={() => {
+              forgetVault();
+              setVaultDeclined(true);
+            }}
           >
             Use a new drive instead
           </button>
@@ -1185,9 +1284,11 @@ export default function Connect({
             disabled={busy}
             onClick={() => {
               setExisting(false);
-              // A request whose agent holds a drive would otherwise fall back to that drive.
+              // A request whose agent holds a drive would otherwise fall back to that drive, and
+              // one whose account vault opens a drive would fall back to the vault's choice.
               setNewInstead(true);
               clearKey();
+              forgetVault();
             }}
           >
             Use a new drive instead

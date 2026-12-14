@@ -356,13 +356,16 @@ export function PasskeyUnlockForm({
   onUnlock,
   onPassphrase,
   onCancel,
+  keepUnlockedDefault = true,
 }: {
   note?: string | undefined;
   onUnlock: (keepUnlocked: boolean) => Promise<string>;
   onPassphrase: () => void;
   onCancel?: (() => void) | undefined;
+  /** Initial state of "Keep this browser unlocked" (off on /connect). */
+  keepUnlockedDefault?: boolean;
 }) {
-  const [keepUnlocked, setKeepUnlocked] = useState(true);
+  const [keepUnlocked, setKeepUnlocked] = useState(keepUnlockedDefault);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   async function go() {
