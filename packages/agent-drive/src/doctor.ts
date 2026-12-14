@@ -486,7 +486,7 @@ async function finderChecks(deps: DoctorDeps, fix: boolean): Promise<DoctorCheck
     }
     election = await extensionElection(finder);
     state = await electedFinderExtension(found, finder).catch(() => undefined);
-    if (election === 'on' || election === 'default') {
+    if (state?.serves && (election === 'on' || election === 'default')) {
       checks.push(
         fixed(
           'finder-extension',

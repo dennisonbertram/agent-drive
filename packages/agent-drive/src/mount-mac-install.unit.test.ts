@@ -979,6 +979,21 @@ describe('Finder extension registration', () => {
     ]);
   });
 
+  it('registers the older copy again when macOS ignores the new one', async () => {
+    const mac = await fakeMac({ pinned: NEW });
+    const system = await makeApp(mac.systemApplications, undefined, OLD);
+    const user = await realpath(await makeApp(userApps(mac.home), undefined, NEW));
+    await mac.register(system);
+    const exec = mac.deps.exec;
+    mac.deps.exec = async (file, args) =>
+      args[0] === '-a' && args[1] === appexOf(user)
+        ? { code: 0, stdout: '', stderr: '' }
+        : exec(file, args);
+    await expect(ensureLatestFinderApp(mac.deps)).rejects.toMatchObject({ permanent: true });
+    expect(mac.registry.map(({ path }) => path)).toEqual([appexOf(await realpath(system))]);
+    expect(mac.progress.mock.calls.flat().join('\n')).not.toMatch(/Switched/u);
+  });
+
   it('fails closed with a permanent error when the final listing is still wrong', async () => {
     const mac = await fakeMac({ pinned: NEW, ignoreAdd: true });
     await makeApp(userApps(mac.home), undefined, NEW);
