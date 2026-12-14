@@ -447,7 +447,12 @@ async function prepareAlias(
 
 async function readHelperPath(setup: FinderSetupDeps, signal?: AbortSignal): Promise<string> {
   const configured = process.env.AGENT_DRIVE_FINDER_HELPER;
-  if (configured === undefined) return await ensureFinderHelper(setup, signal);
+  // The terminal `mount` already tried any update before starting the background job; the job
+  // never repeats that download (it could outlast the job's startup wait).
+  if (configured === undefined)
+    return await ensureFinderHelper(setup, signal, {
+      upgrade: process.env.AGENT_DRIVE_MOUNT_JOB !== '1',
+    });
   const helper = configured;
   if (!isAbsolute(helper)) throw new Error('Finder helper override must be an absolute path');
   const normalized = resolve(helper);
