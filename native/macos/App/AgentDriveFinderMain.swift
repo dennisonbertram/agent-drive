@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Dispatch
 import FileProvider
@@ -6,6 +7,11 @@ import Foundation
 @main
 enum AgentDriveFinder {
     static func main() async {
+        // Opened from Finder or Spotlight: show the menu bar item and exit.
+        if CommandLine.arguments.count == 1 {
+            await openMenuBarApp()
+            exit(0)
+        }
         do {
             guard CommandLine.arguments.dropFirst().first == "connect" else {
                 throw BootstrapError.invalidCommand
@@ -38,6 +44,8 @@ enum AgentDriveFinder {
                 await waitForTermination {
                     FileHandle.standardOutput.write(output)
                     FileHandle.standardOutput.write(Data([0x0a]))
+                    // Each real mount (including the login-time one) brings up the menu bar item.
+                    if request.temporaryDomain != true { Task { await openMenuBarApp() } }
                 }
                 try await finishDomain(registered, temporaryDomain: request.temporaryDomain, session: session)
                 registration = nil
@@ -55,6 +63,17 @@ enum AgentDriveFinder {
             FileHandle.standardError.write(Data("Agent Drive Finder could not connect (\(safeErrorDiagnostic(error))).\n".utf8))
             exit(1)
         }
+    }
+
+    /// Opens the embedded menu bar app without activating it. Best effort: the mount never depends on it.
+    private static func openMenuBarApp() async {
+        let menuApp = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Library/LoginItems/Agent Drive Menu.app", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: menuApp.path) else { return }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.addsToRecentItems = false
+        _ = try? await NSWorkspace.shared.openApplication(at: menuApp, configuration: configuration)
     }
 
     private static func registerDomain(

@@ -29,6 +29,8 @@ agent-drive mount
 
 The first run installs the signed Agent Drive app for Finder into `~/Applications`, turns on its Finder extension, mounts your drive at `~/AgentDrive` and opens it in Finder. If Finder asks you to enable Agent Drive, click it in the sidebar and choose **Enable**; the mount continues by itself. The command then returns, and the drive stays mounted after you close the terminal and comes back at login. Stop it with `agent-drive unmount`.
 
+The Agent Drive icon in the menu bar shows whether the drive is mounted, mounts and unmounts it, lists recent files, and uploads anything you drop on it to `/uploads/<today>/`. It appears on the first mount and opens at login.
+
 The default API URL is `https://agentdrive.xyz/api`. Override it per command with `--api URL`, or with `AGENT_DRIVE_API_URL`. Commands that read a drive key also accept `--key-file PATH`.
 
 ### Config file
