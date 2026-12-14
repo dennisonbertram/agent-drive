@@ -207,15 +207,24 @@ export async function enforceWriteBudget(
     bytes?: bigint;
     drives?: bigint;
     excludeIntentId?: string;
+    /** The file request slot being committed, so its own reservation is not counted twice. */
+    excludeRequestUploadId?: string;
     reserveOnly?: boolean;
   } = {},
 ) {
   const state = await billingState(client, accountId);
+  // File request slots reserve until cleanup removes them, expired or not (see versions.ts).
   const pending = await client.query<{ bytes: string }>(
-    `SELECT COALESCE(sum(ciphertext_size),0)::text AS bytes FROM upload_intents
-     WHERE account_id = $1 AND committed_version_id IS NULL AND expires_at > now()
-       AND ($2::uuid IS NULL OR id <> $2::uuid)`,
-    [accountId, options.excludeIntentId ?? null],
+    `SELECT (
+       (SELECT COALESCE(sum(ciphertext_size),0) FROM upload_intents
+         WHERE account_id = $1 AND committed_version_id IS NULL AND expires_at > now()
+           AND ($2::uuid IS NULL OR id <> $2::uuid)) +
+       (SELECT COALESCE(sum(u.ciphertext_size),0)
+          FROM file_request_uploads u JOIN file_requests r ON r.id = u.request_id
+         WHERE r.account_id = $1 AND u.committed_version_id IS NULL
+           AND ($3::uuid IS NULL OR u.id <> $3::uuid))
+     )::text AS bytes`,
+    [accountId, options.excludeIntentId ?? null, options.excludeRequestUploadId ?? null],
   );
   const stored = state.current.storageBytes + (options.bytes ?? 0n);
   const projected: Usage = {
@@ -459,7 +468,12 @@ export async function enforceClaimRateLimit(userId: string) {
   }
 }
 
-export async function enforceShareRateLimit(client: PoolClient, accountId: string) {
+/** Per-account limit on public link requests. Shares and file requests are counted separately. */
+export async function enforceShareRateLimit(
+  client: PoolClient,
+  accountId: string,
+  action: 'share.access' | 'request.access' = 'share.access',
+) {
   const limit = requestLimitPerMinute(
     process.env.SHARE_REQUESTS_PER_MINUTE ?? '60',
     'The share rate limit is not configured correctly.',
@@ -470,15 +484,17 @@ export async function enforceShareRateLimit(client: PoolClient, accountId: strin
             GREATEST(1, CEIL(EXTRACT(EPOCH FROM (MIN(created_at) + interval '1 minute' - now()))))::int AS retry_after
        FROM audit_events
       WHERE account_id = $1
-        AND action = 'share.access'
+        AND action = $2
         AND created_at > now() - interval '1 minute'`,
-    [accountId],
+    [accountId, action],
   );
   const row = result.rows[0];
   if (row && row.requests >= limit) {
     throw new ApiError(
       'rate_limited',
-      'This share link has reached its request limit. Retry shortly.',
+      action === 'share.access'
+        ? 'This share link has reached its request limit. Retry shortly.'
+        : 'This link is busy. Wait a minute and try again.',
       429,
       { retryAfter: row.retry_after || 60 },
     );

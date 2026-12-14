@@ -33,10 +33,14 @@ export default function proxy(request: NextRequest, event: NextFetchEvent) {
     pathname === '/s' ||
     pathname.startsWith('/s/') ||
     pathname === '/api/shares' ||
-    pathname.startsWith('/api/shares/')
+    pathname.startsWith('/api/shares/') ||
+    pathname === '/r' ||
+    pathname.startsWith('/r/') ||
+    pathname === '/api/requests' ||
+    pathname.startsWith('/api/requests/')
   ) {
     if (!shareTransportAllowed(request.nextUrl, process.env.NODE_ENV)) {
-      return new NextResponse('HTTPS is required for share links.', {
+      return new NextResponse('HTTPS is required for share and file request links.', {
         status: 403,
         headers: { 'Cache-Control': 'no-store', 'Content-Type': 'text/plain; charset=utf-8' },
       });
@@ -67,5 +71,7 @@ export const config = {
     '/api/console/:path*',
     '/s/:path*',
     '/api/shares/:path*',
+    '/r/:path*',
+    '/api/requests/:path*',
   ],
 };

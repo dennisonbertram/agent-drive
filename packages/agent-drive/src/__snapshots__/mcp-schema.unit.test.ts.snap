@@ -14,6 +14,9 @@ exports[`MCP tool contract > keeps the hosted tool list stable, with key locking
   "recent",
   "recovery_code",
   "recovery_kit",
+  "request_create",
+  "request_list",
+  "request_revoke",
   "restore",
   "search",
   "share",
@@ -418,6 +421,101 @@ exports[`MCP tool contract > keeps the sorted tool names, descriptions, schemas,
       "type": "object",
     },
     "name": "recent",
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false,
+    },
+    "description": "Create a file request link: anyone with the returned url can send files into path (default /inbox) without an account. Each file is encrypted in the sender's browser for this drive only and is read with the normal drive key. Senders cannot see, list or replace files. Give the url only to people who should send files.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "driveId": {
+          "minLength": 1,
+          "type": "string",
+        },
+        "expiresAt": {
+          "format": "date-time",
+          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+          "type": "string",
+        },
+        "maxFileBytes": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer",
+        },
+        "maxFiles": {
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer",
+        },
+        "maxTotalBytes": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer",
+        },
+        "path": {
+          "minLength": 1,
+          "type": "string",
+        },
+      },
+      "type": "object",
+    },
+    "name": "request_create",
+  },
+  {
+    "annotations": {
+      "openWorldHint": true,
+      "readOnlyHint": true,
+    },
+    "description": "List file request links in a drive with their status and how many files each received.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "cursor": {
+          "type": "string",
+        },
+        "driveId": {
+          "minLength": 1,
+          "type": "string",
+        },
+        "limit": {
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer",
+        },
+      },
+      "type": "object",
+    },
+    "name": "request_list",
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false,
+    },
+    "description": "Turn off a file request link immediately. Files already received stay in the drive.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "driveId": {
+          "minLength": 1,
+          "type": "string",
+        },
+        "requestId": {
+          "pattern": "^[A-Za-z0-9_-]{22}$",
+          "type": "string",
+        },
+      },
+      "required": [
+        "requestId",
+      ],
+      "type": "object",
+    },
+    "name": "request_revoke",
   },
   {
     "annotations": {

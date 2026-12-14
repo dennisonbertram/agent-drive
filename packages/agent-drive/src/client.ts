@@ -17,6 +17,7 @@ import {
   type RangeReader,
   type RangeReaderOptions,
 } from './mount-range.js';
+import { createTraceInbox, verifyInboxKeypair } from './trace-inbox.js';
 import type { TraceInbox, TraceInboxRecord } from './trace-inbox.js';
 import type { SealedDriveKey } from './seal.js';
 import type { RateLimiter } from './rate-limit.js';
@@ -316,6 +317,28 @@ export type Share = {
   createdAt: string;
   status?: 'active' | 'expired' | 'revoked' | 'unavailable';
   url?: string;
+};
+
+export type FileRequestOptions = {
+  path?: string;
+  expiresAt?: string;
+  maxFiles?: number;
+  maxFileBytes?: number;
+  maxTotalBytes?: number;
+};
+
+export type FileRequest = {
+  id: string;
+  path: string;
+  maxFiles: number;
+  maxFileBytes: number;
+  maxTotalBytes: number;
+  filesReceived: number;
+  bytesReceived: number;
+  expiresAt: string;
+  revokedAt: string | null;
+  createdAt: string;
+  status?: 'active' | 'expired' | 'revoked' | 'full' | 'unavailable';
 };
 
 export type ConflictState = 'exists' | 'changed' | 'trashed' | 'absent';
@@ -1106,6 +1129,69 @@ export class AgentDriveClient {
   async revokeShare(driveId: string, shareId: string) {
     return this.request<{ id: string; revokedAt: string }>(
       `drives/${encode(driveId)}/shares/${encode(shareId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  /**
+   * Creates a file request link. Senders' browsers seal each file to this drive's trace inbox, so
+   * uploads open with the drive key like any other file. The inbox is created on first use and is
+   * always checked against the drive key before its public key goes into the link.
+   */
+  async createFileRequest(driveId: string, options: FileRequestOptions = {}) {
+    const driveKey = this.keyFor(driveId);
+    if (!driveKey) throw new Error(`No drive key is configured for drive ${driveId}.`);
+    let record = await this.traceInbox(driveId);
+    if (!record) {
+      const candidate = await createTraceInbox(driveId, driveKey);
+      try {
+        await this.request(`drives/${encode(driveId)}/trace-inbox`, {
+          method: 'POST',
+          body: JSON.stringify(candidate),
+        });
+        record = candidate;
+      } catch (error) {
+        // Another client created it first: use theirs, after the same check below.
+        if (!(error instanceof AgentDriveApiError && error.status === 409)) throw error;
+        record = await this.traceInbox(driveId);
+        if (!record) throw error;
+      }
+    }
+    try {
+      await verifyInboxKeypair({ driveId, ...record }, driveKey);
+    } catch {
+      throw new Error(
+        `The inbox of drive ${driveId} does not open with your drive key, so files sent to a request link would be unreadable. Check that this is the right drive key.`,
+      );
+    }
+    const created = await this.request<FileRequest>(`drives/${encode(driveId)}/requests`, {
+      method: 'POST',
+      body: JSON.stringify({
+        ...options,
+        inbox: {
+          keyId: record.keyId,
+          publicKey: record.publicKey,
+          wrappedPrivateKey: record.wrappedPrivateKey,
+        },
+      }),
+    });
+    // The id comes from the API: never let it carry URL delimiters into the link.
+    if (typeof created.id !== 'string' || !/^[A-Za-z0-9_-]{22}$/u.test(created.id))
+      throw new Error('The API returned an invalid file request id.');
+    const url = new URL(`/r/${created.id}`, this.apiOrigin);
+    url.hash = `p=${record.publicKey}`;
+    return { ...created, url: url.toString() };
+  }
+
+  async listFileRequests(driveId: string, limit?: number, cursor?: string) {
+    return this.request<Page<FileRequest>>(
+      this.pagePath(`drives/${encode(driveId)}/requests`, limit, cursor),
+    );
+  }
+
+  async revokeFileRequest(driveId: string, requestId: string) {
+    return this.request<{ id: string; revokedAt: string }>(
+      `drives/${encode(driveId)}/requests/${encode(requestId)}`,
       { method: 'DELETE' },
     );
   }

@@ -89,6 +89,26 @@ describe('console actions', () => {
     expect(actionFor('POST', token)).toBe('console.drive.webhook_token.create');
     expect(actionFor('DELETE', token)).toBe('console.drive.webhook_token.revoke');
   });
+  it('names the file request routes and the bearer inbox create', () => {
+    const requests = ['drives', ID, 'requests'];
+    expect(actionFor('POST', ['drives', ID, 'trace-inbox'], true)).toBe('drive.trace_inbox.create');
+    expect(actionFor('POST', requests, true)).toBe('request.create');
+    expect(actionFor('GET', requests, true)).toBe('request.list');
+    expect(actionFor('DELETE', [...requests, SID], true)).toBe('request.revoke');
+    for (const action of [
+      'drive.trace_inbox.create',
+      'request.create',
+      'request.list',
+      'request.revoke',
+      'request.access',
+    ])
+      expect(auditLabel(action), action).not.toBe('Other request');
+    // File requests are bearer-only; the console does not route them.
+    for (const m of methods) {
+      expect(consoleRouteAllowed(m, requests)).toBe(false);
+      expect(consoleRouteAllowed(m, [...requests, SID])).toBe(false);
+    }
+  });
   it('consoleReads=0 hides every console GET read and keeps writes', () => {
     // Mirrors the SQL filter in the audit endpoint: LIKE '%.list', LIKE '%.read', or consoleReadActions.
     const hidden = (a: string) => /\.(list|read)$/u.test(a) || consoleReadActions.includes(a);

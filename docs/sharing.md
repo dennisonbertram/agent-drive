@@ -1,6 +1,6 @@
 # Share links
 
-This page shows how to share one file from a drive with a link that expires, and how to list and revoke links. The recipient needs no account.
+This page shows how to share one file from a drive with a link that expires, and how to list and revoke links. The recipient needs no account. To receive files instead, see [File request links](requests.md).
 
 ## What a share link is
 

@@ -87,7 +87,7 @@ The whole URL is a bearer secret. Anyone who has it can read that version until 
 
 ## Trace inbox v1 and envelope v2
 
-A trace inbox lets the service encrypt a file for a drive without holding the drive key. Each drive has at most one inbox: a P-256 key pair whose private key is stored wrapped under the drive key. Anyone who holds the drive key can unwrap it. It is used by the OpenRouter webhook. See [Capture traces](trace-capture.md).
+A trace inbox lets the service, or a browser, encrypt a file for a drive without holding the drive key. Each drive has at most one inbox: a P-256 key pair whose private key is stored wrapped under the drive key. Anyone who holds the drive key can unwrap it. It is used by the OpenRouter webhook ([Capture traces](trace-capture.md)) and by [file request links](requests.md), where the sender's browser seals each file key to the inbox public key carried in the link fragment (`#p=`). File request uploads use exactly envelope v2 below; there is no separate format.
 
 - **Stored record.** `{ keyId, publicKey, wrappedPrivateKey, createdAt }`. `keyId` is a UUID. `publicKey` is the 65-byte raw uncompressed point, 87 characters. A reader adds the `driveId` it asked for before calling crypto. It never trusts a `driveId` inside the server record.
 - **Wrapped private key.** The PKCS#8 private key is wrapped with AES-GCM under the drive key. The AAD is the UTF-8 text `agent-drive:trace-inbox:v1:{driveId}:{keyId}:{publicKey}`. The value is `base64url(0x01 || iv(12) || ciphertext || tag)`, with decoded length `1 + 12 + 16 + n` and `n` from 32 to 256. Because the AAD includes `driveId`, a record copied from another drive does not unwrap.

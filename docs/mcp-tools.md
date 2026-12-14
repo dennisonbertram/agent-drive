@@ -1,6 +1,6 @@
 # MCP server and tools
 
-This page helps you connect an MCP client to Agent Drive and look up every tool the server offers, with its arguments, results and approval settings. The server is the `agent-drive mcp` command from the CLI, and it exposes 21 tools (`whoami`, `account`, `list_drives`, `stat`, `put`, `put_many`, `get`, `download`, `list`, `move`, `copy`, `delete`, `versions`, `restore`, `trash`, `search`, `recent`, `share`, `share_list`, `share_revoke`, `share_get`).
+This page helps you connect an MCP client to Agent Drive and look up every tool the server offers, with its arguments, results and approval settings. The server is the `agent-drive mcp` command from the CLI, and it exposes 24 tools (`whoami`, `account`, `list_drives`, `stat`, `put`, `put_many`, `get`, `download`, `list`, `move`, `copy`, `delete`, `versions`, `restore`, `trash`, `search`, `recent`, `share`, `share_list`, `share_revoke`, `share_get`, `request_create`, `request_list`, `request_revoke`).
 
 Hosted assistants that cannot run a command (Claude, ChatGPT, OpenAI dots, Grok Bot) connect to `https://agentdrive.xyz/mcp` instead; see [Remote MCP for hosted assistants](remote-mcp.md). That server adds three tools: `recovery_code`, `unlock` and `recovery_kit`.
 
@@ -34,7 +34,7 @@ Every tool except `whoami` takes an optional `driveId`. Leave it out when exactl
 
 ## Codex approval
 
-Codex asks for approval before any MCP tool that is not read-only. Under `codex exec` the approval policy is `never`, so those calls fail with "MCP tool call requires approval, but approval policy is never". The refused tools are `put`, `put_many`, `download`, `move`, `copy`, `delete`, `restore`, `share` and `share_get`. The read-only tools (`whoami`, `get`, `list`, `versions`, `search`, `recent`) need no approval.
+Codex asks for approval before any MCP tool that is not read-only. Under `codex exec` the approval policy is `never`, so those calls fail with "MCP tool call requires approval, but approval policy is never". The refused tools are `put`, `put_many`, `download`, `move`, `copy`, `delete`, `restore`, `share`, `share_get`, `request_create` and `request_revoke`. The read-only tools (`whoami`, `get`, `list`, `versions`, `search`, `recent`) need no approval.
 
 Approve the tools your agent needs, one by one:
 
@@ -67,6 +67,7 @@ Most MCP tools match a CLI command. Four have different names:
 | `share PATH`                                               | `share`                                                            |
 | `share get URL`                                            | `share_get`                                                        |
 | `share list`, `share revoke`                               | `share_list`, `share_revoke`                                       |
+| `request create`, `request list`, `request revoke`         | `request_create`, `request_list`, `request_revoke`                 |
 
 These CLI commands have no MCP tool: `login`, `check`, `agent create`, `drive create`, `key create`, `key revoke`, `mount`, `mount status`, `unmount`, `doctor`, `connect`, `mounts ...`, `jobs ...`, `sync`, `backup`, `grant`, `credentials ...`, `account seal`, `skill install`, `capture` and `version`. See the [CLI reference](cli.md).
 
@@ -312,9 +313,17 @@ Opens an Agent Drive share link and decrypts it on your machine. It needs no API
 
 Without `outputPath`, the result is `{ text }` for printable UTF-8 up to 64 KiB. For a larger or binary file the tool returns an error that asks you to pass `outputPath`. With `outputPath`, any size and type works and the result describes the saved file. The URL is a bearer secret and its fragment is the decryption key, so never log or repeat it. Annotations: `readOnlyHint: false`, `destructiveHint: false`.
 
+### request_create, request_list, request_revoke
+
+`request_create` creates a file request link: anyone with the returned `url` can send files into `path` (default `/inbox`) without an account, encrypted in their browser for this drive only. Optional arguments: `driveId`, `path`, `expiresAt` (ISO 8601, 60 seconds to 30 days ahead, default 7 days), `maxFiles` (1 to 1000, default 20), `maxFileBytes` (default 100 MiB, at most 4 GiB) and `maxTotalBytes` (default 1 GiB, at most 50 GiB). Result: `{ id, path, maxFiles, maxFileBytes, maxTotalBytes, filesReceived, bytesReceived, expiresAt, revokedAt, createdAt, url }`. Ask the user before creating a link, and give the URL only to people who should send files. Annotations: `readOnlyHint: false`, `destructiveHint: false`.
+
+`request_list` takes `driveId`, `limit` and `cursor` and returns `{ items, nextCursor }` with each link's `status` (`active`, `full`, `expired`, `revoked` or `unavailable`). It never returns the URL. Annotations: `readOnlyHint: true`.
+
+`request_revoke` takes `driveId` and `requestId` and returns `{ id, revokedAt }`. Files already received stay in the drive. Annotations: `readOnlyHint: false`, `destructiveHint: true`. See [File request links](requests.md).
+
 ## Traces and large files
 
-Traces that arrive through the OpenRouter webhook are sealed to the drive's trace inbox, not the drive key. `get`, `download` and `share` open them with the same drive key. Traces are often larger than the 64 KiB inline limit of `get`, so use `download`:
+Traces that arrive through the OpenRouter webhook, and files sent through a [file request link](requests.md), are sealed to the drive's trace inbox, not the drive key. `get`, `download` and `share` open them with the same drive key. Traces are often larger than the 64 KiB inline limit of `get`, so use `download`:
 
 ```json
 {

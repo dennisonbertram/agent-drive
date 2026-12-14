@@ -764,6 +764,56 @@ export function createMcpServer(
     },
     async (args) => safely(() => client.revokeShare(drive(args.driveId), args.shareId)),
   );
+  server.registerTool(
+    'request_create',
+    {
+      description:
+        "Create a file request link: anyone with the returned url can send files into path (default /inbox) without an account. Each file is encrypted in the sender's browser for this drive only and is read with the normal drive key. Senders cannot see, list or replace files. Give the url only to people who should send files.",
+      inputSchema: {
+        driveId: id.optional(),
+        path: path.optional(),
+        expiresAt: z.string().datetime().optional(),
+        maxFiles: z.number().int().min(1).max(1000).optional(),
+        maxFileBytes: z.number().int().min(1).optional(),
+        maxTotalBytes: z.number().int().min(1).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    },
+    async (args) =>
+      safely(() =>
+        client.createFileRequest(drive(args.driveId), {
+          ...(args.path ? { path: args.path } : {}),
+          ...(args.expiresAt ? { expiresAt: args.expiresAt } : {}),
+          ...(args.maxFiles ? { maxFiles: args.maxFiles } : {}),
+          ...(args.maxFileBytes ? { maxFileBytes: args.maxFileBytes } : {}),
+          ...(args.maxTotalBytes ? { maxTotalBytes: args.maxTotalBytes } : {}),
+        }),
+      ),
+  );
+  server.registerTool(
+    'request_list',
+    {
+      description:
+        'List file request links in a drive with their status and how many files each received.',
+      inputSchema: { driveId: id.optional(), ...page },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async (args) =>
+      safely(() => client.listFileRequests(drive(args.driveId), args.limit, args.cursor)),
+  );
+  server.registerTool(
+    'request_revoke',
+    {
+      description:
+        'Turn off a file request link immediately. Files already received stay in the drive.',
+      inputSchema: {
+        driveId: id.optional(),
+        requestId: z.string().regex(/^[A-Za-z0-9_-]{22}$/u),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    },
+    async (args) => safely(() => client.revokeFileRequest(drive(args.driveId), args.requestId)),
+  );
   const shareGetSchema = { url: z.string().min(1), outputPath: z.string().min(1).optional() };
   server.registerTool(
     'share_get',

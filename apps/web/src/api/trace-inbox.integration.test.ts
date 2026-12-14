@@ -417,6 +417,16 @@ describe('trace inbox', () => {
       ).status,
     ).toBe(404);
     expect((await bearerCall(reader, `drives/${f.driveId}/webhook-token`)).status).toBe(404);
+    // Bearer inbox creation exists only for keys with read, write and share on the drive; every
+    // other key keeps the old 404, including a full key scoped to another drive.
+    for (const key of [
+      await f.makeKey(['read', 'write'], [f.driveId]),
+      await f.makeKey(['read', 'share'], [f.driveId]),
+      await f.makeKey(['read', 'write', 'share'], [f.otherDriveId]),
+    ])
+      expect(
+        (await bearerCall(key, path, 'POST', await createTraceInbox(f.driveId, f.driveKey))).status,
+      ).toBe(404);
   });
 });
 
