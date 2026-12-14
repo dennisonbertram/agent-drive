@@ -351,7 +351,7 @@ export function UnlockDialog({
  * 'passkey': a browser passkey prompt opens the account; the checkbox is the same "Keep this
  * browser unlocked" the passphrase form carries. The passphrase route stays one click away.
  */
-function PasskeyUnlockForm({
+export function PasskeyUnlockForm({
   note,
   onUnlock,
   onPassphrase,

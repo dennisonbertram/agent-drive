@@ -563,6 +563,128 @@ test.describe('agent device login: grants and UI', () => {
     expect(Number(count.rows[0]!.n)).toBe(1);
   });
 
+  // A second Mac: the account vault already holds the drive key, so approving needs no paste.
+  test('use my drive: a new login gets an existing drive from the account vault, and no plaintext key leaves the browser', async ({
+    page,
+    context,
+    browser,
+    baseURL,
+  }) => {
+    test.setTimeout(300_000);
+    const userId = await newUser(context);
+    const envA = cliEnv(baseURL!, root, 'vault-a', 'm-vault-a');
+    const first = await startLogin(envA, 'vault-a-bot');
+    await approve(page, first.path, 'vault-a-bot', first.code, first.verify);
+    expect((await first.login.done).status).toBe(0);
+    const [driveId, driveKey] = Object.entries((await readConfig(envA)).driveKeys)[0]!;
+    const secret = `VAULT-${randomUUID()}`;
+    const local = join(root, 'v.txt');
+    await writeFile(local, secret);
+    expect((await cli(['put', local, '/note.txt', '--drive', driveId], envA)).status).toBe(0);
+
+    // Passphrase unlock, set up in the console with the drive's recovery file; "Keep this
+    // browser unlocked" (the default) leaves this browser unlocked.
+    await page.goto(`/console?drive=${driveId}`);
+    await page.getByTitle('Preview note.txt', { exact: true }).click();
+    await page.getByLabel('Choose recovery file').setInputFiles({
+      name: 'recovery.key.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({ format: 'agent-drive-key-v1', driveId, key: driveKey })),
+    });
+    await expect(page.getByRole('dialog', { name: 'note.txt' })).toContainText(secret);
+    await page.keyboard.press('Escape');
+    await page.getByTestId('key-chip').click();
+    await page
+      .getByTestId('key-menu')
+      .getByRole('button', { name: 'Set up passphrase unlock' })
+      .click();
+    const passphrase = (await page.getByTestId('generated-passphrase').innerText()).trim();
+    await page.getByLabel('I saved it').check();
+    await page.getByRole('button', { name: 'Create', exact: true }).click();
+    await expect(page.getByText('Passphrase set up. 1 drive added to your account.')).toBeVisible({
+      timeout: 60_000,
+    });
+
+    // One click: the existing drive is the default, with no key field and no new-drive banner.
+    const envB = cliEnv(baseURL!, root, 'vault-b', 'm-vault-b');
+    const second = await startLogin(envB, 'vault-b-bot');
+    const assertNoSecrets = recordRequests(page);
+    await page.goto(second.path);
+    await expect(page.locator('.connect-summary')).toContainText('vault-a-bot · full access');
+    await expect(page.getByText(/opens this drive’s key with your account/)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Use a new drive instead' })).toBeVisible();
+    await expect(page.locator('input[type="password"], input[type="file"], select')).toHaveCount(0);
+    await expect(page.getByText(/Approving creates a new, empty drive/)).toHaveCount(0);
+    await mkdir('test-results/spec-connect-vault', { recursive: true });
+    for (const [width, height] of [
+      [1440, 900],
+      [390, 844],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await page.screenshot({
+        path: `test-results/spec-connect-vault/use-my-drive-${width}.png`,
+        fullPage: true,
+      });
+    }
+    const approveRequest = page.waitForRequest(
+      (r) => r.method() === 'POST' && /\/api\/console\/device\/[^/]+\/approve$/.test(r.url()),
+    );
+    await page.locator('#connect-verify').fill(second.verify);
+    await page.getByRole('button', { name: 'Approve agent' }).click();
+    const sent = JSON.parse((await approveRequest).postData() ?? '{}') as {
+      driveIds?: string[];
+      sealedDriveKeys?: Record<string, { epk: string; iv: string; ct: string }>;
+    };
+    expect(sent.driveIds).toEqual([driveId]);
+    expect(Object.keys(sent.sealedDriveKeys ?? {})).toEqual([driveId]);
+    await expect(page.getByRole('status')).toContainText('Approval saved');
+    await expect(page.getByRole('status')).toContainText('vault-a-bot');
+    // No request URL, header or body, and no web storage, ever carried the plaintext drive key.
+    await assertNoSecrets([driveKey, passphrase, passphrase.replaceAll(' ', '')]);
+
+    const resultB = await second.login.done;
+    expect(resultB.status, resultB.stderr).toBe(0);
+    expect((await readConfig(envB)).driveKeys).toEqual({ [driveId]: driveKey });
+    const out = join(root, 'v.out');
+    expect(
+      (await cli(['get', '/note.txt', '--drive', driveId, '--output', out], envB)).status,
+    ).toBe(0);
+    expect(await readFile(out, 'utf8')).toBe(secret);
+    const drives = await database.query<{ n: string }>(
+      'SELECT count(*) AS n FROM drives WHERE account_id = (SELECT account_id FROM drives WHERE id=$1)',
+      [driveId],
+    );
+    expect(Number(drives.rows[0]!.n)).toBe(1);
+
+    // A browser without the kept key: Approve waits for the unlock, then the same drive is used.
+    const fresh = await browser.newContext({ baseURL: baseURL! });
+    try {
+      await signIn(fresh, userId);
+      const other = await fresh.newPage();
+      const envC = cliEnv(baseURL!, root, 'vault-c', 'm-vault-c');
+      const third = await startLogin(envC, 'vault-c-bot');
+      await other.goto(third.path);
+      await expect(
+        other.getByText('Unlock your account to connect this agent to one of your drives.'),
+      ).toBeVisible();
+      await other.locator('#connect-verify').fill(third.verify);
+      await expect(other.getByRole('button', { name: 'Approve agent' })).toBeDisabled();
+      await other.getByLabel('Passphrase', { exact: true }).fill(passphrase);
+      await other.getByLabel('Keep this browser unlocked').uncheck();
+      await other.getByRole('button', { name: 'Unlock', exact: true }).click();
+      await expect(other.locator('.connect-summary')).toContainText('vault-a-bot', {
+        timeout: 60_000,
+      });
+      await other.getByRole('button', { name: 'Approve agent' }).click();
+      await expect(other.getByRole('status')).toContainText('Approval saved');
+      const resultC = await third.login.done;
+      expect(resultC.status, resultC.stderr).toBe(0);
+      expect((await readConfig(envC)).driveKeys).toEqual({ [driveId]: driveKey });
+    } finally {
+      await fresh.close();
+    }
+  });
+
   test('choosing a new drive after opening the existing-drive picker creates a new drive for an agent that holds a key', async ({
     page,
     context,

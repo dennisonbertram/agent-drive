@@ -15,6 +15,25 @@ import {
 
 export type { PasskeyWrap };
 
+/**
+ * Can this browser run a passkey ceremony with the PRF extension? WebAuthn missing or an
+ * explicit `extension:prf: false` means no; an unknown answer still gets the option — the
+ * ceremony itself reports when this device cannot run it.
+ */
+export async function detectPasskey() {
+  if (
+    typeof PublicKeyCredential === 'undefined' ||
+    typeof navigator.credentials?.create !== 'function'
+  )
+    return false;
+  try {
+    const capabilities = await PublicKeyCredential.getClientCapabilities?.();
+    return capabilities?.['extension:prf'] !== false;
+  } catch {
+    return true;
+  }
+}
+
 const enc = new TextEncoder();
 const EC = { name: 'ECDH', namedCurve: 'P-256' } as const;
 const NO_CREDENTIALS = 'This browser cannot use passkeys.';

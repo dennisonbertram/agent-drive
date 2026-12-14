@@ -617,3 +617,29 @@ malicious deploy controlling the console can show a false fingerprint, so use a 
 recorded value if protecting against a malicious console deploy. If the verified value matches
 an old pin, the origin is marked verified; if the account key changed, the owner must use
 `--repin --fingerprint`.
+
+## 16. Use my drive from the account vault (handoff d)
+
+A second machine of the same person needs no key paste when the account vault already holds the
+drive key (agents seal their keys to the account; see `docs/keys-and-recovery.md`).
+
+- `/connect` builds the same `Vault` as the console. For a request that would create a new drive
+  (`creates_drive`, no offer, no previous permissions, no held key), the default choice becomes
+  the user's existing drive: every listed drive that is not agent-only and has a slot in the
+  unlocked vault, newest first, with a picker when there is more than one. Agent-only drives
+  have no slot and are never offered.
+- A key kept by "Keep this browser unlocked" opens the vault with no prompt. A locked vault shows
+  the console's passphrase form (or its passkey form, when the account has a passkey this
+  browser can use) inline; Approve waits for the unlock. "Use a new drive instead" and "Use a
+  recovery file instead" fall back to the unchanged new-drive and paste flows (§12). No
+  passphrase, a vault that fails to load, or an unlocked vault with no slotted drive also fall
+  back.
+- On Approve the verification code is checked first (§15), exactly as before. Then the browser
+  opens the drive key from its slot (`slotKey`), checks it against the drive with
+  `verifyDriveKey` (§12), seals it to the request's `public_key` with `sealDriveKey` (§4), and
+  posts the §12 approve body (`driveIds`, `scopes`, `sealedDriveKeys`, `writePaths`). The
+  plaintext key lives only in a local variable of the approval call: never in React state, a
+  URL, storage, a log or a request. After approval the page drops the account private key and
+  slots it loaded.
+- The e2e test records every browser request URL, header and body, plus local and session
+  storage, and checks that neither the drive key nor the passphrase appears in any of them.

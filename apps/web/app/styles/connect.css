@@ -466,6 +466,53 @@
   border-color: var(--danger, #8b3027);
 }
 
+/* use my drive: the account unlock reuses the console's passphrase and passkey forms */
+.connect-vault form,
+.connect-vault > div {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 8px;
+}
+.connect-shell .connect-vault p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--ink-2, #3b3a37);
+}
+.connect-shell .connect-vault label.check-label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  margin: 0;
+  letter-spacing: normal;
+  text-transform: none;
+  font: 400 0.875rem var(--sans, 'Inter Tight', system-ui, sans-serif);
+  color: var(--ink, #111);
+}
+.connect-shell .connect-vault label.check-label input {
+  margin: 0;
+}
+.connect-shell .connect-vault p.field-error {
+  color: var(--danger, #8b3027);
+}
+.connect-vault .field-error:empty {
+  display: none;
+}
+.connect-vault .dialog-actions {
+  display: grid;
+  gap: 8px;
+}
+.connect-vault .unlock-help button {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--ink-2, #3b3a37);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 /* the problem banner sits inside the form so the input does not move */
 .connect-shell form .banner {
   margin: 0 0 16px;
