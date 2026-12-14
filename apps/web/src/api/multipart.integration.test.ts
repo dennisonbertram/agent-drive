@@ -102,14 +102,14 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  for (const id of accountIds) {
-    await pool.query('DELETE FROM audit_events WHERE account_id = $1', [id]);
-    await pool.query(
-      'DELETE FROM file_events WHERE drive_id IN (SELECT id FROM drives WHERE account_id = $1)',
-      [id],
-    );
-    await pool.query('DELETE FROM accounts WHERE id = $1', [id]);
-  }
+  await pool.query('DELETE FROM audit_events WHERE account_id = ANY($1::uuid[])', [accountIds]);
+  await pool.query(
+    'DELETE FROM file_events WHERE drive_id IN (SELECT id FROM drives WHERE account_id = ANY($1::uuid[]))',
+    [accountIds],
+  );
+  await pool.query('DELETE FROM drives WHERE account_id = ANY($1::uuid[])', [accountIds]);
+  await pool.query('DELETE FROM agents WHERE account_id = ANY($1::uuid[])', [accountIds]);
+  await pool.query('DELETE FROM accounts WHERE id = ANY($1::uuid[])', [accountIds]);
   await pool.end();
 });
 
