@@ -182,9 +182,10 @@ final class MultiDriveTests: XCTestCase {
         let changes = await enumerateRootChanges(
             enumerator, from: NSFileProviderSyncAnchor(rawValue: enumerator.currentPublishedAnchorData)
         )
-        XCTAssertNil(changes.error)
-        XCTAssertEqual(changes.deleted, [NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/\(driveB)"))])
-        XCTAssertEqual(Set(changes.updated.map(\.filename)), ["Claude Code", "Backups"])
+        XCTAssertEqual((changes.error as NSError?)?.code, NSFileProviderError.syncAnchorExpired.rawValue)
+        XCTAssertTrue(changes.deleted.isEmpty && changes.updated.isEmpty, "a scan never reports items")
+        let relisted = try await enumerateAllItems(enumerator)
+        XCTAssertEqual(Set(relisted.map(\.filename)), ["Claude Code", "Backups"])
     }
 
     func testCreatingAtTheRootFailsWithOneClearError() async throws {

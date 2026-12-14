@@ -10,15 +10,6 @@ final class ProviderEnumerationTests: XCTestCase {
         XCTAssertThrowsError(try ProviderEnumerationState.cursor(for: NSFileProviderPage(rawValue: Data([0xff]))))
     }
 
-    func testPostRestartUnknownAnchorExpiresInsteadOfBeingAccepted() {
-        let anchor = NSFileProviderSyncAnchor(rawValue: Data("prior-process-anchor".utf8))
-        XCTAssertFalse(ProviderEnumerationState.isCurrent(anchor, expected: ProviderEnumerationState.initialSyncAnchor))
-        XCTAssertTrue(ProviderEnumerationState.isCurrent(
-            NSFileProviderSyncAnchor(rawValue: ProviderEnumerationState.initialSyncAnchor),
-            expected: ProviderEnumerationState.initialSyncAnchor
-        ))
-    }
-
     func testRootLevelItemUsesRootContainerAsItsParentPath() {
         XCTAssertEqual(ItemPath.parentPath(for: "/notes.txt"), "/")
         XCTAssertEqual(ItemPath.parentPath(for: "/docs/notes.txt"), "/docs")

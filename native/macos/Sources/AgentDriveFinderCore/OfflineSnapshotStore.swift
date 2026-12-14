@@ -45,12 +45,21 @@ public actor OfflineSnapshotStore {
 
     public var current: OfflineSnapshot { snapshot }
 
-    /// Stores `entries` under the next revision and returns it.
-    @discardableResult
-    public func replace(_ entries: [String: OfflineSnapshotEntry]) -> OfflineSnapshot {
-        snapshot = OfflineSnapshot(revision: snapshot.revision &+ 1, entries: entries)
+    /// Stores what a complete working-set listing sent Finder. The revision (the anchor) stays.
+    public func setEntries(_ entries: [String: OfflineSnapshotEntry]) {
+        guard entries != snapshot.entries else { return }
+        snapshot.entries = entries
         persist()
-        return snapshot
+    }
+
+    /// Stores `entries` under the next revision if the current one is still `revision`: anchors
+    /// up to `revision` then expire. Returns whether it moved.
+    @discardableResult
+    public func advance(from revision: UInt64, entries: [String: OfflineSnapshotEntry]) -> Bool {
+        guard snapshot.revision == revision else { return false }
+        snapshot = OfflineSnapshot(revision: revision &+ 1, entries: entries)
+        persist()
+        return true
     }
 
     private func persist() {

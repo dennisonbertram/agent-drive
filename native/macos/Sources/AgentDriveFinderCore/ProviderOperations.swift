@@ -9,7 +9,7 @@ public final class ProviderCore: Sendable {
     private let temporaryDirectoryProvider: @Sendable () throws -> URL
     private let fdOps: FileDescriptorOps
     private let maxPages: Int
-    /// Shared by every enumerator so a recreated one keeps the anchor macOS already has.
+    /// Shared by every enumerator, so any enumerator accepts the anchors another one issued.
     private let enumerationState = EnumerationStateCache()
     /// Page tokens outlive the enumerators macOS recreates between pages.
     private let pageTokens = PageTokenTable()
@@ -51,6 +51,7 @@ public final class ProviderCore: Sendable {
                 identityStore: identityStore,
                 maxPages: maxPages,
                 listsTrash: true,
+                stateCache: enumerationState,
                 pageTokens: pageTokens
             )
         }

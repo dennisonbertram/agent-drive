@@ -489,24 +489,25 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
             identityStore: ItemIdentityStore()
         )
         let initialAnchor = enumerator.currentPublishedAnchorData
-        XCTAssertEqual(initialAnchor, ProviderEnumerationState.initialSyncAnchor)
+        XCTAssertNotEqual(initialAnchor, ProviderEnumerationState.initialSyncAnchor)
 
-        // Page 1 succeeds, page 2 fails -> published snapshot & anchor MUST remain untouched!
+        // Page 1 succeeds, page 2 fails: the anchor stays.
         do {
             _ = try await enumerateAll(enumerator)
             XCTFail("Expected page 2 failure")
         } catch {
-            XCTAssertTrue(enumerator.currentPublishedSnapshot.isEmpty, "Partial page 1 must not mutate published snapshot")
             XCTAssertEqual(enumerator.currentPublishedAnchorData, initialAnchor, "Failed enumeration must not advance anchor")
         }
 
-        // Now page 2 succeeds -> atomic publication of both items and a fresh anchor.
+        // Now page 2 succeeds: the listing completes, the anchor read before it still holds.
         failPage2.set(false)
         let items = try await enumerateAll(enumerator)
         XCTAssertEqual(items.count, 2)
-        XCTAssertEqual(enumerator.currentPublishedSnapshot.count, 2)
         let publishedAnchor = enumerator.currentPublishedAnchorData
-        XCTAssertNotEqual(publishedAnchor, initialAnchor)
+        XCTAssertEqual(publishedAnchor, initialAnchor)
+        let unchanged = await enumerateChanges(enumerator, from: NSFileProviderSyncAnchor(rawValue: initialAnchor))
+        XCTAssertNil(unchanged.error)
+        XCTAssertEqual(unchanged.nextAnchor?.rawValue, initialAnchor)
 
         // Simulate restart: new enumerator receives old anchor -> returns syncAnchorExpired (-1002),
         // then recovers via full enumeration.
@@ -539,11 +540,24 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
     private final class PagedFolderStub: @unchecked Sendable {
         let pages: [String: (range: Range<Int>, next: String?)]
         let removed = ThreadSafeBox<Set<Int>>([])
+        /// Like a file still being written, every listing stamps entries with a new time.
+        let freshTimes = ThreadSafeBox(false)
+        /// Entries hidden in one folder only, by the path the bridge is asked to list.
+        let removedByPath = ThreadSafeBox<[String: Set<Int>]>([:])
         /// The cursor of every list call ("" for the first page).
         let calls = ThreadSafeBox<[String]>([])
         /// Cursors whose next call fails once with this errno.
         let failOnce = ThreadSafeBox<[String: String]>([:])
+        /// Holds the next list call until released: before it reads the folder, or after.
+        let gate = ThreadSafeBox<(entered: DispatchSemaphore, release: DispatchSemaphore, afterRead: Bool)?>(nil)
         let trash: Bool
+
+        /// Arms the gate; returns (entered, release).
+        func holdNextList(afterRead: Bool) -> (entered: DispatchSemaphore, release: DispatchSemaphore) {
+            let pair = (entered: DispatchSemaphore(value: 0), release: DispatchSemaphore(value: 0))
+            gate.set((pair.entered, pair.release, afterRead))
+            return pair
+        }
 
         init(pages: [String: (range: Range<Int>, next: String?)], trash: Bool = false) {
             self.pages = pages
@@ -583,14 +597,31 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
                     url: request.url!, json: ["id": id, "ok": false, "errno": "EINVAL"]
                 )
             }
-            let removed = stub.removed.value
+            let gate = stub.gate.modify { held -> (entered: DispatchSemaphore, release: DispatchSemaphore, afterRead: Bool)? in
+                defer { held = nil }
+                return held
+            }
+            if let gate, !gate.afterRead {
+                gate.entered.signal()
+                _ = gate.release.wait(timeout: .now() + 10)
+            }
+            // Paths compare by bytes: `café` composed and decomposed are different folders.
+            let listed = Data((sent["path"] as? String ?? "").utf8)
+            let removed = stub.removed.value.union(
+                stub.removedByPath.value.first { Data($0.key.utf8) == listed }?.value ?? []
+            )
             let entries = page.range.filter { !removed.contains($0) }.map { index -> [String: Any] in
                 var entry: [String: Any] = [
-                    "name": "file-\(index).png", "kind": "file", "size": index, "mtimeMs": 1,
+                    "name": "file-\(index).png", "kind": "file", "size": index,
+                    "mtimeMs": stub.freshTimes.value ? Int(Date().timeIntervalSince1970 * 1_000_000) : 1,
                     "versionId": version, "fileId": PagedFolderStub.fileId(index),
                 ]
                 if op == "trash" { entry["path"] = "/assets/file-\(index).png" }
                 return entry
+            }
+            if let gate, gate.afterRead {
+                gate.entered.signal()
+                _ = gate.release.wait(timeout: .now() + 10)
             }
             return try LifecycleStubURLProtocol.jsonResponse(
                 url: request.url!,
@@ -617,6 +648,8 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         let mountSession = try store.startSession(try MountDescriptor(connection: conn, sessionId: session1Id))
         defer { try? mountSession.close() }
         installPagedFolder(stub)
+        LifecycleStubURLProtocol.answersConcurrently = true
+        defer { LifecycleStubURLProtocol.answersConcurrently = false }
         try await body(ProviderConnectionState(store: store, driveId: driveId, session: LifecycleStubURLProtocol.makeSession()))
     }
 
@@ -661,9 +694,9 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: path))
     }
 
-    /// macOS asks a new enumerator for page 2. It is served; the new enumerator did not see page
-    /// 1, so it publishes nothing and leaves the snapshot and anchor as they were.
-    func testRecreatedEnumeratorServesPage2AndPublishesNothing() async throws {
+    /// macOS asks a new enumerator for page 2. It is served, and the listing that started at page
+    /// 1 on the first enumerator completes: a scan of the unchanged folder does not expire.
+    func testRecreatedEnumeratorServesPage2AndCompletesTheListing() async throws {
         let stub = PagedFolderStub(pages: Self.twoPages)
         try await withPagedMount(port: 41016, stub) { state in
             let core = makeCore(state)
@@ -678,8 +711,10 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
             XCTAssertEqual(page2.items.count, 6)
             XCTAssertNil(page2.next)
             XCTAssertEqual(stub.calls.value, ["", "page-2"])
-            XCTAssertTrue(recreated.currentPublishedSnapshot.isEmpty)
-            XCTAssertEqual(recreated.currentPublishedAnchorData, ProviderEnumerationState.initialSyncAnchor)
+            // The listing that started on `first` completed on `recreated`: it counts.
+            let anchor = await syncAnchor(recreated)
+            let scan = await enumerateChanges(recreated, from: anchor)
+            XCTAssertNil(scan.error)
         }
     }
 
@@ -696,7 +731,6 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
             XCTAssertNil(page2.error)
             XCTAssertEqual(page2.items.count, 6)
             XCTAssertEqual(stub.calls.value, ["", longCursor])
-            XCTAssertEqual(enumerator.currentPublishedSnapshot.count, 56)
         }
     }
 
@@ -735,7 +769,6 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
             let page3 = await enumeratePage(enumerator, try XCTUnwrap(page2.next))
             XCTAssertNil(page3.error)
             XCTAssertNil(page3.next)
-            XCTAssertEqual(enumerator.currentPublishedSnapshot.count, 106)
         }
     }
 
@@ -751,7 +784,6 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
             let retried = await enumeratePage(enumerator, token)
             XCTAssertNil(retried.error, "a failure must not clear the live listing")
             XCTAssertEqual(retried.items.count, 6)
-            XCTAssertEqual(enumerator.currentPublishedSnapshot.count, 56)
         }
     }
 
@@ -862,6 +894,371 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
             let page2 = await enumeratePage(trash, try XCTUnwrap(page1.next))
             assertPageExpired(page2.error)
         }
+    }
+
+    // MARK: - 3c. Sync anchors: expire on change (issue #222)
+
+    private static func isAnchorExpired(_ error: Error?) -> Bool {
+        (error as NSError?)?.domain == NSFileProviderErrorDomain
+            && (error as NSError?)?.code == NSFileProviderError.syncAnchorExpired.rawValue
+    }
+
+    /// A change scan never tells Finder about an item: only Finder's own full re-list does.
+    private func assertReportsNothing(
+        _ scan: (updated: [FileProviderItem], deleted: [NSFileProviderItemIdentifier], nextAnchor: NSFileProviderSyncAnchor?, error: Error?),
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(scan.updated.count, 0, "a scan reported updates", file: file, line: line)
+        XCTAssertEqual(scan.deleted.count, 0, "a scan reported deletions", file: file, line: line)
+    }
+
+    /// What fileproviderd does (NSFileProviderEnumerating.h): read the anchor, list every page,
+    /// then scan changes from the anchor it read BEFORE the listing. On an expired anchor it lists
+    /// again and retries (capped here at 5). Enumerators take turns. Returns the expiry count.
+    private func runFinderCycles(
+        _ enumerators: [NSFileProviderEnumerator],
+        rounds: Int,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws -> Int {
+        var expiries = 0
+        for _ in 0..<rounds {
+            for enumerator in enumerators {
+                for _ in 0..<5 {
+                    let anchor = await syncAnchor(enumerator)
+                    _ = try await enumerateAll(enumerator)
+                    let scan = await enumerateChanges(enumerator, from: anchor)
+                    assertReportsNothing(scan, file: file, line: line)
+                    if Self.isAnchorExpired(scan.error) {
+                        expiries += 1
+                        continue
+                    }
+                    XCTAssertNil(scan.error, file: file, line: line)
+                    XCTAssertEqual(scan.nextAnchor?.rawValue, anchor.rawValue, file: file, line: line)
+                    break
+                }
+            }
+        }
+        return expiries
+    }
+
+    /// Finder-style cycles that must not expire at all.
+    private func assertConverges(
+        _ enumerators: [NSFileProviderEnumerator], rounds: Int,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        let expiries = try await runFinderCycles(enumerators, rounds: rounds, file: file, line: line)
+        XCTAssertEqual(expiries, 0, "expected no expiries", file: file, line: line)
+    }
+
+    /// The real-Mac storm: every scan after a listing expired, Finder listed again, and so on
+    /// (6,300 expiries in 4 minutes). Two live enumerators of /assets, 10 rounds, no change.
+    func testListThenScanFromTheEarlierAnchorDoesNotExpireOnEitherEnumerator() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        try await withPagedMount(port: 41040, stub) { state in
+            let core = makeCore(state)
+            let first = try core.enumerator(for: folder("/assets"))
+            let second = try core.enumerator(for: folder("/assets"))
+            let expiries = try await runFinderCycles([first, second], rounds: 10)
+            XCTAssertEqual(expiries, 0, "a scan after a listing must not expire the anchor read before it")
+            XCTAssertEqual(stub.calls.value.count, 10 * 2 * 4, "two pages listed and two scanned per cycle")
+            // An anchor one enumerator issued holds on the other.
+            let fromFirst = await syncAnchor(first)
+            let crossed = await enumerateChanges(second, from: fromFirst)
+            XCTAssertNil(crossed.error)
+            XCTAssertLessThanOrEqual(fromFirst.rawValue.count, 500)
+        }
+    }
+
+    /// A change between the listing and the scan expires exactly once; Finder's re-list converges.
+    func testAChangeExpiresOnceAndFindersRelistConverges() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        try await withPagedMount(port: 41041, stub) { state in
+            let enumerator = try makeCore(state).enumerator(for: folder("/assets"))
+            let anchor = await syncAnchor(enumerator)
+            _ = try await enumerateAll(enumerator)
+            stub.removed.set([3])  // deleted elsewhere
+            let scan = await enumerateChanges(enumerator, from: anchor)
+            XCTAssertTrue(Self.isAnchorExpired(scan.error))
+            assertReportsNothing(scan)
+            let again = await enumerateChanges(enumerator, from: anchor)
+            XCTAssertTrue(Self.isAnchorExpired(again.error), "the old anchor stays expired")
+            try await assertConverges([enumerator], rounds: 3)
+            let fresh = await syncAnchor(enumerator)
+            XCTAssertNotEqual(fresh.rawValue, anchor.rawValue)
+        }
+    }
+
+    /// A remote deletion in a folder Finder is in sync with: one expiry, then the re-list
+    /// (which removes the file on Finder's side) converges. No scan reports a deletion.
+    func testRemoteDeletionExpiresOnceThenConverges() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        try await withPagedMount(port: 41042, stub) { state in
+            let core = makeCore(state)
+            let enumerator = try core.enumerator(for: folder("/assets"))
+            try await assertConverges([enumerator], rounds: 1)
+            let synced = await syncAnchor(enumerator)
+            stub.removed.set([0, 55])
+            let first = await enumerateChanges(enumerator, from: synced)
+            XCTAssertTrue(Self.isAnchorExpired(first.error))
+            assertReportsNothing(first)
+            try await assertConverges([enumerator, try core.enumerator(for: folder("/assets"))], rounds: 3)
+        }
+    }
+
+    /// A file that leaves /docs for the Trash: no scan of either reports a deletion; both converge.
+    func testAFileMovedToTheTrashIsNeverDeletedByAScan() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages, trash: true)
+        stub.removedByPath.set(["/docs": []])
+        try await withPagedMount(port: 41043, stub) { state in
+            let core = makeCore(state)
+            let docs = try core.enumerator(for: folder("/docs"))
+            let trash = try core.enumerator(for: .trashContainer)
+            try await assertConverges([docs, trash], rounds: 1)
+            let docsAnchor = await syncAnchor(docs)
+            let trashAnchor = await syncAnchor(trash)
+            stub.removedByPath.set(["/docs": [9]])  // file 9 left /docs; the Trash still lists it
+            let docsScan = await enumerateChanges(docs, from: docsAnchor)
+            let trashScan = await enumerateChanges(trash, from: trashAnchor)
+            XCTAssertTrue(Self.isAnchorExpired(docsScan.error))
+            XCTAssertNil(trashScan.error)
+            assertReportsNothing(docsScan)
+            assertReportsNothing(trashScan)
+            try await assertConverges([docs, trash], rounds: 2)
+        }
+    }
+
+    /// A move between two folders: both scans expire (no updates, no deletions), both converge.
+    func testACrossFolderMoveExpiresBothFoldersAndConverges() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        stub.removedByPath.set(["/b": [4]])
+        try await withPagedMount(port: 41044, stub) { state in
+            let core = makeCore(state)
+            let a = try core.enumerator(for: folder("/a"))
+            let b = try core.enumerator(for: folder("/b"))
+            try await assertConverges([a, b], rounds: 1)
+            let anchorA = await syncAnchor(a)
+            let anchorB = await syncAnchor(b)
+            stub.removedByPath.set(["/a": [4]])  // file 4 moved from /a to /b
+            for (enumerator, anchor) in [(a, anchorA), (b, anchorB)] {
+                let scan = await enumerateChanges(enumerator, from: anchor)
+                XCTAssertTrue(Self.isAnchorExpired(scan.error))
+                assertReportsNothing(scan)
+            }
+            try await assertConverges([a, b], rounds: 2)
+        }
+    }
+
+    /// `café` with a composed `é` and with `e` + combining accent are different folders: one's
+    /// anchor expires on the other with no bridge call, and a change in one leaves the other alone.
+    func testComposedAndDecomposedFoldersHaveSeparateEntries() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        try await withPagedMount(port: 41045, stub) { state in
+            let core = makeCore(state)
+            let composed = try core.enumerator(for: folder("/caf\u{e9}"))
+            let decomposed = try core.enumerator(for: folder("/cafe\u{301}"))
+            try await assertConverges([composed, decomposed], rounds: 1)
+            let composedAnchor = await syncAnchor(composed)
+            let decomposedAnchor = await syncAnchor(decomposed)
+            XCTAssertNotEqual(composedAnchor.rawValue, decomposedAnchor.rawValue)
+            let calls = stub.calls.value.count
+            let crossed = await enumerateChanges(decomposed, from: composedAnchor)
+            XCTAssertTrue(Self.isAnchorExpired(crossed.error))
+            XCTAssertEqual(stub.calls.value.count, calls, "an expired anchor costs no bridge call")
+            stub.removedByPath.set(["/cafe\u{301}": [1]])
+            let changed = await enumerateChanges(decomposed, from: decomposedAnchor)
+            XCTAssertTrue(Self.isAnchorExpired(changed.error))
+            let untouched = await enumerateChanges(composed, from: composedAnchor)
+            XCTAssertNil(untouched.error)
+        }
+    }
+
+    /// A listing that completes with a change while a scan is fetching: the scan expires instead
+    /// of reporting, and the folder converges. Two concurrent scans of an unchanged folder both
+    /// finish with the same anchor.
+    func testListingDuringAScanAndConcurrentScans() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        try await withPagedMount(port: 41046, stub) { state in
+            let core = makeCore(state)
+            let scanner = try core.enumerator(for: folder("/assets"))
+            let lister = try core.enumerator(for: folder("/assets"))
+            try await assertConverges([scanner], rounds: 1)
+            let anchor = await syncAnchor(scanner)
+
+            let first = Task { [scanner] in
+                await withCheckedContinuation { continuation in
+                    scanner.enumerateChanges(for: CollectingChangeObserver(continuation: continuation), from: anchor)
+                }
+            }
+            let second = await enumerateChanges(lister, from: anchor)
+            let firstResult = await first.value
+            for result in [firstResult, second] {
+                XCTAssertNil(result.error)
+                XCTAssertEqual(result.nextAnchor?.rawValue, anchor.rawValue)
+                assertReportsNothing(result)
+            }
+
+            let gate = stub.holdNextList(afterRead: true)
+            let held = Task { [scanner] in
+                await withCheckedContinuation { continuation in
+                    scanner.enumerateChanges(for: CollectingChangeObserver(continuation: continuation), from: anchor)
+                }
+            }
+            XCTAssertEqual(gate.entered.wait(timeout: .now() + 10), .success)
+            stub.removed.set([2])
+            _ = try await enumerateAll(lister)  // completes with the change: the generation moves
+            gate.release.signal()
+            let heldResult = await held.value
+            XCTAssertTrue(Self.isAnchorExpired(heldResult.error))
+            assertReportsNothing(heldResult)
+            try await assertConverges([scanner, lister], rounds: 2)
+        }
+    }
+
+    /// The bridge stamps a file still being written with the current time on every listing; that
+    /// alone must not count as a change, or the expiry loop comes back.
+    func testAFileStampedWithANewTimeOnEveryListingDoesNotExpire() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        stub.freshTimes.set(true)
+        try await withPagedMount(port: 41052, stub) { state in
+            let core = makeCore(state)
+            try await assertConverges([try core.enumerator(for: folder("/assets")), try core.enumerator(for: folder("/assets"))], rounds: 3)
+        }
+    }
+
+    /// A listing whose state this cache dropped (too many listings at once) cannot vouch for
+    /// what Finder holds: the next scan expires once, then the folder converges.
+    func testAListingWhoseStateWasDroppedExpiresOnceThenConverges() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        try await withPagedMount(port: 41053, stub) { state in
+            let cache = EnumerationStateCache(maxPendingListings: 1)
+            let tokens = PageTokenTable()
+            let make = {
+                ProviderDirectoryEnumerator(
+                    path: "/assets", connectionState: state, identityStore: ItemIdentityStore(),
+                    stateCache: cache, pageTokens: tokens
+                )
+            }
+            let enumerator = make()
+            try await assertConverges([enumerator], rounds: 1)
+            let anchor = await syncAnchor(enumerator)
+            let first = try await firstPageToken(enumerator)
+            _ = try await firstPageToken(make())   // a second listing pushes out the first one's state
+            stub.removed.set([52])                  // the first listing's page 2 now differs
+            let page2 = await enumeratePage(enumerator, first)
+            XCTAssertNil(page2.error)
+            stub.removed.set([])                    // and the folder goes back to what was recorded
+            let scan = await enumerateChanges(enumerator, from: anchor)
+            XCTAssertTrue(Self.isAnchorExpired(scan.error), "the dropped listing must not be trusted")
+            try await assertConverges([enumerator], rounds: 2)
+        }
+    }
+
+    /// A failed listing during a scan fails it with a retryable error and changes nothing.
+    func testATransientFailureDuringAScanChangesNothing() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        try await withPagedMount(port: 41047, stub) { state in
+            let enumerator = try makeCore(state).enumerator(for: folder("/assets"))
+            try await assertConverges([enumerator], rounds: 1)
+            let anchor = await syncAnchor(enumerator)
+            stub.failOnce.set(["page-2": "EIO"])
+            let failed = await enumerateChanges(enumerator, from: anchor)
+            XCTAssertNotNil(failed.error)
+            XCTAssertFalse(Self.isAnchorExpired(failed.error), "a transient failure must not expire")
+            let retried = await enumerateChanges(enumerator, from: anchor)
+            XCTAssertNil(retried.error)
+            XCTAssertEqual(retried.nextAnchor?.rawValue, anchor.rawValue)
+        }
+    }
+
+    /// After a restart nothing the earlier process issued is accepted, including the literal
+    /// `initial` anchor of older builds and 0.3.1's UUIDs. Each expires once, with no bridge call,
+    /// and the listing Finder then runs gives an anchor that holds.
+    func testAnchorFromAnEarlierProcessExpiresOnceThenHolds() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        try await withPagedMount(port: 41048, stub) { state in
+            let before = try makeCore(state).enumerator(for: folder("/assets"))
+            try await assertConverges([before], rounds: 1)
+            let old = await syncAnchor(before)
+            let restarted = try makeCore(state).enumerator(for: folder("/assets"))
+            let calls = stub.calls.value.count
+            for stale in [old.rawValue, ProviderEnumerationState.initialSyncAnchor, Data(UUID().uuidString.utf8)] {
+                let scan = await enumerateChanges(restarted, from: NSFileProviderSyncAnchor(rawValue: stale))
+                XCTAssertTrue(Self.isAnchorExpired(scan.error))
+            }
+            XCTAssertEqual(stub.calls.value.count, calls, "an expired anchor costs no bridge call")
+            try await assertConverges([restarted], rounds: 3)
+        }
+    }
+
+    /// The folder cap evicts the least recently used folder; its anchor then expires once.
+    func testEvictedFolderAnchorExpiresOnceThenHolds() async throws {
+        let stub = PagedFolderStub(pages: Self.twoPages)
+        try await withPagedMount(port: 41049, stub) { state in
+            let cache = EnumerationStateCache(maxFolders: 2)
+            let make = { (path: String) in
+                ProviderDirectoryEnumerator(path: path, connectionState: state, identityStore: ItemIdentityStore(), stateCache: cache)
+            }
+            let evicted = make("/a")
+            try await assertConverges([evicted], rounds: 1)
+            let anchor = await syncAnchor(evicted)
+            for path in ["/b", "/c"] { _ = await syncAnchor(make(path) as NSFileProviderEnumerator) }
+            let stale = await enumerateChanges(evicted, from: anchor)
+            XCTAssertTrue(Self.isAnchorExpired(stale.error))
+            try await assertConverges([evicted], rounds: 3)
+        }
+    }
+
+    /// A stable folder of more than 100,000 items: the folder's state is one digest, and listing
+    /// then scanning finds it unchanged.
+    func testAHugeStableFolderDoesNotExpire() async throws {
+        var pages: [String: (range: Range<Int>, next: String?)] = [:]
+        let pageSize = 300  // the bridge caps a list response at 64 KB
+        for start in stride(from: 0, to: 100_001, by: pageSize) {
+            let next = start + pageSize < 100_001 ? "p\(start + pageSize)" : nil
+            pages[start == 0 ? "" : "p\(start)"] = (start..<min(start + pageSize, 100_001), next)
+        }
+        let stub = PagedFolderStub(pages: pages)
+        try await withPagedMount(port: 41050, stub) { state in
+            let enumerator = try makeCore(state).enumerator(for: folder("/big"))
+            try await assertConverges([enumerator], rounds: 1)
+        }
+    }
+
+    /// The working set: an unchanged offline list does not expire, on either of two enumerators;
+    /// a change expires once (two concurrent scans included), never reports an item, and converges.
+    func testWorkingSetExpiresOnChangeOnlyAndConverges() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let drive = OfflineDrive()
+        drive.pinned = ["/Projects"]
+        drive.set("/Projects", Self.folder("Projects"))
+        let (core, mountSession) = try makeOfflineCore(drive: drive, dir: dir, port: 41051)
+        defer { try? mountSession.close() }
+        let first = try core.enumerator(for: .workingSet)
+        let second = try core.enumerator(for: .workingSet)
+        try await assertConverges([first, second], rounds: 5)
+
+        let anchor = await syncAnchor(first)
+        drive.pinned = ["/Projects", "/Notes"]
+        drive.set("/Notes", Self.folder("Notes"))
+        drive.set("/Projects", nil)
+        let scans = [first, second].map { enumerator in
+            Task { [enumerator] in
+                await withCheckedContinuation { continuation in
+                    enumerator.enumerateChanges(for: CollectingChangeObserver(continuation: continuation), from: anchor)
+                }
+            }
+        }
+        for scan in scans {
+            let result = await scan.value
+            XCTAssertTrue(Self.isAnchorExpired(result.error))
+            assertReportsNothing(result)
+        }
+        // The system may rescan without listing the working set again: the next scan holds.
+        let next = await syncAnchor(first)
+        let direct = await enumerateChanges(first, from: next)
+        XCTAssertNil(direct.error)
+        try await assertConverges([first, second], rounds: 3)
     }
 
     // MARK: - 4. Cursor Cycles in All Three Loops
@@ -1538,7 +1935,7 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         XCTAssertEqual(refreshedParents.value, [.rootContainer])
     }
 
-    func testFolderChangeEnumerationReportsMovedFileAsUpdateInsteadOfDeletingGlobalId() async throws {
+    func testFolderChangeEnumerationNeverDeletesTheGlobalIdOfAMovedFile() async throws {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = try ConnectionStore(directory: dir)
@@ -1652,15 +2049,12 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
             progress: Progress(totalUnitCount: 1)
         )
 
-        // Refresh /work via enumerateChanges: must NOT delete f:<fileIdA>!
+        // Refresh /work via enumerateChanges: it must never delete f:<fileIdA>. The folder
+        // changed, so the anchor expires and Finder lists /work again.
         let changes = await enumerateChanges(workEnumerator, from: anchorBeforeMove)
-        XCTAssertNil(changes.error)
-        XCTAssertFalse(
-            changes.deleted.contains(reportItem.itemIdentifier),
-            "Moving a file out of /work must not emit didDeleteItems for its global stable ID"
-        )
-        let updatedReport = try XCTUnwrap(changes.updated.first(where: { $0.itemIdentifier == reportItem.itemIdentifier }))
-        XCTAssertEqual(updatedReport.parentItemIdentifier, archiveDirId)
+        XCTAssertEqual((changes.error as NSError?)?.code, NSFileProviderError.syncAnchorExpired.rawValue)
+        XCTAssertTrue(changes.deleted.isEmpty, "a scan never emits didDeleteItems")
+        XCTAssertTrue(changes.updated.isEmpty)
     }
 
     func testCrossFolderMoveConflictSignalsBothSourceAndDestinationParents() async throws {
@@ -1838,12 +2232,11 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         deleted.set(true)
         listedPaths.set([])
         let changes = await enumerateChanges(enumerator, from: anchorBeforeDelete)
-        XCTAssertNil(changes.error)
+        XCTAssertEqual((changes.error as NSError?)?.code, NSFileProviderError.syncAnchorExpired.rawValue)
         XCTAssertEqual(listedPaths.value, ["/work"], "Bulk deletion must not trigger full-drive BFS scans")
-        XCTAssertEqual(
-            Set(changes.deleted.map(\.rawValue)),
-            Set(["f:\(fileIdA)", "f:\(fileIdB)", "f:\(fileIdC)"])
-        )
+        XCTAssertTrue(changes.deleted.isEmpty, "Finder's own re-list removes the files")
+        let relisted = try await enumerateAll(enumerator)
+        XCTAssertTrue(relisted.isEmpty)
     }
 
     // MARK: - Finder Trash with Put Back
@@ -2264,8 +2657,8 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         }
         present.set(false)
         let changes = await enumerateChanges(enumerator, from: anchor)
-        XCTAssertNil(changes.error)
-        XCTAssertEqual(changes.deleted, [NSFileProviderItemIdentifier("f:\(fileIdA)")])
+        XCTAssertEqual((changes.error as NSError?)?.code, NSFileProviderError.syncAnchorExpired.rawValue)
+        XCTAssertEqual(changes.deleted, [])
         XCTAssertTrue(harness.refreshed.value.contains(.trashContainer))
     }
 
@@ -2347,7 +2740,7 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         return try XCTUnwrap(anchor)
     }
 
-    func testWorkingSetReportsOfflineItemsAndOnlyTheChangedOnesWithASmallAnchor() async throws {
+    func testWorkingSetReportsOfflineItemsAndExpiresOnChangeWithASmallAnchor() async throws {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let drive = OfflineDrive()
@@ -2363,27 +2756,30 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         XCTAssertEqual(initial.first?.contentPolicy, .downloadEagerlyAndKeepDownloaded)
         let anchor = try await offlineSyncAnchor(workingSet)
         XCTAssertLessThanOrEqual(anchor.rawValue.count, 500)
+        let unchanged = await enumerateChanges(workingSet, from: anchor)
+        XCTAssertNil(unchanged.error)
+        XCTAssertEqual(unchanged.nextAnchor?.rawValue, anchor.rawValue)
 
         // `offline remove /Projects`, `offline add /Notes/today.md`, and a pin that never existed.
         drive.pinned = ["/Notes/today.md", "/gone"]
         let changes = await enumerateChanges(workingSet, from: anchor)
-        XCTAssertNil(changes.error)
-        XCTAssertEqual(
-            Dictionary(uniqueKeysWithValues: changes.updated.map { ($0.canonicalPath, $0.contentPolicy) }),
-            ["/Projects": .inherited, "/Notes/today.md": .downloadEagerlyAndKeepDownloaded]
-        )
-        XCTAssertEqual(changes.deleted, [])
-        let next = try XCTUnwrap(changes.nextAnchor)
+        XCTAssertEqual((changes.error as NSError?)?.code, NSFileProviderError.syncAnchorExpired.rawValue)
+        XCTAssertEqual(changes.updated.count + changes.deleted.count, 0, "a scan never reports items")
+        // The system rescans: the new pin is listed, and the unpinned folder reads with its
+        // new policy when the system asks for it.
+        let next = try await offlineSyncAnchor(workingSet)
         XCTAssertNotEqual(next.rawValue, anchor.rawValue)
-        let current = try await offlineSyncAnchor(workingSet)
-        XCTAssertEqual(current.rawValue, next.rawValue)
-        // Later lookups see the refreshed list too.
+        let relisted = try await enumerateAll(workingSet)
+        XCTAssertEqual(
+            Dictionary(uniqueKeysWithValues: relisted.map { ($0.canonicalPath, $0.contentPolicy) }),
+            ["/Notes/today.md": .downloadEagerlyAndKeepDownloaded]
+        )
         let item = try await core.item(for: NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/Projects")))
         XCTAssertEqual(item.contentPolicy, .inherited)
 
-        let unchanged = await enumerateChanges(workingSet, from: next)
-        XCTAssertEqual(unchanged.updated.count + unchanged.deleted.count, 0)
-        XCTAssertEqual(unchanged.nextAnchor?.rawValue, next.rawValue)
+        let settled = await enumerateChanges(workingSet, from: next)
+        XCTAssertNil(settled.error)
+        XCTAssertEqual(settled.nextAnchor?.rawValue, next.rawValue)
         // A stale anchor (or one from an older build) forces a full re-enumeration.
         for stale in [anchor.rawValue, ProviderEnumerationState.initialSyncAnchor] {
             let expired = await enumerateChanges(workingSet, from: NSFileProviderSyncAnchor(rawValue: stale))
@@ -2391,7 +2787,7 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         }
     }
 
-    func testTransientStatFailureKeepsTheSnapshotAndTheNextPassReportsTheChange() async throws {
+    func testTransientStatFailureKeepsTheAnchorAndTheNextPassExpires() async throws {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let drive = OfflineDrive()
@@ -2407,18 +2803,18 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         drive.failOnce("/doc.txt")
         let failed = await enumerateChanges(workingSet, from: anchor)
         XCTAssertNotNil(failed.error, "an I/O error must not read as 'deleted'")
+        XCTAssertNotEqual((failed.error as NSError?)?.code, NSFileProviderError.syncAnchorExpired.rawValue)
         XCTAssertEqual(failed.deleted, [])
         let unchangedAnchor = try await offlineSyncAnchor(workingSet)
         XCTAssertEqual(unchangedAnchor.rawValue, anchor.rawValue)
 
         let retried = await enumerateChanges(workingSet, from: anchor)
-        XCTAssertNil(retried.error)
-        XCTAssertEqual(retried.updated.map(\.canonicalPath), ["/doc.txt"])
-        XCTAssertEqual(retried.updated.first?.itemVersion.contentVersion, Data(version2.utf8))
-        XCTAssertEqual(retried.deleted, [])
+        XCTAssertEqual((retried.error as NSError?)?.code, NSFileProviderError.syncAnchorExpired.rawValue)
+        let relisted = try await enumerateAll(workingSet)
+        XCTAssertEqual(relisted.first?.itemVersion.contentVersion, Data(version2.utf8))
     }
 
-    func testWorkingSetReconcilesCreatedReplacedAndRemovedPinnedItems() async throws {
+    func testWorkingSetChangedWhileTheExtensionWasStoppedExpiresAndRelists() async throws {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let fileIdB = "44444444-4444-4444-8444-444444444444"
@@ -2433,28 +2829,32 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         XCTAssertEqual(Set(initial.map(\.canonicalPath)), ["/Folder", "/doc.txt"])
         let anchor = try await offlineSyncAnchor(try core.enumerator(for: .workingSet))
 
+        // A fresh enumerator over the persisted snapshot, as after an extension restart.
+        func restartedWorkingSet() throws -> NSFileProviderEnumerator {
+            try ProviderCore(
+                connectionState: core.connectionState,
+                identityStore: ItemIdentityStore(),
+                domainDisplayName: "Agent Drive",
+                temporaryDirectoryProvider: { dir },
+                offlineSnapshots: OfflineSnapshotStore(storageURL: snapshotURL)
+            ).enumerator(for: .workingSet)
+        }
+        // Unchanged: the anchor from before the restart holds.
+        let unchanged = await enumerateChanges(try restartedWorkingSet(), from: anchor)
+        XCTAssertNil(unchanged.error)
+
         drive.set("/later", Self.folder("later"))                                    // created
         drive.set("/doc.txt", Self.file("doc.txt", id: fileIdB, version: version2))  // replaced
         drive.set("/Folder", nil)                                                    // removed
-
-        // A fresh enumerator over the persisted snapshot, as after an extension restart.
-        let restarted = ProviderCore(
-            connectionState: core.connectionState,
-            identityStore: ItemIdentityStore(),
-            domainDisplayName: "Agent Drive",
-            temporaryDirectoryProvider: { dir },
-            offlineSnapshots: OfflineSnapshotStore(storageURL: snapshotURL)
-        )
-        let changes = await enumerateChanges(try restarted.enumerator(for: .workingSet), from: anchor)
-        XCTAssertNil(changes.error)
-        XCTAssertEqual(Set(changes.updated.map(\.canonicalPath)), ["/later", "/doc.txt"])
+        let restarted = try restartedWorkingSet()
+        let changes = await enumerateChanges(restarted, from: anchor)
+        XCTAssertEqual((changes.error as NSError?)?.code, NSFileProviderError.syncAnchorExpired.rawValue)
+        XCTAssertEqual(changes.updated.count + changes.deleted.count, 0, "a scan never reports items")
+        let relisted = try await enumerateAll(restarted)
+        XCTAssertEqual(Set(relisted.map(\.canonicalPath)), ["/later", "/doc.txt"])
         XCTAssertEqual(
-            changes.updated.first { $0.canonicalPath == "/doc.txt" }?.itemIdentifier.rawValue,
+            relisted.first { $0.canonicalPath == "/doc.txt" }?.itemIdentifier.rawValue,
             "f:\(fileIdB)"
-        )
-        XCTAssertEqual(
-            Set(changes.deleted.map(\.rawValue)),
-            ["f:\(fileIdA)", ItemPath.directoryIdentifier(for: "/Folder")]
         )
     }
 
@@ -2603,11 +3003,25 @@ final class ThreadSafeBox<Value>: @unchecked Sendable {
 
 final class LifecycleStubURLProtocol: URLProtocol {
     nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    /// Answers each request on its own thread, so a request held by a test does not hold the
+    /// others (URLSession starts loading them one at a time).
+    nonisolated(unsafe) static var answersConcurrently = false
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        guard Self.answersConcurrently else { return answer() }
+        let box = UncheckedBox(self)
+        DispatchQueue.global().async { box.value.answer() }
+    }
+
+    private final class UncheckedBox: @unchecked Sendable {
+        let value: LifecycleStubURLProtocol
+        init(_ value: LifecycleStubURLProtocol) { self.value = value }
+    }
+
+    private func answer() {
         do {
             let (response, data) = try XCTUnwrap(Self.handler)(request)
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
