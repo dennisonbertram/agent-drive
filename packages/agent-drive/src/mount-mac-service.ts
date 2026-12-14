@@ -592,6 +592,50 @@ async function removeOwnedAlias(mountpoint: string, deps: MountJobDeps) {
   await rm(mountJobPaths(deps.home).state, { force: true });
 }
 
+/**
+ * Read-only: the launchd state and the installed job if it is ours. Throws when a job or plist
+ * under our label is not ours, or when launchctl cannot tell.
+ */
+export async function inspectMountJob(deps: MountJobDeps) {
+  return await inspectJob(deps);
+}
+
+/** Starts our installed, stopped job again (bootstrap if unloaded, kickstart if loaded). */
+export async function restartMountJob(deps: MountJobDeps): Promise<void> {
+  await withLock(deps, async () => {
+    const { state, job } = await inspectJob(deps);
+    if (!job) throw new Error('No background mount is set up; run `agent-drive mount`.');
+    if (state === 'running') return;
+    const target = `gui/${deps.uid}`;
+    const result =
+      state === 'unloaded'
+        ? await deps.exec(LAUNCHCTL, ['bootstrap', target, mountJobPaths(deps.home).plist])
+        : await deps.exec(LAUNCHCTL, ['kickstart', `${target}/${MOUNT_JOB_LABEL}`]);
+    if (result.code !== 0)
+      throw new Error(
+        `macOS could not restart the background mount (launchctl exited ${result.code}).`,
+      );
+  });
+}
+
+/**
+ * Removes our job when `isStale` says its program is gone, re-checked under the lock so a job
+ * reinstalled meanwhile is kept. Returns whether it removed anything.
+ */
+export async function removeStaleMountJob(
+  deps: MountJobDeps,
+  isStale: (programArguments: string[]) => Promise<boolean>,
+): Promise<boolean> {
+  return await withLock(deps, async () => {
+    const { state, job } = await inspectJob(deps);
+    if (!job || !(await isStale(job.programArguments))) return false;
+    await stopJob(deps, state);
+    await rm(mountJobPaths(deps.home).plist, { force: true });
+    await removeOwnedAlias(job.mountpoint, deps);
+    return true;
+  });
+}
+
 export async function unmountJob(
   mountpoint: string | undefined,
   deps: MountJobDeps,

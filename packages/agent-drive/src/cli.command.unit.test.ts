@@ -869,6 +869,54 @@ describe('mount command validation', () => {
       expect(result.exitCode).toBe(0);
     });
 
+    it('points a failed Finder setup at doctor, but not a credential error', async () => {
+      mockMacMount();
+      const { install } = mockService();
+      install.ensureFinderHelper.mockRejectedValueOnce(
+        new Error('Could not download Agent Drive for Finder.'),
+      );
+      const setup = await onPlatform('darwin', () =>
+        inTerminal(() => cli(['mount'], one, mountIdentity)),
+      );
+      expect(setup.exitCode).toBe(1);
+      expect(setup.err).toBe(
+        'Could not download Agent Drive for Finder.\nRun `agent-drive doctor` to fix this.\n',
+      );
+      const credentials = await onPlatform('darwin', () =>
+        inTerminal(() =>
+          cli(['mount'], one, (path) =>
+            path === 'whoami'
+              ? new Response('{"error":{"code":"unauthorized","message":"Invalid API key."}}', {
+                  status: 401,
+                })
+              : mountIdentity(path),
+          ),
+        ),
+      );
+      expect(credentials.exitCode).toBe(1);
+      expect(credentials.err).not.toContain('doctor');
+    });
+
+    it('doctor prints its checklist or JSON and exits 1 on a problem', async () => {
+      const report = {
+        ok: false,
+        checks: [{ id: 'api-key', status: 'problem', detail: 'No API key.', fix: 'Run login.' }],
+      };
+      const doctor = {
+        defaultDoctorDeps: vi.fn(async () => ({})),
+        runDoctor: vi.fn(async () => report),
+        formatDoctorReport: vi.fn(() => 'problem No API key. Run login.\n'),
+      };
+      vi.doMock('./doctor.js', () => doctor);
+      const text = await cli(['doctor'], one);
+      expect(text.out).toBe('problem No API key. Run login.\n');
+      expect(text.exitCode).toBe(1);
+      expect(doctor.runDoctor).toHaveBeenLastCalledWith({}, { fix: true });
+      const json = await cli(['doctor', '--check', '--json'], one);
+      expect(JSON.parse(json.out)).toEqual(report);
+      expect(doctor.runDoctor).toHaveBeenLastCalledWith({}, { fix: false });
+    });
+
     it('leaves the Linux mount in the foreground even in a terminal', async () => {
       const runLinuxMount = vi.fn(async () => {});
       vi.doMock('./mount.js', () => ({

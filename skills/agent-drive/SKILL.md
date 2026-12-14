@@ -198,7 +198,9 @@ unsupported.
 
 On a Mac terminal, `agent-drive mount` returns once mounted and keeps the drive mounted after the
 terminal closes and at login; check it with `agent-drive mount status --json` (exit 0 when mounted)
-and stop it with `agent-drive unmount`. Agents without a terminal, Linux, and `--foreground` keep
+and stop it with `agent-drive unmount`. If mounting or any command fails, run
+`agent-drive doctor --json`: it fixes what it safely can (Finder app, extension, background mount)
+and gives a one-line `fix` for the rest; `"ok": true` means everything works. Agents without a terminal, Linux, and `--foreground` keep
 the mount in the foreground. Press Ctrl+C once and wait for it to exit cleanly; Linux can be
 unmounted with `fusermount3 -u MOUNTPOINT` if needed. Reads are authenticated ranges pinned to a
 file version, so existing ADRV v1 files remain readable. Saves are version-checked; `fsync` waits

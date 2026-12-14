@@ -109,6 +109,8 @@ claude mcp add agent-drive -- agent-drive mcp
 
 Other MCP clients run the command `agent-drive` with the argument `mcp`. See [MCP server and tools](mcp-tools.md) and [Agent skills](skills.md).
 
+If a mount or command does not work, run `agent-drive doctor`. It checks your key, drive key and mount setup, fixes what it can, and prints the one command to run for anything left.
+
 ## Next steps
 
 - [Connect an agent](connect-an-agent.md): add more agents and limit what they can do.
