@@ -79,7 +79,25 @@ public enum MenuState: Equatable, Sendable {
         }
     }
 
-    public var accessibilityLabel: String { "Agent Drive: \(title)" }
+    /// Read by VoiceOver for the menu bar button, including upload activity.
+    public func accessibilityLabel(uploading count: Int) -> String {
+        guard count > 0 else { return "Agent Drive: \(title)" }
+        var base = title
+        while base.hasSuffix(".") { base.removeLast() }
+        return "Agent Drive: \(base), uploading \(count) \(count == 1 ? "file" : "files")"
+    }
+
+    /// Combines the status with the last failed Mount or Unmount. The failure stays visible until
+    /// the status reaches what the action wanted, or the user acts again or dismisses it.
+    public static func resolve(status: MountStatus, failure: ActionFailure?) -> (MenuState, ActionFailure?) {
+        let state = MenuState(status: status)
+        guard let failure else { return (state, nil) }
+        switch failure.action {
+        case .mount where state.isMounted: return (state, nil)
+        case .unmount where !status.installed: return (state, nil)
+        default: return (.needsAttention(failure.sentence), failure)
+        }
+    }
 
     public func symbolName(uploading: Bool) -> String {
         if uploading { return "externaldrive.badge.icloud" }
@@ -94,6 +112,16 @@ public enum MenuState: Equatable, Sendable {
     public var isMounted: Bool { if case .mounted = self { return true } else { return false } }
 }
 
+public struct ActionFailure: Equatable, Sendable {
+    public enum Action: Sendable { case mount, unmount }
+    public let action: Action
+    public let sentence: String
+    public init(action: Action, sentence: String) {
+        self.action = action
+        self.sentence = sentence
+    }
+}
+
 /// Turns CLI stderr into one short, safe sentence for the menu.
 public enum CLIMessage {
     public static let installCommand = "npm install -g @dennisonbertram/agent-drive"
@@ -102,6 +130,11 @@ public enum CLIMessage {
     public static let enableSentence = "Click Agent Drive in the Finder sidebar and choose Enable."
     public static let updateSentence = "Update the Agent Drive CLI: \(installCommand)"
     public static let stoppedSentence = "The mount stopped. Choose Mount to start it again."
+
+    /// Every string the menu shows goes through this: one line, no escapes, secrets removed.
+    public static func display(_ text: String, limit: Int = 160) -> String {
+        cleanText(text, limit: limit) ?? ""
+    }
 
     public static func needsEnable(_ text: String) -> Bool { text.contains("choose Enable") }
 
@@ -179,7 +212,7 @@ func cleanText(_ text: String, limit: Int) -> String? {
         $0.properties.generalCategory != .control && $0.properties.generalCategory != .format
     }))
     value = value.replacingOccurrences(of: "#k=\\S*", with: "#k=…", options: .regularExpression)
-    value = value.replacingOccurrences(of: "[A-Za-z0-9_+/=]{32,}", with: "…", options: .regularExpression)
+    value = value.replacingOccurrences(of: "[A-Za-z0-9_+/=-]{32,}", with: "…", options: .regularExpression)
     value = value.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     guard !value.isEmpty else { return nil }
     if value.count > limit { value = String(value.prefix(limit - 1)) + "…" }

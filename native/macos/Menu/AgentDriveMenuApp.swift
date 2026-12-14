@@ -6,10 +6,21 @@ import UniformTypeIdentifiers
 // The menu bar item. All drive work goes through the installed `agent-drive` CLI; this app makes
 // no network calls and never reads keys. Logic lives in AgentDriveMenuCore, which has the tests.
 
+private enum Defaults {
+    static let registeredAtLogin = "registeredAtLogin"
+    static let openAtLoginTurnedOff = "openAtLoginTurnedOff"
+}
+
 @main
 @MainActor
 enum AgentDriveMenuMain {
     static func main() {
+        // The Finder helper opens the menu after every mount. If the user turned Open at Login
+        // off, stay quiet then; opening Agent Drive themselves still shows the menu.
+        if CommandLine.arguments.contains("--launched-by-mount"),
+           UserDefaults.standard.bool(forKey: Defaults.openAtLoginTurnedOff) {
+            exit(0)
+        }
         let app = NSApplication.shared
         let controller = MenuController()
         app.delegate = controller
@@ -19,28 +30,55 @@ enum AgentDriveMenuMain {
 }
 
 private struct Transfer {
-    enum Status { case waiting, uploading, done(String), failed(String) }
+    enum Status { case waiting, uploading, done(String), failed(String), cancelled }
     let id = UUID()
     let url: URL
-    let isDirectory: Bool
+    let identity: FileIdentity
+    /// Captured at drop time; every attempt and retry uses this drive.
+    let driveId: String
+    let folder: String
+    /// A folder's reserved remote prefix, kept for retries.
+    var remotePath: String?
     var status: Status = .waiting
+
+    var isPending: Bool {
+        switch status {
+        case .waiting, .uploading: return true
+        default: return false
+        }
+    }
+
+    var canRetry: Bool {
+        switch status {
+        case .failed, .cancelled: return true
+        default: return false
+        }
+    }
 }
 
 @MainActor
 final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate,
     NSDraggingDestination {
+    private static let historyLimit = 50
+    private static let pendingLimit = 500
+
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private var state: MenuState = .stopped
     private var status: MountStatus?
     private var recent: [RecentFile] = []
     private var transfers: [Transfer] = []
+    private var reservedFolderNames: [String: Set<String>] = [:]
+    private var activeUpload: Task<Transfer.Status, Never>?
     private var lastResult: String?
-    private var lastFailure: String?
+    private var failure: ActionFailure?
+    private var loginError: String?
     private var busy: String?
     private var refreshing = false
     private var uploading = false
     private var timer: Timer?
+
+    private var pendingCount: Int { transfers.filter(\.isPending).count }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menu.delegate = self
@@ -66,26 +104,33 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
         let environment: [String: String]
     }
 
+    /// The trusted CLI, or nil after putting the reason in `state`.
     private func locateCLI() -> CLI? {
         let home = NSHomeDirectory()
-        guard let executable = CLILocator.locate(home: home) else { return nil }
-        return CLI(executable: executable, environment: CLIEnvironment.minimal(
-            home: home, user: NSUserName(), temporaryDirectory: NSTemporaryDirectory(),
-            cliDirectory: executable.deletingLastPathComponent().path
-        ))
+        switch CLILocator.locate(home: home) {
+        case let .found(executable, directories):
+            return CLI(executable: URL(fileURLWithPath: executable), environment: CLIEnvironment.minimal(
+                home: home, user: NSUserName(), temporaryDirectory: NSTemporaryDirectory(),
+                pathDirectories: directories
+            ))
+        case let .untrusted(path):
+            state = .needsAttention(
+                "The Agent Drive CLI at \(CLIMessage.display(path, limit: 80)) can be changed by other users, so the menu will not run it."
+            )
+        case .missing:
+            state = .cliMissing
+        }
+        return nil
     }
 
     private func run(
-        _ arguments: [String], timeout: TimeInterval? = 60, useTerminal: Bool = false
+        _ arguments: [String], timeout: TimeInterval? = 60, useTerminal: Bool = false, outputLimit: Int = 256 * 1024
     ) async -> CLIResult? {
-        guard let cli = locateCLI() else {
-            state = .cliMissing
-            return nil
-        }
+        guard let cli = locateCLI() else { return nil }
         do {
             return try await CLIRunner.run(
                 executable: cli.executable, arguments: arguments, environment: cli.environment,
-                timeout: timeout, useTerminal: useTerminal
+                timeout: timeout, outputLimit: outputLimit, useTerminal: useTerminal
             )
         } catch {
             state = .needsAttention("The Agent Drive CLI could not start. \(CLIMessage.updateSentence)")
@@ -100,10 +145,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
         guard let result = await run(CLICommand.status, timeout: 15) else { return render() }
         if let parsed = MountStatus.parse(result.stdout) {
             status = parsed
-            var next = MenuState(status: parsed)
-            if case .stopped = next, let lastFailure { next = .needsAttention(lastFailure) }
-            if next.isMounted { lastFailure = nil }
-            state = next
+            (state, failure) = MenuState.resolve(status: parsed, failure: failure)
         } else {
             state = .needsAttention(CLIMessage.sentence(
                 from: result.stderrText, fallback: "The Agent Drive CLI did not report its status."
@@ -130,14 +172,19 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
     }
 
     private func render() {
-        statusItem.button?.image = symbol(state.symbolName(uploading: uploading), label: state.accessibilityLabel)
-        statusItem.button?.setAccessibilityLabel(state.accessibilityLabel)
-        statusItem.button?.toolTip = lastResult ?? state.title
+        let label = state.accessibilityLabel(uploading: pendingCount)
+        statusItem.button?.image = symbol(state.symbolName(uploading: uploading), label: label)
+        statusItem.button?.setAccessibilityLabel(label)
+        statusItem.button?.toolTip = CLIMessage.display(lastResult ?? state.title)
 
         menu.removeAllItems()
-        menu.addItem(info(busy ?? state.title))
-        if case let .working(detail?) = state, busy == nil { menu.addItem(info(detail)) }
-        if let lastResult { menu.addItem(info(lastResult)) }
+        menu.addItem(info(CLIMessage.display(busy ?? state.title)))
+        if case let .working(detail?) = state, busy == nil { menu.addItem(info(CLIMessage.display(detail))) }
+        if failure != nil, busy == nil {
+            menu.addItem(action("Clear This Message", #selector(clearFailure), symbol: "xmark.circle"))
+        }
+        if let lastResult { menu.addItem(info(CLIMessage.display(lastResult))) }
+        if let loginError { menu.addItem(info(CLIMessage.display(loginError))) }
 
         if state == .cliMissing || state == .needsAttention(CLIMessage.updateSentence) {
             menu.addItem(info(CLIMessage.installCommand))
@@ -186,9 +233,9 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
         }
         if !state.isMounted { submenu.addItem(info("Mount the drive to show files in Finder.")) }
         for file in recent {
-            let item = action(file.name, #selector(revealRecent(_:)))
+            let item = action(CLIMessage.display(file.name, limit: 80), #selector(revealRecent(_:)))
             item.representedObject = file.path
-            item.toolTip = file.path
+            item.toolTip = CLIMessage.display(file.path, limit: 300)
             item.image = fileIcon(file.name)
             item.isEnabled = state.isMounted
             submenu.addItem(item)
@@ -203,6 +250,11 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
             submenu.addItem(info("Drop files on the menu bar icon to upload them."))
             return submenu
         }
+        if let active = transfers.first(where: { if case .uploading = $0.status { return true }; return false }) {
+            let name = CLIMessage.display(active.url.lastPathComponent, limit: 60)
+            submenu.addItem(action("Cancel Upload of \(name)", #selector(cancelUpload), symbol: "stop.circle"))
+            submenu.addItem(.separator())
+        }
         for transfer in transfers.suffix(10).reversed() {
             let name = transfer.url.lastPathComponent
             let line: String
@@ -211,10 +263,11 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
             case .uploading: line = "\(name): uploading…"
             case let .done(remote): line = "\(name): uploaded to \(remote)"
             case let .failed(sentence): line = "\(name): \(sentence)"
+            case .cancelled: line = "\(name): cancelled"
             }
-            submenu.addItem(info(line, enabled: true))
+            submenu.addItem(info(CLIMessage.display(line), enabled: true))
         }
-        if transfers.contains(where: { if case .failed = $0.status { return true }; return false }) {
+        if transfers.contains(where: \.canRetry) {
             submenu.addItem(.separator())
             submenu.addItem(action("Retry Failed Uploads", #selector(retryFailed), symbol: "arrow.clockwise"))
         }
@@ -224,38 +277,54 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
     // MARK: Actions
 
     @objc private func openDrive() {
-        guard let mountpoint = status?.mountpoint else { return }
-        NSWorkspace.shared.open(URL(fileURLWithPath: mountpoint, isDirectory: true))
+        guard let mountpoint = status?.mountpoint,
+              let folder = FinderLocation.driveFolder(mountpoint: mountpoint, home: NSHomeDirectory()),
+              let finder = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.finder")
+        else {
+            lastResult = "The drive folder could not be found. Choose Mount to set it up again."
+            return render()
+        }
+        NSWorkspace.shared.open([folder], withApplicationAt: finder, configuration: NSWorkspace.OpenConfiguration())
     }
 
     @objc private func revealRecent(_ sender: NSMenuItem) {
         guard let path = sender.representedObject as? String, let mountpoint = status?.mountpoint,
-              let url = RecentFiles.localURL(for: path, mountpoint: mountpoint)
+              let url = FinderLocation.file(path: path, mountpoint: mountpoint, home: NSHomeDirectory())
         else { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
     @objc private func mount() {
-        Task { await perform("Mounting…", CLICommand.mount(driveId: status?.driveId), timeout: 180, useTerminal: true) }
+        Task {
+            await perform(.mount, "Mounting…", CLICommand.mount(driveId: status?.driveId), timeout: 180, useTerminal: true)
+        }
     }
 
     @objc private func unmount() {
-        Task { await perform("Unmounting…", CLICommand.unmount, timeout: 60, useTerminal: false) }
+        Task { await perform(.unmount, "Unmounting…", CLICommand.unmount, timeout: 60, useTerminal: false) }
     }
 
-    private func perform(_ progress: String, _ arguments: [String], timeout: TimeInterval, useTerminal: Bool) async {
+    private func perform(
+        _ kind: ActionFailure.Action, _ progress: String, _ arguments: [String],
+        timeout: TimeInterval, useTerminal: Bool
+    ) async {
         busy = progress
-        lastFailure = nil
+        failure = nil
         state = .working(detail: nil)
         render()
         let result = await run(arguments, timeout: timeout, useTerminal: useTerminal)
         busy = nil
         if let result, result.exitCode != 0 || result.timedOut {
-            lastFailure = result.timedOut
-                ? "The command took too long. Choose Mount to try again."
-                : CLIMessage.sentence(from: result.stderrText, fallback: "The command failed.")
+            failure = ActionFailure(action: kind, sentence: result.timedOut
+                ? "The command took too long. Try again."
+                : CLIMessage.sentence(from: result.stderrText, fallback: "The command failed."))
         }
         await refreshStatus()
+    }
+
+    @objc private func clearFailure() {
+        failure = nil
+        Task { await refreshStatus() }
     }
 
     @objc private func copyInstallCommand() {
@@ -268,42 +337,86 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
+        panel.resolvesAliases = false
         panel.prompt = "Upload"
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK { enqueue(panel.urls) }
     }
 
     @objc private func retryFailed() {
-        for index in transfers.indices {
-            if case .failed = transfers[index].status { transfers[index].status = .waiting }
+        for index in transfers.indices where transfers[index].canRetry {
+            transfers[index].status = .waiting
         }
         processUploads()
     }
 
+    @objc private func cancelUpload() { activeUpload?.cancel() }
+
     @objc private func toggleLogin() {
         let service = SMAppService.mainApp
-        if service.status == .enabled { try? service.unregister() } else { try? service.register() }
+        do {
+            if service.status == .enabled {
+                try service.unregister()
+                UserDefaults.standard.set(true, forKey: Defaults.openAtLoginTurnedOff)
+            } else {
+                try service.register()
+                UserDefaults.standard.set(false, forKey: Defaults.openAtLoginTurnedOff)
+            }
+            loginError = nil
+        } catch {
+            loginError = "Open at Login could not be changed: \(error.localizedDescription)"
+        }
         render()
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
 
-    /// Open at login by default, once; turning it off later is respected.
+    /// Open at login by default. The flag is saved only once registration works, so a failure is
+    /// shown and tried again next launch; turning it off later is respected.
     private func registerAtLoginOnce() {
-        let key = "registeredAtLogin"
-        guard !UserDefaults.standard.bool(forKey: key) else { return }
-        UserDefaults.standard.set(true, forKey: key)
-        try? SMAppService.mainApp.register()
+        guard !UserDefaults.standard.bool(forKey: Defaults.registeredAtLogin) else { return }
+        do {
+            try SMAppService.mainApp.register()
+            UserDefaults.standard.set(true, forKey: Defaults.registeredAtLogin)
+        } catch {
+            loginError = "Open at Login could not be turned on: \(error.localizedDescription)"
+        }
     }
 
     // MARK: Uploads
 
     private func enqueue(_ urls: [URL]) {
-        for url in urls where url.isFileURL {
-            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            transfers.append(Transfer(url: url, isDirectory: isDirectory == true))
+        guard let driveId = status?.driveId else {
+            lastResult = "Mount the drive first so uploads know which drive to use."
+            return render()
         }
-        if transfers.count > 50 { transfers.removeFirst(transfers.count - 50) }
+        let folder = CLICommand.uploadFolder(date: Date())
+        var rejected: [String] = []
+        var skipped = 0
+        for url in urls where url.isFileURL {
+            guard pendingCount < Self.pendingLimit else {
+                skipped += 1
+                continue
+            }
+            switch FileIdentity.capture(url.path) {
+            case let .success(identity):
+                transfers.append(Transfer(url: url, identity: identity, driveId: driveId, folder: folder))
+            case let .failure(rejection):
+                rejected.append(rejection.sentence)
+            }
+        }
+        // Trim only finished history; pending uploads are never dropped.
+        var finished = transfers.filter { !$0.isPending }.count
+        transfers.removeAll { transfer in
+            guard !transfer.isPending, finished > Self.historyLimit else { return false }
+            finished -= 1
+            return true
+        }
+        if skipped > 0 {
+            lastResult = "Skipped \(skipped) \(skipped == 1 ? "item" : "items"): at most \(Self.pendingLimit) uploads can wait at once."
+        } else if let first = rejected.first {
+            lastResult = rejected.count == 1 ? first : "\(first) \(rejected.count - 1) more were not uploaded."
+        }
         processUploads()
     }
 
@@ -315,12 +428,18 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
             while let index = transfers.firstIndex(where: { if case .waiting = $0.status { return true }; return false }) {
                 transfers[index].status = .uploading
                 render()
-                let id = transfers[index].id
-                let outcome = await upload(transfers[index])
-                if let current = transfers.firstIndex(where: { $0.id == id }) { transfers[current].status = outcome }
+                let transfer = transfers[index]
+                let task = Task { await upload(transfer) }
+                activeUpload = task
+                let outcome = await task.value
+                activeUpload = nil
+                guard let current = transfers.firstIndex(where: { $0.id == transfer.id }) else { continue }
+                transfers[current].status = outcome
+                let name = transfer.url.lastPathComponent
                 switch outcome {
-                case let .done(remote): lastResult = "Uploaded \(transfers.first { $0.id == id }?.url.lastPathComponent ?? "file") to \(remote)."
-                case let .failed(sentence): lastResult = "Upload failed: \(sentence)"
+                case let .done(remote): lastResult = "Uploaded \(name) to \(remote)."
+                case let .failed(sentence): lastResult = "Upload of \(name) failed: \(sentence)"
+                case .cancelled: lastResult = "Upload of \(name) cancelled."
                 default: break
                 }
                 render()
@@ -331,22 +450,58 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
     }
 
     private func upload(_ transfer: Transfer) async -> Transfer.Status {
-        let now = Date()
+        // Re-check right before the CLI reads the item: no swapped files, links or changes.
+        if let changed = transfer.identity.changeSentence(at: transfer.url.path) { return .failed(changed) }
+        let timeout = UploadTimeout.seconds(bytes: transfer.identity.size, isDirectory: transfer.identity.isDirectory)
+        if transfer.identity.isDirectory { return await uploadFolder(transfer, timeout: timeout) }
         for attempt in 1...5 {
-            let plan = CLICommand.upload(
-                localPath: transfer.url.path, isDirectory: transfer.isDirectory,
-                date: now, driveId: status?.driveId, attempt: attempt
-            )
-            guard let result = await run(plan.arguments, timeout: nil) else {
-                return .failed(MenuState.cliMissing.title)
-            }
-            if result.exitCode == 0 { return .done((plan.remotePath as NSString).deletingLastPathComponent) }
-            let text = result.stderrText.isEmpty ? String(decoding: result.stdout, as: UTF8.self) : result.stderrText
-            if transfer.isDirectory || !CLIMessage.isConflict(text) {
-                return .failed(CLIMessage.sentence(from: text, fallback: "The upload failed."))
+            if Task.isCancelled { return .cancelled }
+            let remote = "\(transfer.folder)/\(CLICommand.uploadName(localPath: transfer.url.path, attempt: attempt))"
+            guard let arguments = CLICommand.upload(
+                localPath: transfer.url.path, isDirectory: false, remotePath: remote, driveId: transfer.driveId
+            ) else { return .failed("The drive ID is not valid.") }
+            guard let result = await run(arguments, timeout: timeout) else { return .failed(CLIMessage.display(state.title)) }
+            if result.cancelled { return .cancelled }
+            if result.timedOut { return .failed("The upload took too long and was stopped.") }
+            if result.exitCode == 0 { return .done(transfer.folder) }
+            if !CLIMessage.isConflict(result.stderrText) {
+                return .failed(CLIMessage.sentence(from: result.stderrText, fallback: "The upload failed."))
             }
         }
         return .failed("A file with this name already exists in today's uploads folder.")
+    }
+
+    /// Each folder drop gets its own prefix, reserved before the first attempt and kept for retries.
+    private func uploadFolder(_ transfer: Transfer, timeout: TimeInterval) async -> Transfer.Status {
+        var remote = transfer.remotePath
+        if remote == nil {
+            guard let list = CLICommand.listFolder(transfer.folder, driveId: transfer.driveId) else {
+                return .failed("The drive ID is not valid.")
+            }
+            guard let result = await run(list, timeout: 60, outputLimit: 4 * 1024 * 1024) else {
+                return .failed(CLIMessage.display(state.title))
+            }
+            if result.cancelled { return .cancelled }
+            guard result.exitCode == 0, let existing = CLICommand.names(inListing: result.stdout) else {
+                return .failed(CLIMessage.sentence(
+                    from: result.stderrText, fallback: "Today's uploads folder could not be checked."
+                ))
+            }
+            let reserved = reservedFolderNames[transfer.folder, default: []]
+            let name = CLICommand.freeFolderName(localPath: transfer.url.path, existing: existing, reserved: reserved)
+            reservedFolderNames[transfer.folder, default: []].insert(name)
+            remote = "\(transfer.folder)/\(name)"
+            if let index = transfers.firstIndex(where: { $0.id == transfer.id }) { transfers[index].remotePath = remote }
+        }
+        guard let remote, let arguments = CLICommand.upload(
+            localPath: transfer.url.path, isDirectory: true, remotePath: remote, driveId: transfer.driveId
+        ) else { return .failed("The drive ID is not valid.") }
+        guard let result = await run(arguments, timeout: timeout) else { return .failed(CLIMessage.display(state.title)) }
+        if result.cancelled { return .cancelled }
+        if result.timedOut { return .failed("The upload took too long and was stopped.") }
+        if result.exitCode == 0 { return .done(remote) }
+        let text = result.stderrText.isEmpty ? String(decoding: result.stdout, as: UTF8.self) : result.stderrText
+        return .failed(CLIMessage.sentence(from: text, fallback: "The upload failed."))
     }
 
     // MARK: Drop on the status item

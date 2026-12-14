@@ -193,6 +193,9 @@ case "$mode" in
       -exportOptionsPlist "$export_options" \
       -exportPath "$export_path"
 
+    # The menu app sets SKIP_INSTALL, so the archive holds exactly one app.
+    archived_apps="$(/bin/ls "$archive_path/Products/Applications")"
+    [[ "$archived_apps" == 'Agent Drive.app' ]] || fail "the archive must contain only Agent Drive.app, found: $archived_apps"
     app_path="$export_path/Agent Drive.app"
     assert_app_bundle "$app_path"
     /usr/bin/codesign --verify --deep --strict --verbose=2 "$app_path"

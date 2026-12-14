@@ -66,9 +66,31 @@ final class MenuStateTests: XCTestCase {
         XCTAssertEqual(MenuState.needsAttention("x").symbolName(uploading: false), "externaldrive.badge.exclamationmark")
         XCTAssertEqual(MenuState.cliMissing.symbolName(uploading: false), "externaldrive.badge.exclamationmark")
         XCTAssertEqual(MenuState.cliMissing.title, "Install the Agent Drive CLI to use this menu.")
-        for state in [mounted, .stopped, .working(detail: nil), .needsAttention("x"), .cliMissing] {
-            XCTAssertTrue(state.accessibilityLabel.hasPrefix("Agent Drive: "))
-        }
+        XCTAssertEqual(mounted.accessibilityLabel(uploading: 0), "Agent Drive: Research is mounted")
+        XCTAssertEqual(mounted.accessibilityLabel(uploading: 1), "Agent Drive: Research is mounted, uploading 1 file")
+        XCTAssertEqual(mounted.accessibilityLabel(uploading: 2), "Agent Drive: Research is mounted, uploading 2 files")
+        XCTAssertEqual(MenuState.needsAttention("Log in first.").accessibilityLabel(uploading: 3),
+                       "Agent Drive: Needs attention: Log in first, uploading 3 files")
+        XCTAssertEqual(MenuState.stopped.accessibilityLabel(uploading: 0), "Agent Drive: Not mounted")
+    }
+
+    func testAFailedActionStaysVisibleUntilItsGoalIsReached() {
+        let mountFailed = ActionFailure(action: .mount, sentence: "The drive key was revoked.")
+        let stopped = status(installed: false, running: false)
+        XCTAssertEqual(MenuState.resolve(status: stopped, failure: mountFailed).0,
+                       .needsAttention("The drive key was revoked."))
+        XCTAssertEqual(MenuState.resolve(status: stopped, failure: mountFailed).1, mountFailed)
+        XCTAssertEqual(MenuState.resolve(status: status(running: true), failure: mountFailed).0,
+                       .needsAttention("The drive key was revoked."))
+        let mounted = MenuState.resolve(status: status(mounted: true), failure: mountFailed)
+        XCTAssertEqual(mounted.0, .mounted(driveName: "Research", mountpoint: "/Users/a/AgentDrive"))
+        XCTAssertNil(mounted.1)
+
+        let unmountFailed = ActionFailure(action: .unmount, sentence: "Another mount is running.")
+        XCTAssertEqual(MenuState.resolve(status: status(mounted: true), failure: unmountFailed).0,
+                       .needsAttention("Another mount is running."))
+        XCTAssertNil(MenuState.resolve(status: stopped, failure: unmountFailed).1)
+        XCTAssertEqual(MenuState.resolve(status: stopped, failure: nil).0, .stopped)
     }
 }
 
@@ -86,26 +108,13 @@ final class CLILocatorTests: XCTestCase {
         XCTAssertTrue(candidates.allSatisfy { $0.hasPrefix("/") })
     }
 
-    func testLocateReturnsFirstExecutableCandidate() throws {
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: home) }
-        let bin = home.appendingPathComponent(".volta/bin")
-        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
-        let cli = bin.appendingPathComponent("agent-drive")
-        try Data("#!/bin/sh\n".utf8).write(to: cli)
-        XCTAssertNil(CLILocator.locate(home: home.path, systemDirectories: []))
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
-        XCTAssertEqual(CLILocator.locate(home: home.path, systemDirectories: [])?.path, cli.path)
-    }
-
-    func testMinimalEnvironmentCarriesNoSecretsAndFindsNodeNextToTheCLI() {
+    func testMinimalEnvironmentCarriesNoSecretsAndUsesOnlyTheGivenDirectories() {
         let env = CLIEnvironment.minimal(
             home: "/Users/a", user: "a", temporaryDirectory: "/tmp/x/",
-            cliDirectory: "/Users/a/.nvm/versions/node/v24.15.0/bin"
+            pathDirectories: ["/Users/a/.nvm/versions/node/v24.15.0/bin", "/usr/bin", "/bin"]
         )
         XCTAssertEqual(Set(env.keys), ["HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "NO_COLOR"])
-        XCTAssertTrue(env["PATH"]!.hasPrefix("/Users/a/.nvm/versions/node/v24.15.0/bin:"))
-        XCTAssertFalse(env.keys.contains { $0.hasPrefix("AGENT_DRIVE") })
+        XCTAssertEqual(env["PATH"], "/Users/a/.nvm/versions/node/v24.15.0/bin:/usr/bin:/bin")
     }
 }
 
@@ -123,51 +132,55 @@ final class CLICommandTests: XCTestCase {
     }
 
     func testFileUploadGoesToTodaysUploadsFolderAsOneArgument() {
-        let plan = CLICommand.upload(
-            localPath: "/Users/a/My Report; $(rm -rf ~).pdf", isDirectory: false,
-            date: date, timeZone: utc, driveId: "drv_1", attempt: 1
-        )
-        XCTAssertEqual(plan.remotePath, "/uploads/2026-12-13/My Report; $(rm -rf ~).pdf")
-        XCTAssertEqual(plan.arguments, [
-            "put", "/Users/a/My Report; $(rm -rf ~).pdf",
-            "/uploads/2026-12-13/My Report; $(rm -rf ~).pdf", "--drive", "drv_1",
-        ])
+        let folder = CLICommand.uploadFolder(date: date, timeZone: utc)
+        XCTAssertEqual(folder, "/uploads/2026-12-13")
+        let local = "/Users/a/My Report; $(rm -rf ~).pdf"
+        let remote = "\(folder)/\(CLICommand.uploadName(localPath: local, attempt: 1))"
+        XCTAssertEqual(remote, "/uploads/2026-12-13/My Report; $(rm -rf ~).pdf")
+        XCTAssertEqual(CLICommand.upload(localPath: local, isDirectory: false, remotePath: remote, driveId: "drv_1"),
+                       ["put", local, remote, "--drive", "drv_1"])
+        XCTAssertEqual(CLICommand.listFolder(folder, driveId: "drv_1"),
+                       ["ls", "--folder", "/uploads/2026-12-13", "--all", "--drive", "drv_1"])
     }
 
-    func testRetryAfterConflictPicksANumberedName() {
-        let plan = CLICommand.upload(
-            localPath: "/Users/a/notes.tar.gz", isDirectory: false,
-            date: date, timeZone: utc, driveId: nil, attempt: 3
-        )
-        XCTAssertEqual(plan.remotePath, "/uploads/2026-12-13/notes 3.tar.gz")
-        XCTAssertEqual(plan.arguments, ["put", "/Users/a/notes.tar.gz", "/uploads/2026-12-13/notes 3.tar.gz"])
-        let dotfile = CLICommand.upload(
-            localPath: "/Users/a/.env", isDirectory: false, date: date, timeZone: utc, driveId: nil, attempt: 2
-        )
-        XCTAssertEqual(dotfile.remotePath, "/uploads/2026-12-13/.env 2")
+    func testNumberedNames() {
+        XCTAssertEqual(CLICommand.uploadName(localPath: "/Users/a/notes.tar.gz", attempt: 3), "notes 3.tar.gz")
+        XCTAssertEqual(CLICommand.uploadName(localPath: "/Users/a/.env", attempt: 2), ".env 2")
+        XCTAssertEqual(CLICommand.uploadName(localPath: "/Users/a/Project\\X", attempt: 1), "Project_X")
     }
 
-    func testFolderUploadUsesBackupWithAPrefix() {
-        let plan = CLICommand.upload(
-            localPath: "/Users/a/Project\\X", isDirectory: true,
-            date: date, timeZone: utc, driveId: "drv_1", attempt: 1
+    func testFolderUploadUsesBackupWithItsOwnPrefix() {
+        XCTAssertEqual(
+            CLICommand.upload(localPath: "/Users/a/Project", isDirectory: true,
+                              remotePath: "/uploads/2026-12-13/Project 2", driveId: "drv_1"),
+            ["backup", "/Users/a/Project", "--prefix", "/uploads/2026-12-13/Project 2", "--drive", "drv_1"]
         )
-        XCTAssertEqual(plan.remotePath, "/uploads/2026-12-13/Project_X")
-        XCTAssertEqual(plan.arguments, [
-            "backup", "/Users/a/Project\\X", "--prefix", "/uploads/2026-12-13/Project_X", "--drive", "drv_1",
-        ])
+        let listing = Data(#"{"items":[{"kind":"folder","path":"/uploads/d/Project","items":2},{"path":"/uploads/d/Project 2.txt"}],"nextCursor":null}"#.utf8)
+        let existing = try! XCTUnwrap(CLICommand.names(inListing: listing))
+        XCTAssertEqual(existing, ["Project", "Project 2.txt"])
+        XCTAssertEqual(CLICommand.freeFolderName(localPath: "/a/Project", existing: existing, reserved: []), "Project 2")
+        XCTAssertEqual(CLICommand.freeFolderName(localPath: "/a/Project", existing: existing, reserved: ["Project 2"]),
+                       "Project 3")
+        XCTAssertEqual(CLICommand.freeFolderName(localPath: "/a/New", existing: existing, reserved: []), "New")
+        XCTAssertNil(CLICommand.names(inListing: Data("oops".utf8)))
     }
 
     func testUploadDateUsesTheLocalCalendarDay() {
-        let plan = CLICommand.upload(
-            localPath: "/a/b.txt", isDirectory: false, date: date,
-            timeZone: TimeZone(identifier: "Asia/Tokyo")!, driveId: nil, attempt: 1
-        )
-        XCTAssertEqual(plan.remotePath, "/uploads/2026-12-14/b.txt")
+        XCTAssertEqual(CLICommand.uploadFolder(date: date, timeZone: TimeZone(identifier: "Asia/Tokyo")!),
+                       "/uploads/2026-12-14")
     }
 
-    func testInvalidDriveIdIsNeverPassed() {
+    func testUploadsNeverRunWithoutAValidDrive() {
         XCTAssertEqual(CLICommand.mount(driveId: "--key-file=/x"), ["mount"])
+        XCTAssertNil(CLICommand.upload(localPath: "/a", isDirectory: false, remotePath: "/uploads/d/a", driveId: ""))
+        XCTAssertNil(CLICommand.upload(localPath: "/a", isDirectory: false, remotePath: "/uploads/d/a", driveId: "-x"))
+        XCTAssertNil(CLICommand.listFolder("/uploads/d", driveId: "../x"))
+    }
+
+    func testTimeoutScalesWithSize() {
+        XCTAssertEqual(UploadTimeout.seconds(bytes: 0, isDirectory: false), 600)
+        XCTAssertEqual(UploadTimeout.seconds(bytes: 1024 * 1024 * 1024, isDirectory: false), 600 + 8192)
+        XCTAssertEqual(UploadTimeout.seconds(bytes: 0, isDirectory: true), 4 * 3600)
     }
 }
 

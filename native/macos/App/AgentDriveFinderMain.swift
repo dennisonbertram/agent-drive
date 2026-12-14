@@ -3,13 +3,14 @@ import Darwin
 import Dispatch
 import FileProvider
 import Foundation
+import Security
 
 @main
 enum AgentDriveFinder {
     static func main() async {
         // Opened from Finder or Spotlight: show the menu bar item and exit.
         if CommandLine.arguments.count == 1 {
-            await openMenuBarApp()
+            await openMenuBarApp(launchedByMount: false)
             exit(0)
         }
         do {
@@ -45,7 +46,7 @@ enum AgentDriveFinder {
                     FileHandle.standardOutput.write(output)
                     FileHandle.standardOutput.write(Data([0x0a]))
                     // Each real mount (including the login-time one) brings up the menu bar item.
-                    if request.temporaryDomain != true { Task { await openMenuBarApp() } }
+                    if request.temporaryDomain != true { Task { await openMenuBarApp(launchedByMount: true) } }
                 }
                 try await finishDomain(registered, temporaryDomain: request.temporaryDomain, session: session)
                 registration = nil
@@ -65,15 +66,39 @@ enum AgentDriveFinder {
         }
     }
 
-    /// Opens the embedded menu bar app without activating it. Best effort: the mount never depends on it.
-    private static func openMenuBarApp() async {
+    /// Opens the embedded menu bar app without activating it, only if it is signed for this
+    /// helper's own team with the menu app's bundle ID. Best effort: the mount never depends on it.
+    /// A mount-triggered launch says so, so the menu app can stay quiet when Open at Login is off.
+    private static func openMenuBarApp(launchedByMount: Bool) async {
         let menuApp = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Library/LoginItems/Agent Drive Menu.app", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: menuApp.path) else { return }
+            .appendingPathComponent(MenuAppRequirement.relativePath, isDirectory: true)
+        guard FileManager.default.fileExists(atPath: menuApp.path), menuAppIsGenuine(menuApp) else { return }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
         configuration.addsToRecentItems = false
+        if launchedByMount { configuration.arguments = ["--launched-by-mount"] }
         _ = try? await NSWorkspace.shared.openApplication(at: menuApp, configuration: configuration)
+    }
+
+    private static func menuAppIsGenuine(_ url: URL) -> Bool {
+        var me: SecCode?
+        var myStatic: SecStaticCode?
+        var info: CFDictionary?
+        guard SecCodeCopySelf([], &me) == errSecSuccess, let me,
+              SecCodeCopyStaticCode(me, [], &myStatic) == errSecSuccess, let myStatic,
+              SecCodeCopySigningInformation(myStatic, SecCSFlags(rawValue: kSecCSSigningInformation), &info)
+                == errSecSuccess,
+              let team = (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String,
+              let text = MenuAppRequirement.requirement(teamIdentifier: team)
+        else { return false }
+        var requirement: SecRequirement?
+        var code: SecStaticCode?
+        guard SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess,
+              let requirement,
+              SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code
+        else { return false }
+        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode)
+        return SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
     }
 
     private static func registerDomain(

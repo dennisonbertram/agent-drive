@@ -104,5 +104,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: xyz.agentdrive.finder.menu
         PRODUCT_NAME: 'Agent Drive Menu'
         EXECUTABLE_NAME: AgentDriveMenu
+        # Embedded in Agent Drive.app only; an archive must contain a single top-level app.
+        SKIP_INSTALL: YES
         SWIFT_VERSION: '6.0'
         MACOSX_DEPLOYMENT_TARGET: '13.0'
