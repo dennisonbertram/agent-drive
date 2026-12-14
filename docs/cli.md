@@ -120,6 +120,9 @@ Drive commands accept an optional `--drive ID`. If you leave it out, the CLI use
 | `share list`          | List share links (optionally filtered by `--path`).          | [Share links](sharing.md)                                    |
 | `share revoke`        | Revoke a share link.                                         | [Share links](sharing.md)                                    |
 | `share get`           | Download and decrypt a public share URL without auth.        | [Share links](sharing.md)                                    |
+| `request create`      | Create a link anyone can use to send you encrypted files.    | [File request links](requests.md)                            |
+| `request list`        | List file request links and how many files each received.    | [File request links](requests.md)                            |
+| `request revoke`      | Turn off a file request link.                                | [File request links](requests.md)                            |
 | `sync`                | Upload a folder (upload-only).                               | [Files, versions and sync](files-and-sync.md)                |
 | `backup`              | Back up a folder.                                            | [Files, versions and sync](files-and-sync.md)                |
 | `grant`               | Offer this machine's drive key to a new agent's login.       | [Connect an agent](connect-an-agent.md)                      |
@@ -676,6 +679,14 @@ agent-drive share get URL [LOCAL] [--output FILE|-] [--api URL]
 ```
 
 `--expires-in` accepts a number plus `m`, `h` or `d`, between 2 minutes and 30 days. Without it the link lasts 7 days. `share` prints `id`, `path`, `versionId`, `expiresAt` and `url`. The URL contains the file key after `#k=`; treat it as a secret. See [Share links](sharing.md).
+
+```sh
+agent-drive request create [--drive ID] [--path /inbox] [--expires-in 7d] [--max-size 100M] [--max-files 20] [--max-total 1G]
+agent-drive request list [--drive ID] [--limit N] [--cursor C] [--all]
+agent-drive request revoke REQUEST_ID [--drive ID]
+```
+
+`request create` prints one `url` that anyone can use to send files into `--path` without an account; each file is encrypted in the sender's browser for this drive only. Sizes take `K`, `M` or `G` (binary units). The key needs `read`, `write` and `share` on the drive. See [File request links](requests.md).
 
 ## Sync and backup
 

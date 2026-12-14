@@ -42,6 +42,13 @@
     "section": "Guides"
   },
   {
+    "slug": "requests",
+    "file": "requests.md",
+    "title": "File request links",
+    "summary": "Create a link anyone can use to send you files, encrypted in their browser for you only.",
+    "section": "Guides"
+  },
+  {
     "slug": "sandboxes",
     "file": "sandboxes.md",
     "title": "Using Agent Drive in sandboxes",
