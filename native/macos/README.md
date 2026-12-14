@@ -12,7 +12,7 @@ Requires macOS 13 or later. After [login](../../docs/connect-an-agent.md), run:
 agent-drive mount
 ```
 
-The CLI uses an installed app only if its signature matches the official team; otherwise it installs the released app into `~/Applications` and turns on the extension. It then mounts at `~/AgentDrive`. Locally signed builds are refused unless `AGENT_DRIVE_FINDER_HELPER` points at their `Contents/MacOS/AgentDriveFinder`.
+The CLI uses an installed app only if its signature matches the official team; otherwise it installs the released app into `~/Applications` and turns on the extension. It then mounts at `~/AgentDrive`. The mount runs from the per-user LaunchAgent `xyz.agentdrive.mount`, so it survives closing the terminal and returns at login; `agent-drive mount status` checks it and `agent-drive unmount` removes it. Use `agent-drive mount --foreground` to keep the mount in the terminal while testing a build. Locally signed builds are refused unless `AGENT_DRIVE_FINDER_HELPER` points at their `Contents/MacOS/AgentDriveFinder`.
 
 ### Publishing a new release
 

@@ -2,9 +2,9 @@
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { AgentDriveClient, AgentDriveApiError, isValidApiToken, publicOutput } from './client.js';
 import { decodeDriveKey, generateDriveKey } from './crypto.js';
@@ -153,6 +153,8 @@ function parse(raw: string[]) {
       path: { type: 'string' },
       'if-source-version': { type: 'string' },
       'if-dest-version': { type: 'string' },
+      foreground: { type: 'boolean' },
+      json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
     allowPositionals: true,
@@ -276,6 +278,8 @@ async function connect(
 // Set by connect() when no --drive was given and no single default exists.
 let missingDrive: string | undefined;
 let defaultDrive: string | undefined;
+/** Set once `mount` has passed its key and permission checks; see the background-job exit code. */
+let mountPreflightDone = false;
 
 /** Forced account-key seal after login/grant/import put drive keys on this machine. */
 function sealAfterKeyChange(connection: Awaited<ReturnType<typeof resolveConnection>>) {
@@ -559,6 +563,36 @@ async function run(command: string, raw: string[]) {
     return;
   }
   const args = parse(raw);
+  // The macOS background mount (a LaunchAgent): `unmount` and `mount status` manage it.
+  if (command === 'unmount') {
+    validateCommandOptions('unmount', args, [], { helpTopic: 'unmount' });
+    if (args.positionals.length > 1) throw new Error('Usage: unmount [MOUNTPOINT]');
+    if (process.platform !== 'darwin')
+      throw new Error(
+        '`agent-drive unmount` stops the macOS background mount; on Linux, stop `agent-drive mount` with Ctrl-C.',
+      );
+    const target = args.positionals[0];
+    const service = await import('./mount-mac-service.js');
+    process.stdout.write(
+      `${await service.unmountJob(target === undefined ? undefined : resolve(target), service.defaultMountJobDeps())}\n`,
+    );
+    return;
+  }
+  if (command === 'mount' && process.platform === 'darwin' && args.positionals[0] === 'status') {
+    validateCommandOptions('mount status', args, ['json'], { helpTopic: 'mount' });
+    if (args.positionals.length !== 1) throw new Error('Usage: mount status [--json]');
+    const service = await import('./mount-mac-service.js');
+    const status = await service.mountJobStatus(service.defaultMountJobDeps());
+    process.stdout.write(
+      args.values.json
+        ? `${JSON.stringify(status)}\n`
+        : `${service.describeMountJobStatus(status, homedir())}\n`,
+    );
+    process.exitCode = status.mounted ? 0 : 1;
+    return;
+  }
+  if (command === 'mount' && process.env.AGENT_DRIVE_MOUNT_JOB === '1')
+    await (await import('./mount-mac-service.js')).beginMountJobRun(homedir());
   if (command === 'jobs') {
     const mode = args.positionals[0];
     if (mode === 'work') {
@@ -1569,7 +1603,7 @@ async function run(command: string, raw: string[]) {
       validateCommandOptions(
         'mount',
         args,
-        ['name', 'drive', 'read-only', 'no-open', 'api', 'key-file'],
+        ['name', 'drive', 'read-only', 'no-open', 'api', 'key-file', 'foreground'],
         {
           singleDrive: true,
           helpTopic: 'mount',
@@ -2068,6 +2102,78 @@ async function run(command: string, raw: string[]) {
       )
     )
       throw new Error('The mount write-path permissions returned by the API are invalid.');
+    mountPreflightDone = true;
+    // On a Mac terminal, hand the mount to a LaunchAgent so it outlives the terminal and returns
+    // at login. --foreground, scripts (no TTY), CI and the job itself keep the blocking mount.
+    if (
+      process.platform === 'darwin' &&
+      registryMount === undefined &&
+      !args.values.foreground &&
+      process.env.AGENT_DRIVE_MOUNT_JOB !== '1' &&
+      process.stdout.isTTY &&
+      !process.env.CI
+    ) {
+      const service = await import('./mount-mac-service.js');
+      const cliPath = await realpath(fileURLToPath(import.meta.url));
+      const { requireSavedAuthorization } = await import('./mount-registry.js');
+      // The job reads only the saved config, so a key from the environment or --key-file would
+      // mount with different credentials than the ones just checked.
+      const explicitKey =
+        args.values['key-file'] !== undefined ||
+        Boolean(process.env.AGENT_DRIVE_API_KEY) ||
+        Boolean(process.env.AGENT_DRIVE_KEY) ||
+        Boolean(process.env[driveKeyEnvironmentName(driveId)]);
+      const savedAuthorization =
+        !explicitKey &&
+        (await requireSavedAuthorization({ driveId, apiUrl: connection.apiUrl }).then(
+          () => true,
+          () => false,
+        ));
+      const reason =
+        service.temporaryInstallReason(cliPath) ??
+        (process.env.AGENT_DRIVE_FINDER_HELPER
+          ? 'Running in this terminal because AGENT_DRIVE_FINDER_HELPER is set; keep this terminal open.'
+          : undefined) ??
+        (savedAuthorization
+          ? undefined
+          : 'Running in this terminal because the API key or drive key is not saved on this Mac; keep this terminal open.');
+      if (reason) process.stderr.write(`${reason}\n`);
+      else {
+        const { ensureFinderHelper, revealInFinder } = await import('./mount-mac-install.js');
+        await ensureFinderHelper();
+        const result = await service.startMountJob(
+          {
+            programArguments: [
+              await service.stableNodePath(process.execPath),
+              cliPath,
+              'mount',
+              resolve(mountPoint),
+              '--drive',
+              driveId,
+              '--api',
+              connection.apiUrl,
+              ...(args.values['read-only'] ? ['--read-only'] : []),
+              '--foreground',
+            ],
+            configPath: resolve(configPath()),
+          },
+          service.defaultMountJobDeps(),
+        );
+        if (result.state === 'waiting-for-enable') {
+          process.stderr.write('Agent Drive will mount by itself once you choose Enable.\n');
+          process.exitCode = 1;
+          return;
+        }
+        const home = homedir();
+        const target = resolve(mountPoint);
+        const shown = target.startsWith(`${home}/`) ? `~${target.slice(home.length)}` : target;
+        process.stdout.write(
+          `Mounted ${result.driveName} at ${shown}. It stays mounted after you close this terminal and at login.\n`,
+        );
+        if (!args.values['no-open']) await revealInFinder(target);
+        return;
+      }
+    }
     const {
       createMountBridge,
       resolveMountHelper,
@@ -2803,6 +2909,17 @@ if (!name || name === '--help' || name === '-h') {
         process.stderr.write(`${error instanceof Error ? error.message : 'Command failed.'}\n`);
       }
       process.exitCode = 1;
+      // The macOS background mount job restarts only after a failed exit. A missing or revoked
+      // key will not fix itself, so exit 0 to stop launchd retrying; network errors still retry.
+      if (
+        name === 'mount' &&
+        process.env.AGENT_DRIVE_MOUNT_JOB === '1' &&
+        !mountPreflightDone &&
+        !(error instanceof TypeError) &&
+        !(error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name)) &&
+        (!(error instanceof AgentDriveApiError) || [401, 403, 404].includes(error.status))
+      )
+        process.exitCode = 0;
     })
     .then(() => {
       // Only now, once the command's output has settled, do the scheduled seals start.

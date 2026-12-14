@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   childEnvironment,
   defaultFinderSetupDeps,
+  ENABLE_PROMPT,
   ensureFinderHelper,
   throwIfAborted,
   type FinderSetupDeps,
@@ -95,8 +96,6 @@ const WAIT_FOR_ENABLE_DIAGNOSTICS = new Set([
 ]);
 const ENABLE_WAIT_MS = 120_000;
 const ENABLE_RETRY_DELAY_MS = 2_000;
-const ENABLE_PROMPT =
-  'Click Agent Drive in the Finder sidebar and choose Enable; the mount will continue by itself.';
 
 export type MacMountExit = { code: number | null; signal: NodeJS.Signals | null };
 

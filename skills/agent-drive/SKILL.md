@@ -155,7 +155,7 @@ All take `--drive ID` (and optional `--api URL` / `--key-file PATH`) unless note
 - `put - REMOTE [--size N] [--overwrite | --if-version ID] [--tag T]... [--description D] [--user ID]` reads bytes from stdin; `--size` enables direct streaming but starts the 10-minute upload-intent window before stdin, while omitting it uses a private temporary spool before that window
 - `get REMOTE [LOCAL]` or `get REMOTE [--version ID] [--output FILE|-]`; positional `LOCAL` refuses to overwrite an existing file, `--output FILE` replaces it atomically after full verification, and `--output -` writes raw bytes to stdout without JSON or a newline (can send partial bytes before a later verification error). Use `pull REMOTE_PREFIX LOCAL_DIR [--overwrite] [--dry-run]` (or `get -r`) to recursively download a folder.
 - `stat PATH [--version ID]` fetches file metadata (`versionId`, size, tags, author) without downloading. `mkdir PATH` / `rmdir PATH` manage explicit directories.
-- `mount [MOUNTPOINT] [--drive ID] [--read-only]` or `mount --name NAME [--read-only]` mounts on Linux or macOS. Use a key with read access to the drive. Omit `--drive` only when one drive key is saved for the API. A `write` scope enables edits unless `--read-only` is passed; `delete` is also needed to delete or replace files. Linux needs FUSE and the matching helper. On macOS, run `agent-drive mount`: it installs the verified Finder app into `~/Applications` on first use and mounts at `~/AgentDrive`. If Finder asks to enable Agent Drive, the user clicks it in the sidebar and chooses Enable; the mount continues by itself.
+- `mount [MOUNTPOINT] [--drive ID] [--read-only]` or `mount --name NAME [--read-only]` mounts on Linux or macOS. Use a key with read access to the drive. Omit `--drive` only when one drive key is saved for the API. A `write` scope enables edits unless `--read-only` is passed; `delete` is also needed to delete or replace files. Linux needs FUSE and the matching helper. On macOS, run `agent-drive mount`: it installs the verified Finder app into `~/Applications` on first use and mounts at `~/AgentDrive`. If Finder asks to enable Agent Drive, the user clicks it in the sidebar and chooses Enable; the mount continues by itself. In a terminal it then stays mounted in the background, including after login.
 - `ls [--prefix P | --folder PATH] [--sort path|modified] [--tag T] [--agent ID] [--machine NAME] [--user ID] [--limit N] [--cursor C] [--all]`, `search [--query Q] [--tag T] [--agent ID] [--machine NAME] [--user ID] [--limit N] [--cursor C] [--all]`, `recent [--since ISO] [--cursor C] [--limit N] [--wait S]`
 - `versions PATH [--limit N] [--cursor C] [--all]`, `trash [--limit N] [--cursor C] [--all]`, `restore PATH [--version ID] [--user ID]`, `mv SRC DST [--overwrite | --if-dest-version ID] [--if-source-version ID] [--user ID]`, `cp SRC DST [--version ID] [--user ID]`, `rm PATH [--if-version ID | -r [--dry-run] [--yes]] [--user ID]`
 - `share PATH [--version ID] [--expires-in 24h]`, `share list [--path PATH] [--limit N] [--cursor C] [--all]`, `share revoke SHARE_ID`, `share get URL [LOCAL] [--output FILE|-]`
@@ -196,7 +196,10 @@ files with optimistic version checks (returning `ESTALE` and keeping your staged
 path on concurrent edits, and preserving file permissions). Deleting and renaming paths remain
 unsupported.
 
-The mount runs in the foreground. Press Ctrl+C once and wait for it to exit cleanly; Linux can be
+On a Mac terminal, `agent-drive mount` returns once mounted and keeps the drive mounted after the
+terminal closes and at login; check it with `agent-drive mount status --json` (exit 0 when mounted)
+and stop it with `agent-drive unmount`. Agents without a terminal, Linux, and `--foreground` keep
+the mount in the foreground. Press Ctrl+C once and wait for it to exit cleanly; Linux can be
 unmounted with `fusermount3 -u MOUNTPOINT` if needed. Reads are authenticated ranges pinned to a
 file version, so existing ADRV v1 files remain readable. Saves are version-checked; `fsync` waits
 for the remote commit. Local plaintext staging is protected by owner-only directory/file modes

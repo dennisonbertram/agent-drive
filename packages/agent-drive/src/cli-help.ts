@@ -77,8 +77,10 @@ Sync & Backup:
                                         One-way upload of new/changed local files to /backups/<machine> (or --prefix). Supports --gitignore, --exclude, and --dry-run.
 
 Mounts & Live Workspaces:
-  mount [MOUNTPOINT] [--drive ID] [--read-only]
-                                        Mount an encrypted drive locally (macOS default: ~/AgentDrive)
+  mount [MOUNTPOINT] [--drive ID] [--read-only] [--foreground]
+                                        Mount an encrypted drive locally (macOS: ~/AgentDrive, stays mounted at login)
+  mount status [--json]                 macOS: show whether the background mount is running
+  unmount [MOUNTPOINT]                  macOS: stop the background mount and remove its login item
   mount --name NAME [--read-only]       Mount a saved drive or live workspace from mounts.json
   connect NAME MOUNTPOINT --sandbox ID --root PATH [--read-only] [--wake-on-access | --no-wake-on-access] [--persist]
                                         Save and start a live Instabox workspace mount (no Agent Drive credentials needed)
@@ -836,22 +838,41 @@ Output: Plain text ("would upload ..." lines on --dry-run, then "backup uploaded
   [
     'mount',
     `Usage:
-  agent-drive mount [MOUNTPOINT] [--drive ID] [--read-only] [--no-open] [--api URL] [--key-file PATH]
+  agent-drive mount [MOUNTPOINT] [--drive ID] [--read-only] [--no-open] [--foreground] [--api URL] [--key-file PATH]
   agent-drive mount --name NAME [--read-only] [--drive ID] [--api URL] [--key-file PATH]
+  agent-drive mount status [--json]
 
 Mount an encrypted Agent Drive (or a saved mount/live workspace from mounts.json) into the local filesystem.
-Runs in the foreground until interrupted (Ctrl+C / SIGINT / SIGTERM) or unmounted. Write scope enables edits unless --read-only is passed.
+Write scope enables edits unless --read-only is passed.
 On macOS, MOUNTPOINT defaults to ~/AgentDrive and the first run installs the Agent Drive app for Finder into ~/Applications.
+In a macOS terminal, mount hands the drive to a login item (LaunchAgent xyz.agentdrive.mount) and returns: it stays
+mounted after you close the terminal and comes back at login. Stop it with \`agent-drive unmount\`. One background mount
+at a time; mounting again replaces it. For several, use \`mounts add\` and \`mounts service install\`.
+Elsewhere (Linux, --foreground, --name, scripts without a terminal, CI) it runs in the foreground until Ctrl+C / SIGTERM.
 
 Options:
   --name NAME       Mount a saved entry from mounts.json (drive or live workspace)
   --drive ID        Drive ID (optional when one drive key is configured)
   --read-only       Force read-only mode
   --no-open         macOS: do not open the mounted folder in Finder
+  --foreground      macOS: keep the mount in this terminal instead of the background
   --api URL         Override the API base URL
-  --key-file PATH   Read the drive key from PATH
+  --key-file PATH   Read the drive key from PATH (keeps the mount in the foreground)
+
+mount status (macOS) prints whether the background mount is running, its drive and mountpoint, and the last
+error from ~/Library/Logs/agent-drive-mount.log when stopped. Exit code 0 when mounted, 1 when not; --json for agents.
 
 Output: On macOS, prints "Mounted <drive> at <path>" once mounted; otherwise no stdout. Errors go to stderr.
+`,
+  ],
+  [
+    'unmount',
+    `Usage: agent-drive unmount [MOUNTPOINT]
+
+macOS: stop the background mount, remove its login item, and disconnect it from Finder.
+Safe to run when nothing is mounted. With MOUNTPOINT, only stops the background mount at that path.
+
+Output: One line on stdout.
 `,
   ],
   [
@@ -1222,6 +1243,7 @@ export const KNOWN_TOP_LEVEL_COMMANDS = new Set([
   'sync',
   'backup',
   'mount',
+  'unmount',
   'connect',
   'mounts',
   'jobs',
@@ -1256,8 +1278,7 @@ const ALIAS_SUGGESTIONS = new Map<string, string>([
   ['info', 'whoami'],
   ['status', 'whoami'],
   ['me', 'whoami'],
-  ['unmount', 'mount'],
-  ['umount', 'mount'],
+  ['umount', 'unmount'],
   ['trace', 'capture'],
   ['traces', 'capture'],
   ['history', 'versions'],

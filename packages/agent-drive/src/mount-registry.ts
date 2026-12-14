@@ -358,7 +358,9 @@ async function writeRegistryFile(path: string, mounts: MountRegistryEntry[]) {
 
 /** Env and --key-file keys are not durable; drive mounts require saved
  *  authorization for the entry's API origin. */
-async function requireSavedAuthorization(entry: DriveMountRegistryEntry) {
+export async function requireSavedAuthorization(
+  entry: Pick<DriveMountRegistryEntry, 'apiUrl' | 'driveId'>,
+) {
   const origin = originOf(entry.apiUrl);
   if (origin === undefined) throw new Error('Invalid API URL; use an absolute http(s) URL.');
   const saved = await readConfig();

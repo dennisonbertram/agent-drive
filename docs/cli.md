@@ -27,7 +27,7 @@ On macOS 13 or later, after [login](connect-an-agent.md), run:
 agent-drive mount
 ```
 
-The first run installs the signed Agent Drive app for Finder into `~/Applications`, turns on its Finder extension, mounts your drive at `~/AgentDrive` and opens it in Finder. If Finder asks you to enable Agent Drive, click it in the sidebar and choose **Enable**; the mount continues by itself.
+The first run installs the signed Agent Drive app for Finder into `~/Applications`, turns on its Finder extension, mounts your drive at `~/AgentDrive` and opens it in Finder. If Finder asks you to enable Agent Drive, click it in the sidebar and choose **Enable**; the mount continues by itself. The command then returns, and the drive stays mounted after you close the terminal and comes back at login. Stop it with `agent-drive unmount`.
 
 The default API URL is `https://agentdrive.xyz/api`. Override it per command with `--api URL`, or with `AGENT_DRIVE_API_URL`. Commands that read a drive key also accept `--key-file PATH`.
 
@@ -133,11 +133,15 @@ Drive commands accept an optional `--drive ID`. If you leave it out, the CLI use
 ## Mount a drive
 
 ```sh
-agent-drive mount [MOUNTPOINT] [--drive ID] [--read-only] [--no-open]
+agent-drive mount [MOUNTPOINT] [--drive ID] [--read-only] [--no-open] [--foreground]
 agent-drive mount --name NAME [--read-only]
+agent-drive mount status [--json]   # macOS
+agent-drive unmount [MOUNTPOINT]    # macOS
 ```
 
-On macOS, `MOUNTPOINT` defaults to `~/AgentDrive`. Linux requires it.
+On macOS, `MOUNTPOINT` defaults to `~/AgentDrive` and the mount runs in the background (see
+[macOS requirements and unmounting](#macos-requirements-and-unmounting)). Linux requires
+`MOUNTPOINT` and runs in the foreground.
 
 For example:
 
@@ -271,7 +275,14 @@ macOS 13 or later is required. Run `agent-drive mount`; nothing else is needed. 
 
 If Finder shows "Agent Drive is not enabled", click Agent Drive in the sidebar and choose **Enable**. The CLI waits up to two minutes and continues by itself.
 
-After mounting, the CLI prints `Mounted <drive> at ~/AgentDrive` and opens the folder in Finder. Pass `--no-open` to skip opening Finder; it never opens when output is not a terminal or `CI` is set. The mount stays in the foreground. Press Ctrl+C once and wait for it to disconnect.
+In a terminal, `agent-drive mount` hands the mount to a per-user login item and returns, printing `Mounted <drive> at ~/AgentDrive. It stays mounted after you close this terminal and at login.` It opens the folder in Finder; pass `--no-open` to skip that. The login item is the LaunchAgent `~/Library/LaunchAgents/xyz.agentdrive.mount.plist`. It runs the installed CLI with `mount ... --foreground` and restarts it after a failure, at most every 30 seconds. The plist holds only paths, the drive ID and the API URL, never an API key or drive key: the job reads the saved config like any other command. Its output goes to `~/Library/Logs/agent-drive-mount.log` (mode `0600`, cleared when it passes 1 MiB).
+
+- `agent-drive mount status` prints whether the background mount is running, its drive name and ID, its mountpoint, and the last error from the log when it is stopped. It exits 0 when mounted and 1 when not; add `--json` for a machine-readable object.
+- `agent-drive unmount [MOUNTPOINT]` stops the job, removes the login item, disconnects the drive from Finder and removes the `~/AgentDrive` link. It is safe to run when nothing is mounted.
+- There is one background mount at a time; running `agent-drive mount` with another drive or folder replaces it. For several login-time mounts, register each with `mounts add` and start it with `mounts service install NAME`.
+- If the job cannot mount within 30 seconds, `mount` prints the reason from the log and removes the login item, so nothing retries in a loop. While macOS waits for the one-time **Enable** click, the login item stays and mounts by itself once you choose Enable. A revoked or missing key stops the job instead of restarting it; run `agent-drive mount` again after fixing it.
+
+The mount stays in the foreground of the terminal with `--foreground`, with `--name`, when output is not a terminal, when `CI` is set, and when the API key or drive key is not saved on this Mac (for example, it comes from `AGENT_DRIVE_KEY` or `--key-file`). A copy run through `npx` also stays in the foreground, because a login item cannot point at its temporary folder; install the CLI with `npm install -g @dennisonbertram/agent-drive` to keep it mounted. Press Ctrl+C once in the foreground and wait for it to disconnect.
 
 A custom `MOUNTPOINT` must be an absolute path. Finder chooses the actual provider location under **Locations**. When the requested path differs and is free, the CLI creates a symlink there and removes only that link when the command exits. Development and QA builds are not signed with the official team, so the CLI refuses them; to use one, set `AGENT_DRIVE_FINDER_HELPER` to the absolute path of its `Contents/MacOS/AgentDriveFinder`. That path is trusted as given; see the [macOS build and signing instructions](https://github.com/dennisonbertram/agent-drive/blob/main/native/macos/README.md).
 
