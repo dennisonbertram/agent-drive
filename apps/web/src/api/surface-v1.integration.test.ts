@@ -99,28 +99,12 @@ describe('v1 trash and usage bearer endpoints', () => {
        VALUES ($1, $2, $3, $4, $5, 'wk', 512)`,
       [randomUUID(), liveFileA, driveA, agentScoped, `obj-${randomUUID()}`],
     );
-    // The trashed file's current version: the trash listing returns it so restores can pin it.
-    const trashedVersionA = randomUUID();
-    await pool.query(
-      `INSERT INTO versions (id, file_id, drive_id, agent_id, object_key, wrapped_key, ciphertext_size)
-       VALUES ($1, $2, $3, $4, $5, 'wk', 700)`,
-      [trashedVersionA, trashedFileA, driveA, agentScoped, `obj-${randomUUID()}`],
-    );
-    await pool.query('UPDATE files SET current_version_id = $1 WHERE id = $2', [
-      trashedVersionA,
-      trashedFileA,
-    ]);
 
     // 1. Trash: scoped read key sees driveA trash, is denied driveB trash; write-only key is denied.
     const trashA = await bearerRequest(scopedTok, `drives/${driveA}/trash`);
     expect(trashA.status).toBe(200);
     const trashABody = (await trashA.json()) as { items: Array<{ path: string }> };
     expect(trashABody.items.map((i) => i.path)).toEqual(['/old/gone.txt']);
-    expect(trashABody.items[0]).toMatchObject({
-      id: trashedFileA,
-      versionId: trashedVersionA,
-      ciphertextSize: 700,
-    });
 
     const trashB = await bearerRequest(scopedTok, `drives/${driveB}/trash`);
     expect(trashB.status).toBe(403);
@@ -166,5 +150,30 @@ describe('v1 trash and usage bearer endpoints', () => {
 
     const foldersB = await bearerRequest(scopedTok, `usage/folders?drive=${driveB}&prefix=/`);
     expect(foldersB.status).toBe(403);
+
+    // 4. Trash items carry the version a restore brings back and its size (seeded last so the
+    // usage totals above are unchanged).
+    expect(trashABody.items[0]).toMatchObject({ versionId: null, ciphertextSize: null });
+    const trashedVersionA = randomUUID();
+    await pool.query(
+      `INSERT INTO versions (id, file_id, drive_id, agent_id, object_key, wrapped_key, ciphertext_size)
+       VALUES ($1, $2, $3, $4, $5, 'wk', 700)`,
+      [trashedVersionA, trashedFileA, driveA, agentScoped, `obj-${randomUUID()}`],
+    );
+    await pool.query('UPDATE files SET current_version_id = $1 WHERE id = $2', [
+      trashedVersionA,
+      trashedFileA,
+    ]);
+    const trashWithVersion = await bearerRequest(scopedTok, `drives/${driveA}/trash`);
+    expect(trashWithVersion.status).toBe(200);
+    expect(((await trashWithVersion.json()) as { items: unknown[] }).items).toEqual([
+      {
+        id: trashedFileA,
+        path: '/old/gone.txt',
+        deletedAt: expect.any(String),
+        versionId: trashedVersionA,
+        ciphertextSize: 700,
+      },
+    ]);
   });
 });
