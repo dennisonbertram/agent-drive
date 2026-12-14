@@ -241,6 +241,9 @@ export type TrashEntry = {
   size?: number | null;
 };
 
+/** `pinnedRestore` is true when the server supports a version-pinned restore from the trash. */
+export type TrashPage = Page<TrashEntry> & { pinnedRestore?: boolean };
+
 export type DriveUsage = {
   id: string;
   name: string;
@@ -1060,8 +1063,8 @@ export class AgentDriveClient {
     );
   }
 
-  async listTrash(driveId: string, limit?: number, cursor?: string): Promise<Page<TrashEntry>> {
-    const page = await this.request<Page<TrashEntry>>(
+  async listTrash(driveId: string, limit?: number, cursor?: string): Promise<TrashPage> {
+    const page = await this.request<TrashPage>(
       this.pagePath(`drives/${encode(driveId)}/trash`, limit, cursor),
     );
     return {
@@ -1777,6 +1780,17 @@ export class AgentDriveClient {
         ...(versionId ? { versionId } : {}),
         ...(userId ? { userId } : {}),
       }),
+    });
+  }
+
+  /**
+   * Undelete a trashed file only if it is still in the trash at `versionId` (409 otherwise).
+   * Unlike `restore`, it never copies an older version over a newer live file.
+   */
+  async restoreFromTrash(driveId: string, path: string, versionId: string) {
+    return this.request<{ version: Version }>(`drives/${encode(driveId)}/restore`, {
+      method: 'POST',
+      body: JSON.stringify({ path, versionId, requireTrashed: true }),
     });
   }
 

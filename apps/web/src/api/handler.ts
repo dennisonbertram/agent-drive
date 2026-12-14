@@ -3078,6 +3078,9 @@ async function fileEndpoint(
     const output = collection(rows.rows as Row[], limit, (row) => row.path);
     return response({
       nextCursor: output.nextCursor,
+      // Items carry versionId and restore accepts requireTrashed; clients probe this before
+      // offering a version-pinned Put Back.
+      pinnedRestore: true,
       items: output.items.map((row) => ({
         id: row.id,
         path: row.path,
@@ -3556,6 +3559,14 @@ async function derivedVersion(request: Request, auth: Auth, driveId: string, res
     body.versionId === undefined
       ? undefined
       : uuid(typeof body.versionId === 'string' ? body.versionId : undefined, 'versionId');
+  if (body.requireTrashed !== undefined && (body.requireTrashed !== true || !restore))
+    throw new ApiError(
+      'validation_error',
+      'requireTrashed must be true and is only valid for restore.',
+    );
+  const requireTrashed = body.requireTrashed === true;
+  if (requireTrashed && requestedVersion === undefined)
+    throw new ApiError('validation_error', 'requireTrashed needs versionId.');
   const userId = auth.userId ?? optionalString(body, 'userId', 256) ?? null;
   // Takes the account and drive locks, re-reads the pinned (or current) source version and runs
   // every check that precedes the copy. reserveOnly keeps a write that later fails from raising
@@ -3592,6 +3603,10 @@ async function derivedVersion(request: Request, auth: Auth, driveId: string, res
     );
     const row = source.rows[0] as Row | undefined;
     if (!row) throw new ApiError('not_found', 'Source file or version not found.');
+    // Finder's Put Back: only undelete a file that is still in the trash at the version the
+    // caller saw. Never copy an older version over a newer live file.
+    if (requireTrashed && (!row.deleted_at || row.id !== row.current_version_id))
+      throw new ApiError('conflict', 'The file is no longer in the trash at that version.');
     if (restore && row.id === row.current_version_id) {
       // Restoring the current version is an undelete: no copy, no new version, no quota check.
       if (row.deleted_at) {

@@ -1383,11 +1383,18 @@ describe('mount bridge', () => {
             size: null,
           },
         ],
-        nextCursor: cursor ? null : 'next-page',
+        // The upstream cursor encodes the last row's path, which may be outside writePaths.
+        nextCursor: cursor ? null : 'cursor-encoding-/private/x.txt',
       })),
-      restore: vi.fn(async (_driveId: string, path: string, versionId?: string) => ({
-        version: { id: versionId, path },
-      })),
+      restoreFromTrash: vi.fn(async (_driveId: string, path: string, versionId: string) => {
+        if (path === '/docs/live.txt')
+          throw new AgentDriveApiError(
+            'conflict',
+            409,
+            'The file is no longer in the trash at that version.',
+          );
+        return { version: { id: versionId, path } };
+      }),
     });
 
     it('lists restorable trashed files as mount entries with their stable ids', async () => {
@@ -1411,12 +1418,25 @@ describe('mount bridge', () => {
               fileId: FILE,
             },
           ],
-          nextCursor: 'next-page',
+          nextCursor: expect.any(String),
         });
+        // Finder gets a short opaque token, never the upstream cursor (it can name a path).
+        const first = (await bridge.request({ id: 2, op: 'trash' })) as { nextCursor: string };
+        expect(first.nextCursor).not.toContain('private');
+        expect(first.nextCursor.length).toBeLessThanOrEqual(64);
         await expect(
-          bridge.request({ id: 2, op: 'trash', cursor: 'next-page' }),
+          bridge.request({ id: 3, op: 'trash', cursor: first.nextCursor }),
         ).resolves.toMatchObject({ ok: true, nextCursor: null });
-        expect(client.listTrash).toHaveBeenLastCalledWith(DRIVE, undefined, 'next-page');
+        expect(client.listTrash).toHaveBeenLastCalledWith(
+          DRIVE,
+          undefined,
+          'cursor-encoding-/private/x.txt',
+        );
+        // An unknown or forged token is a stale page, never forwarded upstream.
+        await expect(
+          bridge.request({ id: 4, op: 'trash', cursor: 'cursor-encoding-/docs/x' }),
+        ).resolves.toMatchObject({ ok: false, errno: 'ESTALE' });
+        expect(client.listTrash).toHaveBeenCalledTimes(3);
       } finally {
         await bridge.close();
       }
@@ -1436,7 +1456,11 @@ describe('mount bridge', () => {
           ok: true,
           entry: { path: '/docs/old.txt', versionId: VERSION },
         });
-        expect(client.restore).toHaveBeenCalledWith(DRIVE, '/docs/old.txt', VERSION);
+        expect(client.restoreFromTrash).toHaveBeenCalledWith(DRIVE, '/docs/old.txt', VERSION);
+        // A file restored (or edited) elsewhere is a conflict, not a rollback.
+        await expect(
+          bridge.request({ id: 2, op: 'restore', path: '/docs/live.txt', versionId: VERSION }),
+        ).resolves.toMatchObject({ ok: false, errno: 'ESTALE' });
       } finally {
         await bridge.close();
       }
@@ -1476,7 +1500,7 @@ describe('mount bridge', () => {
           scoped.request({ id: 6, op: 'restore', path: '/docs/old.txt', versionId: 'not-a-uuid' }),
         ).resolves.toMatchObject({ ok: false, errno: 'EINVAL' });
         expect(client.listTrash).not.toHaveBeenCalled();
-        expect(client.restore).not.toHaveBeenCalled();
+        expect(client.restoreFromTrash).not.toHaveBeenCalled();
       } finally {
         await noTrash.close();
         await readOnly.close();

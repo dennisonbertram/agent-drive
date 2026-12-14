@@ -1048,7 +1048,7 @@ describe('mount command validation', () => {
       })),
     }));
     const respond =
-      (scopes: string[], writePaths: string[] = []) =>
+      (scopes: string[], writePaths: string[] = [], pinnedRestore = true) =>
       (path: string) =>
         path === 'whoami'
           ? {
@@ -1059,7 +1059,9 @@ describe('mount command validation', () => {
               writePaths,
               driveIds: [A],
             }
-          : {};
+          : path === `drives/${A}/trash`
+            ? { items: [], nextCursor: null, ...(pinnedRestore ? { pinnedRestore } : {}) }
+            : {};
     try {
       const writable = await cli(
         ['mount', '/mnt/drive', '--drive', A],
@@ -1083,6 +1085,13 @@ describe('mount command validation', () => {
         respond(['read', 'write', 'delete']),
       );
 
+      // An older server without version-pinned restore leaves Finder's Trash off.
+      const oldServer = await cli(
+        ['mount', '/mnt/drive', '--drive', A],
+        one,
+        respond(['read', 'write', 'delete'], [], false),
+      );
+      expect(oldServer.err).toBe('');
       expect(deleteKey.err).toBe('');
       expect(deleteKeyReadOnly.err).toBe('');
       expect(writable.err).toBe('');
@@ -1151,6 +1160,13 @@ describe('mount command validation', () => {
             delete: false,
             trash: false,
             ops: readOnlyOps,
+          }),
+        }),
+        expect.objectContaining({
+          capabilities: expect.objectContaining({
+            delete: true,
+            trash: false,
+            ops: [...writableOps, 'unlink', 'rmdir'],
           }),
         }),
       ]);

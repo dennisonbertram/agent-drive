@@ -59,11 +59,15 @@ public final class ProviderCore: Sendable {
         } else {
             throw BridgeClientError.invalidPath
         }
+        let onConflictRefresh = self.onConflictRefresh
         return ProviderDirectoryEnumerator(
             path: path,
             connectionState: connectionState,
             identityStore: identityStore,
-            maxPages: maxPages
+            maxPages: maxPages,
+            // A file that vanished from a folder was usually deleted elsewhere (CLI, console,
+            // another agent); refresh Finder's Trash so it shows up there.
+            onFilesRemoved: { onConflictRefresh(.trashContainer) }
         )
     }
 
@@ -81,6 +85,11 @@ public final class ProviderCore: Sendable {
                 includeTrash: session.capabilities.supportsTrash
             )
             if resolved.isTrashed, let entry = resolved.entry {
+                // Cached trash metadata may predate this session: the bridge only lists trashed
+                // files the current key could put back, so anything else does not exist here.
+                guard session.capabilities.allowsRestoring(resolved.path) else {
+                    throw BridgeClientError.remote("ENOENT")
+                }
                 return FileProviderItem(
                     path: resolved.path, entry: entry, capabilities: session.capabilities, trashed: true
                 )
@@ -381,10 +390,44 @@ public final class ProviderCore: Sendable {
         case .outOfTrash:
             return try await putBack(
                 resolved: resolved, parentIdentifier: parentIdentifier, filename: filename,
-                changedFields: changedFields, session: session
+                baseVersion: version, changedFields: changedFields, session: session
             )
         case .withinTrash:
-            // Renames and edits inside the Trash are not synced; the item stays as it is.
+            if changedFields.contains(.contents) {
+                // An edit made while the file was live, but it was trashed elsewhere first. Never
+                // acknowledge it unsaved: submit it against the version it was based on, so the
+                // writeback keeps it and the server's conflict (with its recovery path) reaches
+                // Finder.
+                guard let newContents, session.capabilities.allowsWrite(resolved.path) else {
+                    throw BridgeClientError.remote("ESTALE")
+                }
+                do {
+                    let committed = try await stageAndCommit(
+                        client: session.bridge,
+                        path: resolved.path,
+                        baseVersionId: version.contentVersionString,
+                        contents: newContents,
+                        capabilities: session.capabilities,
+                        progress: progress
+                    )
+                    let saved = BridgeEntry(
+                        name: (resolved.path as NSString).lastPathComponent,
+                        kind: "file",
+                        size: committed.size,
+                        mtimeMs: Int64(Date().timeIntervalSince1970 * 1_000),
+                        versionId: committed.flush.version,
+                        fileId: resolved.stableFileId
+                    )
+                    await identityStore.record(path: resolved.path, entry: saved)
+                    let item = FileProviderItem(path: resolved.path, entry: saved, capabilities: session.capabilities)
+                    return (item, changedFields.subtracting([.contents, .filename, .parentItemIdentifier]))
+                } catch {
+                    onConflictRefresh(.trashContainer)
+                    notifyConflictIfNeeded(error, parentIdentifiers: [Self.parentIdentifier(for: resolved.path)])
+                    throw error
+                }
+            }
+            // Renames inside the Trash are not synced; the item stays as it is.
             guard let entry = resolved.entry else { throw BridgeClientError.remote("ENOENT") }
             let unchanged = FileProviderItem(
                 path: resolved.path, entry: entry, capabilities: session.capabilities, trashed: true
@@ -515,12 +558,18 @@ public final class ProviderCore: Sendable {
             includeTrash: session.capabilities.supportsTrash
         )
         let path = resolved.path
-        if resolved.isTrashed {
+        if resolved.isTrashed || version.isTrashedItemVersion {
             // Emptying the Trash or "Delete Immediately" never hard-deletes an Agent Drive file:
-            // macOS puts the item back in the Trash, where it stays restorable.
-            guard let entry = resolved.entry else { throw BridgeClientError.remote("ENOENT") }
+            // macOS keeps the item. A deletion based on a Trash item is rejected even when the
+            // file was put back elsewhere in the meantime, so it is never trashed again.
+            let entry: BridgeEntry
+            if let resolvedEntry = resolved.entry {
+                entry = resolvedEntry
+            } else {
+                entry = try await session.bridge.stat(path: path)
+            }
             throw TrashedItemDeletionRejected(item: FileProviderItem(
-                path: path, entry: entry, capabilities: session.capabilities, trashed: true
+                path: path, entry: entry, capabilities: session.capabilities, trashed: resolved.isTrashed
             ))
         }
         guard session.capabilities.allowsDelete(path) else {
@@ -598,6 +647,7 @@ public final class ProviderCore: Sendable {
         resolved: ResolvedProviderItem,
         parentIdentifier: NSFileProviderItemIdentifier,
         filename: String,
+        baseVersion version: NSFileProviderItemVersion,
         changedFields: NSFileProviderItemFields,
         session: ActiveProviderSession
     ) async throws -> (item: FileProviderItem, stillPendingFields: NSFileProviderItemFields) {
@@ -606,6 +656,12 @@ public final class ProviderCore: Sendable {
               let versionId = trashed.versionId,
               session.capabilities.allowsRestoring(trashedPath)
         else { throw BridgeClientError.rejected }
+        // Only put back what Finder showed in the Trash: a move based on a live item (the file was
+        // trashed elsewhere meanwhile) or on an earlier deletion at another version is a conflict.
+        guard version.isTrashedItemVersion, version.contentVersionString == versionId else {
+            onConflictRefresh(.trashContainer)
+            throw BridgeClientError.remote("ESTALE")
+        }
         let destination = try Self.childPath(
             parentPath: try await identityStore.resolveDirectoryPath(for: parentIdentifier),
             name: filename
@@ -615,7 +671,14 @@ public final class ProviderCore: Sendable {
             session.capabilities.allowsRename(from: trashedPath, to: destination)
         else { throw BridgeClientError.rejected }
         try Task.checkCancellation()
-        let restored = try await session.bridge.restore(path: trashedPath, versionId: versionId)
+        let restored: RestoreResult
+        do {
+            restored = try await session.bridge.restore(path: trashedPath, versionId: versionId)
+        } catch {
+            // ESTALE: no longer in the Trash at this version (put back or edited elsewhere).
+            onConflictRefresh(.trashContainer)
+            throw error
+        }
         await identityStore.forgetTrashed(fileId: fileId)
         var path = restored.path
         var entry = BridgeEntry(
@@ -645,10 +708,20 @@ public final class ProviderCore: Sendable {
                 )
                 await identityStore.recordRename(fileId: fileId, from: restored.path, to: path)
             } catch {
-                // The file is already back at its original path. Report it there instead of
-                // failing the Put Back, and refresh both folders.
+                if error is CancellationError { throw error }
+                // The reply may have been lost after the rename committed: check by stable id.
+                if let moved = try? await session.bridge.stat(path: destination),
+                   !moved.isDirectory, moved.stableFileId == fileId {
+                    await identityStore.recordRename(fileId: fileId, from: restored.path, to: destination)
+                    let item = FileProviderItem(path: destination, entry: moved, capabilities: session.capabilities)
+                    return (item, changedFields.subtracting([.filename, .parentItemIdentifier]))
+                }
+                // The file is back at its original path but the move failed (for example the
+                // destination is taken). Report the failure; refreshing both folders shows Finder
+                // where the file is now.
                 onConflictRefresh(parentIdentifier)
                 onConflictRefresh(Self.parentIdentifier(for: restored.path))
+                throw error
             }
         }
         let item = FileProviderItem(path: path, entry: entry, capabilities: session.capabilities)

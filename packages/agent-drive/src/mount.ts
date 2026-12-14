@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { access, lstat, mkdir, readdir, rmdir, stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -117,10 +118,10 @@ type MountClient = Pick<AgentDriveClient, 'browse'> & {
   rmdir?: (driveId: string, path: string) => Promise<unknown>;
   unlink?: (driveId: string, path: string, ifVersionId: string) => Promise<unknown>;
   listTrash?: AgentDriveClient['listTrash'];
-  restore?: (
+  restoreFromTrash?: (
     driveId: string,
     path: string,
-    versionId?: string,
+    versionId: string,
   ) => Promise<{ version: Pick<Version, 'id' | 'path'> }>;
   rename?: (
     driveId: string,
@@ -333,6 +334,9 @@ export async function createMountBridge(
   const activeWriteHandles = new Set<string>();
   const stagedTokenVersions = new Map<string, { path: string; versionId: string; size: number }>();
   const metadataCache = new Map<string, { entry: MountEntry; expiresAt: number }>();
+  // Opaque Finder Trash page tokens -> upstream cursors. The upstream cursor encodes the last
+  // row's path, which can be outside the key's write paths, so it never leaves the bridge.
+  const trashCursors = new Map<string, string>();
   const listingStates = new Map<
     string,
     { candidates: Map<string, MountStagedEntry>; expiresAt: number }
@@ -1169,7 +1173,13 @@ export async function createMountBridge(
             throw Object.assign(new Error('Invalid trash cursor.'), { code: 'EINVAL' });
           if (!client.listTrash)
             throw Object.assign(new Error('Trash is unavailable.'), { code: 'EIO' });
-          const page = await client.listTrash(driveId, undefined, request.cursor);
+          let upstreamCursor: string | undefined;
+          if (request.cursor !== undefined) {
+            upstreamCursor = trashCursors.get(request.cursor);
+            if (upstreamCursor === undefined)
+              throw Object.assign(new Error('The trash page expired.'), { code: 'ESTALE' });
+          }
+          const page = await client.listTrash(driveId, undefined, upstreamCursor);
           const entries: MountEntry[] = [];
           for (const item of page.items) {
             if (
@@ -1191,7 +1201,14 @@ export async function createMountBridge(
               fileId: item.id,
             });
           }
-          return { id: request.id, ok: true, entries, nextCursor: page.nextCursor ?? null };
+          let nextCursor: string | null = null;
+          if (page.nextCursor) {
+            nextCursor = randomUUID();
+            trashCursors.set(nextCursor, page.nextCursor);
+            // ponytail: oldest-first eviction; an evicted token reads as an expired page.
+            while (trashCursors.size > 256) trashCursors.delete(trashCursors.keys().next().value!);
+          }
+          return { id: request.id, ok: true, entries, nextCursor };
         }
         if (request.op === 'restore') {
           // Put Back: undelete the trashed file at its path, pinned to the version Finder showed.
@@ -1202,11 +1219,13 @@ export async function createMountBridge(
             throw Object.assign(new Error('A pinned file version is required.'), {
               code: 'EINVAL',
             });
-          if (!client.restore)
+          if (!client.restoreFromTrash)
             throw Object.assign(new Error('Restore is unavailable.'), { code: 'EIO' });
           ensureRequestActive();
           progress.mutationSubmitted = true;
-          const restored = await client.restore(driveId, target, request.versionId);
+          // Server-side guard: only undeletes a file still trashed at this version (409 -> ESTALE
+          // otherwise), so a stale Put Back never rolls back a newer live file.
+          const restored = await client.restoreFromTrash(driveId, target, request.versionId);
           invalidateMetadata(target);
           return {
             id: request.id,

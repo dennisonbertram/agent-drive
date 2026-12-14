@@ -43,6 +43,7 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
     private let maxPages: Int
     /// Enumerates Finder's Trash (soft-deleted files) instead of a directory.
     private let listsTrash: Bool
+    private let onFilesRemoved: @Sendable () -> Void
     private let lock = NSLock()
     private var publishedSnapshot: [String: FileProviderItem] = [:]
     private var publishedAnchor: Data = ProviderEnumerationState.initialSyncAnchor
@@ -55,8 +56,10 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         connectionState: ProviderConnectionState,
         identityStore: ItemIdentityStore,
         maxPages: Int = ProviderEnumerationState.defaultMaxPages,
-        listsTrash: Bool = false
+        listsTrash: Bool = false,
+        onFilesRemoved: @escaping @Sendable () -> Void = {}
     ) {
+        self.onFilesRemoved = onFilesRemoved
         self.path = path
         self.connectionState = connectionState
         self.identityStore = identityStore
@@ -410,6 +413,10 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
                 updates.append(contentsOf: movedItems)
                 if !updates.isEmpty { observer.didUpdate(updates) }
                 if !confirmedRemoved.isEmpty { observer.didDeleteItems(withIdentifiers: confirmedRemoved) }
+                if !self.listsTrash,
+                   confirmedRemoved.contains(where: { ItemPath.stableFileId(from: $0.rawValue) != nil }) {
+                    self.onFilesRemoved()
+                }
                 observer.finishEnumeratingChanges(
                     upTo: NSFileProviderSyncAnchor(rawValue: published.newAnchor),
                     moreComing: false

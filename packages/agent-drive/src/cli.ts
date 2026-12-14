@@ -2202,8 +2202,15 @@ async function run(command: string, raw: string[]) {
           // no equivalent, so it is never advertised there.
           ['flush', 'release', 'closeWrite', 'ackWrite'];
     // Finder's Trash lists soft-deleted files and puts them back, so it needs a key that can
-    // delete (which already implies write). Only the macOS File Provider uses it.
-    const trashEnabled = process.platform === 'darwin' && deleteEnabled;
+    // delete (which already implies write). Only the macOS File Provider uses it, and only
+    // against a server whose trash listing supports a version-pinned restore (probed once).
+    const trashEnabled =
+      process.platform === 'darwin' &&
+      deleteEnabled &&
+      (await client.listTrash(driveId, 1).then(
+        (page) => page.pinnedRestore === true,
+        () => false,
+      ));
     const mountCapabilities = {
       readOnly: !writeEnabled,
       write: writeEnabled,

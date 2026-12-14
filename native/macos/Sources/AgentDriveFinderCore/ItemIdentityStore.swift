@@ -206,18 +206,20 @@ public actor ItemIdentityStore {
                     path: trashed.path, entry: trashed.entry, stableFileId: fileId, isTrashed: true
                 )
             }
+            // The Trash listing is short next to a whole-drive scan, so check it first. Its
+            // errors propagate (a failed read is retryable, never "does not exist").
+            if includeTrash,
+               let trashed = try await scanTrashForFileId(fileId, bridge: bridge, maxPages: maxPages) {
+                return ResolvedProviderItem(
+                    path: trashed.path, entry: trashed.entry, stableFileId: fileId, isTrashed: true
+                )
+            }
             if let discovered = try await scanForFileId(fileId, bridge: bridge, maxPages: maxPages) {
                 record(path: discovered.path, entry: discovered.entry)
                 return ResolvedProviderItem(
                     path: discovered.path,
                     entry: discovered.entry,
                     stableFileId: fileId
-                )
-            }
-            if includeTrash,
-               let trashed = try await scanTrashForFileId(fileId, bridge: bridge, maxPages: maxPages) {
-                return ResolvedProviderItem(
-                    path: trashed.path, entry: trashed.entry, stableFileId: fileId, isTrashed: true
                 )
             }
             if let stalePath = pathByFileId.removeValue(forKey: fileId) {
@@ -319,8 +321,8 @@ public actor ItemIdentityStore {
         return nil
     }
 
-    /// Cold lookup of a trashed file (e.g. after an extension restart). A bridge without the trash
-    /// capability answers with an error; that means "not in the Trash".
+    /// Cold lookup of a trashed file (e.g. after an extension restart). Only called when the
+    /// session allows the Trash; every error propagates.
     private func scanTrashForFileId(
         _ targetFileId: String,
         bridge: DriveBridge,
@@ -333,12 +335,7 @@ public actor ItemIdentityStore {
             try Task.checkCancellation()
             pages += 1
             guard pages <= maxPages else { throw BridgeClientError.malformedResponse }
-            let page: TrashPage
-            do {
-                page = try await bridge.listTrash(cursor: cursor)
-            } catch BridgeClientError.remoteFailure {
-                return nil
-            }
+            let page = try await bridge.listTrash(cursor: cursor)
             for item in page.items {
                 recordTrashed(path: item.path, entry: item.entry)
                 if item.entry.stableFileId == targetFileId { return (item.path, item.entry) }

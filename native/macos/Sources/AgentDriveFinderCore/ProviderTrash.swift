@@ -34,3 +34,11 @@ public enum ProviderMove: Equatable, Sendable {
 public struct TrashedItemDeletionRejected: Error, @unchecked Sendable {
     public let item: FileProviderItem
 }
+
+public extension NSFileProviderItemVersion {
+    /// The version of an item Finder saw in the Trash: `FileProviderItem` prefixes trashed
+    /// items' metadata versions with `trash:`.
+    var isTrashedItemVersion: Bool {
+        metadataVersion.starts(with: Data("trash:".utf8))
+    }
+}
