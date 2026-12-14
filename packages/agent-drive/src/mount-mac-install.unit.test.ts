@@ -7,6 +7,7 @@ import {
   readFile,
   readdir,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -16,6 +17,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   FINDER_APP_RELEASE,
+  MIN_SAFE_FINDER_VERSION,
   compareAppVersions,
   ensureFinderHelper,
   ensureLatestFinderApp,
@@ -31,6 +33,7 @@ afterEach(async () => {
 
 const ZIP = Buffer.from('synthetic finder zip');
 const ZIP_SHA = createHash('sha256').update(ZIP).digest('hex');
+const DEVELOPER_ID_LEAF = 'certificate leaf[field.1.2.840.113635.100.6.1.13] exists';
 const ASSET_URL = 'https://release-assets.githubusercontent.com/synthetic/finder.zip';
 
 async function makeApp(
@@ -55,6 +58,9 @@ type Fake = {
   signedTeam?: string;
   /** App bundle paths (real paths) whose signature does not verify. */
   unsigned?: string[];
+  /** App bundle paths (real paths) signed by the team with a development certificate. */
+  devSigned?: string[];
+  /** Gatekeeper result for the downloaded (staged) app. */
   spctlCode?: number;
   spctlSource?: string;
   pluginkitAddCode?: number;
@@ -91,15 +97,25 @@ async function fakeMac(fake: Fake = {}) {
       const signedBy = `certificate leaf[subject.OU] = "${fake.signedTeam ?? FINDER_APP_RELEASE.teamId}"`;
       const target = args.at(-1)!;
       const unsigned = (fake.unsigned ?? []).some((app) => target.startsWith(app));
-      const ok = !unsigned && args.some((arg) => arg.includes(signedBy));
+      const dev = (fake.devSigned ?? []).some((app) => target.startsWith(app));
+      // A development certificate lacks the Developer ID Application marker.
+      const ok =
+        !unsigned &&
+        args.some((arg) => arg.includes(signedBy)) &&
+        !(dev && args.some((arg) => arg.includes(DEVELOPER_ID_LEAF)));
       return { code: ok ? 0 : 3, stdout: '', stderr: '' };
     }
-    if (file === '/usr/sbin/spctl')
+    if (file === '/usr/sbin/spctl') {
+      const target = args.at(-1)!;
+      if ((fake.devSigned ?? []).some((app) => target.startsWith(app)))
+        return { code: 3, stdout: '', stderr: `${target}: rejected\n` };
+      const staged = target.includes('/Library/Caches/');
       return {
-        code: fake.spctlCode ?? 0,
+        code: staged ? (fake.spctlCode ?? 0) : 0,
         stdout: '',
-        stderr: `${args.at(-1)}: accepted\nsource=${fake.spctlSource ?? 'Notarized Developer ID'}\n`,
+        stderr: `${target}: accepted\nsource=${(staged && fake.spctlSource) || 'Notarized Developer ID'}\n`,
       };
+    }
     if (file === '/usr/bin/pluginkit' && args[0] === '-a')
       return { code: fake.pluginkitAddCode ?? 0, stdout: '', stderr: '' };
     if (file === '/usr/bin/pluginkit' && args[0] === '-m')
@@ -143,7 +159,14 @@ describe('Finder app self-setup', () => {
     const helper = await ensureFinderHelper(mac.deps);
 
     expect(helper).toBe(
-      join(mac.home, 'Applications', 'Agent Drive.app', 'Contents', 'MacOS', 'AgentDriveFinder'),
+      join(
+        await realpath(mac.home),
+        'Applications',
+        'Agent Drive.app',
+        'Contents',
+        'MacOS',
+        'AgentDriveFinder',
+      ),
     );
     await access(helper);
     expect(mac.progress).toHaveBeenCalledExactlyOnceWith(
@@ -158,10 +181,15 @@ describe('Finder app self-setup', () => {
       ['/usr/bin/plutil', '-extract'],
       ['/usr/bin/codesign', '--verify'],
       ['/usr/bin/codesign', '--verify'],
+      ['/usr/sbin/spctl', '--assess'],
+      ['/usr/bin/plutil', '-extract'],
       ['/usr/bin/pluginkit', '-a'],
       ['/usr/bin/pluginkit', '-m'],
       ['/usr/bin/pluginkit', '-e'],
     ]);
+    // Installed and downloaded apps need a Developer ID Application signature.
+    const requirement = mac.exec.mock.calls.find(([file]) => file === '/usr/bin/codesign')![1];
+    expect(requirement.some((arg) => arg.includes(DEVELOPER_ID_LEAF))).toBe(true);
     expect(mac.exec.mock.calls.at(-1)).toEqual([
       '/usr/bin/pluginkit',
       ['-e', 'use', '-i', 'xyz.agentdrive.finder.fileprovider'],
@@ -197,6 +225,7 @@ describe('Finder app self-setup', () => {
     expect(mac.exec.mock.calls.map(([file, args]) => [file, args[0]])).toEqual([
       ['/usr/bin/codesign', '--verify'],
       ['/usr/bin/codesign', '--verify'],
+      ['/usr/sbin/spctl', '--assess'],
       ['/usr/bin/plutil', '-extract'],
       ['/usr/bin/pluginkit', '-a'],
     ]);
@@ -212,7 +241,7 @@ describe('Finder app self-setup', () => {
           ? { code: 3, stdout: '', stderr: '' }
           : mac.exec(file, args),
     });
-    expect(helper.startsWith(join(mac.home, 'Applications'))).toBe(true);
+    expect(helper.startsWith(join(await realpath(mac.home), 'Applications'))).toBe(true);
     expect(mac.fetch).toHaveBeenCalled();
     await access(join(foreign, 'Contents', 'MacOS', 'AgentDriveFinder'));
   });
@@ -239,10 +268,13 @@ describe('Finder app self-setup', () => {
     const real = await realpath(elsewhere);
     const helper = await ensureFinderHelper(mac.deps);
     expect(helper).toBe(join(real, 'Contents', 'MacOS', 'AgentDriveFinder'));
-    const verified = mac.exec.mock.calls.filter(
-      ([file]) => file === '/usr/bin/codesign' || file === '/usr/bin/plutil',
-    );
-    expect(verified.map(([, args]) => args.at(-1)!.startsWith(real))).toEqual([true, true, true]);
+    const verified = mac.exec.mock.calls.filter(([file]) => file !== '/usr/bin/pluginkit');
+    expect(verified.map(([, args]) => args.at(-1)!.startsWith(real))).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
   });
 
   it('does not enable the extension when registering it failed', async () => {
@@ -418,13 +450,14 @@ describe('Finder app upgrades', () => {
     expect(enabled(mac.exec)).toBe(false);
   });
 
-  it('replaces an older verified app in ~/Applications and removes the backup', async () => {
+  it('replaces an older verified app in ~/Applications, removes the backup and keeps the enable choice', async () => {
     const mac = await fakeMac({ pinned: NEW });
     const app = await makeApp(userApps(mac.home), undefined, OLD);
+    const real = await realpath(app);
     const found = await ensureLatestFinderApp(mac.deps);
     expect(found).toEqual({
-      app,
-      helper: join(app, 'Contents', 'MacOS', 'AgentDriveFinder'),
+      app: real,
+      helper: join(real, 'Contents', 'MacOS', 'AgentDriveFinder'),
       version: NEW,
       installed: true,
     });
@@ -433,18 +466,19 @@ describe('Finder app upgrades', () => {
     expect(mac.progress.mock.calls).toEqual([
       [`Updating Agent Drive for Finder from ${OLD} to ${NEW}…`],
     ]);
-    // The new bundle is registered and, as after any fresh install, turned on.
-    expect(mac.exec.mock.calls.slice(-2).map(([file, args]) => [file, args[0]])).toEqual([
-      ['/usr/bin/pluginkit', '-a'],
-      ['/usr/bin/pluginkit', '-e'],
+    // The new bundle is registered, but an upgrade never turns the extension back on.
+    expect(mac.exec.mock.calls.at(-1)).toEqual([
+      '/usr/bin/pluginkit',
+      ['-a', join(real, 'Contents', 'PlugIns', 'AgentDriveFileProvider.appex')],
     ]);
+    expect(enabled(mac.exec)).toBe(false);
   });
 
   it('leaves an older app in /Applications untouched and prefers the new ~/Applications copy', async () => {
     const mac = await fakeMac({ pinned: NEW });
     const system = await makeApp(mac.systemApplications, undefined, OLD);
     const found = await ensureLatestFinderApp(mac.deps);
-    expect(found.app).toBe(join(userApps(mac.home), 'Agent Drive.app'));
+    expect(found.app).toBe(await realpath(join(userApps(mac.home), 'Agent Drive.app')));
     expect(await versionOf(system)).toBe(OLD);
     expect(mac.progress.mock.calls.at(-1)).toEqual([
       `An older Agent Drive for Finder ${OLD} remains in ${mac.systemApplications}; using the new copy in ~/Applications.`,
@@ -452,8 +486,7 @@ describe('Finder app upgrades', () => {
     // Next mount: the new copy wins and nothing is downloaded again.
     mac.fetch.mockClear();
     const again = await ensureLatestFinderApp(mac.deps);
-    expect(again).toMatchObject({ version: NEW, installed: false });
-    expect(again.app).toBe(await realpath(found.app));
+    expect(again).toMatchObject({ app: found.app, version: NEW, installed: false });
     expect(mac.fetch).not.toHaveBeenCalled();
   });
 
@@ -469,6 +502,21 @@ describe('Finder app upgrades', () => {
     expect(found).toMatchObject({ version: '0.5.0', installed: false });
     expect(found.app.startsWith(await realpath(userApps(mac.home)))).toBe(true);
     expect(mac.fetch).not.toHaveBeenCalled();
+  });
+
+  it('never lets a same-team development build outrank the released app', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agent-drive-dev-build-'));
+    directories.push(root);
+    const devApp = await realpath(await makeApp(join(root, 'dev'), undefined, '0.9.0'));
+    const mac = await fakeMac({ pinned: NEW, devSigned: [devApp] });
+    await makeApp(mac.systemApplications, undefined, NEW);
+    await mkdir(userApps(mac.home));
+    await symlink(devApp, join(userApps(mac.home), 'Agent Drive.app'));
+    const found = await ensureLatestFinderApp(mac.deps);
+    expect(found).toMatchObject({ version: NEW, installed: false });
+    expect(found.app.startsWith(await realpath(mac.systemApplications))).toBe(true);
+    expect(mac.fetch).not.toHaveBeenCalled();
+    expect(await versionOf(devApp)).toBe('0.9.0');
   });
 
   it('installs the pinned app when the only installed copy is unverified, whatever its version', async () => {
@@ -491,29 +539,95 @@ describe('Finder app upgrades', () => {
     expect(found.app.startsWith(await realpath(mac.systemApplications))).toBe(true);
   });
 
+  it('never replaces /Applications through a symlinked ~/Applications', async () => {
+    const mac = await fakeMac({ pinned: NEW });
+    const system = await makeApp(mac.systemApplications, undefined, OLD);
+    await symlink(mac.systemApplications, userApps(mac.home));
+    const found = await ensureLatestFinderApp(mac.deps);
+    expect(found).toMatchObject({ app: await realpath(system), version: OLD, installed: false });
+    expect(await versionOf(system)).toBe(OLD);
+    expect(await readdir(mac.systemApplications)).toEqual(['Agent Drive.app']);
+    expect(mac.fetch).not.toHaveBeenCalled();
+    expect(mac.progress.mock.calls).toEqual([
+      [
+        `Using Agent Drive for Finder ${OLD}; the update to ${NEW} could not be installed because ~/Applications/Agent Drive.app is the copy in ${mac.systemApplications}.`,
+      ],
+    ]);
+  });
+
+  it('never replaces an app whose version cannot be read', async () => {
+    const mac = await fakeMac({ pinned: NEW });
+    const app = await makeApp(userApps(mac.home), undefined, 'garbage');
+    const found = await ensureLatestFinderApp(mac.deps);
+    expect(found).toMatchObject({ app: await realpath(app), version: undefined });
+    expect(mac.fetch).not.toHaveBeenCalled();
+    expect(await versionOf(app)).toBe('garbage');
+  });
+
+  it('does not replace an app that changed during the download', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agent-drive-race-'));
+    directories.push(root);
+    let home = '';
+    const mac = await fakeMac({
+      pinned: NEW,
+      fetch: async () => {
+        // Another installer swaps in a newer signed app while this one downloads.
+        await rename(join(userApps(home), 'Agent Drive.app'), join(root, 'Agent Drive.app'));
+        await makeApp(userApps(home), undefined, '0.5.0');
+        return new Response(ZIP);
+      },
+    });
+    home = mac.home;
+    await makeApp(userApps(mac.home), undefined, OLD);
+    const found = await ensureLatestFinderApp(mac.deps);
+    expect(found).toMatchObject({ version: '0.5.0', installed: false });
+    expect(await versionOf(join(userApps(mac.home), 'Agent Drive.app'))).toBe('0.5.0');
+    expect(await readdir(userApps(mac.home))).toEqual(['Agent Drive.app']);
+    expect(mac.progress.mock.calls.at(-1)).toEqual([
+      `Using Agent Drive for Finder ${OLD}; the update to ${NEW} could not be installed.`,
+    ]);
+  });
+
   it('rolls back to the old app when the new one fails verification after the swap', async () => {
     const mac = await fakeMac({ pinned: NEW });
     const app = await makeApp(userApps(mac.home), undefined, OLD);
     let downloaded = false;
+    let failed = false;
     mac.deps.exec = async (file, args) => {
       if (file === '/usr/bin/ditto') downloaded = true;
       if (
         downloaded &&
+        !failed &&
         file === '/usr/bin/codesign' &&
         args.at(-1)!.includes('/home/Applications/')
-      )
+      ) {
+        failed = true;
         return { code: 3, stdout: '', stderr: '' };
+      }
       return mac.exec(file, args);
     };
     const found = await ensureLatestFinderApp(mac.deps);
+    expect(failed).toBe(true);
     expect(found).toMatchObject({ version: OLD, installed: false });
     await access(found.helper);
     expect(await versionOf(app)).toBe(OLD);
     expect(await readdir(userApps(mac.home))).toEqual(['Agent Drive.app']);
     expect(mac.progress.mock.calls.at(-1)).toEqual([
-      `Using Agent Drive for Finder ${OLD}; the update to ${NEW} could not be installed.`,
+      `Using Agent Drive for Finder ${OLD}; the update to ${NEW} failed verification and was not installed.`,
     ]);
     expect(enabled(mac.exec)).toBe(false);
+  });
+
+  it('keeps the old app when macOS does not register the new extension', async () => {
+    const mac = await fakeMac({ pinned: NEW, pluginkitAddCode: 1 });
+    const app = await makeApp(userApps(mac.home), undefined, OLD);
+    const found = await ensureLatestFinderApp(mac.deps);
+    expect(found).toMatchObject({ version: OLD, installed: false });
+    expect(await versionOf(app)).toBe(OLD);
+    expect(await readdir(userApps(mac.home))).toEqual(['Agent Drive.app']);
+    expect(mac.progress.mock.calls.at(-1)).toEqual([
+      `Using Agent Drive for Finder ${OLD}; the update to ${NEW} could not be installed.`,
+    ]);
   });
 
   it.each([
@@ -524,13 +638,22 @@ describe('Finder app upgrades', () => {
           throw new TypeError('fetch failed');
         },
       },
+      'could not be downloaded',
     ],
-    ['a checksum mismatch', { sha256: '0'.repeat(64) }],
-    ['a Gatekeeper rejection', { spctlCode: 3 }],
-    ['a download of the wrong version', { downloaded: '0.3.9' }],
-  ] as [string, Fake][])(
+    [
+      'a checksum mismatch',
+      { sha256: '0'.repeat(64) },
+      'failed verification and was not installed',
+    ],
+    ['a Gatekeeper rejection', { spctlCode: 3 }, 'failed verification and was not installed'],
+    [
+      'a download of the wrong version',
+      { downloaded: '0.3.9' },
+      'failed verification and was not installed',
+    ],
+  ] as [string, Fake, string][])(
     'keeps using the older app after %s and the mount continues',
-    async (_l, fake) => {
+    async (_l, fake, reason) => {
       const mac = await fakeMac({ pinned: NEW, ...fake });
       const app = await makeApp(userApps(mac.home), undefined, OLD);
       const helper = await ensureFinderHelper(mac.deps);
@@ -538,10 +661,43 @@ describe('Finder app upgrades', () => {
       expect(await versionOf(app)).toBe(OLD);
       expect(await readdir(userApps(mac.home))).toEqual(['Agent Drive.app']);
       expect(mac.progress.mock.calls.at(-1)).toEqual([
-        `Using Agent Drive for Finder ${OLD}; the update to ${NEW} could not be installed.`,
+        `Using Agent Drive for Finder ${OLD}; the update to ${NEW} ${reason}.`,
       ]);
     },
   );
+
+  it('fails closed when the update fails and the installed app is below the minimum safe version', async () => {
+    expect(compareAppVersions('0.2.0', MIN_SAFE_FINDER_VERSION)).toBeLessThan(0);
+    const mac = await fakeMac({
+      pinned: NEW,
+      fetch: async () => {
+        throw new TypeError('fetch failed');
+      },
+    });
+    const app = await makeApp(userApps(mac.home), undefined, '0.2.0');
+    await expect(ensureFinderHelper(mac.deps)).rejects.toThrow(
+      /^Agent Drive for Finder 0\.2\.0 is no longer supported, and the update to 0\.4\.0 could not be downloaded\.$/u,
+    );
+    expect(await versionOf(app)).toBe('0.2.0');
+  });
+
+  it('does not download inside the background job but uses a supported older app', async () => {
+    const mac = await fakeMac({ pinned: NEW });
+    await makeApp(userApps(mac.home), undefined, OLD);
+    const found = await ensureLatestFinderApp(mac.deps, { upgrade: false });
+    expect(found).toMatchObject({ version: OLD, installed: false });
+    expect(mac.fetch).not.toHaveBeenCalled();
+    expect(mac.progress).not.toHaveBeenCalled();
+  });
+
+  it('refuses an unsupported app inside the background job', async () => {
+    const mac = await fakeMac({ pinned: NEW });
+    await makeApp(userApps(mac.home), undefined, '0.2.0');
+    await expect(ensureLatestFinderApp(mac.deps, { upgrade: false })).rejects.toThrow(
+      /^Agent Drive for Finder 0\.2\.0 is no longer supported; run `agent-drive mount` in a terminal to update it\.$/u,
+    );
+    expect(mac.fetch).not.toHaveBeenCalled();
+  });
 
   it('fails a first install whose download is not the pinned version', async () => {
     const mac = await fakeMac({ pinned: NEW, downloaded: '0.3.9' });
@@ -580,6 +736,32 @@ describe('Finder app upgrades', () => {
       '.agent-drive-finder-old-AAAAAA',
       'Agent Drive.app',
     ]);
+  });
+
+  it('restores a verified backup left by an interrupted update before anything else', async () => {
+    const mac = await fakeMac({ pinned: NEW });
+    const leftover = join(userApps(mac.home), '.agent-drive-finder-old-BBBBBB');
+    await makeApp(leftover, undefined, NEW);
+    const found = await ensureLatestFinderApp(mac.deps);
+    expect(found).toMatchObject({ version: NEW, installed: false });
+    expect(await readdir(userApps(mac.home))).toEqual(['Agent Drive.app']);
+    expect(mac.fetch).not.toHaveBeenCalled();
+    expect(mac.progress.mock.calls).toEqual([
+      [`Restored Agent Drive for Finder ${NEW} after an interrupted update.`],
+    ]);
+  });
+
+  it('does not restore an unverified backup', async () => {
+    const mac = await fakeMac({ pinned: NEW });
+    const leftover = join(userApps(mac.home), '.agent-drive-finder-old-CCCCCC');
+    const bad = await makeApp(leftover, undefined, NEW);
+    mac.deps.exec = async (file, args) =>
+      file === '/usr/bin/codesign' && args.at(-1)!.startsWith(await realpath(bad))
+        ? { code: 3, stdout: '', stderr: '' }
+        : mac.exec(file, args);
+    const found = await ensureLatestFinderApp(mac.deps);
+    expect(found).toMatchObject({ installed: true });
+    await access(join(bad, 'Contents', 'MacOS', 'AgentDriveFinder'));
   });
 
   it('keeps a verified older app when ~/Applications holds an unverified copy', async () => {

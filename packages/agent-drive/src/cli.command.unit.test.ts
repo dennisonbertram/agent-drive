@@ -680,6 +680,25 @@ describe('mount command validation', () => {
       ]);
     });
 
+    it('ends quietly when Ctrl-C arrives during Finder app setup', async () => {
+      mockMacMount();
+      const { service, install } = mockService();
+      const listeners = process.listenerCount('SIGINT');
+      install.ensureFinderHelper.mockImplementationOnce(async (...args: unknown[]) => {
+        const signal = args[1] as AbortSignal;
+        process.emit('SIGINT');
+        expect(signal.aborted).toBe(true);
+        throw Object.assign(new Error('Agent Drive mount was cancelled.'), { name: 'AbortError' });
+      });
+      const result = await onPlatform('darwin', () =>
+        inTerminal(() => cli(['mount'], one, mountIdentity)),
+      );
+      expect(result.exitCode).toBe(130);
+      expect(result.out).toBe('');
+      expect(service.startMountJob).not.toHaveBeenCalled();
+      expect(process.listenerCount('SIGINT')).toBe(listeners);
+    });
+
     it('keeps the blocking mount with --foreground', async () => {
       const startMacMount = mockMacMount();
       const { service } = mockService();

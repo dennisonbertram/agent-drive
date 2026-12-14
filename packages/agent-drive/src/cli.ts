@@ -2209,7 +2209,22 @@ async function run(command: string, raw: string[]) {
       if (reason) process.stderr.write(`${reason}\n`);
       else {
         const { ensureFinderHelper, revealInFinder } = await import('./mount-mac-install.js');
-        await ensureFinderHelper();
+        // Ctrl-C cancels the download quietly; an app swap already under way finishes or rolls back.
+        const setupAbort = new AbortController();
+        const onSetupSigint = () => setupAbort.abort('SIGINT');
+        const onSetupSigterm = () => setupAbort.abort('SIGTERM');
+        process.on('SIGINT', onSetupSigint);
+        process.on('SIGTERM', onSetupSigterm);
+        try {
+          await ensureFinderHelper(undefined, setupAbort.signal);
+        } catch (error) {
+          if (!setupAbort.signal.aborted) throw error;
+          process.exitCode = setupAbort.signal.reason === 'SIGINT' ? 130 : 143;
+          return;
+        } finally {
+          process.off('SIGINT', onSetupSigint);
+          process.off('SIGTERM', onSetupSigterm);
+        }
         const result = await service.startMountJob(
           {
             programArguments: [
