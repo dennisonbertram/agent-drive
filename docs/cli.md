@@ -670,6 +670,8 @@ agent-drive recent [--drive ID] [--since ISO_TIMESTAMP] [--cursor C] [--limit N]
 - `recent` returns events in commit order with `latestCursor`. Pass it back as `--cursor` for newer events only; `--since` is then ignored.
 - `--wait SECONDS` must be a whole number from 1 to 300. It polls every 2 seconds. Each poll is one metered operation. If nothing happens, it returns an empty page.
 
+**Quick search on a Mac:** with a drive mounted, press Control-Option-O in any app, type, and press Return to show the file in Finder. The Agent Drive menu bar app runs `search` on every mounted drive for you; nothing to set up.
+
 ## Sharing
 
 ```sh
