@@ -16,6 +16,76 @@ import {
   type MountDrive,
 } from './mount-drives.js';
 import type { MountCapabilities } from './mount.js';
+import { offlineRevision } from './offline.js';
+
+describe('createDriveRouter offline folders', () => {
+  const A2 = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const B2 = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const C2 = 'cccccccc-3333-4333-8333-333333333333';
+  const caps: MountCapabilities = {
+    readOnly: false,
+    write: true,
+    delete: true,
+    writePaths: [],
+    maxReadBytes: 1024,
+    maxWriteBytes: 1024,
+    ops: ['capabilities', 'stat', 'list', 'read'],
+  };
+  function offlineRouter(lists: Record<string, string[]>, fail = { now: false }) {
+    return createDriveRouter({
+      loadDrives: async () => [
+        { id: A2, name: 'A' },
+        { id: B2, name: 'B' },
+      ],
+      openBridge: async () => ({ request: async () => ({}), close: async () => {} }),
+      capabilities: caps,
+      offlinePaths: async (driveId) => {
+        if (fail.now) throw new Error('config busy');
+        return lists[driveId] ?? [];
+      },
+    });
+  }
+
+  it('serves the mounted drives offline paths prefixed with the drive id, revision only in capabilities', async () => {
+    const router = offlineRouter({ [A2]: ['/Projects'], [B2]: ['/'], [C2]: ['/not-mounted'] });
+    const merged = [`/${A2}/Projects`, `/${B2}`];
+    const capabilities = await router.request({ id: 1, op: 'capabilities' });
+    expect(capabilities).toMatchObject({
+      capabilities: { offlineRevision: offlineRevision(merged) },
+    });
+    expect(JSON.stringify(capabilities)).not.toContain('Projects');
+    expect(await router.request({ id: 2, op: 'offline' })).toEqual({
+      id: 2,
+      ok: true,
+      offlinePaths: merged,
+    });
+  });
+
+  it('keeps the last list when the config cannot be read and stays within the merged budget', async () => {
+    const fail = { now: false };
+    const long = Array.from({ length: 64 }, (_, index) => `/${String(index)}${'x'.repeat(400)}`);
+    const router = offlineRouter({ [A2]: long, [B2]: long }, fail);
+    const first = (await router.request({ id: 1, op: 'offline' })) as { offlinePaths: string[] };
+    expect(Buffer.byteLength(JSON.stringify(first.offlinePaths))).toBeLessThanOrEqual(48 * 1024);
+    expect(first.offlinePaths.length).toBeLessThan(128);
+    fail.now = true;
+    expect(await router.request({ id: 2, op: 'offline' })).toMatchObject({
+      offlinePaths: first.offlinePaths,
+    });
+  });
+
+  it('leaves offline folders out entirely without an offline source', async () => {
+    const router = createDriveRouter({
+      loadDrives: async () => [{ id: A2, name: 'A' }],
+      openBridge: async () => ({ request: async () => ({}), close: async () => {} }),
+      capabilities: caps,
+    });
+    const reply = (await router.request({ id: 1, op: 'capabilities' })) as {
+      capabilities: Record<string, unknown>;
+    };
+    expect(reply.capabilities.offlineRevision).toBeUndefined();
+  });
+});
 
 const A = 'aaaaaaaa-1111-4111-8111-111111111111';
 const B = 'bbbbbbbb-2222-4222-8222-222222222222';

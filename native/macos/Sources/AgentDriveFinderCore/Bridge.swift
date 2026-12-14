@@ -276,6 +276,13 @@ public struct MountCapabilities: Decodable, Equatable, Sendable {
     /// the items it already knows (see docs/plans/single-mount.md, Migration from 0.3.1).
     public var pathIdentity = false
 
+    /// Digest of the offline list (`agent-drive offline`); older CLIs omit it. When present the
+    /// list is fetched with the separate `offline` call.
+    public var offlineRevision: String? = nil
+    /// Paths kept downloaded, filled from the `offline` call and never decoded from capabilities:
+    /// `/<driveId>/<drive path>` in the multi-drive domain, drive paths in a per-drive domain.
+    public var offlinePaths: [String]? = nil
+
     public var isMultiDrive: Bool { drives != nil }
 
     private enum CodingKeys: String, CodingKey {
@@ -284,10 +291,13 @@ public struct MountCapabilities: Decodable, Equatable, Sendable {
         case driveIds, driveCapabilities
         /// Compact form: drives whose server cannot restore a pinned version keep Trash off.
         case trashOffDriveIds
+        /// Digest of the offline list; the list itself comes from the `offline` call.
+        case offlineRevision
     }
 
     public func validate() throws {
-        guard (1...1_048_576).contains(maxReadBytes),
+        guard offlineRevision.map({ !$0.isEmpty && $0.utf8.count <= 64 }) ?? true,
+              (1...1_048_576).contains(maxReadBytes),
               (0...1_048_576).contains(maxWriteBytes),
               writePaths.count <= 16, writePaths.allSatisfy(ItemPath.isCanonical),
               ops.count <= 64,
@@ -430,6 +440,7 @@ extension MountCapabilities {
         ops = try container.decode(Set<String>.self, forKey: .ops)
         trash = try container.decodeIfPresent(Bool.self, forKey: .trash)
         drives = try container.decodeIfPresent([String: MountCapabilities].self, forKey: .drives)
+        offlineRevision = try container.decodeIfPresent(String.self, forKey: .offlineRevision)
         if drives == nil, let ids = try container.decodeIfPresent([String].self, forKey: .driveIds) {
             let shared = try container.decode(MountCapabilities.self, forKey: .driveCapabilities)
             let trashOff = Set(try container.decodeIfPresent([String].self, forKey: .trashOffDriveIds) ?? [])
@@ -546,6 +557,17 @@ public struct DriveBridge: Sendable {
         let response = try JSONDecoder().decode(CapabilitiesResponse.self, from: payload)
         try response.capabilities.validate()
         return response.capabilities
+    }
+
+    /// The offline list: at most 256 canonical paths, merged over every mounted drive and
+    /// prefixed `/<driveId>` in the multi-drive domain (the CLI enforces the same bounds).
+    public func offlinePaths() async throws -> [String] {
+        let payload = try await request(op: "offline")
+        let paths = try JSONDecoder().decode(OfflineResponse.self, from: payload).offlinePaths
+        guard paths.count <= 256, paths.allSatisfy(ItemPath.isCanonical) else {
+            throw BridgeClientError.malformedResponse
+        }
+        return paths
     }
 
     public func openWrite(
@@ -1100,6 +1122,7 @@ public struct RestoreResult: Decodable, Equatable, Sendable {
     public let path: String
     public let versionId: String
 }
+private struct OfflineResponse: Decodable { let offlinePaths: [String] }
 private struct EntryResponse: Decodable { let entry: BridgeEntry }
 private struct RenameResponse: Decodable { let entry: RenameResult }
 private struct DataResponse: Decodable { let data: String }

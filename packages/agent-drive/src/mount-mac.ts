@@ -227,6 +227,7 @@ export function validRpcRequest(value: unknown): value is Record<string, unknown
     typeof value.op !== 'string' ||
     ![
       'capabilities',
+      'offline',
       'stat',
       'list',
       'read',
@@ -248,7 +249,7 @@ export function validRpcRequest(value: unknown): value is Record<string, unknown
     ].includes(value.op)
   )
     return false;
-  if (value.op === 'capabilities') return true;
+  if (value.op === 'capabilities' || value.op === 'offline') return true;
   if (
     [
       'write',

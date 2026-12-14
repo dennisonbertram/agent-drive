@@ -13,6 +13,10 @@ enum AgentDriveFinder {
             await openMenuBarApp(launchedByMount: false)
             exit(0)
         }
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments.first == "signal" {
+            await signalWorkingSet(arguments: arguments)
+        }
         do {
             let command = CommandLine.arguments.dropFirst().first
             if command == "tidy" {
@@ -51,6 +55,8 @@ enum AgentDriveFinder {
                     session: session
                 )
                 registration = registered
+                // The offline list may have changed while the drive was not mounted.
+                try? await registered.manager.signalEnumerator(for: .workingSet)
                 let root = try await userVisibleURL(manager: registered.manager)
                 guard root.path.utf8.count <= 4_096 else { throw BootstrapError.invalidMountPath }
                 let output = try JSONEncoder().encode(
@@ -170,6 +176,29 @@ enum AgentDriveFinder {
             }
         )
         FileHandle.standardOutput.write(Data("{\"event\":\"done\"}\n".utf8))
+    }
+
+    /// `signal DRIVE_ID`: `agent-drive offline add|remove` asks the extension to re-read the
+    /// offline list from the running mount: the one `Agent Drive` domain and, for a mount of
+    /// one drive with an older layout, that drive's own domain. Exits 0 once macOS accepted it.
+    private static func signalWorkingSet(arguments: [String]) async -> Never {
+        do {
+            guard arguments.count == 2, let uuid = UUID(uuidString: arguments[1]) else {
+                throw BootstrapError.invalidInput
+            }
+            let identifiers: Set<String> = [
+                MultiDrive.domainIdentifier, "agent-drive-\(uuid.uuidString.lowercased())",
+            ]
+            let managers = try await availableDomains()
+                .filter { identifiers.contains($0.identifier.rawValue) }
+                .compactMap { NSFileProviderManager(for: $0) }
+            guard !managers.isEmpty else { throw BootstrapError.domainUnavailable }
+            for manager in managers { try await manager.signalEnumerator(for: .workingSet) }
+            exit(0)
+        } catch {
+            FileHandle.standardError.write(Data("Agent Drive Finder could not signal (\(safeErrorDiagnostic(error))).\n".utf8))
+            exit(1)
+        }
     }
 
     private static func registerDomain(

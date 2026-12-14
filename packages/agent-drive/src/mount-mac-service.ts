@@ -623,6 +623,9 @@ export type MountJobStatus = {
   /** The mounted drives with each one's local folder; empty when unknown. */
   drives: { id: string; name: string; path: string }[];
   mountpoint?: string;
+  /** API origin and config file the job mounts with (from its plist). */
+  apiOrigin?: string;
+  configPath?: string;
   lastError?: string;
   log: string;
 };
@@ -668,6 +671,8 @@ export async function mountJobStatus(deps: MountJobDeps): Promise<MountJobStatus
     ...(driveName ? { driveName } : {}),
     drives,
     mountpoint: job.mountpoint,
+    ...(job.apiUrl ? { apiOrigin: job.apiUrl } : {}),
+    ...(job.configPath ? { configPath: job.configPath } : {}),
     ...(lastError ? { lastError } : {}),
     log: paths.log,
   };

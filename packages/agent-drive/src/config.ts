@@ -1,6 +1,6 @@
 import { chmod, link, lstat, mkdir, open, readFile, rename, rm, unlink } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import { hostname, homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { decodeDriveKey } from './crypto.js';
@@ -26,6 +26,8 @@ export type AgentDriveConfig = {
   accountKeyPins?: Record<string, string>;
   /** Set by `credentials export`, consumed by `credentials confirm`. Holds a hash, never the key. */
   pendingExport?: PendingExport | null;
+  /** Drive paths kept downloaded in Finder (`agent-drive offline`), by API origin, then drive id. */
+  offlinePaths?: Record<string, Record<string, string[]>>;
 };
 
 export type PendingExport = { apiKeyHash: string; driveIds: string[] };
@@ -168,7 +170,79 @@ export async function readConfig(): Promise<AgentDriveConfig> {
     ...(record.pendingExport != null
       ? { pendingExport: record.pendingExport as PendingExport }
       : {}),
+    ...(record.offlinePaths !== undefined
+      ? { offlinePaths: sanitizeOfflinePaths(record.offlinePaths) }
+      : {}),
   };
+}
+
+/** Offline folders per drive; the Finder extension stores and diffs this list. */
+export const MAX_OFFLINE_PATHS = 64;
+/**
+ * The Finder extension's canonical path limit (ItemPath.isCanonical, 1024 bytes) less the
+ * `/<driveId>` prefix (37 bytes) of the one-location domain.
+ */
+export const MAX_OFFLINE_PATH_BYTES = 1024 - 37;
+/** Serialized list budget, well under the Finder bridge's 64,000-byte response limit. */
+export const MAX_OFFLINE_LIST_BYTES = 32 * 1024;
+
+/** An absolute drive path in the canonical form the Finder extension compares against. */
+export function normalizeOfflinePath(input: string) {
+  if (!input.startsWith('/'))
+    throw new Error('Offline paths are drive paths that start with /, for example /Projects.');
+  if (input.includes('\u0000')) throw new Error('Offline paths must not contain NUL bytes.');
+  // The extension never matches a path with a backslash (ItemPath.isCanonical).
+  if (input.includes('\\')) throw new Error('Offline paths must not contain backslashes.');
+  if (input.split('/').includes('..')) throw new Error('Offline paths must not contain "..".');
+  const normalized = posix.normalize(input).replace(/(?<=.)\/+$/u, '');
+  if (Buffer.byteLength(normalized) > MAX_OFFLINE_PATH_BYTES)
+    throw new Error('Offline path is too long.');
+  return normalized;
+}
+
+export function isValidOfflineList(value: unknown): value is string[] {
+  if (!Array.isArray(value) || value.length > MAX_OFFLINE_PATHS) return false;
+  if (Buffer.byteLength(JSON.stringify(value)) > MAX_OFFLINE_LIST_BYTES) return false;
+  return value.every((path) => {
+    if (typeof path !== 'string') return false;
+    try {
+      return normalizeOfflinePath(path) === path;
+    } catch {
+      return false;
+    }
+  });
+}
+
+let warnedInvalidOffline = false;
+
+/**
+ * A hand-edited offline list must never stop a command or a mount: invalid origins, drives
+ * or lists are dropped (with one warning per process) and the next write leaves them out.
+ */
+function sanitizeOfflinePaths(value: unknown): Record<string, Record<string, string[]>> {
+  const out: Record<string, Record<string, string[]>> = {};
+  let dropped = !isPlainRecord(value);
+  for (const [origin, drives] of Object.entries(isPlainRecord(value) ? value : {})) {
+    if (!isPlainRecord(drives)) {
+      dropped = true;
+      continue;
+    }
+    for (const [driveId, paths] of Object.entries(drives)) {
+      if (isValidOfflineList(paths)) (out[origin] ??= {})[driveId] = [...paths];
+      else dropped = true;
+    }
+  }
+  if (dropped && !warnedInvalidOffline) {
+    warnedInvalidOffline = true;
+    process.stderr.write(
+      'Ignoring invalid offline folder entries in the Agent Drive config; run `agent-drive offline add` to add them again.\n',
+    );
+  }
+  return out;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export function originOf(url: string) {

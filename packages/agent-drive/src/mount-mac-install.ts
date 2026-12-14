@@ -40,6 +40,12 @@ export const MIN_SAFE_FINDER_VERSION = '0.3.1';
  */
 export const FINDER_APP_SINGLE_MOUNT_VERSION = '0.4.0';
 
+/**
+ * First Agent Drive.app version whose Finder extension applies offline folders. Once
+ * FINDER_APP_RELEASE is at least this version, `mount` upgrades older verified apps to it.
+ */
+export const MIN_OFFLINE_APP_VERSION = '0.4.0';
+
 const APP_NAME = 'Agent Drive.app';
 const APP_BUNDLE_ID = 'xyz.agentdrive.finder';
 export const EXTENSION_BUNDLE_ID = 'xyz.agentdrive.finder.fileprovider';

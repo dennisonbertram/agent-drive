@@ -7,7 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: '5.0'
-    MARKETING_VERSION: '0.3.1'
+    # 0.4.0: one Finder location and offline folders (FINDER_APP_SINGLE_MOUNT_VERSION, MIN_OFFLINE_APP_VERSION).
+    MARKETING_VERSION: '0.4.0'
     CURRENT_PROJECT_VERSION: '2'
     AGENTDRIVE_APP_GROUP: '$(DEVELOPMENT_TEAM).group.xyz.agentdrive.finder'
     CODE_SIGN_STYLE: Automatic

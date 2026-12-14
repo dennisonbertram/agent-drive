@@ -120,3 +120,4 @@ If a mount or command does not work, run `agent-drive doctor`. It checks your ke
 - [Using Agent Drive in sandboxes](sandboxes.md): keep a drive across sandboxes that are deleted.
 - [The console](console.md): browse, preview (text, images, video, PDF), restore and share files in the browser, submit mounted jobs, and manage billing and your account. Set up passphrase or passkey unlock there and drives open with no pasted secret — `agent-drive account seal --drive <drive id>` adds one that was missed.
 - [CLI reference](cli.md): mount all your drives in one macOS Finder location (`agent-drive mount`, a folder per drive, stays mounted at login) or Linux FUSE, connect live Instabox workspaces, and run mounted jobs.
+- [Offline folders](cli.md#offline-folders): `agent-drive offline add /Projects` keeps a folder downloaded on your Mac, so its files open without internet once Finder has downloaded them.

@@ -82,6 +82,9 @@ Mounts & Live Workspaces:
   mount status [--json]                 macOS: show whether the background mount is running
   unmount [MOUNTPOINT]                  macOS: stop the background mount and remove its login item
   doctor [--check] [--json]             Find and fix why mounting or using Agent Drive does not work
+  offline add|remove PATH [--drive ID] [--json]
+                                        macOS: save a drive folder or file to be kept downloaded in Finder
+  offline list [--drive ID] [--json]    List the offline folders and files, one path per line
   mount --name NAME [--read-only]       Mount a saved drive or live workspace from mounts.json
   connect NAME MOUNTPOINT --sandbox ID --root PATH [--read-only] [--wake-on-access | --no-wake-on-access] [--persist]
                                         Save and start a live Instabox workspace mount (no Agent Drive credentials needed)
@@ -913,6 +916,30 @@ left to fix, 1 otherwise.
 `,
   ],
   [
+    'offline',
+    `Usage:
+  agent-drive offline add PATH [--drive ID] [--api URL] [--json]
+  agent-drive offline remove PATH [--drive ID] [--api URL] [--json]
+  agent-drive offline list [--drive ID] [--api URL] [--json]
+
+macOS: save a drive folder or file (PATH, such as /Projects) to be kept downloaded in Finder. Once Finder
+picks up the change it downloads the folder and everything inside it in the background; the files open
+without internet after Finder shows them downloaded. The list is saved in the config for this drive and API,
+without contacting the API. A running background mount of the same drive, API and config picks it up within
+seconds; otherwise it applies at the next \`agent-drive mount\`. Needs Agent Drive for Finder 0.4.0 or later.
+Adding a path twice or removing one that is not listed changes nothing. Removing a path lets Finder free
+that space again.
+
+Options:
+  --drive ID        Drive ID (optional when one drive key is configured)
+  --api URL         Override the API base URL
+  --json            Print {"driveId","paths"}; add/remove also print "changed" and "finder"
+                    (signalled, next-mount, update-app, not-mac or unchanged)
+
+Output: add/remove print one line on stdout; list prints one path per line.
+`,
+  ],
+  [
     'connect',
     `Usage: agent-drive connect NAME MOUNTPOINT --sandbox ID --root PATH [--read-only] [--wake-on-access | --no-wake-on-access] [--persist]
 
@@ -1282,6 +1309,7 @@ export const KNOWN_TOP_LEVEL_COMMANDS = new Set([
   'mount',
   'unmount',
   'doctor',
+  'offline',
   'connect',
   'mounts',
   'jobs',

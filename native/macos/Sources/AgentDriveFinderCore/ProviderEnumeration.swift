@@ -215,6 +215,8 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
     private static let trashKey = "\u{0}trash"
     /// This enumerator's entry in the shared state cache.
     private var cacheKey: String { listsTrash ? Self.trashKey : (path ?? Self.workingSetKey) }
+    private let rootDisplayName: String
+    private let offlineSnapshots: OfflineSnapshotStore
     private let lock = NSLock()
     private var publishedSnapshot: [String: FileProviderItem] = [:]
     private var publishedAnchor: Data = ProviderEnumerationState.initialSyncAnchor
@@ -230,7 +232,9 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         listsTrash: Bool = false,
         onFilesRemoved: @escaping @Sendable () -> Void = {},
         stateCache: EnumerationStateCache? = nil,
-        pageTokens: PageTokenTable = PageTokenTable()
+        pageTokens: PageTokenTable = PageTokenTable(),
+        rootDisplayName: String = "Agent Drive",
+        offlineSnapshots: OfflineSnapshotStore = OfflineSnapshotStore()
     ) {
         self.pageTokens = pageTokens
         self.onFilesRemoved = onFilesRemoved
@@ -238,6 +242,8 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         self.connectionState = connectionState
         self.identityStore = identityStore
         self.maxPages = max(1, maxPages)
+        self.rootDisplayName = rootDisplayName
+        self.offlineSnapshots = offlineSnapshots
         self.listsTrash = listsTrash
         self.stateCache = stateCache
         if let cached = stateCache?.state(for: listsTrash ? Self.trashKey : (path ?? Self.workingSetKey)) {
@@ -297,8 +303,30 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         startingAt page: NSFileProviderPage
     ) {
         guard path != nil || listsTrash else {
-            observer.didEnumerate([])
-            observer.finishEnumerating(upTo: nil)
+            // The working set holds the offline items, so the system applies their policy.
+            let observerBox = UncheckedSendableBox(value: observer)
+            runWorkingSetTask { [self] in
+                let observer = observerBox.value
+                do {
+                    let session = try await connectionState.refreshedSession()
+                    let pinned = Set(session.capabilities.offlinePaths ?? [])
+                    // Paths unpinned since the last snapshot are listed too, with their new policy.
+                    let previous = await offlineSnapshots.current.entries.keys
+                    var items: [FileProviderItem] = []
+                    var entries: [String: OfflineSnapshotEntry] = [:]
+                    for path in pinned.union(previous).sorted() {
+                        guard let item = try await offlineItem(at: path, session: session) else { continue }
+                        items.append(item)
+                        if pinned.contains(path) { entries[path] = OfflineSnapshotEntry(item: item) }
+                    }
+                    // Persisted before reporting: currentSyncAnchor then names this snapshot.
+                    await offlineSnapshots.replace(entries)
+                    observer.didEnumerate(items)
+                    observer.finishEnumerating(upTo: nil)
+                } catch {
+                    observer.finishEnumeratingWithError(providerError(error))
+                }
+            }
             return
         }
         let pageExpired = NSError(
@@ -436,6 +464,14 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
     }
 
     public func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
+        guard path != nil || listsTrash else {
+            let handler = UncheckedSendableBox(value: completionHandler)
+            runWorkingSetTask { [self] in
+                let revision = await offlineSnapshots.current.revision
+                handler.value(NSFileProviderSyncAnchor(rawValue: OfflinePolicy.anchor(revision: revision)))
+            }
+            return
+        }
         let value = lock.withLock { publishedAnchor }
         completionHandler(NSFileProviderSyncAnchor(rawValue: value))
     }
@@ -451,25 +487,16 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
             )
             return
         }
+        guard path != nil || listsTrash else {
+            enumerateOfflineChanges(for: observer, from: anchor)
+            return
+        }
         guard ProviderEnumerationState.isCurrent(anchor, expected: knownAnchor) else {
             observer.finishEnumeratingWithError(
                 NSError(
                     domain: NSFileProviderErrorDomain,
                     code: NSFileProviderError.syncAnchorExpired.rawValue
                 )
-            )
-            return
-        }
-        guard path != nil || listsTrash else {
-            let nextAnchor: Data = lock.withLock {
-                let value = Data(UUID().uuidString.utf8)
-                publishedAnchor = value
-                stateCache?.publish(cacheKey, snapshot: [:], anchor: value)
-                return value
-            }
-            observer.finishEnumeratingChanges(
-                upTo: NSFileProviderSyncAnchor(rawValue: nextAnchor),
-                moreComing: false
             )
             return
         }
@@ -606,6 +633,105 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
             }
         }
 
+        let shouldCancel: Bool = lock.withLock {
+            if isInvalidated { return true }
+            activeTasks[taskId] = task
+            return false
+        }
+        if shouldCancel {
+            task.cancel()
+        }
+    }
+
+    // MARK: Working set: offline folders
+
+    /// Diffs the persisted snapshot against the current list and items; the CLI signals the
+    /// working set after `agent-drive offline add|remove`. Any error other than a confirmed
+    /// "not found" fails the pass without touching the snapshot, so the system retries from the
+    /// same anchor.
+    private func enumerateOfflineChanges(
+        for observer: NSFileProviderChangeObserver,
+        from anchor: NSFileProviderSyncAnchor
+    ) {
+        let observerBox = UncheckedSendableBox(value: observer)
+        runWorkingSetTask { [self] in
+            let observer = observerBox.value
+            let snapshot = await offlineSnapshots.current
+            guard OfflinePolicy.revision(fromAnchor: anchor.rawValue) == snapshot.revision else {
+                observer.finishEnumeratingWithError(
+                    NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.syncAnchorExpired.rawValue)
+                )
+                return
+            }
+            do {
+                let session = try await connectionState.refreshedSession()
+                let pinned = Set(session.capabilities.offlinePaths ?? [])
+                var updates: [FileProviderItem] = []
+                var deletions: [NSFileProviderItemIdentifier] = []
+                var entries: [String: OfflineSnapshotEntry] = [:]
+                for path in pinned.union(snapshot.entries.keys).sorted() {
+                    let old = snapshot.entries[path]
+                    guard let item = try await offlineItem(at: path, session: session) else {
+                        // Confirmed gone: retire what the system was told about this path.
+                        if let old { deletions.append(NSFileProviderItemIdentifier(old.identifier)) }
+                        continue
+                    }
+                    let fresh = OfflineSnapshotEntry(item: item)
+                    if pinned.contains(path) { entries[path] = fresh }
+                    guard old != fresh else { continue }
+                    // Deleted and replaced under the same name: the old item is gone.
+                    if let old, old.identifier != fresh.identifier {
+                        deletions.append(NSFileProviderItemIdentifier(old.identifier))
+                    }
+                    updates.append(item)
+                }
+                var revision = snapshot.revision
+                if entries != snapshot.entries || !updates.isEmpty || !deletions.isEmpty {
+                    revision = await offlineSnapshots.replace(entries).revision
+                }
+                if !updates.isEmpty { observer.didUpdate(updates) }
+                if !deletions.isEmpty { observer.didDeleteItems(withIdentifiers: deletions) }
+                observer.finishEnumeratingChanges(
+                    upTo: NSFileProviderSyncAnchor(rawValue: OfflinePolicy.anchor(revision: revision)),
+                    moreComing: false
+                )
+            } catch {
+                observer.finishEnumeratingWithError(providerError(error))
+            }
+        }
+    }
+
+    /// The current item at `path`, or nil only when the bridge confirms it does not exist.
+    private func offlineItem(at path: String, session: ActiveProviderSession) async throws -> FileProviderItem? {
+        try Task.checkCancellation()
+        guard ItemPath.isCanonical(path) else { return nil }
+        if path == "/" {
+            return FileProviderItem.root(displayName: rootDisplayName, capabilities: session.capabilities)
+        }
+        do {
+            let entry = try await session.bridge.stat(path: path)
+            await identityStore.record(path: path, entry: entry)
+            return FileProviderItem(path: path, entry: entry, capabilities: session.capabilities)
+        } catch {
+            if Self.isConfirmedNotFound(error) { return nil }
+            throw error
+        }
+    }
+
+    static func isConfirmedNotFound(_ error: Error) -> Bool {
+        switch error as? BridgeClientError {
+        case .remote(let errno): return errno == "ENOENT" || errno == "ENOTDIR"
+        case .remoteFailure(let failure): return failure.errno == "ENOENT" || failure.errno == "ENOTDIR"
+        default: return false
+        }
+    }
+
+    private func runWorkingSetTask(_ body: @escaping @Sendable () async -> Void) {
+        let taskId = UUID()
+        let task = Task { [weak self] in
+            defer { self?.lock.withLock { _ = self?.activeTasks.removeValue(forKey: taskId) } }
+            await body()
+        }
         let shouldCancel: Bool = lock.withLock {
             if isInvalidated { return true }
             activeTasks[taskId] = task

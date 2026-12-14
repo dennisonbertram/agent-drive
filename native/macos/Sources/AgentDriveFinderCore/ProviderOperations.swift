@@ -15,6 +15,7 @@ public final class ProviderCore: Sendable {
     private let pageTokens = PageTokenTable()
     private let onLegacyIdentifierEncountered: @Sendable () -> Void
     private let onConflictRefresh: @Sendable (NSFileProviderItemIdentifier) -> Void
+    private let offlineSnapshots: OfflineSnapshotStore
 
     public init(
         connectionState: ProviderConnectionState,
@@ -24,8 +25,10 @@ public final class ProviderCore: Sendable {
         fdOps: FileDescriptorOps = .system,
         maxPages: Int = ProviderEnumerationState.defaultMaxPages,
         onLegacyIdentifierEncountered: @escaping @Sendable () -> Void = {},
-        onConflictRefresh: @escaping @Sendable (NSFileProviderItemIdentifier) -> Void = { _ in }
+        onConflictRefresh: @escaping @Sendable (NSFileProviderItemIdentifier) -> Void = { _ in },
+        offlineSnapshots: OfflineSnapshotStore = OfflineSnapshotStore()
     ) {
+        self.offlineSnapshots = offlineSnapshots
         self.connectionState = connectionState
         self.identityStore = identityStore
         self.domainDisplayName = domainDisplayName
@@ -80,7 +83,9 @@ public final class ProviderCore: Sendable {
             // another agent); refresh Finder's Trash so it shows up there.
             onFilesRemoved: { onConflictRefresh(.trashContainer) },
             stateCache: enumerationState,
-            pageTokens: pageTokens
+            pageTokens: pageTokens,
+            rootDisplayName: domainDisplayName,
+            offlineSnapshots: offlineSnapshots
         )
     }
 
