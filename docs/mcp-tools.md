@@ -68,7 +68,7 @@ Most MCP tools match a CLI command. Four have different names:
 | `share get URL`                                            | `share_get`                                                        |
 | `share list`, `share revoke`                               | `share_list`, `share_revoke`                                       |
 
-These CLI commands have no MCP tool: `login`, `check`, `agent create`, `drive create`, `key create`, `key revoke`, `mount`, `connect`, `mounts ...`, `jobs ...`, `sync`, `backup`, `grant`, `credentials ...`, `account seal`, `skill install`, `capture` and `version`. See the [CLI reference](cli.md).
+These CLI commands have no MCP tool: `login`, `check`, `agent create`, `drive create`, `key create`, `key revoke`, `mount`, `mount status`, `unmount`, `doctor`, `connect`, `mounts ...`, `jobs ...`, `sync`, `backup`, `grant`, `credentials ...`, `account seal`, `skill install`, `capture` and `version`. See the [CLI reference](cli.md).
 
 ## Tool reference
 

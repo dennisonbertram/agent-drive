@@ -94,6 +94,9 @@ Drive commands accept an optional `--drive ID`. If you leave it out, the CLI use
 | `rmdir`               | Remove an empty explicit remote directory.                   | [Files, versions and sync](files-and-sync.md)                |
 | `connect`             | Save and start a live sandbox folder mount.                  | [Live workspace mounts](#live-workspace-mounts)              |
 | `mount`               | Mount a drive or a saved live workspace.                     | [Mounts](#mount-a-drive)                                     |
+| `mount status`        | macOS: show whether the background mount is running.         | [macOS](#macos-requirements-and-unmounting)                  |
+| `unmount`             | macOS: stop the background mount and its login item.         | [macOS](#macos-requirements-and-unmounting)                  |
+| `doctor`              | Find and fix why mounting or using Agent Drive fails.        | [Fix problems with doctor](#fix-problems-with-doctor)        |
 | `mounts add`          | Register a named local drive mount offline.                  | [Live workspace mounts](#live-workspace-mounts)              |
 | `mounts list`         | List saved local mount definitions.                          | [Live workspace mounts](#live-workspace-mounts)              |
 | `mounts status`       | Inspect a saved mountpoint.                                  | [Live workspace mounts](#live-workspace-mounts)              |
@@ -289,6 +292,34 @@ In a terminal, `agent-drive mount` hands the mount to a per-user login item and 
 The mount stays in the foreground of the terminal with `--foreground`, with `--name`, when output is not a terminal, when `CI` is set, and when the API key or drive key is not saved on this Mac (for example, it comes from `AGENT_DRIVE_KEY` or `--key-file`). In the background, `MOUNTPOINT` must be an absolute path. A copy run through `npx` also stays in the foreground, because a login item cannot point at its temporary folder; install the CLI with `npm install -g @dennisonbertram/agent-drive` to keep it mounted. Press Ctrl+C once in the foreground and wait for it to disconnect.
 
 A custom `MOUNTPOINT` must be an absolute path. Finder chooses the actual provider location under **Locations**. When the requested path differs and is free, the CLI creates a symlink there and removes only that link when the command exits. Development and QA builds are not signed with the official team, so the CLI refuses them; to use one, set `AGENT_DRIVE_FINDER_HELPER` to the absolute path of its `Contents/MacOS/AgentDriveFinder`. That path is trusted as given; see the [macOS build and signing instructions](https://github.com/dennisonbertram/agent-drive/blob/main/native/macos/README.md).
+
+### Fix problems with doctor
+
+```sh
+agent-drive doctor [--check] [--json] [--api URL]
+```
+
+`agent-drive doctor` finds why mounting or using Agent Drive does not work and fixes what is safe to fix. It prints one line per check, then `Everything works.` when nothing is left:
+
+```text
+ok      Config loads (~/.config/agent-drive/config.json).
+ok      API key works with https://agentdrive.xyz.
+ok      Drive key for <drive id> opens its files.
+ok      Agent Drive for Finder is installed and signed.
+ok      The Finder extension is on.
+fixed   Restarted the background mount. Running: Research (<drive id>) is mounted at ~/AgentDrive.
+ok      ~/AgentDrive responds.
+Everything works.
+```
+
+It checks:
+
+- that the config loads and the API key is accepted. It tells apart no network, a revoked key and an API URL that is not Agent Drive;
+- that the API key can read drives, and that a drive key is saved for the API and opens the current version of the drive's newest file. It reads only that file's wrapped key, not its contents. A key it cannot test (no read access, a timeout) counts as a problem;
+- on macOS, the signed Finder app, its Finder extension, the background mount and `~/AgentDrive`;
+- on Linux, the FUSE helper for this architecture, access to `/dev/fuse`, and `fusermount3` or `fusermount`.
+
+It fixes these by itself: it registers the Finder extension, restarts a stopped background mount, and removes a login item it created whose `agent-drive` install no longer exists (only when the program is really gone, and only if the plist is unchanged when it is removed). It restarts a background mount only when the job uses the same config, API and drive key that doctor just checked, and only after the restarted run reports in. A missing Finder app is installed by `agent-drive mount`, which doctor points you to. It never changes keys, never deletes files, never turns on a Finder extension you turned off, and never stops or removes a launchd job or plist under `xyz.agentdrive.mount` that this CLI did not write. While another `mount` or `unmount` is running, it reports instead of acting. For those, the line says what to do, for example: Run `agent-drive login`. Pass `--check` to only report. `--json` prints `{"ok": true|false, "checks": [{"id", "status", "detail", "fix"?}]}` with `status` one of `ok`, `fixed` or `problem`. The exit code is 0 when nothing is left to fix and 1 otherwise. Each network request gives up after 5 seconds, `~/AgentDrive` is checked in a separate process so a hung Finder mount cannot hold doctor open, and output never contains keys, tokens or URL paths: lines quoted from the mount log are redacted. When `agent-drive mount` fails on a setup step that doctor checks, its error ends with: Run `agent-drive doctor` to fix this.
 
 ### Reads, saves, and recovery
 

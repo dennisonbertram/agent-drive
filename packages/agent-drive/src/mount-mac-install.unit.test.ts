@@ -49,6 +49,8 @@ type Fake = {
   spctlCode?: number;
   spctlSource?: string;
   pluginkitAddCode?: number;
+  /** `pluginkit -m` output: the user's existing election for the extension. */
+  election?: string;
   sha256?: string;
   helperSource?: string;
   fetch?: FinderSetupDeps['fetch'];
@@ -82,6 +84,8 @@ async function fakeMac(fake: Fake = {}) {
       };
     if (file === '/usr/bin/pluginkit' && args[0] === '-a')
       return { code: fake.pluginkitAddCode ?? 0, stdout: '', stderr: '' };
+    if (file === '/usr/bin/pluginkit' && args[0] === '-m')
+      return { code: 0, stdout: fake.election ?? '', stderr: '' };
     return { code: 0, stdout: '', stderr: '' };
   });
   const fetch = vi.fn(
@@ -130,6 +134,7 @@ describe('Finder app self-setup', () => {
       ['/usr/bin/codesign', '--verify'],
       ['/usr/sbin/spctl', '--assess'],
       ['/usr/bin/pluginkit', '-a'],
+      ['/usr/bin/pluginkit', '-m'],
       ['/usr/bin/pluginkit', '-e'],
     ]);
     expect(mac.exec.mock.calls.at(-1)).toEqual([
@@ -219,6 +224,12 @@ describe('Finder app self-setup', () => {
       '/usr/bin/pluginkit',
       '-a',
     ]);
+  });
+
+  it('keeps a turned-off extension off after a fresh install', async () => {
+    const mac = await fakeMac({ election: '-    xyz.agentdrive.finder.fileprovider(0.3.1)\n' });
+    await ensureFinderHelper(mac.deps);
+    expect(mac.exec.mock.calls.filter(([, args]) => args[0] === '-e')).toEqual([]);
   });
 
   it('installs and enables nothing once the mount is cancelled during download', async () => {

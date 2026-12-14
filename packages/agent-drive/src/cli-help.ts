@@ -81,6 +81,7 @@ Mounts & Live Workspaces:
                                         Mount an encrypted drive locally (macOS: ~/AgentDrive, stays mounted at login)
   mount status [--json]                 macOS: show whether the background mount is running
   unmount [MOUNTPOINT]                  macOS: stop the background mount and remove its login item
+  doctor [--check] [--json]             Find and fix why mounting or using Agent Drive does not work
   mount --name NAME [--read-only]       Mount a saved drive or live workspace from mounts.json
   connect NAME MOUNTPOINT --sandbox ID --root PATH [--read-only] [--wake-on-access | --no-wake-on-access] [--persist]
                                         Save and start a live Instabox workspace mount (no Agent Drive credentials needed)
@@ -861,6 +862,7 @@ Options:
 
 mount status (macOS) prints whether the background mount is running, its drive and mountpoint, and the last
 error from ~/Library/Logs/agent-drive/mount.log when not mounted. Exit code 0 when mounted, 1 when not; --json for agents.
+If a mount does not work, run \`agent-drive doctor\` to find and fix the cause.
 
 Output: On macOS, prints "Mounted <drive> at <path>" once mounted; otherwise no stdout. Errors go to stderr.
 `,
@@ -873,6 +875,27 @@ macOS: stop the background mount, remove its login item, and disconnect it from 
 Safe to run when nothing is mounted. With MOUNTPOINT, only stops the background mount at that path.
 
 Output: One line on stdout.
+`,
+  ],
+  [
+    'doctor',
+    `Usage: agent-drive doctor [--check] [--json] [--api URL]
+
+Check why mounting or using Agent Drive does not work, and fix what is safe to fix.
+Checks the config, the API key (offline, revoked or wrong API URL), the saved drive keys, and the mount
+setup: on macOS the Finder app, its extension, the background mount and ~/AgentDrive; on Linux the FUSE
+helper, /dev/fuse and fusermount3. It registers the Finder extension, restarts a stopped background mount
+that uses the credentials it just checked, and removes a login item whose agent-drive install is gone. It
+never changes keys, deletes files, or touches a launchd job it did not write; for a key problem or a missing
+Finder app it prints the command to run. Each network request gives up after 5 seconds.
+
+Options:
+  --check           Only report; change nothing
+  --json            Print {"ok":true|false,"checks":[{"id","status","detail","fix"?}]} for agents
+  --api URL         Override the API base URL
+
+Output: One line per check (ok, fixed or problem), then "Everything works." Exit code 0 when nothing is
+left to fix, 1 otherwise.
 `,
   ],
   [
@@ -1244,6 +1267,7 @@ export const KNOWN_TOP_LEVEL_COMMANDS = new Set([
   'backup',
   'mount',
   'unmount',
+  'doctor',
   'connect',
   'mounts',
   'jobs',
@@ -1279,6 +1303,9 @@ const ALIAS_SUGGESTIONS = new Map<string, string>([
   ['status', 'whoami'],
   ['me', 'whoami'],
   ['umount', 'unmount'],
+  ['fix', 'doctor'],
+  ['diagnose', 'doctor'],
+  ['troubleshoot', 'doctor'],
   ['trace', 'capture'],
   ['traces', 'capture'],
   ['history', 'versions'],

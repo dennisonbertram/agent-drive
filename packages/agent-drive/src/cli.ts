@@ -136,6 +136,7 @@ function parse(raw: string[]) {
       'keep-clipboard': { type: 'boolean' },
       stdout: { type: 'boolean' },
       'read-only': { type: 'boolean' },
+      check: { type: 'boolean' },
       method: { type: 'string' },
       target: { type: 'string' },
       'agent-only': { type: 'boolean' },
@@ -576,6 +577,34 @@ async function run(command: string, raw: string[]) {
     process.stdout.write(
       `${await service.unmountJob(target === undefined ? undefined : resolve(target), service.defaultMountJobDeps())}\n`,
     );
+    return;
+  }
+  if (command === 'doctor') {
+    validateCommandOptions('doctor', args, ['check', 'json', 'api'], { helpTopic: 'doctor' });
+    if (args.positionals.length) throw new Error('Usage: doctor [--check] [--json] [--api URL]');
+    const doctor = await import('./doctor.js');
+    // Unref'd, so it never keeps doctor alive, but it fires if a hung filesystem call does.
+    const watchdog = setTimeout(() => {
+      process.stderr.write('agent-drive doctor gave up: a check did not finish in 60 seconds.\n');
+      process.exit(1);
+    }, 60_000);
+    watchdog.unref();
+    let report;
+    try {
+      report = await doctor.runDoctor(await doctor.defaultDoctorDeps(args.values.api), {
+        fix: !args.values.check,
+      });
+    } finally {
+      clearTimeout(watchdog);
+    }
+    process.stdout.write(
+      args.values.json
+        ? `${JSON.stringify({ ok: report.ok, checks: report.checks })}\n`
+        : doctor.formatDoctorReport(report),
+    );
+    process.exitCode = report.ok ? 0 : 1;
+    // A probe left in a hung File Provider can hold the process open; leave once output drains.
+    if (report.stalled) setTimeout(() => process.exit(), 100).unref();
     return;
   }
   if (command === 'mount' && args.positionals[0] === 'status') {
@@ -2929,6 +2958,15 @@ if (!name || name === '--help' || name === '-h') {
       } else {
         process.stderr.write(`${error instanceof Error ? error.message : 'Command failed.'}\n`);
       }
+      // Past the credential checks, a failed mount is local setup (Finder app, login item, FUSE)
+      // or connectivity, which doctor checks and mostly fixes. Credential errors say their fix.
+      if (
+        name === 'mount' &&
+        mountPreflightDone &&
+        process.env.AGENT_DRIVE_MOUNT_JOB !== '1' &&
+        !(error instanceof Error && error.name === 'AbortError')
+      )
+        process.stderr.write('Run `agent-drive doctor` to fix this.\n');
       process.exitCode = 1;
       // The macOS background mount job restarts only after a failed exit. A missing or revoked
       // key will not fix itself, so exit 0 to stop launchd retrying; transient errors still retry.

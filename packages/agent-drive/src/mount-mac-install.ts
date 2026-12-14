@@ -286,7 +286,7 @@ async function installFinderApp(deps: FinderSetupDeps, signal?: AbortSignal): Pr
 }
 
 /** Registers the extension of a verified bundle with macOS; true when pluginkit accepted it. */
-async function registerExtension(app: string, deps: FinderSetupDeps) {
+export async function registerFinderExtension(app: string, deps: FinderSetupDeps) {
   const result = await deps
     .exec('/usr/bin/pluginkit', ['-a', join(app, EXTENSION_IN_APP)])
     .catch(() => undefined);
@@ -294,14 +294,51 @@ async function registerExtension(app: string, deps: FinderSetupDeps) {
 }
 
 /**
- * Finds a correctly signed Agent Drive.app in /Applications or ~/Applications, installing the
- * pinned, verified release into ~/Applications when neither has one, and returns the Finder
- * helper path. Existing bundles are verified at their real path and never modified.
+ * The user's choice for the Finder extension, from the first column of `pluginkit -m`:
+ * `+` on, `-` off, blank the system default, `=` superseded by another copy, `?` unknown.
+ * `none` means macOS has not registered it; `error` that pluginkit itself failed.
  */
-export async function ensureFinderHelper(
-  deps: FinderSetupDeps = defaultFinderSetupDeps(),
+export type ExtensionElection =
+  | 'on'
+  | 'off'
+  | 'default'
+  | 'superseded'
+  | 'unknown'
+  | 'none'
+  | 'error';
+
+export async function extensionElection(deps: FinderSetupDeps): Promise<ExtensionElection> {
+  const result = await deps
+    .exec('/usr/bin/pluginkit', ['-m', '-i', EXTENSION_BUNDLE_ID])
+    .catch(() => undefined);
+  if (!result || result.code !== 0) return 'error';
+  const line = result.stdout.split('\n').find((entry) => entry.includes(EXTENSION_BUNDLE_ID));
+  if (line === undefined) return 'none';
+  const marker = /^([+\-=?!])?\s/u.exec(line)?.[1];
+  return marker === '+'
+    ? 'on'
+    : marker === '-'
+      ? 'off'
+      : marker === '='
+        ? 'superseded'
+        : marker === undefined
+          ? 'default'
+          : 'unknown';
+}
+
+export type FoundFinderApp =
+  | { app: string; helper: string }
+  /** An unverified copy in ~/Applications: it blocks the install target and is never replaced. */
+  | { blocked: string };
+
+/**
+ * Looks for a correctly signed Agent Drive.app in /Applications, then ~/Applications, without
+ * changing anything. Undefined when neither holds a usable copy and the install target is free.
+ */
+export async function findFinderApp(
+  deps: FinderSetupDeps,
   signal?: AbortSignal,
-): Promise<string> {
+): Promise<FoundFinderApp | undefined> {
   const teamId = (deps.release ?? FINDER_APP_RELEASE).teamId;
   const userApplications = join(deps.home, 'Applications');
   for (const directory of [deps.systemApplications, userApplications]) {
@@ -316,20 +353,39 @@ export async function ensureFinderHelper(
         .catch(() => false)) &&
       (await signatureVerifies(app!, teamId, deps));
     throwIfAborted(signal);
-    if (usable) {
-      await registerExtension(app!, deps);
-      return helper;
-    }
-    // An unverified copy in ~/Applications blocks our install target; never replace it.
-    if (directory === userApplications)
-      throw new Error(
-        `${tilde(candidate, deps.home)} failed signature verification; remove it or set AGENT_DRIVE_FINDER_HELPER to use your own build.`,
-      );
+    if (usable) return { app: app!, helper };
+    if (directory === userApplications) return { blocked: candidate };
+  }
+  return undefined;
+}
+
+/**
+ * Finds a correctly signed Agent Drive.app in /Applications or ~/Applications, installing the
+ * pinned, verified release into ~/Applications when neither has one, and returns the Finder
+ * helper path. Existing bundles are verified at their real path and never modified.
+ */
+export async function ensureFinderHelper(
+  deps: FinderSetupDeps = defaultFinderSetupDeps(),
+  signal?: AbortSignal,
+): Promise<string> {
+  const found = await findFinderApp(deps, signal);
+  if (found && 'blocked' in found)
+    throw new Error(
+      `${tilde(found.blocked, deps.home)} failed signature verification; remove it or set AGENT_DRIVE_FINDER_HELPER to use your own build.`,
+    );
+  if (found) {
+    await registerFinderExtension(found.app, deps);
+    return found.helper;
   }
   const app = await installFinderApp(deps, signal);
   throwIfAborted(signal);
-  // Enable only a copy this CLI just installed, so a later user "off" choice is respected.
-  if ((await registerExtension(app, deps)) && !signal?.aborted)
+  // Enable only a copy this CLI just installed, and only when macOS holds no choice for the
+  // extension yet: an earlier "off" survives reinstalling the app and is respected.
+  if (
+    (await registerFinderExtension(app, deps)) &&
+    !signal?.aborted &&
+    ['none', 'default'].includes(await extensionElection(deps))
+  )
     await deps
       .exec('/usr/bin/pluginkit', ['-e', 'use', '-i', EXTENSION_BUNDLE_ID])
       .catch(() => undefined);
