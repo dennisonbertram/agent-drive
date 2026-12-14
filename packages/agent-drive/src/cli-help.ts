@@ -33,7 +33,7 @@ Drives, Agents & Keys:
   usage [--drive ID] [--prefix PATH]    Inspect account/drive storage, operations, and folder usage (JSON)
 
 Files:
-  put LOCAL|- REMOTE [--drive ID] [--size N] [--if-version ID | --overwrite] [--tag T]... [--description TEXT] [--user ID]
+  put LOCAL|- REMOTE [--drive ID] [--size N] [--if-version ID | --overwrite] [--tag T]... [--description TEXT] [--user ID] [--limit-rate RATE]
                                         Upload a file or stdin (-). --size starts the 10-minute upload intent before stdin; without it, stdin is spooled first.
   get REMOTE [LOCAL] [--drive ID] [--output FILE|-] [--version ID]
                                         Download a file. Bare LOCAL refuses to overwrite; --output replaces; --output - streams raw binary stdout; omitting both prints UTF-8 text <= 1 MiB.
@@ -71,13 +71,13 @@ Files:
                                         Download and decrypt a public share link (https://.../s/<id>#k=<key>) without API credentials
 
 Sync & Backup:
-  sync LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--overwrite-existing]
+  sync LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--overwrite-existing] [--limit-rate RATE]
                                         Upload-only folder sync (skips symlinks, never deletes remote files; JSON). Takes no filter or preview flags; backup-only flags are rejected.
-  backup LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--exclude GLOB]... [--gitignore] [--dry-run] [--yes]
+  backup LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--exclude GLOB]... [--gitignore] [--dry-run] [--yes] [--limit-rate RATE]
                                         One-way upload of new/changed local files to /backups/<machine> (or --prefix). Supports --gitignore, --exclude, and --dry-run.
 
 Mounts & Live Workspaces:
-  mount [MOUNTPOINT] [--drive ID] [--read-only] [--foreground]
+  mount [MOUNTPOINT] [--drive ID] [--read-only] [--foreground] [--limit-rate RATE]
                                         Mount an encrypted drive locally (macOS: ~/AgentDrive, stays mounted at login)
   mount status [--json]                 macOS: show whether the background mount is running
   unmount [MOUNTPOINT]                  macOS: stop the background mount and remove its login item
@@ -146,6 +146,7 @@ Environment Variables:
   AGENT_DRIVE_INSTABOX_CLI              Override path to the Instabox CLI for live workspaces
   AGENT_DRIVE_MOUNT_HELPER              Override path to the Linux FUSE mount helper
   AGENT_DRIVE_FINDER_HELPER             Override path to the macOS Finder File Provider helper
+  AGENT_DRIVE_LIMIT_RATE                Default upload speed cap for put, sync, backup and mount (e.g. 2m); --limit-rate wins
   CI                                    When set, suppresses opening a browser during \`login\`
 `;
 
@@ -414,7 +415,7 @@ Output: One line of JSON on stdout.
   ],
   [
     'put',
-    `Usage: agent-drive put LOCAL|- REMOTE [--drive ID] [--size N] [--if-version ID | --overwrite] [--tag T]... [--description TEXT] [--user ID] [--api URL] [--key-file PATH]
+    `Usage: agent-drive put LOCAL|- REMOTE [--drive ID] [--size N] [--if-version ID | --overwrite] [--tag T]... [--description TEXT] [--user ID] [--limit-rate RATE] [--api URL] [--key-file PATH]
 
 Encrypt and upload a local file (or stdin when LOCAL is "-") to an absolute REMOTE path (starting with /).
 By default, put fails with a conflict if REMOTE already exists; pass --overwrite or --if-version ID to replace it.
@@ -427,6 +428,7 @@ Options:
   --tag T             Attach a metadata tag (repeatable)
   --description TEXT  Attach a short description
   --user ID           Attribute the upload to a user ID
+  --limit-rate RATE   Cap upload speed in bytes/second: 500k, 2m, 1g (min 16k; or AGENT_DRIVE_LIMIT_RATE)
   --api URL           Override the API base URL
   --key-file PATH     Read the drive key from PATH
 
@@ -800,7 +802,7 @@ Output:
   ],
   [
     'sync',
-    `Usage: agent-drive sync LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--overwrite-existing] [--api URL] [--key-file PATH]
+    `Usage: agent-drive sync LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--overwrite-existing] [--limit-rate RATE] [--api URL] [--key-file PATH]
 
 Upload-only folder sync from LOCAL_DIRECTORY to a drive prefix (skips symlinks, never deletes remote files, tracks history in <config>.state).
 For filtered uploads with --gitignore, --exclude, or --dry-run, use \`backup\` instead.
@@ -809,6 +811,7 @@ Options:
   --drive ID             Drive ID (optional when one drive key is configured)
   --prefix PATH          Remote prefix to sync under (default: /)
   --overwrite-existing   Overwrite pre-existing files on initial adoption instead of skipping conflicts
+  --limit-rate RATE      Cap total upload speed in bytes/second: 500k, 2m, 1g (min 16k)
   --api URL              Override the API base URL
   --key-file PATH        Read the drive key from PATH
 
@@ -817,7 +820,7 @@ Output: One line of JSON summary on stdout.
   ],
   [
     'backup',
-    `Usage: agent-drive backup LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--exclude GLOB]... [--gitignore] [--dry-run] [--yes] [--api URL] [--key-file PATH]
+    `Usage: agent-drive backup LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--exclude GLOB]... [--gitignore] [--dry-run] [--yes] [--limit-rate RATE] [--api URL] [--key-file PATH]
 
 One-way upload of new and changed files from LOCAL_DIRECTORY to /backups/<machine> (or --prefix).
 Scans the folder first, then uploads. Over 5000 files or 1 GiB requires --yes (or preview with --dry-run).
@@ -829,6 +832,7 @@ Options:
   --gitignore       Skip paths excluded by .gitignore and .git control metadata
   --dry-run         Preview files that would be uploaded without uploading or sealing
   --yes             Confirm large backups (> 5000 files or > 1 GiB)
+  --limit-rate RATE Cap total upload speed in bytes/second: 500k, 2m, 1g (min 16k)
   --api URL         Override the API base URL
   --key-file PATH   Read the drive key from PATH
 
@@ -838,7 +842,7 @@ Output: Plain text ("would upload ..." lines on --dry-run, then "backup uploaded
   [
     'mount',
     `Usage:
-  agent-drive mount [MOUNTPOINT] [--drive ID] [--read-only] [--no-open] [--foreground] [--api URL] [--key-file PATH]
+  agent-drive mount [MOUNTPOINT] [--drive ID] [--read-only] [--no-open] [--foreground] [--limit-rate RATE] [--api URL] [--key-file PATH]
   agent-drive mount --name NAME [--read-only] [--drive ID] [--api URL] [--key-file PATH]
   agent-drive mount status [--json]
 
@@ -856,6 +860,7 @@ Options:
   --read-only       Force read-only mode
   --no-open         macOS: do not open the mounted folder in Finder
   --foreground      macOS: keep the mount in this terminal instead of the background
+  --limit-rate RATE Cap upload speed of saved files in bytes/second: 500k, 2m, 1g (min 16k)
   --api URL         Override the API base URL
   --key-file PATH   Read the drive key from PATH (keeps the mount in the foreground)
 

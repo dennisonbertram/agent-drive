@@ -89,6 +89,8 @@ agent-drive share /sample.txt --expires-in 24h
 
 `cmp` prints nothing when the files match. If you have more than one drive, add `--drive <drive id>` to each command.
 
+On a slow or shared connection, add `--limit-rate 2m` (bytes per second) to `put`, `sync`, `backup` or `mount` to cap the upload speed. See [Limit upload speed](cli.md#limit-upload-speed).
+
 The full share URL is a secret. Its fragment (the part after `#`) holds the file decryption key. Do not log it or post it anywhere you do not trust. See [Share links](sharing.md).
 
 ## 7. Optional: skill and MCP
