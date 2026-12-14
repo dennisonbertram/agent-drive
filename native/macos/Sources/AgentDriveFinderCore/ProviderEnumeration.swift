@@ -41,6 +41,9 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
     private let connectionState: ProviderConnectionState
     private let identityStore: ItemIdentityStore
     private let maxPages: Int
+    /// Enumerates Finder's Trash (soft-deleted files) instead of a directory.
+    private let listsTrash: Bool
+    private let onFilesRemoved: @Sendable () -> Void
     private let lock = NSLock()
     private var publishedSnapshot: [String: FileProviderItem] = [:]
     private var publishedAnchor: Data = ProviderEnumerationState.initialSyncAnchor
@@ -52,12 +55,40 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         path: String?,
         connectionState: ProviderConnectionState,
         identityStore: ItemIdentityStore,
-        maxPages: Int = ProviderEnumerationState.defaultMaxPages
+        maxPages: Int = ProviderEnumerationState.defaultMaxPages,
+        listsTrash: Bool = false,
+        onFilesRemoved: @escaping @Sendable () -> Void = {}
     ) {
+        self.onFilesRemoved = onFilesRemoved
         self.path = path
         self.connectionState = connectionState
         self.identityStore = identityStore
         self.maxPages = max(1, maxPages)
+        self.listsTrash = listsTrash
+    }
+
+    /// One listing page as provider items. The Trash is empty when the key cannot use it.
+    private func fetchPage(
+        _ session: ActiveProviderSession,
+        cursor: String?
+    ) async throws -> (items: [FileProviderItem], batch: [(path: String, entry: BridgeEntry)], nextCursor: String?) {
+        if listsTrash {
+            guard session.capabilities.supportsTrash else { return ([], [], nil) }
+            let page = try await session.bridge.listTrash(cursor: cursor)
+            let items = page.items.map {
+                FileProviderItem(path: $0.path, entry: $0.entry, capabilities: session.capabilities, trashed: true)
+            }
+            return (items, page.items.map { ($0.path, $0.entry) }, page.nextCursor)
+        }
+        guard let path else { return ([], [], nil) }
+        let page = try await session.bridge.list(path: path, cursor: cursor)
+        var batch: [(path: String, entry: BridgeEntry)] = []
+        let items = page.entries.map { entry -> FileProviderItem in
+            let childPath = path == "/" ? "/\(entry.name)" : "\(path)/\(entry.name)"
+            batch.append((childPath, entry))
+            return FileProviderItem(path: childPath, entry: entry, capabilities: session.capabilities)
+        }
+        return (items, batch, page.nextCursor)
     }
 
     /// Exposed for regression tests verifying that partial/failed enumerations do not mutate published state.
@@ -86,7 +117,7 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         for observer: NSFileProviderEnumerationObserver,
         startingAt page: NSFileProviderPage
     ) {
-        guard let path else {
+        guard path != nil || listsTrash else {
             observer.didEnumerate([])
             observer.finishEnumerating(upTo: nil)
             return
@@ -140,19 +171,17 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
             }
             do {
                 try Task.checkCancellation()
-                let (result, capabilities) = try await self.connectionState.withSession { session in
-                    let pageResult = try await session.bridge.list(path: path, cursor: cursor)
-                    return (pageResult, session.capabilities)
+                let result = try await self.connectionState.withSession { session in
+                    try await self.fetchPage(session, cursor: cursor)
                 }
                 try Task.checkCancellation()
 
-                var batchToRecord: [(path: String, entry: BridgeEntry)] = []
-                let items = result.entries.map { entry -> FileProviderItem in
-                    let childPath = path == "/" ? "/\(entry.name)" : "\(path)/\(entry.name)"
-                    batchToRecord.append((childPath, entry))
-                    return FileProviderItem(path: childPath, entry: entry, capabilities: capabilities)
+                let items = result.items
+                if self.listsTrash {
+                    await self.identityStore.recordTrashedBatch(result.batch)
+                } else {
+                    await self.identityStore.recordBatch(result.batch)
                 }
-                await self.identityStore.recordBatch(batchToRecord)
 
                 enum PageOutcome {
                     case cancelled
@@ -253,7 +282,7 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
             )
             return
         }
-        guard let path else {
+        guard path != nil || listsTrash else {
             let nextAnchor: Data = lock.withLock {
                 let value = Data(UUID().uuidString.utf8)
                 publishedAnchor = value
@@ -291,15 +320,9 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
                             guard pageCount <= self.maxPages else {
                                 throw BridgeClientError.malformedResponse
                             }
-                            let page = try await session.bridge.list(path: path, cursor: cursor)
-                            for entry in page.entries {
-                                let childPath = path == "/" ? "/\(entry.name)" : "\(path)/\(entry.name)"
-                                batch.append((childPath, entry))
-                                let item = FileProviderItem(
-                                    path: childPath,
-                                    entry: entry,
-                                    capabilities: session.capabilities
-                                )
+                            let page = try await self.fetchPage(session, cursor: cursor)
+                            batch.append(contentsOf: page.batch)
+                            for item in page.items {
                                 items[item.itemIdentifier.rawValue] = item
                             }
                             if let nextCursor = page.nextCursor {
@@ -324,8 +347,19 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
                                 deletions.append(missingIdentifier)
                                 continue
                             }
-                            if let cachedPath = await self.identityStore.cachedPath(forFileId: fileId),
-                               ItemPath.parentPath(for: cachedPath) != path {
+                            // A file that left the Trash was put back: look for it live, at its
+                            // cached path or the path it was deleted from.
+                            let candidatePath: String?
+                            if self.listsTrash {
+                                candidatePath = await self.identityStore.cachedPath(forFileId: fileId)
+                                    ?? previousSnapshot[missingKey]?.canonicalPath
+                            } else if let cachedPath = await self.identityStore.cachedPath(forFileId: fileId),
+                                      ItemPath.parentPath(for: cachedPath) != self.path {
+                                candidatePath = cachedPath
+                            } else {
+                                candidatePath = nil
+                            }
+                            if let cachedPath = candidatePath {
                                 do {
                                     let relocatedEntry = try await session.bridge.stat(path: cachedPath)
                                     if !relocatedEntry.isDirectory, relocatedEntry.stableFileId == fileId {
@@ -351,7 +385,11 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
                     }
 
                 try Task.checkCancellation()
-                await self.identityStore.recordBatch(batchToRecord)
+                if self.listsTrash {
+                    await self.identityStore.replaceTrashed(batchToRecord)
+                } else {
+                    await self.identityStore.recordBatch(batchToRecord)
+                }
 
                 let published: (old: [String: FileProviderItem], newAnchor: Data)? = self.lock.withLock {
                     guard !self.isInvalidated else { return nil }
@@ -375,6 +413,10 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
                 updates.append(contentsOf: movedItems)
                 if !updates.isEmpty { observer.didUpdate(updates) }
                 if !confirmedRemoved.isEmpty { observer.didDeleteItems(withIdentifiers: confirmedRemoved) }
+                if !self.listsTrash,
+                   confirmedRemoved.contains(where: { ItemPath.stableFileId(from: $0.rawValue) != nil }) {
+                    self.onFilesRemoved()
+                }
                 observer.finishEnumeratingChanges(
                     upTo: NSFileProviderSyncAnchor(rawValue: published.newAnchor),
                     moreComing: false

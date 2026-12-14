@@ -6,11 +6,14 @@ public struct ResolvedProviderItem: Sendable, Equatable {
     public let path: String
     public let entry: BridgeEntry?
     public let stableFileId: String?
+    /// The file is soft-deleted and shown in Finder's Trash; `path` is where it was deleted from.
+    public let isTrashed: Bool
 
-    public init(path: String, entry: BridgeEntry?, stableFileId: String?) {
+    public init(path: String, entry: BridgeEntry?, stableFileId: String?, isTrashed: Bool = false) {
         self.path = path
         self.entry = entry
         self.stableFileId = stableFileId
+        self.isTrashed = isTrashed
     }
 }
 
@@ -21,6 +24,9 @@ public actor ItemIdentityStore {
     private let onLegacyIdentifierEncountered: @Sendable () -> Void
     private var pathByFileId: [String: String] = [:]
     private var fileIdByPath: [String: String] = [:]
+    /// Soft-deleted files shown in Finder's Trash, by stable file id. Kept in memory only: the
+    /// Trash enumeration refills it, and a cold lookup reads the bridge's trash listing.
+    private var trashedByFileId: [String: (path: String, entry: BridgeEntry)] = [:]
 
     public init(
         storageURL: URL? = nil,
@@ -46,10 +52,37 @@ public actor ItemIdentityStore {
         fileIdByPath[path]
     }
 
+    public func trashedPath(forFileId fileId: String) -> String? {
+        trashedByFileId[fileId.lowercased()]?.path
+    }
+
+    public func recordTrashed(path: String, entry: BridgeEntry) {
+        guard !entry.isDirectory, let fileId = entry.stableFileId, ItemPath.isCanonical(path), path != "/" else {
+            return
+        }
+        trashedByFileId[fileId] = (path, entry)
+    }
+
+    public func recordTrashedBatch(_ items: [(path: String, entry: BridgeEntry)]) {
+        for (path, entry) in items { recordTrashed(path: path, entry: entry) }
+    }
+
+    /// Replaces the whole Trash snapshot after a complete Trash enumeration.
+    public func replaceTrashed(_ items: [(path: String, entry: BridgeEntry)]) {
+        trashedByFileId.removeAll()
+        recordTrashedBatch(items)
+    }
+
+    public func forgetTrashed(fileId: String) {
+        trashedByFileId.removeValue(forKey: fileId.lowercased())
+    }
+
     public func record(path: String, entry: BridgeEntry) {
         guard !entry.isDirectory, let fileId = entry.stableFileId, ItemPath.isCanonical(path), path != "/" else {
             return
         }
+        // Seen live: it is no longer in the Trash.
+        trashedByFileId.removeValue(forKey: fileId)
         if pathByFileId[fileId] == path && fileIdByPath[path] == fileId {
             return
         }
@@ -72,6 +105,7 @@ public actor ItemIdentityStore {
             guard !entry.isDirectory, let fileId = entry.stableFileId, ItemPath.isCanonical(path), path != "/" else {
                 continue
             }
+            trashedByFileId.removeValue(forKey: fileId)
             if pathByFileId[fileId] == path && fileIdByPath[path] == fileId {
                 continue
             }
@@ -96,6 +130,7 @@ public actor ItemIdentityStore {
         guard let normalized = UUID(uuidString: fileId)?.uuidString.lowercased(),
               ItemPath.isCanonical(newPath), newPath != "/"
         else { return }
+        trashedByFileId.removeValue(forKey: normalized)
         if fileIdByPath[oldPath] == normalized {
             fileIdByPath.removeValue(forKey: oldPath)
         }
@@ -134,10 +169,13 @@ public actor ItemIdentityStore {
     /// Resolves a File Provider item identifier to its current canonical path without decoding
     /// stable file UUIDs as paths. For cached legacy `p:` identifiers that now have stable
     /// identities, triggers domain re-enumeration and throws `ENOENT` so macOS reconciles cleanly.
+    /// With `includeTrash` (the bridge allows Finder's Trash), a file that is not live resolves to
+    /// its trashed entry.
     public func resolve(
         identifier: NSFileProviderItemIdentifier,
         bridge: DriveBridge,
-        maxPages: Int = 4_096
+        maxPages: Int = 4_096,
+        includeTrash: Bool = false
     ) async throws -> ResolvedProviderItem {
         try Task.checkCancellation()
         if identifier == .rootContainer {
@@ -162,6 +200,19 @@ public actor ItemIdentityStore {
                     }
                     // Miss or stale path: fall through to bounded drive scan.
                 }
+            }
+            if includeTrash, let trashed = trashedByFileId[fileId] {
+                return ResolvedProviderItem(
+                    path: trashed.path, entry: trashed.entry, stableFileId: fileId, isTrashed: true
+                )
+            }
+            // The Trash listing is short next to a whole-drive scan, so check it first. Its
+            // errors propagate (a failed read is retryable, never "does not exist").
+            if includeTrash,
+               let trashed = try await scanTrashForFileId(fileId, bridge: bridge, maxPages: maxPages) {
+                return ResolvedProviderItem(
+                    path: trashed.path, entry: trashed.entry, stableFileId: fileId, isTrashed: true
+                )
             }
             if let discovered = try await scanForFileId(fileId, bridge: bridge, maxPages: maxPages) {
                 record(path: discovered.path, entry: discovered.entry)
@@ -267,6 +318,35 @@ public actor ItemIdentityStore {
         if !discoveredBatch.isEmpty {
             recordBatch(discoveredBatch)
         }
+        return nil
+    }
+
+    /// Cold lookup of a trashed file (e.g. after an extension restart). Only called when the
+    /// session allows the Trash; every error propagates.
+    private func scanTrashForFileId(
+        _ targetFileId: String,
+        bridge: DriveBridge,
+        maxPages: Int
+    ) async throws -> (path: String, entry: BridgeEntry)? {
+        var cursor: String?
+        var seenCursors: Set<String> = []
+        var pages = 0
+        repeat {
+            try Task.checkCancellation()
+            pages += 1
+            guard pages <= maxPages else { throw BridgeClientError.malformedResponse }
+            let page = try await bridge.listTrash(cursor: cursor)
+            for item in page.items {
+                recordTrashed(path: item.path, entry: item.entry)
+                if item.entry.stableFileId == targetFileId { return (item.path, item.entry) }
+            }
+            if let next = page.nextCursor {
+                guard seenCursors.insert(next).inserted else { throw BridgeClientError.malformedResponse }
+                cursor = next
+            } else {
+                cursor = nil
+            }
+        } while cursor != nil
         return nil
     }
 

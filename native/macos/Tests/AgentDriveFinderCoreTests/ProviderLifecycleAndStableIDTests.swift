@@ -1514,6 +1514,429 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         )
     }
 
+    // MARK: - Finder Trash with Put Back
+
+    func testTrashListPutBackAndNoHardDeleteThroughTheBridge() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41020, token: "token-1")
+        let mountSession = try store.startSession(MountDescriptor(connection: conn, sessionId: session1Id))
+        defer { try? mountSession.close() }
+
+        // nil path: the file is in the trash at /docs/a.txt.
+        let livePath = ThreadSafeBox<String?>("/docs/a.txt")
+        let calls = ThreadSafeBox<[[String: String]]>([])
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            let op = try XCTUnwrap(sent["op"] as? String)
+            calls.modify {
+                $0.append(sent.compactMapValues { $0 as? String }.filter { $0.key != "id" })
+            }
+            let fileJSON: (String) -> [String: Any] = { path in
+                [
+                    "name": (path as NSString).lastPathComponent, "kind": "file", "size": 5,
+                    "mtimeMs": 20, "versionId": self.version1, "fileId": self.fileIdA,
+                ]
+            }
+            switch op {
+            case "capabilities":
+                var capabilities = Self.fullCapabilitiesJSON()
+                capabilities["trash"] = true
+                capabilities["ops"] = (capabilities["ops"] as! [String]) + ["trash", "restore"]
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!, json: ["id": id, "ok": true, "capabilities": capabilities]
+                )
+            case "list":
+                let path = sent["path"] as? String
+                let entries = livePath.value.flatMap { ItemPath.parentPath(for: $0) == path ? [fileJSON($0)] : nil } ?? []
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!, json: ["id": id, "ok": true, "entries": entries, "nextCursor": NSNull()]
+                )
+            case "stat":
+                if let current = livePath.value, sent["path"] as? String == current {
+                    return try LifecycleStubURLProtocol.jsonResponse(
+                        url: request.url!, json: ["id": id, "ok": true, "entry": fileJSON(current)]
+                    )
+                }
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!, json: ["id": id, "ok": false, "errno": "ENOENT"]
+                )
+            case "unlink":
+                livePath.set(nil)
+                return try LifecycleStubURLProtocol.jsonResponse(url: request.url!, json: ["id": id, "ok": true, "entry": [:]])
+            case "trash":
+                var entry = fileJSON("/docs/a.txt")
+                entry["path"] = "/docs/a.txt"
+                let entries: [[String: Any]] = livePath.value == nil ? [entry] : []
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!, json: ["id": id, "ok": true, "entries": entries, "nextCursor": NSNull()]
+                )
+            case "restore":
+                livePath.set("/docs/a.txt")
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "entry": ["path": "/docs/a.txt", "versionId": self.version1]]
+                )
+            case "rename":
+                let destination = try XCTUnwrap(sent["destinationPath"] as? String)
+                livePath.set(destination)
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "entry": ["id": self.fileIdA, "path": destination, "versionId": self.version1]]
+                )
+            default:
+                throw BridgeClientError.malformedResponse
+            }
+        }
+
+        let core = ProviderCore(
+            connectionState: ProviderConnectionState(store: store, driveId: driveId, session: LifecycleStubURLProtocol.makeSession()),
+            identityStore: ItemIdentityStore(),
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir }
+        )
+        let docs = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/docs"))
+        let liveItems = try await enumerateAll(try core.enumerator(for: docs))
+        let live = try XCTUnwrap(liveItems.first)
+        XCTAssertTrue(live.capabilities.contains(.allowsTrashing))
+
+        // Move to Trash: a guarded soft delete, and the item now lives in the Trash container.
+        let (trashed, _) = try await core.modifyItem(
+            identifier: live.itemIdentifier, parentIdentifier: .trashContainer, filename: "a.txt",
+            baseVersion: live.itemVersion, changedFields: [.parentItemIdentifier], contents: nil,
+            progress: Progress(totalUnitCount: 1)
+        )
+        XCTAssertEqual(trashed.itemIdentifier, live.itemIdentifier)
+        XCTAssertEqual(trashed.parentItemIdentifier, .trashContainer)
+        XCTAssertEqual(calls.value.last, ["op": "unlink", "path": "/docs/a.txt", "ifVersionId": version1])
+
+        // The Trash container lists it with the same stable identity.
+        let listed = try await enumerateAll(try core.enumerator(for: .trashContainer))
+        XCTAssertEqual(listed.map(\.itemIdentifier), [live.itemIdentifier])
+        XCTAssertEqual(listed.first?.parentItemIdentifier, .trashContainer)
+        let resolved = try await core.item(for: live.itemIdentifier)
+        XCTAssertEqual(resolved.parentItemIdentifier, .trashContainer)
+
+        // Emptying the Trash never hard-deletes: the deletion is rejected and no RPC is sent.
+        let before = calls.value.count
+        do {
+            try await core.deleteItem(identifier: live.itemIdentifier, baseVersion: trashed.itemVersion, recursive: false)
+            XCTFail("Deleting a trashed item must be rejected")
+        } catch {
+            XCTAssertEqual(
+                providerError(error).code, NSFileProviderError.deletionRejected.rawValue,
+                "\(error)"
+            )
+        }
+        XCTAssertEqual(calls.value.count, before)
+
+        // Put Back into another folder under a new name: restore pinned to the version, then rename.
+        let archive = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/archive"))
+        let (restored, _) = try await core.modifyItem(
+            identifier: live.itemIdentifier, parentIdentifier: archive, filename: "b.txt",
+            baseVersion: trashed.itemVersion, changedFields: [.parentItemIdentifier, .filename], contents: nil,
+            progress: Progress(totalUnitCount: 1)
+        )
+        XCTAssertEqual(restored.itemIdentifier, live.itemIdentifier)
+        XCTAssertEqual(restored.parentItemIdentifier, archive)
+        XCTAssertEqual(restored.filename, "b.txt")
+        XCTAssertFalse(restored.isInTrash)
+        XCTAssertEqual(
+            Array(calls.value.suffix(2).map { $0["op"] }),
+            ["restore", "rename"]
+        )
+        XCTAssertEqual(calls.value.suffix(2).first?["versionId"], version1)
+        XCTAssertEqual(livePath.value, "/archive/b.txt")
+        let trashAfter = try await enumerateAll(try core.enumerator(for: .trashContainer))
+        XCTAssertTrue(trashAfter.isEmpty)
+    }
+
+    func testTrashContainerIsEmptyWithoutTheTrashCapability() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41021, token: "token-1")
+        let mountSession = try store.startSession(MountDescriptor(connection: conn, sessionId: session1Id))
+        defer { try? mountSession.close() }
+        let ops = ThreadSafeBox<[String]>([])
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            ops.modify { $0.append(sent["op"] as? String ?? "") }
+            return try LifecycleStubURLProtocol.jsonResponse(
+                url: request.url!, json: ["id": id, "ok": true, "capabilities": Self.fullCapabilitiesJSON()]
+            )
+        }
+        let core = ProviderCore(
+            connectionState: ProviderConnectionState(store: store, driveId: driveId, session: LifecycleStubURLProtocol.makeSession()),
+            identityStore: ItemIdentityStore(),
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir }
+        )
+        let items = try await enumerateAll(try core.enumerator(for: .trashContainer))
+        XCTAssertTrue(items.isEmpty)
+        XCTAssertFalse(ops.value.contains("trash"))
+    }
+
+    // MARK: - Finder Trash review hardening
+
+    private struct TrashHarness {
+        let core: ProviderCore
+        let identity: ItemIdentityStore
+        let ops: ThreadSafeBox<[String]>
+        let refreshed: ThreadSafeBox<[NSFileProviderItemIdentifier]>
+        let cleanup: () -> Void
+    }
+
+    /// A core whose bridge advertises the Trash. `reply(op, request)` answers everything except
+    /// `capabilities`; return nil for `{ok: false, errno: ENOENT}`.
+    private func trashHarness(
+        port: Int,
+        writePaths: [String] = [],
+        reply: @escaping @Sendable (String, [String: Any]) throws -> [String: Any]?
+    ) throws -> TrashHarness {
+        let dir = makeTempDir()
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: port, token: "token-1")
+        let mountSession = try store.startSession(MountDescriptor(connection: conn, sessionId: session1Id))
+        let ops = ThreadSafeBox<[String]>([])
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            let op = try XCTUnwrap(sent["op"] as? String)
+            ops.modify { $0.append(op) }
+            if op == "capabilities" {
+                var capabilities = Self.fullCapabilitiesJSON()
+                capabilities["trash"] = true
+                capabilities["writePaths"] = writePaths
+                capabilities["ops"] = (capabilities["ops"] as! [String]) + ["trash", "restore"]
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!, json: ["id": id, "ok": true, "capabilities": capabilities]
+                )
+            }
+            var body = try reply(op, sent) ?? ["ok": false, "errno": "ENOENT"]
+            body["id"] = id
+            if body["ok"] == nil { body["ok"] = true }
+            return try LifecycleStubURLProtocol.jsonResponse(url: request.url!, json: body)
+        }
+        let identity = ItemIdentityStore()
+        let refreshed = ThreadSafeBox<[NSFileProviderItemIdentifier]>([])
+        let core = ProviderCore(
+            connectionState: ProviderConnectionState(store: store, driveId: driveId, session: LifecycleStubURLProtocol.makeSession()),
+            identityStore: identity,
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir },
+            onConflictRefresh: { parent in refreshed.modify { $0.append(parent) } }
+        )
+        return TrashHarness(core: core, identity: identity, ops: ops, refreshed: refreshed) {
+            try? mountSession.close()
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    private var trashedEntry: BridgeEntry {
+        BridgeEntry(name: "a.txt", kind: "file", size: 5, mtimeMs: 20, versionId: version1, fileId: fileIdA)
+    }
+
+    private static func liveFileJSON() -> [String: Any] {
+        [
+            "name": "a.txt", "kind": "file", "size": 5, "mtimeMs": 20,
+            "versionId": "22222222-2222-4222-8222-222222222222",
+            "fileId": "11111111-1111-4111-8111-111111111111",
+        ]
+    }
+
+    private func trashVersion(_ capabilities: MountCapabilities? = nil) -> NSFileProviderItemVersion {
+        let caps = capabilities ?? MountCapabilities(
+            readOnly: false, write: true, delete: true, writePaths: [], maxReadBytes: 1, maxWriteBytes: 1,
+            ops: ["trash", "restore"], trash: true
+        )
+        return FileProviderItem(path: "/docs/a.txt", entry: trashedEntry, capabilities: caps, trashed: true).itemVersion
+    }
+
+    private var liveVersion: NSFileProviderItemVersion {
+        NSFileProviderItemVersion(contentVersion: Data(version1.utf8), metadataVersion: Data("a.txt:5:20".utf8))
+    }
+
+    func testPendingEditOnARemotelyTrashedFileIsAConflictNotAnAcknowledgement() async throws {
+        let harness = try trashHarness(port: 41030) { op, _ in
+            switch op {
+            case "openWrite": return ["handleId": "h1", "recoveryPath": "/tmp/agent-drive-recovery/a.txt", "size": 0]
+            case "truncate": return ["size": 3]
+            case "write": return ["bytesWritten": 3]
+            // The writeback keeps the edit and the server refuses it: the file is in the trash.
+            case "finalizeWrite": return ["ok": false, "errno": "ESTALE", "recoveryPath": "/tmp/agent-drive-recovery/a.txt"]
+            case "closeWrite": return [:]
+            default: return nil
+            }
+        }
+        defer { harness.cleanup() }
+        await harness.identity.recordTrashed(path: "/docs/a.txt", entry: trashedEntry)
+        let contents = FileManager.default.temporaryDirectory.appendingPathComponent("edit-\(UUID().uuidString)")
+        try Data("new".utf8).write(to: contents)
+        defer { try? FileManager.default.removeItem(at: contents) }
+        let docs = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/docs"))
+        do {
+            _ = try await harness.core.modifyItem(
+                identifier: NSFileProviderItemIdentifier("f:\(fileIdA)"), parentIdentifier: docs,
+                filename: "a.txt", baseVersion: liveVersion, changedFields: [.contents],
+                contents: contents, progress: Progress(totalUnitCount: 1)
+            )
+            XCTFail("A pending edit must not be acknowledged without being saved")
+        } catch {
+            let mapped = providerError(error, context: .mutation)
+            XCTAssertEqual(mapped.code, NSFileProviderError.cannotSynchronize.rawValue, "\(error)")
+            XCTAssertEqual(mapped.userInfo["AgentDriveRecoveryPath"] as? String, "/tmp/agent-drive-recovery/a.txt")
+        }
+        XCTAssertTrue(harness.ops.value.contains("finalizeWrite"))
+    }
+
+    func testPutBackNeedsTheTrashVersionFinderShowed() async throws {
+        let harness = try trashHarness(port: 41031) { _, _ in nil }
+        defer { harness.cleanup() }
+        await harness.identity.recordTrashed(path: "/docs/a.txt", entry: trashedEntry)
+        let docs = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/docs"))
+        let otherTrashVersion = NSFileProviderItemVersion(
+            contentVersion: Data(version2.utf8), metadataVersion: trashVersion().metadataVersion
+        )
+        // Based on a live item (trashed elsewhere meanwhile) or on another deletion's version.
+        for base in [liveVersion, otherTrashVersion] {
+            do {
+                _ = try await harness.core.modifyItem(
+                    identifier: NSFileProviderItemIdentifier("f:\(fileIdA)"), parentIdentifier: docs,
+                    filename: "a.txt", baseVersion: base, changedFields: [.parentItemIdentifier],
+                    contents: nil, progress: Progress(totalUnitCount: 1)
+                )
+                XCTFail("Put Back must be pinned to the Trash item Finder showed")
+            } catch {
+                XCTAssertEqual(providerError(error).code, NSFileProviderError.cannotSynchronize.rawValue)
+            }
+        }
+        XCTAssertFalse(harness.ops.value.contains("restore"))
+        XCTAssertTrue(harness.refreshed.value.contains(.trashContainer))
+    }
+
+    func testPutBackReportsAFailedMoveInsteadOfACompletedOne() async throws {
+        let harness = try trashHarness(port: 41032) { op, sent in
+            switch op {
+            case "restore": return ["entry": ["path": "/docs/a.txt", "versionId": "22222222-2222-4222-8222-222222222222"]]
+            case "rename": return ["ok": false, "errno": "EEXIST"]
+            case "stat":
+                // The destination holds a different file.
+                var other = Self.liveFileJSON()
+                other["fileId"] = "44444444-4444-4444-8444-444444444444"
+                return sent["path"] as? String == "/archive/a.txt" ? ["entry": other] : nil
+            default: return nil
+            }
+        }
+        defer { harness.cleanup() }
+        await harness.identity.recordTrashed(path: "/docs/a.txt", entry: trashedEntry)
+        let archive = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/archive"))
+        do {
+            _ = try await harness.core.modifyItem(
+                identifier: NSFileProviderItemIdentifier("f:\(fileIdA)"), parentIdentifier: archive,
+                filename: "a.txt", baseVersion: trashVersion(), changedFields: [.parentItemIdentifier],
+                contents: nil, progress: Progress(totalUnitCount: 1)
+            )
+            XCTFail("A failed move must be reported")
+        } catch {
+            XCTAssertEqual(providerError(error).code, NSFileProviderError.filenameCollision.rawValue, "\(error)")
+        }
+        XCTAssertTrue(harness.refreshed.value.contains(NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/docs"))))
+    }
+
+    func testPutBackConfirmsARenameWhoseReplyWasLost() async throws {
+        let harness = try trashHarness(port: 41033) { op, sent in
+            switch op {
+            case "restore": return ["entry": ["path": "/docs/a.txt", "versionId": "22222222-2222-4222-8222-222222222222"]]
+            case "rename": throw URLError(.networkConnectionLost)
+            case "stat": return sent["path"] as? String == "/archive/a.txt" ? ["entry": Self.liveFileJSON()] : nil
+            default: return nil
+            }
+        }
+        defer { harness.cleanup() }
+        await harness.identity.recordTrashed(path: "/docs/a.txt", entry: trashedEntry)
+        let archive = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/archive"))
+        let (item, pending) = try await harness.core.modifyItem(
+            identifier: NSFileProviderItemIdentifier("f:\(fileIdA)"), parentIdentifier: archive,
+            filename: "a.txt", baseVersion: trashVersion(), changedFields: [.parentItemIdentifier],
+            contents: nil, progress: Progress(totalUnitCount: 1)
+        )
+        XCTAssertEqual(item.parentItemIdentifier, archive)
+        XCTAssertTrue(pending.isEmpty)
+    }
+
+    func testDeletingATrashItemNeverUnlinksAFilePutBackElsewhere() async throws {
+        // Someone already put the file back: it resolves live, but Finder's base is the Trash item.
+        let harness = try trashHarness(port: 41034) { op, sent in
+            op == "stat" && sent["path"] as? String == "/docs/a.txt" ? ["entry": Self.liveFileJSON()] : nil
+        }
+        defer { harness.cleanup() }
+        await harness.identity.record(path: "/docs/a.txt", entry: trashedEntry)
+        do {
+            try await harness.core.deleteItem(
+                identifier: NSFileProviderItemIdentifier("f:\(fileIdA)"), baseVersion: trashVersion(), recursive: false
+            )
+            XCTFail("Emptying the Trash must not delete a live file")
+        } catch {
+            XCTAssertEqual(providerError(error).code, NSFileProviderError.deletionRejected.rawValue, "\(error)")
+        }
+        XCTAssertFalse(harness.ops.value.contains("unlink"))
+    }
+
+    func testColdTrashLookupFailureIsRetryableNotMissing() async throws {
+        let harness = try trashHarness(port: 41035) { op, _ in
+            if op == "trash" { throw URLError(.cannotConnectToHost) }
+            return nil
+        }
+        defer { harness.cleanup() }
+        do {
+            _ = try await harness.core.item(for: NSFileProviderItemIdentifier("f:\(fileIdA)"))
+            XCTFail("Expected an error")
+        } catch {
+            XCTAssertEqual(providerError(error).code, NSFileProviderError.serverUnreachable.rawValue, "\(error)")
+        }
+        XCTAssertFalse(harness.ops.value.contains("list"), "the Trash is checked before the drive-wide scan")
+    }
+
+    func testCachedTrashItemOutsideTheCurrentWritePathsIsNotShown() async throws {
+        let harness = try trashHarness(port: 41036, writePaths: ["/other"]) { _, _ in nil }
+        defer { harness.cleanup() }
+        await harness.identity.recordTrashed(path: "/docs/a.txt", entry: trashedEntry)
+        do {
+            _ = try await harness.core.item(for: NSFileProviderItemIdentifier("f:\(fileIdA)"))
+            XCTFail("Expected noSuchItem")
+        } catch {
+            XCTAssertEqual(providerError(error).code, NSFileProviderError.noSuchItem.rawValue, "\(error)")
+        }
+    }
+
+    func testAFileDeletedElsewhereRefreshesTheTrash() async throws {
+        let present = ThreadSafeBox(true)
+        let harness = try trashHarness(port: 41037) { op, sent in
+            switch op {
+            case "list":
+                let entries = present.value && sent["path"] as? String == "/docs" ? [Self.liveFileJSON()] : []
+                return ["entries": entries, "nextCursor": NSNull()]
+            default: return nil
+            }
+        }
+        defer { harness.cleanup() }
+        let docs = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/docs"))
+        let enumerator = try harness.core.enumerator(for: docs)
+        _ = try await enumerateAll(enumerator)
+        let anchor = await withCheckedContinuation { continuation in
+            enumerator.currentSyncAnchor { continuation.resume(returning: $0!) }
+        }
+        present.set(false)
+        let changes = await enumerateChanges(enumerator, from: anchor)
+        XCTAssertNil(changes.error)
+        XCTAssertEqual(changes.deleted, [NSFileProviderItemIdentifier("f:\(fileIdA)")])
+        XCTAssertTrue(harness.refreshed.value.contains(.trashContainer))
+    }
+
     // MARK: - Helpers
 
     private func makeTempDir() -> URL {

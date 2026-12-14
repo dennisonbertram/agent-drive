@@ -606,7 +606,7 @@ agent-drive rmdir PATH [--drive ID]
 agent-drive mv SOURCE DESTINATION [--drive ID] [--overwrite | --if-dest-version ID] [--if-source-version ID] [--user ID]
 agent-drive cp SOURCE DESTINATION [--drive ID] [--version ID] [--user ID]
 agent-drive rm PATH [--drive ID] [--if-version ID | -r [--dry-run] [--yes]] [--user ID]
-agent-drive trash [--drive ID] [--limit N] [--cursor C] [--all]
+agent-drive trash [--drive ID] [--limit N] [--cursor C] [--all] [--json]
 agent-drive versions PATH [--drive ID] [--limit N] [--cursor C] [--all]
 agent-drive restore PATH [--drive ID] [--version ID] [--user ID]
 ```
@@ -621,6 +621,27 @@ agent-drive restore PATH [--drive ID] [--version ID] [--user ID]
 | `rm`       | Moves the file to the trash.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | The file id, path and `deleted_at`.                        |
 | `versions` | Lists versions: id, path, size, author and timestamps.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | A page.                                                    |
 | `restore`  | Without `--version`, undeletes a trashed file (no new version). With another version, creates a new current version.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | The version.                                               |
+
+`trash` always prints JSON; `--json` is accepted so scripts and apps can ask for it explicitly. Each item is one trashed file:
+
+```json
+{
+  "items": [
+    {
+      "id": "file id (unchanged after a restore)",
+      "path": "/reports/q1.txt",
+      "deletedAt": "2026-12-13T10:00:00.000Z",
+      "versionId": "the version restore brings back",
+      "ciphertextSize": 1065,
+      "size": 1024
+    }
+  ],
+  "nextCursor": null,
+  "pinnedRestore": true
+}
+```
+
+`size` is the plaintext size in bytes. `versionId`, `ciphertextSize` and `size` are `null` when the server does not report them. `pinnedRestore` is `true` when the server can restore a file from the trash pinned to its version (Finder's Put Back uses this). Restore an item with `agent-drive restore PATH`; pass `--version` with the item's `versionId` to restore exactly that version.
 
 For `put - REMOTE`, `--size N` is optional and validated before stdin is read; when supplied, it streams exactly N bytes directly to the upload (`--size 0` is valid). The upload intent starts before stdin is read and expires after 10 minutes, so producing the input, uploading, and committing must fit within that window. Without `--size`, stdin is spooled to a private temporary file before the intent starts; the upload and commit still must finish within 10 minutes. Existing overwrite and version guards apply. For `get ... --output -`, stdout contains raw file bytes with no JSON or newline. A transfer failure can follow bytes already sent, so check its exit status before treating them as a complete file; use `--output FILE` for an atomic verified result. The full pipe examples and shell guidance are in [Files, versions and sync](files-and-sync.md).
 

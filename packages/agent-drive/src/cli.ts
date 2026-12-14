@@ -1801,7 +1801,8 @@ async function run(command: string, raw: string[]) {
       validateCommandOptions(
         'trash',
         args,
-        ['drive', 'limit', 'cursor', 'all', 'api', 'key-file'],
+        // --json is accepted for scripts and the menu bar app; the output is always JSON.
+        ['drive', 'limit', 'cursor', 'all', 'json', 'api', 'key-file'],
         {
           singleDrive: true,
           helpTopic: 'trash',
@@ -2264,10 +2265,21 @@ async function run(command: string, raw: string[]) {
           // replies to the kernel; the macOS File Provider protocol has
           // no equivalent, so it is never advertised there.
           ['flush', 'release', 'closeWrite', 'ackWrite'];
+    // Finder's Trash lists soft-deleted files and puts them back, so it needs a key that can
+    // delete (which already implies write). Only the macOS File Provider uses it, and only
+    // against a server whose trash listing supports a version-pinned restore (probed once).
+    const trashEnabled =
+      process.platform === 'darwin' &&
+      deleteEnabled &&
+      (await client.listTrash(driveId, 1).then(
+        (page) => page.pinnedRestore === true,
+        () => false,
+      ));
     const mountCapabilities = {
       readOnly: !writeEnabled,
       write: writeEnabled,
       delete: deleteEnabled,
+      trash: trashEnabled,
       writePaths,
       maxReadBytes: MOUNT_MAX_READ_BYTES,
       maxWriteBytes: MOUNT_MAX_WRITE_BYTES,
@@ -2275,6 +2287,7 @@ async function run(command: string, raw: string[]) {
         ...sharedMountOps,
         ...(writeEnabled ? [...sharedWriteOps, ...platformWriteOps] : []),
         ...(deleteEnabled ? ['unlink', 'rmdir'] : []),
+        ...(trashEnabled ? ['trash', 'restore'] : []),
       ],
     };
     const controller = new AbortController();

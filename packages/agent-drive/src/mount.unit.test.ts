@@ -1324,6 +1324,191 @@ describe('mount bridge', () => {
     }
   });
 
+  describe('Finder Trash RPCs', () => {
+    const FILE = '33333333-3333-4333-8333-333333333333';
+    const OTHER = '44444444-4444-4444-8444-444444444444';
+    const trashCapabilities = (overrides: Record<string, unknown> = {}) => ({
+      readOnly: false,
+      write: true,
+      delete: true,
+      trash: true,
+      writePaths: ['/docs'],
+      maxReadBytes: 1024 * 1024,
+      maxWriteBytes: 1024 * 1024,
+      ops: [],
+      ...overrides,
+    });
+    const writeback = () => ({
+      closeWithoutFlush: vi.fn(async () => ({})),
+      finalize: vi.fn(),
+      openWrite: vi.fn(),
+      write: vi.fn(),
+      truncate: vi.fn(),
+      readStaged: vi.fn(),
+      flush: vi.fn(),
+      release: vi.fn(),
+      listStaged: vi.fn(async () => []),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    });
+    const trashClient = () => ({
+      browse: vi.fn(),
+      openRangeReader: vi.fn(),
+      listTrash: vi.fn(async (_driveId: string, _limit?: number, cursor?: string) => ({
+        items: [
+          {
+            id: FILE,
+            path: '/docs/old.txt',
+            deletedAt: '2026-12-01T00:00:00.000Z',
+            versionId: VERSION,
+            ciphertextSize: 100,
+            size: 12,
+          },
+          // Outside the key's write paths: it could never be put back, so it is not offered.
+          {
+            id: OTHER,
+            path: '/private/x.txt',
+            deletedAt: '2026-12-01T00:00:00.000Z',
+            versionId: VERSION,
+            ciphertextSize: 100,
+            size: 12,
+          },
+          // An older server without the version id cannot be pinned, so it is skipped.
+          {
+            id: OTHER,
+            path: '/docs/legacy.txt',
+            deletedAt: '2026-12-01T00:00:00.000Z',
+            versionId: null,
+            ciphertextSize: null,
+            size: null,
+          },
+        ],
+        // The upstream cursor encodes the last row's path, which may be outside writePaths.
+        nextCursor: cursor ? null : 'cursor-encoding-/private/x.txt',
+      })),
+      restoreFromTrash: vi.fn(async (_driveId: string, path: string, versionId: string) => {
+        if (path === '/docs/live.txt')
+          throw new AgentDriveApiError(
+            'conflict',
+            409,
+            'The file is no longer in the trash at that version.',
+          );
+        return { version: { id: versionId, path } };
+      }),
+    });
+
+    it('lists restorable trashed files as mount entries with their stable ids', async () => {
+      const client = trashClient();
+      const bridge = await createMountBridge(client as never, DRIVE, {
+        capabilities: trashCapabilities() as never,
+        writeback: writeback() as never,
+      });
+      try {
+        await expect(bridge.request({ id: 1, op: 'trash' })).resolves.toEqual({
+          id: 1,
+          ok: true,
+          entries: [
+            {
+              name: 'old.txt',
+              path: '/docs/old.txt',
+              kind: 'file',
+              size: 12,
+              mtimeMs: Date.parse('2026-12-01T00:00:00.000Z'),
+              versionId: VERSION,
+              fileId: FILE,
+            },
+          ],
+          nextCursor: expect.any(String),
+        });
+        // Finder gets a short opaque token, never the upstream cursor (it can name a path).
+        const first = (await bridge.request({ id: 2, op: 'trash' })) as { nextCursor: string };
+        expect(first.nextCursor).not.toContain('private');
+        expect(first.nextCursor.length).toBeLessThanOrEqual(64);
+        await expect(
+          bridge.request({ id: 3, op: 'trash', cursor: first.nextCursor }),
+        ).resolves.toMatchObject({ ok: true, nextCursor: null });
+        expect(client.listTrash).toHaveBeenLastCalledWith(
+          DRIVE,
+          undefined,
+          'cursor-encoding-/private/x.txt',
+        );
+        // An unknown or forged token is a stale page, never forwarded upstream.
+        await expect(
+          bridge.request({ id: 4, op: 'trash', cursor: 'cursor-encoding-/docs/x' }),
+        ).resolves.toMatchObject({ ok: false, errno: 'ESTALE' });
+        expect(client.listTrash).toHaveBeenCalledTimes(3);
+      } finally {
+        await bridge.close();
+      }
+    });
+
+    it('restores a trashed file pinned to its version', async () => {
+      const client = trashClient();
+      const bridge = await createMountBridge(client as never, DRIVE, {
+        capabilities: trashCapabilities() as never,
+        writeback: writeback() as never,
+      });
+      try {
+        await expect(
+          bridge.request({ id: 1, op: 'restore', path: '/docs/old.txt', versionId: VERSION }),
+        ).resolves.toEqual({
+          id: 1,
+          ok: true,
+          entry: { path: '/docs/old.txt', versionId: VERSION },
+        });
+        expect(client.restoreFromTrash).toHaveBeenCalledWith(DRIVE, '/docs/old.txt', VERSION);
+        // A file restored (or edited) elsewhere is a conflict, not a rollback.
+        await expect(
+          bridge.request({ id: 2, op: 'restore', path: '/docs/live.txt', versionId: VERSION }),
+        ).resolves.toMatchObject({ ok: false, errno: 'ESTALE' });
+      } finally {
+        await bridge.close();
+      }
+    });
+
+    it('fails closed without the trash capability, write access or a pinned version', async () => {
+      const client = trashClient();
+      const noTrash = await createMountBridge(client as never, DRIVE, {
+        capabilities: trashCapabilities({ trash: false }) as never,
+        writeback: writeback() as never,
+      });
+      const readOnly = await createMountBridge(client as never, DRIVE, {
+        capabilities: trashCapabilities({ readOnly: true, write: false, delete: false }) as never,
+      });
+      const scoped = await createMountBridge(client as never, DRIVE, {
+        capabilities: trashCapabilities() as never,
+        writeback: writeback() as never,
+      });
+      try {
+        await expect(noTrash.request({ id: 1, op: 'trash' })).resolves.toMatchObject({
+          ok: false,
+          errno: 'EACCES',
+        });
+        await expect(
+          noTrash.request({ id: 2, op: 'restore', path: '/docs/old.txt', versionId: VERSION }),
+        ).resolves.toMatchObject({ ok: false, errno: 'EACCES' });
+        await expect(
+          readOnly.request({ id: 3, op: 'restore', path: '/docs/old.txt', versionId: VERSION }),
+        ).resolves.toMatchObject({ ok: false, errno: 'EROFS' });
+        await expect(
+          scoped.request({ id: 4, op: 'restore', path: '/private/x.txt', versionId: VERSION }),
+        ).resolves.toMatchObject({ ok: false, errno: 'EACCES' });
+        await expect(
+          scoped.request({ id: 5, op: 'restore', path: '/docs/old.txt' }),
+        ).resolves.toMatchObject({ ok: false, errno: 'EINVAL' });
+        await expect(
+          scoped.request({ id: 6, op: 'restore', path: '/docs/old.txt', versionId: 'not-a-uuid' }),
+        ).resolves.toMatchObject({ ok: false, errno: 'EINVAL' });
+        expect(client.listTrash).not.toHaveBeenCalled();
+        expect(client.restoreFromTrash).not.toHaveBeenCalled();
+      } finally {
+        await noTrash.close();
+        await readOnly.close();
+        await scoped.close();
+      }
+    });
+  });
+
   it('forwards the canonical mkdir, rmdir, unlink, and no-replace rename RPCs', async () => {
     const sourceVersion = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     const operationId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';

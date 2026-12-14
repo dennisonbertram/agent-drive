@@ -15,7 +15,30 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { startMacMount } from './mount-mac.js';
+import { startMacMount, validRpcRequest } from './mount-mac.js';
+
+describe('Finder Trash RPC validation', () => {
+  const VERSION = '22222222-2222-4222-8222-222222222222';
+
+  it('accepts trash listings and version-pinned restores', () => {
+    expect(validRpcRequest({ id: 1, op: 'trash' })).toBe(true);
+    expect(validRpcRequest({ id: 2, op: 'trash', cursor: 'next' })).toBe(true);
+    expect(validRpcRequest({ id: 3, op: 'restore', path: '/a.txt', versionId: VERSION })).toBe(
+      true,
+    );
+  });
+
+  it('rejects malformed trash and restore requests before dispatch', () => {
+    expect(validRpcRequest({ id: 1, op: 'trash', cursor: 'x'.repeat(4097) })).toBe(false);
+    expect(validRpcRequest({ id: 2, op: 'trash', cursor: 7 })).toBe(false);
+    expect(validRpcRequest({ id: 3, op: 'restore', path: '/a.txt' })).toBe(false);
+    expect(validRpcRequest({ id: 4, op: 'restore', path: '/a.txt', versionId: 'v1' })).toBe(false);
+    expect(validRpcRequest({ id: 5, op: 'restore', path: 'a.txt', versionId: VERSION })).toBe(
+      false,
+    );
+    expect(validRpcRequest({ id: 6, op: 'purge', path: '/a.txt' })).toBe(false);
+  });
+});
 
 const temporaryDirectories: string[] = [];
 

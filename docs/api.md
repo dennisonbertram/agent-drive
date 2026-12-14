@@ -388,7 +388,9 @@ The key needs `write`, and both paths must be inside `writePaths`. `ifSourceVers
 
 #### restore
 
-`POST /drives/:id/restore` body: `{ "path", "versionId"?, "userId"? }`.
+`POST /drives/:id/restore` body: `{ "path", "versionId"?, "userId"?, "requireTrashed"? }`.
+
+With `"requireTrashed": true` (needs `versionId`), the call only undeletes a file that is still in the trash with `versionId` as its current version; otherwise it returns `409 conflict` and changes nothing. It never copies an older version over a newer one. `GET /drives/:id/trash` returns `pinnedRestore: true` on servers that support it, and each item's `versionId` and `ciphertextSize`.
 
 - No `versionId`, or the file's current version: this undeletes a file in the trash. It creates no version, does not check quota, and returns 200 with the existing version. On a live file it does nothing.
 - Any other `versionId`: the old version is copied as a new current version, and the file leaves the trash. Response 201.

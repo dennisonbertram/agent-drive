@@ -52,7 +52,7 @@ Files:
                                         Copy a remote file or specific version (JSON)
   rm PATH [--drive ID] [--if-version ID | -r [--dry-run] [--yes]] [--user ID]
                                         Soft-delete a file (or prefix with -r/--recursive); --if-version guards single-file delete (JSON)
-  trash [--drive ID] [--limit N] [--cursor C] [--all]
+  trash [--drive ID] [--limit N] [--cursor C] [--all] [--json]
                                         List soft-deleted files in a drive (JSON)
   versions PATH [--drive ID] [--limit N] [--cursor C] [--all]
                                         List version history for a remote path (JSON)
@@ -537,7 +537,7 @@ Output: One line of JSON ({ path }) on stdout.
   ],
   [
     'trash',
-    `Usage: agent-drive trash [--drive ID] [--limit N] [--cursor C] [--all] [--api URL] [--key-file PATH]
+    `Usage: agent-drive trash [--drive ID] [--limit N] [--cursor C] [--all] [--json] [--api URL] [--key-file PATH]
 
 List soft-deleted files in a drive that can be restored with \`agent-drive restore PATH\`.
 
@@ -546,10 +546,13 @@ Options:
   --limit N         Maximum items per page (positive integer)
   --cursor C        Pagination cursor from nextCursor
   --all             Fetch all pages automatically (mutually exclusive with --cursor)
+  --json            Accepted for scripts; the output is always JSON
   --api URL         Override the API base URL
   --key-file PATH   Read the drive key from PATH
 
-Output: One line of JSON ({ items: [{ id, path, deletedAt }], nextCursor }) on stdout.
+Output: One line of JSON ({ items: [{ id, path, deletedAt, versionId, ciphertextSize, size }], nextCursor }) on stdout.
+id is the file id. versionId is the version \`restore PATH\` brings back and size its plaintext bytes
+(both null from older servers).
 `,
   ],
   [

@@ -34,6 +34,11 @@ beforeAll(async () => {
 
 afterAll(async () => {
   for (const id of createdAccountIds) {
+    // The Put Back check below records a restore event.
+    await pool.query(
+      'DELETE FROM file_events WHERE drive_id IN (SELECT id FROM drives WHERE account_id = $1)',
+      [id],
+    );
     await pool.query('DELETE FROM drives WHERE account_id = $1', [id]);
     await pool.query('DELETE FROM accounts WHERE id = $1', [id]);
   }
@@ -150,5 +155,61 @@ describe('v1 trash and usage bearer endpoints', () => {
 
     const foldersB = await bearerRequest(scopedTok, `usage/folders?drive=${driveB}&prefix=/`);
     expect(foldersB.status).toBe(403);
+
+    // 4. Trash items carry the version a restore brings back and its size (seeded last so the
+    // usage totals above are unchanged).
+    expect(trashABody.items[0]).toMatchObject({ versionId: null, ciphertextSize: null });
+    const trashedVersionA = randomUUID();
+    await pool.query(
+      `INSERT INTO versions (id, file_id, drive_id, agent_id, object_key, wrapped_key, ciphertext_size)
+       VALUES ($1, $2, $3, $4, $5, 'wk', 700)`,
+      [trashedVersionA, trashedFileA, driveA, agentScoped, `obj-${randomUUID()}`],
+    );
+    await pool.query('UPDATE files SET current_version_id = $1 WHERE id = $2', [
+      trashedVersionA,
+      trashedFileA,
+    ]);
+    const trashWithVersion = await bearerRequest(scopedTok, `drives/${driveA}/trash`);
+    expect(trashWithVersion.status).toBe(200);
+    expect(((await trashWithVersion.json()) as { items: unknown[] }).items).toEqual([
+      {
+        id: trashedFileA,
+        path: '/old/gone.txt',
+        deletedAt: expect.any(String),
+        versionId: trashedVersionA,
+        ciphertextSize: 700,
+      },
+    ]);
+
+    // 5. Finder's Put Back: requireTrashed undeletes only a file still trashed at that version.
+    const restore = (body: Record<string, unknown>) =>
+      handleApiRequest(
+        new Request(`${root}/api/v1/drives/${driveA}/restore`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${manageTok}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ path: '/old/gone.txt', ...body }),
+        }),
+      );
+    expect((await restore({ requireTrashed: true })).status).toBe(400);
+    const otherVersion = randomUUID();
+    await pool.query(
+      `INSERT INTO versions (id, file_id, drive_id, agent_id, object_key, wrapped_key, ciphertext_size)
+       VALUES ($1, $2, $3, $4, $5, 'wk', 600)`,
+      [otherVersion, trashedFileA, driveA, agentScoped, `obj-${randomUUID()}`],
+    );
+    // An older version is never copied over the current one.
+    expect((await restore({ versionId: otherVersion, requireTrashed: true })).status).toBe(409);
+    const undeleted = await restore({ versionId: trashedVersionA, requireTrashed: true });
+    expect(undeleted.status).toBe(200);
+    expect(((await undeleted.json()) as { version: { id: string } }).version.id).toBe(
+      trashedVersionA,
+    );
+    // Already live again: a second Put Back must not touch it.
+    expect((await restore({ versionId: trashedVersionA, requireTrashed: true })).status).toBe(409);
+    const live = await pool.query(
+      'SELECT deleted_at, current_version_id FROM files WHERE id = $1',
+      [trashedFileA],
+    );
+    expect(live.rows[0]).toEqual({ deleted_at: null, current_version_id: trashedVersionA });
   });
 });

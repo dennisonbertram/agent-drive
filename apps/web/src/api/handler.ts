@@ -3060,27 +3060,34 @@ async function fileEndpoint(
     const { limit, cursor } = page(url);
     const decoded = decodeCursor(cursor, 'path');
     const params: unknown[] = [driveId];
-    let where = 'drive_id = $1 AND deleted_at IS NOT NULL';
+    let where = 'f.drive_id = $1 AND f.deleted_at IS NOT NULL';
     if (decoded) {
       params.push(decoded.value, decoded.id);
-      where += ` AND (path, id) > ($${params.length - 1}, $${params.length}::uuid)`;
+      where += ` AND (f.path, f.id) > ($${params.length - 1}, $${params.length}::uuid)`;
     }
     params.push(limit + 1);
     const rows = await getPool().query(
-      `SELECT id, path, deleted_at
-         FROM files
+      `SELECT f.id, f.path, f.deleted_at, f.current_version_id, v.ciphertext_size
+         FROM files f
+         LEFT JOIN versions v ON v.id = f.current_version_id
         WHERE ${where}
-        ORDER BY path, id
+        ORDER BY f.path, f.id
         LIMIT $${params.length}`,
       params,
     );
     const output = collection(rows.rows as Row[], limit, (row) => row.path);
     return response({
       nextCursor: output.nextCursor,
+      // Items carry versionId and restore accepts requireTrashed; clients probe this before
+      // offering a version-pinned Put Back.
+      pinnedRestore: true,
       items: output.items.map((row) => ({
         id: row.id,
         path: row.path,
         deletedAt: row.deleted_at,
+        // The version a restore brings back, so clients can pin it.
+        versionId: row.current_version_id ?? null,
+        ciphertextSize: row.ciphertext_size == null ? null : Number(row.ciphertext_size),
       })),
     });
   }
@@ -3552,6 +3559,14 @@ async function derivedVersion(request: Request, auth: Auth, driveId: string, res
     body.versionId === undefined
       ? undefined
       : uuid(typeof body.versionId === 'string' ? body.versionId : undefined, 'versionId');
+  if (body.requireTrashed !== undefined && (body.requireTrashed !== true || !restore))
+    throw new ApiError(
+      'validation_error',
+      'requireTrashed must be true and is only valid for restore.',
+    );
+  const requireTrashed = body.requireTrashed === true;
+  if (requireTrashed && requestedVersion === undefined)
+    throw new ApiError('validation_error', 'requireTrashed needs versionId.');
   const userId = auth.userId ?? optionalString(body, 'userId', 256) ?? null;
   // Takes the account and drive locks, re-reads the pinned (or current) source version and runs
   // every check that precedes the copy. reserveOnly keeps a write that later fails from raising
@@ -3588,6 +3603,10 @@ async function derivedVersion(request: Request, auth: Auth, driveId: string, res
     );
     const row = source.rows[0] as Row | undefined;
     if (!row) throw new ApiError('not_found', 'Source file or version not found.');
+    // Finder's Put Back: only undelete a file that is still in the trash at the version the
+    // caller saw. Never copy an older version over a newer live file.
+    if (requireTrashed && (!row.deleted_at || row.id !== row.current_version_id))
+      throw new ApiError('conflict', 'The file is no longer in the trash at that version.');
     if (restore && row.id === row.current_version_id) {
       // Restoring the current version is an undelete: no copy, no new version, no quota check.
       if (row.deleted_at) {

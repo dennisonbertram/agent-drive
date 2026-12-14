@@ -233,10 +233,19 @@ export type RecentEvent = {
 export type RecentPage = Page<RecentEvent> & { latestCursor: string | null };
 
 export type TrashEntry = {
+  /** The file id; it stays the same after the file is restored. */
   id: string;
   path: string;
   deletedAt: string;
+  /** The version a restore brings back (null from older servers). */
+  versionId?: string | null;
+  ciphertextSize?: number | null;
+  /** Plaintext bytes of that version, computed from ciphertextSize. */
+  size?: number | null;
 };
+
+/** `pinnedRestore` is true when the server supports a version-pinned restore from the trash. */
+export type TrashPage = Page<TrashEntry> & { pinnedRestore?: boolean };
 
 export type DriveUsage = {
   id: string;
@@ -1057,10 +1066,30 @@ export class AgentDriveClient {
     );
   }
 
-  async listTrash(driveId: string, limit?: number, cursor?: string) {
-    return this.request<Page<TrashEntry>>(
+  async listTrash(driveId: string, limit?: number, cursor?: string): Promise<TrashPage> {
+    const page = await this.request<TrashPage>(
       this.pagePath(`drives/${encode(driveId)}/trash`, limit, cursor),
     );
+    return {
+      ...page,
+      items: page.items.map((item) => {
+        const ciphertextSize = Number.isSafeInteger(item.ciphertextSize)
+          ? item.ciphertextSize!
+          : null;
+        let size: number | null = null;
+        try {
+          if (ciphertextSize !== null) size = plaintextSize(ciphertextSize);
+        } catch {
+          // An impossible encrypted length has no plaintext size.
+        }
+        return {
+          ...item,
+          versionId: typeof item.versionId === 'string' ? item.versionId : null,
+          ciphertextSize,
+          size,
+        };
+      }),
+    };
   }
 
   async usage(driveId?: string) {
@@ -1758,6 +1787,17 @@ export class AgentDriveClient {
         ...(versionId ? { versionId } : {}),
         ...(userId ? { userId } : {}),
       }),
+    });
+  }
+
+  /**
+   * Undelete a trashed file only if it is still in the trash at `versionId` (409 otherwise).
+   * Unlike `restore`, it never copies an older version over a newer live file.
+   */
+  async restoreFromTrash(driveId: string, path: string, versionId: string) {
+    return this.request<{ version: Version }>(`drives/${encode(driveId)}/restore`, {
+      method: 'POST',
+      body: JSON.stringify({ path, versionId, requireTrashed: true }),
     });
   }
 
