@@ -4,6 +4,7 @@
 
 - **`agent-drive mount` sets itself up on macOS**: with no arguments it mounts your only drive at `~/AgentDrive`. The first run downloads the Agent Drive app for Finder, verifies its pinned checksum, Developer ID signature and notarization, installs it into `~/Applications`, and enables its Finder extension. An existing `Agent Drive.app` is used only if it carries the official signature; development builds need `AGENT_DRIVE_FINDER_HELPER`. The extension is turned on only right after a fresh install, so a later "off" choice is respected. If macOS needs you to click Enable, the mount waits and continues by itself; Ctrl-C stops it cleanly. When it is ready it prints `Mounted <drive> at ~/AgentDrive` and opens Finder (skip with `--no-open`).
 - With several saved drive keys, `mount` lists the drive IDs and names to choose from.
+- **The macOS mount keeps running**: in a terminal, `agent-drive mount` returns once the drive is mounted, and it stays mounted after you close the terminal and comes back at login. `agent-drive mount status` shows whether it is running (exit code 0 when mounted, `--json` for agents), and `agent-drive unmount` stops it and removes the login item. Use `--foreground` to keep the old blocking behavior; scripts without a terminal, CI and Linux are unchanged.
 
 ## 0.6.5 (2026-12-13)
 

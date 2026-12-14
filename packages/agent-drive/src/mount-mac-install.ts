@@ -38,6 +38,10 @@ const MAX_REDIRECTS = 5;
 
 export type ExecResult = { code: number; stdout: string; stderr: string };
 
+/** Printed while a fresh install waits for the user to turn the Finder extension on. */
+export const ENABLE_PROMPT =
+  'Click Agent Drive in the Finder sidebar and choose Enable; the mount will continue by itself.';
+
 /** Everything the Finder setup touches outside this module, injectable for tests. */
 export type FinderSetupDeps = {
   fetch: typeof fetch;

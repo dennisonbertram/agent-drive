@@ -71,7 +71,7 @@ export async function readConfig(): Promise<AgentDriveConfig> {
     if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
       return {};
     }
-    throw new Error('Unable to read Agent Drive configuration.');
+    throw new Error('Unable to read Agent Drive configuration.', { cause: error });
   }
   let value: unknown;
   try {

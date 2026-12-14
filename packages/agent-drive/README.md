@@ -38,7 +38,9 @@ helper where needed. The foreground command unmounts on Ctrl+C; wait for it to e
 `agent-drive mount`. The first run installs the signed, verified Agent Drive app for Finder into
 `~/Applications`, enables its Finder extension, mounts the drive at `~/AgentDrive` and opens it in
 Finder. If Finder asks you to enable Agent Drive, click it in the sidebar and choose Enable; the
-mount continues by itself.
+mount continues by itself. The command then returns: the drive stays mounted after you close the
+terminal and comes back at login. Check it with `agent-drive mount status` and stop it with
+`agent-drive unmount`.
 
 Reads fetch authenticated ranges from a pinned file version, so existing ADRV v1 files do not need
 to be re-uploaded. Writes are staged as plaintext in the private local journal before remote commit.
