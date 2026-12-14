@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { verificationCode } from '../../../../packages/agent-drive/src/verification.ts';
 import {
   codeMatches,
-  loadAllDrives,
+  followDrivePages,
+  MAX_VAULT_DRIVE_PAGES,
   vaultChoice,
   vaultEligible,
   type AccountDrive,
@@ -79,27 +80,22 @@ describe('vaultEligible', () => {
   });
 });
 
-describe('loadAllDrives', () => {
-  it('follows the cursor until the last page', async () => {
-    const pages: Record<string, { items: AccountDrive[]; nextCursor: string | null }> = {
-      '': { items: [old], nextCursor: 'b' },
-      b: { items: [mid], nextCursor: 'c' },
-      c: { items: [recent], nextCursor: null },
-    };
-    const result = await loadAllDrives(async (cursor) => pages[cursor ?? '']!, 20);
-    expect(result.items.map((d) => d.id)).toEqual(['d-old', 'd-mid', 'd-new']);
-    expect(result.nextCursor).toBeNull();
+// The drive list loads one page, then more only on "Load more drives". Only an unlocked vault
+// that could hand a drive to this request fetches further pages, so the newest slotted drive is
+// found; a locked, missing or failed vault adds no drive-list request at all.
+describe('followDrivePages', () => {
+  it('fetches the next page only for an eligible request with an unlocked vault', () => {
+    expect(followDrivePages(true, 'unlocked', 'c1', 1, false)).toBe(true);
+    for (const status of ['loading', 'none', 'locked', 'error'] as const)
+      expect(followDrivePages(true, status, 'c1', 1, false)).toBe(false);
+    expect(followDrivePages(false, 'unlocked', 'c1', 1, false)).toBe(false);
   });
 
-  it('stops at the page bound and returns the cursor left over', async () => {
-    let calls = 0;
-    const result = await loadAllDrives(async () => {
-      calls += 1;
-      return { items: [{ id: `d${calls}`, name: `D${calls}` }], nextCursor: `c${calls}` };
-    }, 3);
-    expect(calls).toBe(3);
-    expect(result.items).toHaveLength(3);
-    expect(result.nextCursor).toBe('c3');
+  it('stops at the last page, after a failed page, and at the page bound', () => {
+    expect(followDrivePages(true, 'unlocked', null, 1, false)).toBe(false);
+    expect(followDrivePages(true, 'unlocked', 'c1', 1, true)).toBe(false);
+    expect(followDrivePages(true, 'unlocked', 'c', MAX_VAULT_DRIVE_PAGES - 1, false)).toBe(true);
+    expect(followDrivePages(true, 'unlocked', 'c', MAX_VAULT_DRIVE_PAGES, false)).toBe(false);
   });
 });
 

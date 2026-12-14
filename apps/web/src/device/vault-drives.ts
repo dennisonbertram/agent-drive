@@ -55,27 +55,28 @@ export function vaultEligible(
   );
 }
 
-export type DrivePage = { items: AccountDrive[]; nextCursor: string | null };
+export const MAX_VAULT_DRIVE_PAGES = 20;
 
-/** Follows the drive-list cursor so the newest slotted drive is found; bounded at `maxPages`. */
-export async function loadAllDrives(
-  fetchPage: (cursor: string | null) => Promise<DrivePage>,
-  maxPages = 20,
-): Promise<DrivePage> {
-  const items: AccountDrive[] = [];
-  const seen = new Set<string>();
-  let cursor: string | null = null;
-  for (let page = 0; page < maxPages; page += 1) {
-    const result = await fetchPage(cursor);
-    for (const drive of result.items) {
-      if (seen.has(drive.id)) continue;
-      seen.add(drive.id);
-      items.push(drive);
-    }
-    cursor = result.nextCursor;
-    if (!cursor) break;
-  }
-  return { items, nextCursor: cursor };
+/**
+ * Whether /connect fetches the next drive page by itself so the vault picker sees the newest
+ * slotted drive (the list is ordered by name). Only for a request that may take a vault drive,
+ * with the vault unlocked, until the last page, a failed page, or MAX_VAULT_DRIVE_PAGES pages.
+ * Otherwise the list keeps one page plus "Load more drives".
+ */
+export function followDrivePages(
+  eligible: boolean,
+  status: VaultStatus,
+  cursor: string | null,
+  pagesLoaded: number,
+  failed: boolean,
+) {
+  return (
+    eligible &&
+    status === 'unlocked' &&
+    cursor !== null &&
+    !failed &&
+    pagesLoaded < MAX_VAULT_DRIVE_PAGES
+  );
 }
 
 /** True only when `typed` is the verification code of this request's public key. */

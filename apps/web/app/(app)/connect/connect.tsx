@@ -16,11 +16,10 @@ import { parseRecoveryFile, sealDriveKey, type SealedKey } from '@/src/device/se
 import { verifyDriveKey, type DriveKeyCheck } from '@/src/device/verify-key';
 import {
   codeMatches,
-  loadAllDrives,
+  followDrivePages,
   vaultChoice,
   vaultEligible,
   type AccountDrive,
-  type DrivePage,
 } from '@/src/device/vault-drives';
 import { Vault } from '@/src/console/vault';
 import { persistedAccountKey, vaultLockPeers } from '@/src/console/persisted-key';
@@ -222,6 +221,8 @@ export default function Connect({
   // Add to an existing drive (docs/agent-login.md section 12). The key lives only in this state.
   const [accountDrives, setAccountDrives] = useState<Drive[]>([]);
   const [driveCursor, setDriveCursor] = useState<string | null>(null);
+  // Drive-list pages loaded for this request (the vault picker may follow the cursor).
+  const [drivePages, setDrivePages] = useState(0);
   const [drivesLoading, setDrivesLoading] = useState(false);
   const [drivesError, setDrivesError] = useState('');
   const [existing, setExisting] = useState(false);
@@ -316,6 +317,7 @@ export default function Connect({
       setConnectUnchecked(false);
       setAccountDrives([]);
       setDriveCursor(null);
+      setDrivePages(0);
       setDrivesError('');
       if (found.creates_drive) void loadDrives(startedAt);
       // Restores a key kept by "Keep this browser unlocked" after an earlier request locked it.
@@ -348,13 +350,11 @@ export default function Connect({
     setDrivesLoading(true);
     setDrivesError('');
     try {
-      // Every page (bounded), so the newest drive the vault opens is offered; the list is by name.
-      const page = await loadAllDrives((cursor) =>
-        api<DrivePage>(`drives?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
-      );
+      const page: { items: Drive[]; nextCursor: string | null } = await api('drives?limit=100');
       if (startedAt !== generation.current) return;
       setAccountDrives(page.items);
       setDriveCursor(page.nextCursor);
+      setDrivePages(1);
       setDriveId(page.items[0]?.id ?? '');
     } catch (error) {
       if (startedAt === generation.current)
@@ -380,6 +380,7 @@ export default function Connect({
         return [...current, ...page.items.filter((drive) => !known.has(drive.id))];
       });
       setDriveCursor(page.nextCursor);
+      setDrivePages((count) => count + 1);
     } catch (error) {
       if (live()) setDrivesError(error instanceof Error ? error.message : 'Could not load drives.');
     } finally {
@@ -475,6 +476,7 @@ export default function Connect({
           setVaultDriveId('');
           setAccountDrives([]);
           setDriveCursor(null);
+          setDrivePages(0);
           setDrivesError('');
           if (found.creates_drive) void loadDrives(updatedAt);
           clearKey();
@@ -519,12 +521,33 @@ export default function Connect({
       newInstead,
       held: heldOf(req).length,
     });
+    // An unlocked vault reads every drive page (bounded) before it picks the newest drive.
+    const following = followDrivePages(
+      eligible,
+      vault.status,
+      driveCursor,
+      drivePages,
+      drivesError !== '',
+    );
     const choice = eligible
-      ? vaultChoice(vault.status, accountDrives, (id) => vault.hasSlot(id), drivesLoading)
+      ? vaultChoice(
+          vault.status,
+          accountDrives,
+          (id) => vault.hasSlot(id),
+          drivesLoading || following,
+        )
       : { kind: 'none' as const, drives: [] };
     const target = choice.drives.find((d) => d.id === vaultDriveId) ?? choice.drives[0] ?? null;
-    return { ...choice, target };
+    return { ...choice, target, following };
   }
+
+  const followPages = request !== null && vaultPick(request).following;
+  useEffect(() => {
+    // One page at a time, only while the vault picker needs the rest of the list.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (followPages && !drivesLoading) void loadMoreDrives();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [followPages, drivesLoading, driveCursor]);
 
   async function unlockVault(run: () => Promise<boolean>) {
     // The account private key is never unwrapped for a request whose code was not verified.
