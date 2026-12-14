@@ -123,6 +123,9 @@ function parse(raw: string[]) {
       cursor: { type: 'string' },
       version: { type: 'string' },
       'expires-in': { type: 'string' },
+      'max-files': { type: 'string' },
+      'max-size': { type: 'string' },
+      'max-total': { type: 'string' },
       'no-browser': { type: 'boolean' },
       'no-open': { type: 'boolean' },
       'dry-run': { type: 'boolean' },
@@ -549,6 +552,37 @@ export function parseShareExpiry(value: string | undefined, now = Date.now()) {
       '--expires-in must be between 2m and 30d to allow for API request transit (API minimum: 60 seconds).',
     );
   return new Date(now + milliseconds).toISOString();
+}
+
+/** A byte count such as 500K, 100M, 2G or 1048576 (binary units). */
+export function parseByteSize(flag: string, value: string) {
+  const match = /^([0-9]+)([KMG]?)(?:i?B)?$/iu.exec(value.trim());
+  const units = { '': 1, K: 1024, M: 1024 ** 2, G: 1024 ** 3 } as const;
+  const bytes = match
+    ? Number(match[1]) * units[match[2]!.toUpperCase() as keyof typeof units]
+    : Number.NaN;
+  if (!Number.isSafeInteger(bytes) || bytes < 1)
+    throw new Error(`${flag} must be a size such as 500K, 100M or 2G.`);
+  return bytes;
+}
+
+function fileRequestOptions(args: ReturnType<typeof parse>) {
+  const { path } = args.values;
+  return {
+    ...(path !== undefined ? { path } : {}),
+    ...(args.values['expires-in'] !== undefined
+      ? { expiresAt: parseShareExpiry(args.values['expires-in']) }
+      : {}),
+    ...(args.values['max-files'] !== undefined
+      ? { maxFiles: parsePositiveInt('--max-files', args.values['max-files'])! }
+      : {}),
+    ...(args.values['max-size'] !== undefined
+      ? { maxFileBytes: parseByteSize('--max-size', args.values['max-size']) }
+      : {}),
+    ...(args.values['max-total'] !== undefined
+      ? { maxTotalBytes: parseByteSize('--max-total', args.values['max-total']) }
+      : {}),
+  };
 }
 
 async function run(command: string, raw: string[]) {
@@ -1967,6 +2001,41 @@ async function run(command: string, raw: string[]) {
         if (args.values['expires-in'] !== undefined) parseShareExpiry(args.values['expires-in']);
       }
       break;
+    case 'request':
+      if (args.positionals[0] === 'create') {
+        validateCommandOptions(
+          'request create',
+          args,
+          ['drive', 'path', 'expires-in', 'max-files', 'max-size', 'max-total', 'api', 'key-file'],
+          { singleDrive: true, helpTopic: 'request' },
+        );
+        if (args.positionals.length !== 1)
+          throw new Error('request create takes no PATH; use --path.');
+        if (args.values.path !== undefined) validateRemotePath(args.values.path, '--path must');
+        fileRequestOptions(args);
+      } else if (args.positionals[0] === 'list') {
+        validateCommandOptions(
+          'request list',
+          args,
+          ['drive', 'limit', 'cursor', 'all', 'api', 'key-file'],
+          { singleDrive: true, helpTopic: 'request list' },
+        );
+        if (args.positionals.length !== 1)
+          throw new Error('Usage: request list [--drive ID] [--limit N] [--cursor C] [--all]');
+        if (args.values.all && args.values.cursor)
+          throw new Error('--all and --cursor are mutually exclusive.');
+        limit(args.values.limit);
+      } else if (args.positionals[0] === 'revoke') {
+        validateCommandOptions('request revoke', args, ['drive', 'api', 'key-file'], {
+          singleDrive: true,
+          helpTopic: 'request revoke',
+        });
+        if (args.positionals.length !== 2 || !args.positionals[1])
+          throw new Error('request revoke requires REQUEST_ID.');
+      } else {
+        throw new Error("Usage: request create|list|revoke. Run 'agent-drive request --help'.");
+      }
+      break;
     case 'put':
       validateCommandOptions(
         'put',
@@ -2724,6 +2793,20 @@ async function run(command: string, raw: string[]) {
           : {}),
       }),
     );
+  }
+  if (command === 'request') {
+    const driveId = requiredDrive(args);
+    if (args.positionals[0] === 'list') {
+      const pageLimit = limit(args.values.limit);
+      return output(
+        args.values.all
+          ? await collectAllPages((cursor) => client.listFileRequests(driveId, pageLimit, cursor))
+          : await client.listFileRequests(driveId, pageLimit, args.values.cursor),
+      );
+    }
+    if (args.positionals[0] === 'revoke')
+      return output(await client.revokeFileRequest(driveId, args.positionals[1]!));
+    return output(await client.createFileRequest(driveId, fileRequestOptions(args)));
   }
   if (command === 'put') {
     const local = args.positionals[0];

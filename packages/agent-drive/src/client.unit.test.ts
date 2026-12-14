@@ -1488,3 +1488,60 @@ describe('AgentDriveClient.getJobApproval', () => {
     });
   });
 });
+
+describe('AgentDriveClient.createFileRequest', () => {
+  const driveId = '11111111-2222-4333-8444-555555555555';
+
+  function fake(existing: unknown) {
+    const calls: { method: string; path: string; body?: Record<string, unknown> }[] = [];
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      calls.push({ method, path: url.pathname, body });
+      if (url.pathname.endsWith('/trace-inbox') && method === 'GET')
+        return new Response(JSON.stringify({ inbox: existing }), { status: 200 });
+      if (url.pathname.endsWith('/trace-inbox'))
+        return new Response(JSON.stringify({ inbox: body }), { status: 201 });
+      return new Response(
+        JSON.stringify({ id: 'R'.repeat(22), path: body.path ?? '/inbox', maxFiles: 20 }),
+        { status: 201 },
+      );
+    });
+    return { calls, fetcher };
+  }
+
+  it('creates and verifies the inbox, then puts only its public key in the fragment', async () => {
+    const driveKey = generateDriveKey();
+    const { calls, fetcher } = fake(null);
+    const client = new AgentDriveClient({
+      apiUrl: 'http://127.0.0.1:3000',
+      apiKey: 'k',
+      driveKey,
+      fetch: fetcher,
+    });
+    const created = await client.createFileRequest(driveId, { path: '/inbox/a' });
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      `GET /api/v1/drives/${driveId}/trace-inbox`,
+      `POST /api/v1/drives/${driveId}/trace-inbox`,
+      `POST /api/v1/drives/${driveId}/requests`,
+    ]);
+    const inbox = calls[1]!.body as { publicKey: string };
+    expect(calls[2]!.body).toMatchObject({ path: '/inbox/a', inbox });
+    expect(created.url).toBe(`http://127.0.0.1:3000/r/${'R'.repeat(22)}#p=${inbox.publicKey}`);
+    expect(JSON.stringify(calls)).not.toContain(driveKey);
+  });
+
+  it('refuses an existing inbox that the drive key does not open', async () => {
+    const foreign = await createTraceInbox(driveId, generateDriveKey());
+    const { calls, fetcher } = fake(foreign);
+    const client = new AgentDriveClient({
+      apiUrl: 'http://127.0.0.1:3000',
+      apiKey: 'k',
+      driveKey: generateDriveKey(),
+      fetch: fetcher,
+    });
+    await expect(client.createFileRequest(driveId)).rejects.toThrow(/does not open/u);
+    expect(calls.some((c) => c.path.endsWith('/requests'))).toBe(false);
+  });
+});

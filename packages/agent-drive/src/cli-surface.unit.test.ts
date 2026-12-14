@@ -159,6 +159,67 @@ async function runCli(
   };
 }
 
+describe('request (file request links)', () => {
+  it('creates one link URL with the verified inbox key in the fragment', async () => {
+    let inbox: { publicKey: string } | undefined;
+    const created = await runCli(
+      [
+        'request',
+        'create',
+        '--path',
+        '/inbox/client',
+        '--expires-in',
+        '2d',
+        '--max-size',
+        '10M',
+        '--max-files',
+        '3',
+      ],
+      (path, init) => {
+        if (path === `drives/${A}/trace-inbox` && (init?.method ?? 'GET') === 'GET')
+          return { inbox: null };
+        if (path === `drives/${A}/trace-inbox`) {
+          inbox = JSON.parse(String(init?.body));
+          return new Response(JSON.stringify({ inbox }), { status: 201 });
+        }
+        if (path !== `drives/${A}/requests`) return {};
+        const body = JSON.parse(String(init?.body));
+        expect(body).toMatchObject({
+          path: '/inbox/client',
+          maxFiles: 3,
+          maxFileBytes: 10 * 1024 * 1024,
+          inbox,
+        });
+        expect(Date.parse(body.expiresAt)).toBeGreaterThan(Date.now() + 86_400_000);
+        return new Response(JSON.stringify({ id: SHARE_ID, path: '/inbox/client' }), {
+          status: 201,
+        });
+      },
+    );
+    expect(created.exitCode).toBe(0);
+    expect(JSON.parse(created.out).url).toBe(`https://x.test/r/${SHARE_ID}#p=${inbox!.publicKey}`);
+    expect(created.out).not.toContain(created.driveKey);
+  });
+
+  it('wires list and revoke, and rejects bad sizes before any request', async () => {
+    const listed = await runCli(['request', 'list'], (path) => {
+      expect(path).toBe(`drives/${A}/requests`);
+      return { items: [{ id: SHARE_ID, status: 'active' }], nextCursor: null };
+    });
+    expect(JSON.parse(listed.out).items[0].id).toBe(SHARE_ID);
+    const revoked = await runCli(['request', 'revoke', SHARE_ID], (path, init) => {
+      expect(path).toBe(`drives/${A}/requests/${SHARE_ID}`);
+      expect(init?.method).toBe('DELETE');
+      return { id: SHARE_ID, revokedAt: '2026-01-01T00:00:00.000Z' };
+    });
+    expect(JSON.parse(revoked.out).id).toBe(SHARE_ID);
+    const bad = await runCli(['request', 'create', '--max-size', 'lots']);
+    expect(bad.exitCode).not.toBe(0);
+    expect(bad.err).toContain('--max-size must be a size');
+    expect(bad.calls).toHaveLength(0);
+  });
+});
+
 describe('P0/P1/P2 CLI surface area', () => {
   it('wires drive list, agent list, and key list with --all auto-pagination', async () => {
     const drives = await runCli(['drive', 'list', '--all'], (path, _init, search) => {

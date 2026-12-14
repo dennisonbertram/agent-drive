@@ -69,6 +69,12 @@ Files:
   share revoke SHARE_ID [--drive ID]    Revoke a share link (JSON)
   share get URL [LOCAL] [--output FILE|-] [--api URL]
                                         Download and decrypt a public share link (https://.../s/<id>#k=<key>) without API credentials
+  request create [--drive ID] [--path /inbox] [--expires-in 7d] [--max-size 100M] [--max-files 20] [--max-total 1G]
+                                        Create a link anyone can use to send you encrypted files (JSON)
+  request list [--drive ID] [--limit N] [--cursor C] [--all]
+                                        List file request links in a drive (JSON)
+  request revoke REQUEST_ID [--drive ID]
+                                        Turn off a file request link (JSON)
 
 Sync & Backup:
   sync LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--overwrite-existing] [--limit-rate RATE]
@@ -754,6 +760,64 @@ Output: One line of JSON on stdout (or decrypted file/text for \`share get\`).
 `,
   ],
   [
+    'request',
+    `Usage:
+  agent-drive request create [--drive ID] [--path PATH] [--expires-in DUR] [--max-size SIZE] [--max-files N] [--max-total SIZE] [--api URL] [--key-file PATH]
+  agent-drive request list [--drive ID] [--limit N] [--cursor C] [--all] [--api URL] [--key-file PATH]
+  agent-drive request revoke REQUEST_ID [--drive ID] [--api URL] [--key-file PATH]
+
+Create a file request link: anyone with the link can send files into PATH without an account.
+Each file is encrypted in the sender's browser for this drive only, and you read it with the
+normal drive key (ls, get, the console, mounts). Senders cannot see, list or replace files.
+
+Options (request create):
+  --drive ID         Drive ID (optional when one drive key is configured)
+  --path PATH        Folder the files land in (default /inbox)
+  --expires-in DUR   Expiry between 2m and 30d (default 7d), e.g. 30m, 24h, 7d
+  --max-size SIZE    Largest file accepted, e.g. 500K, 100M, 2G (default 100M, at most 4G)
+  --max-files N      Most files the link accepts (default 20, at most 1000)
+  --max-total SIZE   Most bytes the link accepts in total (default 1G, at most 50G)
+  --api URL          Override the API base URL
+  --key-file PATH    Read the drive key from PATH
+
+The API key needs the read, write and share scopes on the drive.
+
+Output: One line of JSON on stdout; send its url to the people who should send you files.
+`,
+  ],
+  [
+    'request list',
+    `Usage: agent-drive request list [--drive ID] [--limit N] [--cursor C] [--all] [--api URL] [--key-file PATH]
+
+List file request links in a drive with their status (active, expired, revoked, full or
+unavailable) and how many files each has received. The list does not include the URL.
+
+Options:
+  --drive ID        Drive ID (optional when one drive key is configured)
+  --limit N         Maximum links per page (positive integer)
+  --cursor C        Pagination cursor from nextCursor
+  --all             Fetch all pages automatically (mutually exclusive with --cursor)
+  --api URL         Override the API base URL
+  --key-file PATH   Read the drive key from PATH
+
+Output: One line of JSON on stdout.
+`,
+  ],
+  [
+    'request revoke',
+    `Usage: agent-drive request revoke REQUEST_ID [--drive ID] [--api URL] [--key-file PATH]
+
+Turn off a file request link immediately. Files already received stay in the drive.
+
+Options:
+  --drive ID        Drive ID (optional when one drive key is configured)
+  --api URL         Override the API base URL
+  --key-file PATH   Read the drive key from PATH
+
+Output: One line of JSON on stdout.
+`,
+  ],
+  [
     'share list',
     `Usage: agent-drive share list [--drive ID] [--path PATH] [--limit N] [--cursor C] [--all] [--api URL] [--key-file PATH]
 
@@ -1219,8 +1283,8 @@ Start the Agent Drive Model Context Protocol (MCP) server over stdio (JSON-RPC 2
 Takes no flags or positional arguments. Uses the same credentials and environment variables as the CLI
 (AGENT_DRIVE_CONFIG, AGENT_DRIVE_CREDENTIALS, AGENT_DRIVE_API_URL, AGENT_DRIVE_API_KEY, AGENT_DRIVE_KEY, AGENT_DRIVE_KEY_<DRIVE_ID>).
 
-Exposed tools (20):
-  whoami, account, list_drives, stat, put, put_many, get, download, list, move, copy, delete, versions, restore, trash, search, recent, share, share_list, share_revoke
+Exposed tools (24):
+  whoami, account, list_drives, stat, put, put_many, get, download, list, move, copy, delete, versions, restore, trash, search, recent, share, share_list, share_revoke, share_get, request_create, request_list, request_revoke
 
 Output: JSON-RPC messages on stdout; startup errors on stderr.
 `,
@@ -1271,6 +1335,7 @@ export const KNOWN_TOP_LEVEL_COMMANDS = new Set([
   'search',
   'recent',
   'share',
+  'request',
   'sync',
   'backup',
   'mount',
