@@ -19,6 +19,7 @@ import {
 } from './mount-range.js';
 import type { TraceInbox, TraceInboxRecord } from './trace-inbox.js';
 import type { SealedDriveKey } from './seal.js';
+import type { RateLimiter } from './rate-limit.js';
 
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -76,6 +77,8 @@ export type ClientOptions = {
   machine?: string;
   driveKey?: string | ((driveId: string) => string | undefined);
   fetch?: FetchLike;
+  /** Caps the total speed of every ciphertext upload this client sends (`--limit-rate`). */
+  uploadRateLimiter?: RateLimiter;
 };
 
 export type PutOptions = {
@@ -1179,7 +1182,11 @@ export class AgentDriveClient {
       throw new AgentDriveApiError('storage_error', 502, 'The upload intent size did not match.');
     }
     await options.onIntent?.(intent.intentId);
-    const iterator = encrypted.ciphertext[Symbol.asyncIterator]();
+    const limiter = this.options.uploadRateLimiter;
+    const ciphertext = limiter
+      ? limiter.throttle(encrypted.ciphertext, options.signal)
+      : encrypted.ciphertext;
+    const iterator = ciphertext[Symbol.asyncIterator]();
     let resolveUpload!: () => void;
     let rejectUpload!: (reason?: unknown) => void;
     const uploadFinished = new Promise<void>((resolve, reject) => {

@@ -208,6 +208,11 @@ describe('CLI adversarial edge cases & fuzzer', () => {
       [['ls', '/docs'], /use --prefix \/docs or --folder \/docs/],
       [['search', 'hello'], /use --query "hello"/],
       [['sync', '/tmp', '--yes'], /Unsupported sync option: --yes/],
+      [['ls', '--limit-rate', '2m'], /Unsupported ls option: --limit-rate/],
+      [['get', '/a', '--limit-rate', '2m'], /Unsupported get option: --limit-rate/],
+      [['put', '/tmp/a', '/b', '--limit-rate', '1k'], /--limit-rate must be an upload speed/],
+      [['sync', '/tmp', '--limit-rate', '0'], /--limit-rate must be an upload speed/],
+      [['backup', '/tmp', '--limit-rate', 'fast'], /--limit-rate must be an upload speed/],
       [['capture', '--overwrite', '--', 'echo', 'hi'], /Unsupported capture option: --overwrite/],
       [
         ['grant', 'CODE', '--verify', '1234', '--read-only', '--scope', 'write'],

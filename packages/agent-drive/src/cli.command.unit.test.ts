@@ -660,6 +660,26 @@ describe('mount command validation', () => {
       expect(JSON.stringify(spec)).not.toContain(one.keys[A]);
     });
 
+    it('passes the upload cap to the login item, which does not inherit the environment', async () => {
+      mockMacMount();
+      const { service } = mockService();
+      await onPlatform('darwin', () =>
+        inTerminal(() =>
+          cli(['mount', '--limit-rate', '2m'], one, mountIdentity, {
+            AGENT_DRIVE_LIMIT_RATE: '1m',
+          }),
+        ),
+      );
+      const [spec] = service.startMountJob.mock.calls[0] as unknown as [
+        { programArguments: string[] },
+      ];
+      expect(spec.programArguments.slice(-3)).toEqual([
+        '--limit-rate',
+        String(2 * 1024 * 1024),
+        '--foreground',
+      ]);
+    });
+
     it('keeps the blocking mount with --foreground', async () => {
       const startMacMount = mockMacMount();
       const { service } = mockService();
@@ -1391,6 +1411,33 @@ describe('pipe command guard validation', () => {
     expect(result.err).toContain('Missing drive key');
     expect(result.paths).toEqual([]);
     expect(stdinIterator).not.toHaveBeenCalled();
+  });
+
+  it('rejects a bad AGENT_DRIVE_LIMIT_RATE before any request, and --limit-rate wins over it', async () => {
+    const bad = await cli(['put', '-', '/x', '--drive', A, '--size', '0'], one, undefined, {
+      AGENT_DRIVE_LIMIT_RATE: 'fast',
+    });
+    expect(bad.err).toContain('AGENT_DRIVE_LIMIT_RATE must be an upload speed');
+    expect(bad.paths).toEqual([]);
+
+    vi.spyOn(process.stdin, Symbol.asyncIterator).mockReturnValue(
+      Readable.from([])[Symbol.asyncIterator](),
+    );
+    const flagged = await cli(
+      ['put', '-', '/x', '--drive', A, '--size', '0', '--limit-rate', '2m'],
+      one,
+      (path, init) => {
+        if (path.endsWith('/put')) {
+          const { ciphertextSize } = JSON.parse(String(init?.body)) as { ciphertextSize: number };
+          return { intentId: 'i', uploadUrl: 'https://s.test/u', ciphertextSize };
+        }
+        if (path.endsWith('/commit')) return { version: { id: 'v', path: '/x' } };
+        return {};
+      },
+      { AGENT_DRIVE_LIMIT_RATE: 'fast' },
+    );
+    expect(flagged.err).not.toContain('LIMIT_RATE');
+    expect(flagged.paths).toContain('storage/u');
   });
 });
 

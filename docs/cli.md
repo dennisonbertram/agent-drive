@@ -57,6 +57,7 @@ The CLI keeps the API key and drive keys in `~/.config/agent-drive/config.json`,
 | `AGENT_DRIVE_INSTABOX_CLI`            | Absolute path to the `instabox` executable used for live workspace mounts. Persisted into managed login services.                                                                                    |
 | `AGENT_DRIVE_MOUNT_HELPER`            | Absolute path to a local Linux `agent-drive-mount` FUSE binary override.                                                                                                                             |
 | `AGENT_DRIVE_FINDER_HELPER`           | Path to a local macOS `AgentDriveFinder` helper binary override.                                                                                                                                     |
+| `AGENT_DRIVE_LIMIT_RATE`              | Default upload speed cap for `put`, `sync`, `backup` and `mount`, such as `2m`. `--limit-rate` wins. See [Limit upload speed](#limit-upload-speed).                                                  |
 
 ### Drive key precedence
 
@@ -138,7 +139,7 @@ Drive commands accept an optional `--drive ID`. If you leave it out, the CLI use
 ## Mount a drive
 
 ```sh
-agent-drive mount [MOUNTPOINT] [--drive ID] [--read-only] [--no-open] [--foreground]
+agent-drive mount [MOUNTPOINT] [--drive ID] [--read-only] [--no-open] [--foreground] [--limit-rate RATE]
 agent-drive mount --name NAME [--read-only]
 agent-drive mount status [--json]   # macOS
 agent-drive unmount [MOUNTPOINT]    # macOS
@@ -593,8 +594,8 @@ Scopes are `read`, `write`, `delete`, `share`, `manage` and `delegate`.
 ## Files
 
 ```sh
-agent-drive put LOCAL REMOTE [--drive ID] [--overwrite | --if-version ID] [--tag T]... [--description D] [--user ID]
-agent-drive put - REMOTE [--drive ID] [--size N] [--overwrite | --if-version ID] [--tag T]... [--description D] [--user ID]
+agent-drive put LOCAL REMOTE [--drive ID] [--overwrite | --if-version ID] [--tag T]... [--description D] [--user ID] [--limit-rate RATE]
+agent-drive put - REMOTE [--drive ID] [--size N] [--overwrite | --if-version ID] [--tag T]... [--description D] [--user ID] [--limit-rate RATE]
 agent-drive get REMOTE [LOCAL] [--drive ID] [--version ID] [--output FILE|-]
 agent-drive get -r REMOTE_PREFIX LOCAL_DIR [--drive ID] [--overwrite] [--dry-run]
 agent-drive pull REMOTE_PREFIX LOCAL_DIR [--drive ID] [--overwrite] [--dry-run]
@@ -658,8 +659,8 @@ agent-drive share get URL [LOCAL] [--output FILE|-] [--api URL]
 ## Sync and backup
 
 ```sh
-agent-drive sync LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--overwrite-existing]
-agent-drive backup LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--exclude GLOB]... [--gitignore] [--dry-run] [--yes] [--key-file PATH]
+agent-drive sync LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--overwrite-existing] [--limit-rate RATE]
+agent-drive backup LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--exclude GLOB]... [--gitignore] [--dry-run] [--yes] [--limit-rate RATE] [--key-file PATH]
 ```
 
 | Command  | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
@@ -670,6 +671,17 @@ agent-drive backup LOCAL_DIRECTORY [--drive ID] [--prefix PATH] [--exclude GLOB]
 `sync` and `backup` read files in bounded chunks and stream uploads instead of loading whole files into memory. For files with manifest history, they hash the file first to decide whether to skip it; if they upload it, they verify the streamed content against that hash. New files are hashed during upload. `sync` keeps a bounded number of file transfers in flight and checks known remote conflicts before starting them. Version guards catch changes that race after preflight; they can fail after independent uploads have completed. For library callers, `getStream` yields authenticated frames as it reads them, so an error in a later frame can follow earlier yielded plaintext. The CLI `get` buffers and validates up to 1 MiB before stdout. `get --output FILE` publishes only a complete verified file; `get --output -` streams raw bytes and may have written partial output before a later verification failure.
 
 See [Files, versions and sync](files-and-sync.md) for the rules.
+
+### Limit upload speed
+
+`--limit-rate RATE` on `put`, `sync`, `backup` and `mount` caps how fast the command uploads, so a large backup does not fill a shared or metered connection. `RATE` is bytes per second: a number with an optional `k`, `m` or `g` suffix (1024-based), such as `500k`, `2m` or `1.5g`. The allowed range is `16k` to `10g`. Set `AGENT_DRIVE_LIMIT_RATE` to apply a cap by default; `--limit-rate` on the command line wins over it.
+
+The cap is for the whole command: `sync` and `backup` share it across files uploaded at the same time, and a mount applies it to every file saved through it. The macOS background mount keeps the cap you started it with. Downloads are not limited.
+
+```sh
+agent-drive backup ~/Projects --limit-rate 2m
+AGENT_DRIVE_LIMIT_RATE=500k agent-drive sync ./outputs
+```
 
 ## Credentials
 

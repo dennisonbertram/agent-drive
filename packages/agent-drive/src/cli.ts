@@ -68,6 +68,7 @@ import { backupDirectory } from './backup.js';
 import { CLIPBOARD_CLEAR_SECONDS, parseTarget } from './backup-targets.js';
 import { defaultAgentName, deviceLogin, grantLogin, shouldOpenBrowser } from './device.js';
 import { getFile, putFile } from './node-transfer.js';
+import { parseRate, RateLimiter } from './rate-limit.js';
 import { getPipe, parsePipeSize, putPipe } from './cli-pipes.js';
 import { consoleFolderUrl } from './console-link.js';
 import { collectAllPages, pullDirectory, removeRecursive } from './cli-workflows.js';
@@ -155,6 +156,7 @@ function parse(raw: string[]) {
       'if-source-version': { type: 'string' },
       'if-dest-version': { type: 'string' },
       foreground: { type: 'boolean' },
+      'limit-rate': { type: 'string' },
       json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -239,9 +241,19 @@ function sealHook(
   });
 }
 
+/** `--limit-rate` wins over AGENT_DRIVE_LIMIT_RATE; only upload commands call this. */
+function uploadRateLimiter(args: ReturnType<typeof parse>) {
+  const flag = args.values['limit-rate'];
+  if (flag !== undefined) return new RateLimiter(parseRate(flag));
+  const environment = process.env.AGENT_DRIVE_LIMIT_RATE;
+  return environment
+    ? new RateLimiter(parseRate(environment, 'AGENT_DRIVE_LIMIT_RATE'))
+    : undefined;
+}
+
 async function connect(
   args: ReturnType<typeof parse>,
-  options: { requireDriveKey?: boolean } = {},
+  options: { requireDriveKey?: boolean; uploadRateLimiter?: RateLimiter | undefined } = {},
 ) {
   const connection = await resolveConnection(args.values.api);
   reportEnvBackupsInBackground(connection.apiUrl, connection.apiKey);
@@ -262,6 +274,7 @@ async function connect(
     apiKey: connection.apiKey,
     machine: machineName(),
     ...(driveKey ? { driveKey } : {}),
+    ...(options.uploadRateLimiter ? { uploadRateLimiter: options.uploadRateLimiter } : {}),
   });
   // Throttled (24h/drive) account-key sealing on any command that loads a drive key. The exact
   // key the command resolved goes with it, so sealing never falls back to a different stored key.
@@ -864,12 +877,23 @@ async function run(command: string, raw: string[]) {
     validateCommandOptions(
       'backup',
       args,
-      ['drive', 'api', 'key-file', 'prefix', 'exclude', 'gitignore', 'dry-run', 'yes'],
+      [
+        'drive',
+        'api',
+        'key-file',
+        'prefix',
+        'exclude',
+        'gitignore',
+        'dry-run',
+        'yes',
+        'limit-rate',
+      ],
       { singleDrive: true, helpTopic: 'backup' },
     );
     if (args.positionals.length !== 1 || !args.positionals[0])
       throw new Error('backup requires LOCAL_DIRECTORY.');
     if (args.values.prefix !== undefined) validateRemotePath(args.values.prefix, '--prefix must');
+    const backupLimiter = uploadRateLimiter(args);
     const connection = await resolveConnection(args.values.api);
     reportEnvBackupsInBackground(connection.apiUrl, connection.apiKey);
     const driveId = resolveDriveId(args.values.drive?.[0], connection.config, connection.apiUrl);
@@ -893,6 +917,7 @@ async function run(command: string, raw: string[]) {
       apiKey: connection.apiKey,
       machine: machineName(),
       ...(key ? { driveKey: key } : {}),
+      ...(backupLimiter ? { uploadRateLimiter: backupLimiter } : {}),
     });
     const result = await backupDirectory(
       backupClient,
@@ -1397,6 +1422,8 @@ async function run(command: string, raw: string[]) {
     throw new Error(usage);
   }
   if (command === 'mount' && registryMount?.kind === 'live-workspace') {
+    if (args.values['limit-rate'] !== undefined)
+      throw new Error('--limit-rate does not apply to live workspaces.');
     await runLiveWorkspaceMount(
       registryMount,
       (args.values['read-only'] ?? false) || registryMount.readOnly,
@@ -1636,7 +1663,7 @@ async function run(command: string, raw: string[]) {
       validateCommandOptions(
         'mount',
         args,
-        ['name', 'drive', 'read-only', 'no-open', 'api', 'key-file', 'foreground'],
+        ['name', 'drive', 'read-only', 'no-open', 'api', 'key-file', 'foreground', 'limit-rate'],
         {
           singleDrive: true,
           helpTopic: 'mount',
@@ -1953,6 +1980,7 @@ async function run(command: string, raw: string[]) {
           'user',
           'api',
           'key-file',
+          'limit-rate',
         ],
         { singleDrive: true, helpTopic: 'put' },
       );
@@ -2063,7 +2091,7 @@ async function run(command: string, raw: string[]) {
       validateCommandOptions(
         'sync',
         args,
-        ['drive', 'prefix', 'overwrite-existing', 'api', 'key-file'],
+        ['drive', 'prefix', 'overwrite-existing', 'api', 'key-file', 'limit-rate'],
         { singleDrive: true, helpTopic: 'sync' },
       );
       if (args.positionals.length !== 1 || !args.positionals[0])
@@ -2073,8 +2101,13 @@ async function run(command: string, raw: string[]) {
     default:
       throw new Error(unknownCommandMessage(command));
   }
+  const limiter =
+    command === 'put' || command === 'sync' || command === 'mount'
+      ? uploadRateLimiter(args)
+      : undefined;
   const { client, connection } = await connect(args, {
     requireDriveKey: (command === 'put' && args.positionals[0] === '-') || command === 'mount',
+    uploadRateLimiter: limiter,
   });
   if (command === 'mount') {
     if (!args.values.drive?.length && !defaultDrive) {
@@ -2189,6 +2222,8 @@ async function run(command: string, raw: string[]) {
               '--api',
               originOf(connection.apiUrl)!,
               ...(args.values['read-only'] ? ['--read-only'] : []),
+              // The job does not inherit this shell's environment, so pass the cap explicitly.
+              ...(limiter ? ['--limit-rate', String(limiter.bytesPerSecond)] : []),
               '--foreground',
             ],
             configPath: resolve(configPath()),
