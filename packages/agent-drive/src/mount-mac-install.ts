@@ -460,7 +460,7 @@ async function installFinderApp(
           'IntegrityError',
           'The installed Agent Drive.app failed verification; nothing was installed.',
         );
-      const registered = await registerExtension(installed.app, deps);
+      const registered = await registerFinderExtension(installed.app, deps);
       // Keep the old copy until macOS has accepted the new extension.
       if (!registered && backup)
         throw new Error(
@@ -500,11 +500,44 @@ async function installFinderApp(
 }
 
 /** Registers the extension of a verified bundle with macOS; true when pluginkit accepted it. */
-async function registerExtension(app: string, deps: FinderSetupDeps) {
+export async function registerFinderExtension(app: string, deps: FinderSetupDeps) {
   const result = await deps
     .exec('/usr/bin/pluginkit', ['-a', join(app, EXTENSION_IN_APP)])
     .catch(() => undefined);
   return result?.code === 0;
+}
+
+/**
+ * The user's choice for the Finder extension, from the first column of `pluginkit -m`:
+ * `+` on, `-` off, blank the system default, `=` superseded by another copy, `?` unknown.
+ * `none` means macOS has not registered it; `error` that pluginkit itself failed.
+ */
+export type ExtensionElection =
+  | 'on'
+  | 'off'
+  | 'default'
+  | 'superseded'
+  | 'unknown'
+  | 'none'
+  | 'error';
+
+export async function extensionElection(deps: FinderSetupDeps): Promise<ExtensionElection> {
+  const result = await deps
+    .exec('/usr/bin/pluginkit', ['-m', '-i', EXTENSION_BUNDLE_ID])
+    .catch(() => undefined);
+  if (!result || result.code !== 0) return 'error';
+  const line = result.stdout.split('\n').find((entry) => entry.includes(EXTENSION_BUNDLE_ID));
+  if (line === undefined) return 'none';
+  const marker = /^([+\-=?!])?\s/u.exec(line)?.[1];
+  return marker === '+'
+    ? 'on'
+    : marker === '-'
+      ? 'off'
+      : marker === '='
+        ? 'superseded'
+        : marker === undefined
+          ? 'default'
+          : 'unknown';
 }
 
 /**
@@ -537,6 +570,72 @@ async function recoverInterruptedUpdate(deps: FinderSetupDeps) {
   );
 }
 
+/**
+ * Verifies the copies in /Applications and ~/Applications without changing anything. `blocked`
+ * explains why the ~/Applications install target cannot be used; `replace` is the verified older
+ * copy there that an update may replace.
+ */
+async function surveyFinderApps(deps: FinderSetupDeps, signal: AbortSignal | undefined) {
+  const userCopy = join(deps.home, 'Applications', APP_NAME);
+  const systemReal = await realpath(deps.systemApplications).catch(() => deps.systemApplications);
+  const inSystem = (path: string) => path === systemReal || path.startsWith(`${systemReal}/`);
+  const verified: Inspected[] = [];
+  let replace: Occupant | undefined;
+  let blocked: string | undefined;
+  let unverifiedUserCopy = false;
+  for (const candidate of [join(deps.systemApplications, APP_NAME), userCopy]) {
+    const entry = await lstat(candidate).catch(() => undefined);
+    if (!entry) continue;
+    const found = await inspectApp(candidate, deps);
+    throwIfAborted(signal);
+    if (candidate !== userCopy) {
+      if (found) verified.push(found);
+      continue;
+    }
+    if (!found) {
+      unverifiedUserCopy = true;
+      blocked = `${tilde(userCopy, deps.home)} failed signature verification`;
+    }
+    // Classified by real path: a copy reached through a symlink into /Applications is never replaced.
+    else if (inSystem(found.app))
+      blocked = `${tilde(userCopy, deps.home)} is the copy in ${tilde(deps.systemApplications, deps.home)}`;
+    else {
+      verified.push(found);
+      if (found.version !== undefined)
+        replace = {
+          entryDev: entry.dev,
+          entryIno: entry.ino,
+          app: found.app,
+          version: found.version,
+        };
+    }
+  }
+  // Ties keep the first found, so /Applications wins at equal versions as before.
+  const best = verified.reduce<Inspected | undefined>(
+    (found, next) => (!found || compareAppVersions(next.version, found.version) > 0 ? next : found),
+    undefined,
+  );
+  return { verified, best, replace, blocked, unverifiedUserCopy, userCopy, inSystem };
+}
+
+export type FoundFinderApp =
+  | { app: string; helper: string; version: string | undefined }
+  /** An unverified copy in ~/Applications: it blocks the install target and is never replaced. */
+  | { blocked: string };
+
+/**
+ * The verified Agent Drive.app `mount` would use, found without installing, updating or
+ * registering anything (for `doctor`). Undefined when there is none and the install target is free.
+ */
+export async function findFinderApp(
+  deps: FinderSetupDeps,
+  signal?: AbortSignal,
+): Promise<FoundFinderApp | undefined> {
+  const { best, unverifiedUserCopy, userCopy } = await surveyFinderApps(deps, signal);
+  if (best) return { app: best.app, helper: best.helper, version: best.version };
+  return unverifiedUserCopy ? { blocked: userCopy } : undefined;
+}
+
 const plain = ({ app, helper, version, installed }: FinderApp): FinderApp => ({
   app,
   helper,
@@ -561,45 +660,11 @@ export async function ensureLatestFinderApp(
   }: { signal?: AbortSignal | undefined; upgrade?: boolean | undefined } = {},
 ): Promise<FinderApp> {
   const release = deps.release ?? FINDER_APP_RELEASE;
-  const userCopy = join(deps.home, 'Applications', APP_NAME);
   await recoverInterruptedUpdate(deps);
   throwIfAborted(signal);
-  const systemReal = await realpath(deps.systemApplications).catch(() => deps.systemApplications);
-  const inSystem = (path: string) => path === systemReal || path.startsWith(`${systemReal}/`);
-  const verified: Inspected[] = [];
-  let replace: Occupant | undefined;
-  let blocked: string | undefined;
-  for (const candidate of [join(deps.systemApplications, APP_NAME), userCopy]) {
-    const entry = await lstat(candidate).catch(() => undefined);
-    if (!entry) continue;
-    const found = await inspectApp(candidate, deps);
-    throwIfAborted(signal);
-    if (candidate !== userCopy) {
-      if (found) verified.push(found);
-      continue;
-    }
-    if (!found) blocked = `${tilde(userCopy, deps.home)} failed signature verification`;
-    // Classified by real path: a copy reached through a symlink into /Applications is never replaced.
-    else if (inSystem(found.app))
-      blocked = `${tilde(userCopy, deps.home)} is the copy in ${tilde(deps.systemApplications, deps.home)}`;
-    else {
-      verified.push(found);
-      if (found.version !== undefined)
-        replace = {
-          entryDev: entry.dev,
-          entryIno: entry.ino,
-          app: found.app,
-          version: found.version,
-        };
-    }
-  }
-  // Ties keep the first found, so /Applications wins at equal versions as before.
-  const best = verified.reduce<Inspected | undefined>(
-    (found, next) => (!found || compareAppVersions(next.version, found.version) > 0 ? next : found),
-    undefined,
-  );
+  const { verified, best, replace, blocked, inSystem } = await surveyFinderApps(deps, signal);
   const use = async (found: FinderApp) => {
-    await registerExtension(found.app, deps);
+    await registerFinderExtension(found.app, deps);
     return plain(found);
   };
   if (!best) {
@@ -607,10 +672,11 @@ export async function ensureLatestFinderApp(
       throw new Error(
         `${blocked}; remove it or set AGENT_DRIVE_FINDER_HELPER to use your own build.`,
       );
-    // First install: fails closed, and only this fresh copy is turned on, so a later "off" sticks.
+    // First install: fails closed. Only this fresh copy is turned on, and only when macOS holds no
+    // choice for the extension yet: an earlier "off" survives reinstalling the app.
     const { app, registered } = await installFinderApp(deps, signal, undefined);
     throwIfAborted(signal);
-    if (registered)
+    if (registered && ['none', 'default'].includes(await extensionElection(deps)))
       await deps
         .exec('/usr/bin/pluginkit', ['-e', 'use', '-i', EXTENSION_BUNDLE_ID])
         .catch(() => undefined);
