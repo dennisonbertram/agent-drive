@@ -77,6 +77,8 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
     private var refreshing = false
     private var uploading = false
     private var timer: Timer?
+    private var quickSearch: QuickSearchController?
+    private var hotKey: GlobalHotKey?
 
     private var pendingCount: Int { transfers.filter(\.isPending).count }
 
@@ -89,6 +91,14 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
             button.window?.delegate = self
         }
         registerAtLoginOnce()
+        quickSearch = QuickSearchController(
+            context: { [unowned self] in (self.state, self.status) },
+            run: { [unowned self] arguments in
+                await self.run(arguments, timeout: 15, outputLimit: 1024 * 1024)
+            },
+            refreshStatus: { [unowned self] in await self.refreshStatus() }
+        )
+        hotKey = GlobalHotKey { [weak self] in self?.quickSearch?.toggle() }
         render()
         Task { await refreshStatus() }
         // Light polling while the menu is closed; a default-mode timer pauses while it is open.
@@ -203,6 +213,11 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
         let open = action("Open Drive in Finder", #selector(openDrive), key: "o", symbol: "folder")
         open.isEnabled = state.isMounted
         menu.addItem(open)
+        // The shortcut shows beside the item only when this app holds it.
+        let search = action("Search Drive…", #selector(openSearch), key: hotKey == nil ? "" : "o", symbol: "magnifyingglass")
+        search.keyEquivalentModifierMask = [.control, .option]
+        menu.addItem(search)
+        if hotKey == nil { menu.addItem(info("Control-Option-O is used by another app")) }
         let active: Bool
         switch state {
         case .mounted, .working: active = true
@@ -374,7 +389,11 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
         render()
     }
 
+    @objc private func openSearch() { quickSearch?.open() }
+
     @objc private func quit() { NSApp.terminate(nil) }
+
+    func applicationWillTerminate(_ notification: Notification) { hotKey?.unregister() }
 
     /// Open at login by default. The flag is saved only once registration works, so a failure is
     /// shown and tried again next launch; turning it off later is respected.
