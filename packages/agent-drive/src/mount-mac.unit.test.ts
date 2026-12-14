@@ -278,6 +278,7 @@ process.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, proto
     const exec = vi.fn(async (file: string, args: string[]) => {
       if (file === '/usr/sbin/spctl')
         return { code: 0, stdout: '', stderr: 'accepted\nsource=Notarized Developer ID\n' };
+      if (file === '/usr/bin/plutil') return { code: 0, stdout: '0.3.1\n', stderr: '' };
       if (file === '/usr/bin/ditto') {
         const macos = join(args[3]!, 'Agent Drive.app', 'Contents', 'MacOS');
         await mkdir(macos, { recursive: true });
@@ -296,6 +297,7 @@ process.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, proto
         systemApplications: join(directory, 'no-system-apps'),
         progress: () => {},
         release: {
+          version: '0.3.1',
           url: 'https://github.com/synthetic/finder.zip',
           sha256: createHash('sha256').update(zip).digest('hex'),
           teamId: 'ZJGVG56S32',

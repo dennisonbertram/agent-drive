@@ -12,7 +12,7 @@ Requires macOS 13 or later. After [login](../../docs/connect-an-agent.md), run:
 agent-drive mount
 ```
 
-The CLI uses an installed app only if its signature matches the official team; otherwise it installs the released app into `~/Applications` and turns on the extension. It then mounts at `~/AgentDrive`. The mount runs from the per-user LaunchAgent `xyz.agentdrive.mount`, so it survives closing the terminal and returns at login; `agent-drive mount status` checks it and `agent-drive unmount` removes it. Use `agent-drive mount --foreground` to keep the mount in the terminal while testing a build. Locally signed builds are refused unless `AGENT_DRIVE_FINDER_HELPER` points at their `Contents/MacOS/AgentDriveFinder`.
+The CLI uses an installed app only if its signature matches the official team; otherwise, or when the installed app is older than the release the CLI pins, it installs the released app into `~/Applications` and turns on the extension. It then mounts at `~/AgentDrive`. The mount runs from the per-user LaunchAgent `xyz.agentdrive.mount`, so it survives closing the terminal and returns at login; `agent-drive mount status` checks it and `agent-drive unmount` removes it. Use `agent-drive mount --foreground` to keep the mount in the terminal while testing a build. Locally signed builds are refused unless `AGENT_DRIVE_FINDER_HELPER` points at their `Contents/MacOS/AgentDriveFinder`.
 
 ## Menu bar
 
@@ -29,12 +29,15 @@ The menu logic lives in `Sources/AgentDriveMenuCore` and is covered by `swift te
 
 ### Publishing a new release
 
-The CLI pins the release in `FINDER_APP_RELEASE` (`packages/agent-drive/src/mount-mac-install.ts`): the zip URL, its SHA-256, and the signing team ID. After publishing a new notarized zip, update all three in one CLI release:
+The CLI pins the release in `FINDER_APP_RELEASE` (`packages/agent-drive/src/mount-mac-install.ts`): the version, the zip URL, its SHA-256, and the signing team ID. After publishing a new notarized zip, update all four in one CLI release:
 
 ```sh
 shasum -a 256 Agent-Drive-Finder-X.Y.Z.zip
 codesign -dv "Agent Drive.app" 2>&1 | grep TeamIdentifier
+plutil -extract CFBundleShortVersionString raw "Agent Drive.app/Contents/Info.plist"
 ```
+
+`version` must equal the app's `CFBundleShortVersionString` (x.y.z); the CLI refuses a download whose version differs. Bumping `FINDER_APP_RELEASE` ships the new app to existing users: on the next `agent-drive mount`, `ensureLatestFinderApp` compares the highest correctly signed copy in `/Applications` and `~/Applications` with the pinned version. If it is older (or its version is unreadable), the CLI downloads and verifies the pinned release, moves an older signed copy in `~/Applications` into a hidden `.agent-drive-finder-old-*` folder, moves the new app in, verifies it again, and only then deletes the old copy. Any failure puts the old copy back. `/Applications` is never modified; the new `~/Applications` copy is preferred because its version is higher. If the download or a check fails, the mount continues with the verified older app and prints one line. After an upgrade the CLI registers the new extension and turns it on, as after a first install, and `agent-drive mount` restarts the background mount job with the new helper.
 
 For development or building a new version from source, use the instructions below. The [macOS builder workflow](https://github.com/dennisonbertram/agent-drive/actions/workflows/mount-macos.yml) compiles the app but does not sign, notarize, or publish it.
 
