@@ -13,10 +13,18 @@ public final class FileProviderItem: NSObject, NSFileProviderItem, @unchecked Se
     public let itemVersion: NSFileProviderItemVersion
     public let canonicalPath: String
     public let stableFileId: String?
+    /// A soft-deleted file shown in Finder's Trash; `canonicalPath` is where it was deleted from.
+    public let isInTrash: Bool
 
-    public init(path: String, entry: BridgeEntry, capabilities mountCapabilities: MountCapabilities) {
+    public init(
+        path: String,
+        entry: BridgeEntry,
+        capabilities mountCapabilities: MountCapabilities,
+        trashed: Bool = false
+    ) {
         self.canonicalPath = path
         self.stableFileId = entry.stableFileId
+        self.isInTrash = trashed
 
         if path == "/" {
             itemIdentifier = .rootContainer
@@ -30,15 +38,49 @@ public final class FileProviderItem: NSObject, NSFileProviderItem, @unchecked Se
         }
 
         let parent = ItemPath.parentPath(for: path)
-        parentItemIdentifier = path == "/" || parent == "/"
-            ? .rootContainer
-            : NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: parent))
+        if trashed {
+            parentItemIdentifier = .trashContainer
+        } else {
+            parentItemIdentifier = path == "/" || parent == "/"
+                ? .rootContainer
+                : NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: parent))
+        }
 
         filename = entry.name
         contentType = entry.kind == "directory"
             ? .folder
             : UTType(filenameExtension: (entry.name as NSString).pathExtension) ?? .data
+        documentSize = entry.kind == "file" ? NSNumber(value: entry.size) : nil
+        contentModificationDate = Date(timeIntervalSince1970: Double(entry.mtimeMs) / 1_000)
+        let metadataVersion = entry.readOnly.map {
+            "\(entry.name):\(entry.size):\(entry.mtimeMs):\($0)"
+        } ?? "\(entry.name):\(entry.size):\(entry.mtimeMs)"
+        itemVersion = NSFileProviderItemVersion(
+            contentVersion: Data((entry.versionId ?? "folder:\(path)").utf8),
+            metadataVersion: Data((trashed ? "trash:" + metadataVersion : metadataVersion).utf8)
+        )
 
+        capabilities = trashed
+            ? Self.trashedCapabilities(path: path, entry: entry, mountCapabilities: mountCapabilities)
+            : Self.liveCapabilities(path: path, entry: entry, mountCapabilities: mountCapabilities)
+    }
+
+    /// Only Put Back (moving it out of the Trash) is offered. Nothing is ever hard-deleted, so a
+    /// trashed item has no delete capability.
+    private static func trashedCapabilities(
+        path: String,
+        entry: BridgeEntry,
+        mountCapabilities: MountCapabilities
+    ) -> NSFileProviderItemCapabilities {
+        entry.kind == "file" && entry.stableFileId != nil && mountCapabilities.allowsRestoring(path)
+            ? [.allowsReparenting] : []
+    }
+
+    private static func liveCapabilities(
+        path: String,
+        entry: BridgeEntry,
+        mountCapabilities: MountCapabilities
+    ) -> NSFileProviderItemCapabilities {
         var itemCapabilities: NSFileProviderItemCapabilities = [.allowsEvicting]
         if entry.kind == "directory" && mountCapabilities.allowsListing(path) {
             itemCapabilities.insert(.allowsContentEnumerating)
@@ -63,16 +105,14 @@ public final class FileProviderItem: NSObject, NSFileProviderItem, @unchecked Se
             itemCapabilities.insert(.allowsRenaming)
             itemCapabilities.insert(.allowsReparenting)
         }
-        capabilities = itemCapabilities
-        documentSize = entry.kind == "file" ? NSNumber(value: entry.size) : nil
-        contentModificationDate = Date(timeIntervalSince1970: Double(entry.mtimeMs) / 1_000)
-        let metadataVersion = entry.readOnly.map {
-            "\(entry.name):\(entry.size):\(entry.mtimeMs):\($0)"
-        } ?? "\(entry.name):\(entry.size):\(entry.mtimeMs)"
-        itemVersion = NSFileProviderItemVersion(
-            contentVersion: Data((entry.versionId ?? "folder:\(path)").utf8),
-            metadataVersion: Data(metadataVersion.utf8)
-        )
+        // Move to Trash soft-deletes the file; only files have a server-side trash.
+        if entry.kind == "file",
+           entry.stableFileId != nil,
+           entry.versionId.map({ UUID(uuidString: $0) != nil }) == true,
+           mountCapabilities.allowsTrashing(path) {
+            itemCapabilities.insert(.allowsTrashing)
+        }
+        return itemCapabilities
     }
 
     public static func root(displayName: String, capabilities: MountCapabilities) -> FileProviderItem {

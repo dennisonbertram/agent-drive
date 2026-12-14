@@ -1514,6 +1514,172 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         )
     }
 
+    // MARK: - Finder Trash with Put Back
+
+    func testTrashListPutBackAndNoHardDeleteThroughTheBridge() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41020, token: "token-1")
+        let mountSession = try store.startSession(MountDescriptor(connection: conn, sessionId: session1Id))
+        defer { try? mountSession.close() }
+
+        // nil path: the file is in the trash at /docs/a.txt.
+        let livePath = ThreadSafeBox<String?>("/docs/a.txt")
+        let calls = ThreadSafeBox<[[String: String]]>([])
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            let op = try XCTUnwrap(sent["op"] as? String)
+            calls.modify {
+                $0.append(sent.compactMapValues { $0 as? String }.filter { $0.key != "id" })
+            }
+            let fileJSON: (String) -> [String: Any] = { path in
+                [
+                    "name": (path as NSString).lastPathComponent, "kind": "file", "size": 5,
+                    "mtimeMs": 20, "versionId": self.version1, "fileId": self.fileIdA,
+                ]
+            }
+            switch op {
+            case "capabilities":
+                var capabilities = Self.fullCapabilitiesJSON()
+                capabilities["trash"] = true
+                capabilities["ops"] = (capabilities["ops"] as! [String]) + ["trash", "restore"]
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!, json: ["id": id, "ok": true, "capabilities": capabilities]
+                )
+            case "list":
+                let path = sent["path"] as? String
+                let entries = livePath.value.flatMap { ItemPath.parentPath(for: $0) == path ? [fileJSON($0)] : nil } ?? []
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!, json: ["id": id, "ok": true, "entries": entries, "nextCursor": NSNull()]
+                )
+            case "stat":
+                if let current = livePath.value, sent["path"] as? String == current {
+                    return try LifecycleStubURLProtocol.jsonResponse(
+                        url: request.url!, json: ["id": id, "ok": true, "entry": fileJSON(current)]
+                    )
+                }
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!, json: ["id": id, "ok": false, "errno": "ENOENT"]
+                )
+            case "unlink":
+                livePath.set(nil)
+                return try LifecycleStubURLProtocol.jsonResponse(url: request.url!, json: ["id": id, "ok": true, "entry": [:]])
+            case "trash":
+                var entry = fileJSON("/docs/a.txt")
+                entry["path"] = "/docs/a.txt"
+                let entries: [[String: Any]] = livePath.value == nil ? [entry] : []
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!, json: ["id": id, "ok": true, "entries": entries, "nextCursor": NSNull()]
+                )
+            case "restore":
+                livePath.set("/docs/a.txt")
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "entry": ["path": "/docs/a.txt", "versionId": self.version1]]
+                )
+            case "rename":
+                let destination = try XCTUnwrap(sent["destinationPath"] as? String)
+                livePath.set(destination)
+                return try LifecycleStubURLProtocol.jsonResponse(
+                    url: request.url!,
+                    json: ["id": id, "ok": true, "entry": ["id": self.fileIdA, "path": destination, "versionId": self.version1]]
+                )
+            default:
+                throw BridgeClientError.malformedResponse
+            }
+        }
+
+        let core = ProviderCore(
+            connectionState: ProviderConnectionState(store: store, driveId: driveId, session: LifecycleStubURLProtocol.makeSession()),
+            identityStore: ItemIdentityStore(),
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir }
+        )
+        let docs = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/docs"))
+        let liveItems = try await enumerateAll(try core.enumerator(for: docs))
+        let live = try XCTUnwrap(liveItems.first)
+        XCTAssertTrue(live.capabilities.contains(.allowsTrashing))
+
+        // Move to Trash: a guarded soft delete, and the item now lives in the Trash container.
+        let (trashed, _) = try await core.modifyItem(
+            identifier: live.itemIdentifier, parentIdentifier: .trashContainer, filename: "a.txt",
+            baseVersion: live.itemVersion, changedFields: [.parentItemIdentifier], contents: nil,
+            progress: Progress(totalUnitCount: 1)
+        )
+        XCTAssertEqual(trashed.itemIdentifier, live.itemIdentifier)
+        XCTAssertEqual(trashed.parentItemIdentifier, .trashContainer)
+        XCTAssertEqual(calls.value.last, ["op": "unlink", "path": "/docs/a.txt", "ifVersionId": version1])
+
+        // The Trash container lists it with the same stable identity.
+        let listed = try await enumerateAll(try core.enumerator(for: .trashContainer))
+        XCTAssertEqual(listed.map(\.itemIdentifier), [live.itemIdentifier])
+        XCTAssertEqual(listed.first?.parentItemIdentifier, .trashContainer)
+        let resolved = try await core.item(for: live.itemIdentifier)
+        XCTAssertEqual(resolved.parentItemIdentifier, .trashContainer)
+
+        // Emptying the Trash never hard-deletes: the deletion is rejected and no RPC is sent.
+        let before = calls.value.count
+        do {
+            try await core.deleteItem(identifier: live.itemIdentifier, baseVersion: trashed.itemVersion, recursive: false)
+            XCTFail("Deleting a trashed item must be rejected")
+        } catch {
+            XCTAssertEqual(
+                providerError(error).code, NSFileProviderError.deletionRejected.rawValue,
+                "\(error)"
+            )
+        }
+        XCTAssertEqual(calls.value.count, before)
+
+        // Put Back into another folder under a new name: restore pinned to the version, then rename.
+        let archive = NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/archive"))
+        let (restored, _) = try await core.modifyItem(
+            identifier: live.itemIdentifier, parentIdentifier: archive, filename: "b.txt",
+            baseVersion: trashed.itemVersion, changedFields: [.parentItemIdentifier, .filename], contents: nil,
+            progress: Progress(totalUnitCount: 1)
+        )
+        XCTAssertEqual(restored.itemIdentifier, live.itemIdentifier)
+        XCTAssertEqual(restored.parentItemIdentifier, archive)
+        XCTAssertEqual(restored.filename, "b.txt")
+        XCTAssertFalse(restored.isInTrash)
+        XCTAssertEqual(
+            Array(calls.value.suffix(2).map { $0["op"] }),
+            ["restore", "rename"]
+        )
+        XCTAssertEqual(calls.value.suffix(2).first?["versionId"], version1)
+        XCTAssertEqual(livePath.value, "/archive/b.txt")
+        let trashAfter = try await enumerateAll(try core.enumerator(for: .trashContainer))
+        XCTAssertTrue(trashAfter.isEmpty)
+    }
+
+    func testTrashContainerIsEmptyWithoutTheTrashCapability() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41021, token: "token-1")
+        let mountSession = try store.startSession(MountDescriptor(connection: conn, sessionId: session1Id))
+        defer { try? mountSession.close() }
+        let ops = ThreadSafeBox<[String]>([])
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            ops.modify { $0.append(sent["op"] as? String ?? "") }
+            return try LifecycleStubURLProtocol.jsonResponse(
+                url: request.url!, json: ["id": id, "ok": true, "capabilities": Self.fullCapabilitiesJSON()]
+            )
+        }
+        let core = ProviderCore(
+            connectionState: ProviderConnectionState(store: store, driveId: driveId, session: LifecycleStubURLProtocol.makeSession()),
+            identityStore: ItemIdentityStore(),
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir }
+        )
+        let items = try await enumerateAll(try core.enumerator(for: .trashContainer))
+        XCTAssertTrue(items.isEmpty)
+        XCTAssertFalse(ops.value.contains("trash"))
+    }
+
     // MARK: - Helpers
 
     private func makeTempDir() -> URL {

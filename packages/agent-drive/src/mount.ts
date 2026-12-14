@@ -30,6 +30,8 @@ export type MountEntry = {
   mtimeMs: number;
   versionId?: string;
   fileId?: string;
+  /** Trash entries only: the path the file was deleted from (where Put Back restores it). */
+  path?: string;
 };
 type MountRequest = {
   id: string | number;
@@ -86,6 +88,11 @@ export type MountCapabilities = {
    * Only live workspaces set it; drive listings never do.
    */
   lookupByStat?: boolean;
+  /**
+   * The `trash` and `restore` ops are allowed: Finder shows soft-deleted files in its Trash
+   * and can put them back. Needs a key that can delete; nothing is ever hard-deleted.
+   */
+  trash?: boolean;
 };
 
 type MountReader = {
@@ -109,6 +116,12 @@ type MountClient = Pick<AgentDriveClient, 'browse'> & {
   mkdir?: (driveId: string, path: string) => Promise<unknown>;
   rmdir?: (driveId: string, path: string) => Promise<unknown>;
   unlink?: (driveId: string, path: string, ifVersionId: string) => Promise<unknown>;
+  listTrash?: AgentDriveClient['listTrash'];
+  restore?: (
+    driveId: string,
+    path: string,
+    versionId?: string,
+  ) => Promise<{ version: Pick<Version, 'id' | 'path'> }>;
   rename?: (
     driveId: string,
     path: string,
@@ -374,16 +387,27 @@ export async function createMountBridge(
   if (recovered) await recoverStartup();
   let startupRecovery: Promise<void> | undefined;
 
+  function writablePath(path: string) {
+    return (
+      capabilities.writePaths.length === 0 ||
+      capabilities.writePaths.some(
+        (root) => path === root || path.startsWith(root === '/' ? '/' : `${root}/`),
+      )
+    );
+  }
+
   function canWrite(path: string) {
     if (!capabilities.write || capabilities.readOnly)
       throw Object.assign(new Error('The mount is read-only.'), { code: 'EROFS' });
-    if (
-      capabilities.writePaths.length > 0 &&
-      !capabilities.writePaths.some(
-        (root) => path === root || path.startsWith(root === '/' ? '/' : `${root}/`),
-      )
-    )
+    if (!writablePath(path))
       throw Object.assign(new Error('The path is outside the allowed write paths.'), {
+        code: 'EACCES',
+      });
+  }
+
+  function canUseTrash() {
+    if (capabilities.trash !== true)
+      throw Object.assign(new Error('Trash needs a key that can delete files.'), {
         code: 'EACCES',
       });
   }
@@ -746,7 +770,7 @@ export async function createMountBridge(
             : Number.isSafeInteger(request.id) && (request.id as number) >= 0)
         )
           throw Object.assign(new Error('Invalid request id.'), { code: 'EINVAL' });
-        isMutation = ['mkdir', 'rmdir', 'unlink', 'rename'].includes(request.op);
+        isMutation = ['mkdir', 'rmdir', 'unlink', 'rename', 'restore'].includes(request.op);
         const ensureRequestActive = () => {
           if (requestSignal?.aborted)
             throw Object.assign(new Error('The request was canceled before submission.'), {
@@ -1135,6 +1159,61 @@ export async function createMountBridge(
             ...(result.recoveryPath ? { recoveryPath: result.recoveryPath } : {}),
           } as MountResponse;
         }
+        if (request.op === 'trash') {
+          // Finder's Trash: soft-deleted files the key could put back (inside its write paths).
+          canUseTrash();
+          if (
+            request.cursor !== undefined &&
+            (typeof request.cursor !== 'string' || request.cursor.length > 4096)
+          )
+            throw Object.assign(new Error('Invalid trash cursor.'), { code: 'EINVAL' });
+          if (!client.listTrash)
+            throw Object.assign(new Error('Trash is unavailable.'), { code: 'EIO' });
+          const page = await client.listTrash(driveId, undefined, request.cursor);
+          const entries: MountEntry[] = [];
+          for (const item of page.items) {
+            if (
+              !validPath(item.path) ||
+              !validUuid(item.id) ||
+              !validUuid(item.versionId) ||
+              !Number.isSafeInteger(item.size) ||
+              !writablePath(item.path)
+            )
+              continue;
+            const deletedAt = Date.parse(item.deletedAt);
+            entries.push({
+              name: item.path.slice(item.path.lastIndexOf('/') + 1),
+              path: item.path,
+              kind: 'file',
+              size: item.size!,
+              mtimeMs: Number.isFinite(deletedAt) ? deletedAt : 0,
+              versionId: item.versionId,
+              fileId: item.id,
+            });
+          }
+          return { id: request.id, ok: true, entries, nextCursor: page.nextCursor ?? null };
+        }
+        if (request.op === 'restore') {
+          // Put Back: undelete the trashed file at its path, pinned to the version Finder showed.
+          const target = requestPath(request);
+          canUseTrash();
+          canWrite(target);
+          if (!validUuid(request.versionId))
+            throw Object.assign(new Error('A pinned file version is required.'), {
+              code: 'EINVAL',
+            });
+          if (!client.restore)
+            throw Object.assign(new Error('Restore is unavailable.'), { code: 'EIO' });
+          ensureRequestActive();
+          progress.mutationSubmitted = true;
+          const restored = await client.restore(driveId, target, request.versionId);
+          invalidateMetadata(target);
+          return {
+            id: request.id,
+            ok: true,
+            entry: { path: restored.version.path, versionId: restored.version.id },
+          } as MountResponse;
+        }
         if (request.op === 'mkdir') {
           const target = requestPath(request);
           canWrite(target);
@@ -1268,7 +1347,7 @@ export async function createMountBridge(
         typeof input === 'object' &&
         'op' in input &&
         typeof input.op === 'string' &&
-        ['mkdir', 'rmdir', 'unlink', 'rename'].includes(input.op);
+        ['mkdir', 'rmdir', 'unlink', 'rename', 'restore'].includes(input.op);
       const progress = { mutationSubmitted: false };
       const canceled = (): MountResponse => ({
         id: requestId,

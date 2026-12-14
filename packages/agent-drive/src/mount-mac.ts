@@ -203,7 +203,7 @@ async function readLimited(request: IncomingMessage): Promise<Buffer> {
   return Buffer.concat(chunks, size);
 }
 
-function validRpcRequest(value: unknown): value is Record<string, unknown> {
+export function validRpcRequest(value: unknown): value is Record<string, unknown> {
   if (!isRecord(value)) return false;
   if (
     !(typeof value.id === 'string' && value.id.length >= 1 && value.id.length <= 128) &&
@@ -230,6 +230,8 @@ function validRpcRequest(value: unknown): value is Record<string, unknown> {
       'rmdir',
       'unlink',
       'rename',
+      'trash',
+      'restore',
     ].includes(value.op)
   )
     return false;
@@ -264,7 +266,9 @@ function validRpcRequest(value: unknown): value is Record<string, unknown> {
   )
     return false;
   if (
-    ['stat', 'list', 'read', 'openWrite', 'mkdir', 'rmdir', 'unlink', 'rename'].includes(value.op)
+    ['stat', 'list', 'read', 'openWrite', 'mkdir', 'rmdir', 'unlink', 'rename', 'restore'].includes(
+      value.op,
+    )
   ) {
     if (
       typeof value.path !== 'string' ||
@@ -363,7 +367,12 @@ function validRpcRequest(value: unknown): value is Record<string, unknown> {
   )
     return false;
   if (
-    value.op === 'list' &&
+    value.op === 'restore' &&
+    (typeof value.versionId !== 'string' || !UUID_PATTERN.test(value.versionId))
+  )
+    return false;
+  if (
+    (value.op === 'list' || value.op === 'trash') &&
     value.cursor !== undefined &&
     (typeof value.cursor !== 'string' || value.cursor.length > 4096)
   )

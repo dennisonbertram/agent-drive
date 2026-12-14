@@ -12,6 +12,9 @@ public func providerError(_ error: Error, context: ProviderErrorContext = .gener
     if error is CancellationError {
         return NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
     }
+    if let rejected = error as? TrashedItemDeletionRejected {
+        return NSError.fileProviderErrorForRejectedDeletion(of: rejected.item) as NSError
+    }
     if let error = error as? BridgeClientError {
         switch error {
         case .remote("ENOENT"):

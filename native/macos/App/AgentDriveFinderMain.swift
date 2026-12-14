@@ -67,6 +67,9 @@ enum AgentDriveFinder {
             identifier: identifier,
             displayName: "Agent Drive \(driveId.prefix(8))"
         )
+        // Show soft-deleted files in Finder's Trash with Put Back. The extension only offers
+        // Move to Trash and Put Back when the CLI's capabilities allow them.
+        proposed.supportsSyncingTrash = true
         let domains = try await availableDomains()
         let selected: NSFileProviderDomain
         let createdByCurrentSession: Bool

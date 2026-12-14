@@ -8,6 +8,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { AgentDriveClient } from './client.js';
 import { writeConfig } from './config.js';
+import { plaintextSize } from './crypto-format.js';
 import { encryptFile, generateDriveKey, unwrapFileKey } from './crypto.js';
 import { createMcpServer } from './mcp.js';
 
@@ -220,6 +221,35 @@ describe('P0/P1/P2 CLI surface area', () => {
     });
     expect(tr.exitCode).toBe(0);
     expect(JSON.parse(tr.out).items).toHaveLength(2);
+
+    // --json is accepted (the output is always JSON) and each item carries the version a restore
+    // brings back plus its plaintext size, for the Finder Trash and the menu bar app.
+    const trJson = await runCli(['trash', '--json'], () => ({
+      items: [
+        { id: 'f3', path: '/a.md', deletedAt: 'now', versionId: 'v3', ciphertextSize: 1000 },
+        { id: 'f4', path: '/b.md', deletedAt: 'now' },
+      ],
+      nextCursor: null,
+    }));
+    expect(trJson.exitCode).toBe(0);
+    expect(JSON.parse(trJson.out).items).toEqual([
+      {
+        id: 'f3',
+        path: '/a.md',
+        deletedAt: 'now',
+        versionId: 'v3',
+        ciphertextSize: 1000,
+        size: plaintextSize(1000),
+      },
+      {
+        id: 'f4',
+        path: '/b.md',
+        deletedAt: 'now',
+        versionId: null,
+        ciphertextSize: null,
+        size: null,
+      },
+    ]);
 
     const u = await runCli(['usage'], (path) => {
       expect(path).toBe('usage');

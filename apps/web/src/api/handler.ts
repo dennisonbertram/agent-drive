@@ -3060,17 +3060,18 @@ async function fileEndpoint(
     const { limit, cursor } = page(url);
     const decoded = decodeCursor(cursor, 'path');
     const params: unknown[] = [driveId];
-    let where = 'drive_id = $1 AND deleted_at IS NOT NULL';
+    let where = 'f.drive_id = $1 AND f.deleted_at IS NOT NULL';
     if (decoded) {
       params.push(decoded.value, decoded.id);
-      where += ` AND (path, id) > ($${params.length - 1}, $${params.length}::uuid)`;
+      where += ` AND (f.path, f.id) > ($${params.length - 1}, $${params.length}::uuid)`;
     }
     params.push(limit + 1);
     const rows = await getPool().query(
-      `SELECT id, path, deleted_at
-         FROM files
+      `SELECT f.id, f.path, f.deleted_at, f.current_version_id, v.ciphertext_size
+         FROM files f
+         LEFT JOIN versions v ON v.id = f.current_version_id
         WHERE ${where}
-        ORDER BY path, id
+        ORDER BY f.path, f.id
         LIMIT $${params.length}`,
       params,
     );
@@ -3081,6 +3082,9 @@ async function fileEndpoint(
         id: row.id,
         path: row.path,
         deletedAt: row.deleted_at,
+        // The version a restore brings back, so clients can pin it.
+        versionId: row.current_version_id ?? null,
+        ciphertextSize: row.ciphertext_size == null ? null : Number(row.ciphertext_size),
       })),
     });
   }

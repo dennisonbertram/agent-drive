@@ -231,6 +231,9 @@ public struct MountCapabilities: Decodable, Equatable, Sendable {
     public let maxReadBytes: Int
     public let maxWriteBytes: Int
     public let ops: Set<String>
+    /// The CLI allows Finder's Trash (list soft-deleted files and put them back). Absent from
+    /// older CLIs, which fails closed.
+    public var trash: Bool? = nil
 
     public func validate() throws {
         guard (1...1_048_576).contains(maxReadBytes),
@@ -257,6 +260,20 @@ public struct MountCapabilities: Decodable, Equatable, Sendable {
             return false
         }
         return writePaths.isEmpty || writePaths.contains(where: { contains($0, path: path) })
+    }
+
+    public var supportsTrash: Bool {
+        trash == true && ops.contains("trash") && ops.contains("restore")
+    }
+
+    /// Finder's "Move to Trash": a soft delete the file can later be put back from.
+    public func allowsTrashing(_ path: String) -> Bool {
+        supportsTrash && allowsDelete(path)
+    }
+
+    /// Finder's "Put Back": restores a soft-deleted file at its path.
+    public func allowsRestoring(_ path: String) -> Bool {
+        supportsTrash && allowsWrite(path)
     }
 
     public func allowsRename(from path: String, to destination: String) -> Bool {
@@ -724,6 +741,38 @@ public struct DriveBridge: Sendable {
         return try JSONDecoder().decode(RenameResponse.self, from: payload).entry.validated()
     }
 
+    /// One page of soft-deleted files the key could put back, each with the path it was deleted from.
+    public func listTrash(cursor: String? = nil) async throws -> TrashPage {
+        guard cursor.map({ $0.utf8.count <= 4_096 }) ?? true else { throw BridgeClientError.invalidPath }
+        let payload = try await request(op: "trash", cursor: cursor)
+        let page = try JSONDecoder().decode(BridgePage.self, from: payload)
+        let paths = try JSONDecoder().decode(TrashPaths.self, from: payload)
+        try page.validate()
+        guard paths.entries.count == page.entries.count else { throw BridgeClientError.malformedResponse }
+        let items = try zip(paths.entries, page.entries).map { located, entry in
+            guard !entry.isDirectory, entry.stableFileId != nil,
+                  entry.versionId.map({ UUID(uuidString: $0) != nil }) == true,
+                  ItemPath.isCanonical(located.path), located.path != "/",
+                  (located.path as NSString).lastPathComponent == entry.name
+            else { throw BridgeClientError.malformedResponse }
+            return TrashedEntry(path: located.path, entry: entry)
+        }
+        return TrashPage(items: items, nextCursor: page.nextCursor)
+    }
+
+    /// Undeletes a trashed file at its path, pinned to the version Finder showed.
+    public func restore(path: String, versionId: String) async throws -> RestoreResult {
+        guard ItemPath.isCanonical(path), path != "/", UUID(uuidString: versionId) != nil else {
+            throw BridgeClientError.invalidPath
+        }
+        let payload = try await request(op: "restore", path: path, versionId: versionId)
+        let result = try JSONDecoder().decode(RestoreResponse.self, from: payload).entry
+        guard ItemPath.isCanonical(result.path), UUID(uuidString: result.versionId) != nil else {
+            throw BridgeClientError.malformedResponse
+        }
+        return result
+    }
+
     private func request(
         op: String,
         path: String? = nil,
@@ -892,6 +941,27 @@ private struct RPCEnvelope: Decodable {
 }
 
 private struct CapabilitiesResponse: Decodable { let capabilities: MountCapabilities }
+private struct TrashPaths: Decodable {
+    struct Located: Decodable { let path: String }
+    let entries: [Located]
+}
+private struct RestoreResponse: Decodable { let entry: RestoreResult }
+
+public struct TrashedEntry: Equatable, Sendable {
+    /// The path the file was deleted from; Put Back restores it there.
+    public let path: String
+    public let entry: BridgeEntry
+}
+
+public struct TrashPage: Equatable, Sendable {
+    public let items: [TrashedEntry]
+    public let nextCursor: String?
+}
+
+public struct RestoreResult: Decodable, Equatable, Sendable {
+    public let path: String
+    public let versionId: String
+}
 private struct EntryResponse: Decodable { let entry: BridgeEntry }
 private struct RenameResponse: Decodable { let entry: RenameResult }
 private struct DataResponse: Decodable { let data: String }

@@ -230,9 +230,15 @@ export type RecentEvent = {
 export type RecentPage = Page<RecentEvent> & { latestCursor: string | null };
 
 export type TrashEntry = {
+  /** The file id; it stays the same after the file is restored. */
   id: string;
   path: string;
   deletedAt: string;
+  /** The version a restore brings back (null from older servers). */
+  versionId?: string | null;
+  ciphertextSize?: number | null;
+  /** Plaintext bytes of that version, computed from ciphertextSize. */
+  size?: number | null;
 };
 
 export type DriveUsage = {
@@ -1054,10 +1060,30 @@ export class AgentDriveClient {
     );
   }
 
-  async listTrash(driveId: string, limit?: number, cursor?: string) {
-    return this.request<Page<TrashEntry>>(
+  async listTrash(driveId: string, limit?: number, cursor?: string): Promise<Page<TrashEntry>> {
+    const page = await this.request<Page<TrashEntry>>(
       this.pagePath(`drives/${encode(driveId)}/trash`, limit, cursor),
     );
+    return {
+      ...page,
+      items: page.items.map((item) => {
+        const ciphertextSize = Number.isSafeInteger(item.ciphertextSize)
+          ? item.ciphertextSize!
+          : null;
+        let size: number | null = null;
+        try {
+          if (ciphertextSize !== null) size = plaintextSize(ciphertextSize);
+        } catch {
+          // An impossible encrypted length has no plaintext size.
+        }
+        return {
+          ...item,
+          versionId: typeof item.versionId === 'string' ? item.versionId : null,
+          ciphertextSize,
+          size,
+        };
+      }),
+    };
   }
 
   async usage(driveId?: string) {

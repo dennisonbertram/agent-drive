@@ -1072,7 +1072,19 @@ describe('mount command validation', () => {
         respond(['read', 'write']),
       );
       const readKey = await cli(['mount', '/mnt/drive', '--drive', A], one, respond(['read']));
+      const deleteKey = await cli(
+        ['mount', '/mnt/drive', '--drive', A],
+        one,
+        respond(['read', 'write', 'delete']),
+      );
+      const deleteKeyReadOnly = await cli(
+        ['mount', '/mnt/drive', '--drive', A, '--read-only'],
+        one,
+        respond(['read', 'write', 'delete']),
+      );
 
+      expect(deleteKey.err).toBe('');
+      expect(deleteKeyReadOnly.err).toBe('');
       expect(writable.err).toBe('');
       expect(restricted.err).toBe('');
       expect(readKey.err).toBe('');
@@ -1097,16 +1109,49 @@ describe('mount command validation', () => {
             readOnly: false,
             write: true,
             writePaths: ['/docs'],
+            trash: false,
             ops: writableOps,
           }),
         }),
         expect.objectContaining({
           ...(process.platform === 'darwin' ? {} : { readWrite: false }),
-          capabilities: expect.objectContaining({ readOnly: true, write: false, ops: readOnlyOps }),
+          capabilities: expect.objectContaining({
+            readOnly: true,
+            write: false,
+            trash: false,
+            ops: readOnlyOps,
+          }),
         }),
         expect.objectContaining({
           ...(process.platform === 'darwin' ? {} : { readWrite: false }),
-          capabilities: expect.objectContaining({ readOnly: true, write: false, ops: readOnlyOps }),
+          capabilities: expect.objectContaining({
+            readOnly: true,
+            write: false,
+            trash: false,
+            ops: readOnlyOps,
+          }),
+        }),
+        // Finder's Trash (list + Put Back) needs a key that can delete and write; only the macOS
+        // File Provider uses it.
+        expect.objectContaining({
+          capabilities: expect.objectContaining({
+            delete: true,
+            trash: process.platform === 'darwin',
+            ops: [
+              ...writableOps,
+              'unlink',
+              'rmdir',
+              ...(process.platform === 'darwin' ? ['trash', 'restore'] : []),
+            ],
+          }),
+        }),
+        expect.objectContaining({
+          capabilities: expect.objectContaining({
+            readOnly: true,
+            delete: false,
+            trash: false,
+            ops: readOnlyOps,
+          }),
         }),
       ]);
     } finally {
