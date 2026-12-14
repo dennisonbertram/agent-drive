@@ -23,9 +23,9 @@ import { setTimeout as delay } from 'node:timers/promises';
  * from the published release asset (`shasum -a 256`, `codesign -dv`).
  */
 export const FINDER_APP_RELEASE = {
-  version: '0.3.1',
-  url: 'https://github.com/dennisonbertram/agent-drive/releases/download/finder-v0.3.1/Agent-Drive-Finder-0.3.1.zip',
-  sha256: 'e3e92e5d8a5cc90b51804475cbc9314ebf75bb1ba32532152e10915d22f71a5f',
+  version: '0.4.1',
+  url: 'https://github.com/dennisonbertram/agent-drive/releases/download/finder-v0.4.1/Agent-Drive-Finder-0.4.1.zip',
+  sha256: '5ef12faf21fdaa8343bb99c878458ee06fac58ea8868a7c01463ca5b6158ad99',
   teamId: 'ZJGVG56S32',
 } as const;
 
