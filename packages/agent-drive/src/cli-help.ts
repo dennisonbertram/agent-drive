@@ -847,7 +847,7 @@ Write scope enables edits unless --read-only is passed.
 On macOS, MOUNTPOINT defaults to ~/AgentDrive and the first run installs the Agent Drive app for Finder into ~/Applications.
 In a macOS terminal, mount hands the drive to a login item (LaunchAgent xyz.agentdrive.mount) and returns: it stays
 mounted after you close the terminal and comes back at login. Stop it with \`agent-drive unmount\`. One background mount
-at a time; mounting again replaces it. For several, use \`mounts add\` and \`mounts service install\`.
+at a time; mounting again restarts or replaces it. For several, use \`mounts add\` and \`mounts service install\`.
 Elsewhere (Linux, --foreground, --name, scripts without a terminal, CI) it runs in the foreground until Ctrl+C / SIGTERM.
 
 Options:
@@ -860,7 +860,7 @@ Options:
   --key-file PATH   Read the drive key from PATH (keeps the mount in the foreground)
 
 mount status (macOS) prints whether the background mount is running, its drive and mountpoint, and the last
-error from ~/Library/Logs/agent-drive-mount.log when stopped. Exit code 0 when mounted, 1 when not; --json for agents.
+error from ~/Library/Logs/agent-drive/mount.log when not mounted. Exit code 0 when mounted, 1 when not; --json for agents.
 
 Output: On macOS, prints "Mounted <drive> at <path>" once mounted; otherwise no stdout. Errors go to stderr.
 `,

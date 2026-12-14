@@ -102,6 +102,8 @@ export type MacMountExit = { code: number | null; signal: NodeJS.Signals | null 
 export type MacMountHandle = {
   actualPath: string;
   requestedPath: string;
+  /** The alias symlink this start created at requestedPath, if any. */
+  createdAlias?: { dev: number; ino: number };
   waitForExit(): Promise<MacMountExit>;
   close(): Promise<void>;
 };
@@ -425,7 +427,10 @@ async function prepareAlias(
       !current.isSymbolicLink() ||
       resolve(dirname(requestedPath), await readlink(requestedPath)) !== actualPath
     ) {
-      throw new Error('Requested mountpoint is already occupied');
+      // permanent: the background job stops retrying until the user frees the path.
+      throw Object.assign(new Error('Requested mountpoint is already occupied'), {
+        permanent: true,
+      });
     }
     return undefined;
   }
@@ -880,6 +885,7 @@ async function startHelper(
   return {
     actualPath,
     requestedPath,
+    ...(alias ? { createdAlias: { dev: alias.dev, ino: alias.ino } } : {}),
     waitForExit: async () => childExit ?? (await exitPromise),
     close: async () => {
       closePromise ??= (async () => {

@@ -2,7 +2,7 @@
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readFile, realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -569,7 +569,7 @@ async function run(command: string, raw: string[]) {
     if (args.positionals.length > 1) throw new Error('Usage: unmount [MOUNTPOINT]');
     if (process.platform !== 'darwin')
       throw new Error(
-        '`agent-drive unmount` stops the macOS background mount; on Linux, stop `agent-drive mount` with Ctrl-C.',
+        '`agent-drive unmount` stops the background mount, which runs only on macOS; on Linux, stop `agent-drive mount` with Ctrl-C.',
       );
     const target = args.positionals[0];
     const service = await import('./mount-mac-service.js');
@@ -578,9 +578,13 @@ async function run(command: string, raw: string[]) {
     );
     return;
   }
-  if (command === 'mount' && process.platform === 'darwin' && args.positionals[0] === 'status') {
+  if (command === 'mount' && args.positionals[0] === 'status') {
     validateCommandOptions('mount status', args, ['json'], { helpTopic: 'mount' });
     if (args.positionals.length !== 1) throw new Error('Usage: mount status [--json]');
+    if (process.platform !== 'darwin')
+      throw new Error(
+        '`agent-drive mount status` reports the background mount, which runs only on macOS; on Linux, `agent-drive mount` runs in the foreground.',
+      );
     const service = await import('./mount-mac-service.js');
     const status = await service.mountJobStatus(service.defaultMountJobDeps());
     process.stdout.write(
@@ -2129,8 +2133,10 @@ async function run(command: string, raw: string[]) {
           () => true,
           () => false,
         ));
+      // A login item must not point at a folder under wherever this terminal happened to be.
+      if (!isAbsolute(mountPoint)) throw new Error('Requested mountpoint must be absolute');
       const reason =
-        service.temporaryInstallReason(cliPath) ??
+        (await service.temporaryInstallReason(cliPath)) ??
         (process.env.AGENT_DRIVE_FINDER_HELPER
           ? 'Running in this terminal because AGENT_DRIVE_FINDER_HELPER is set; keep this terminal open.'
           : undefined) ??
@@ -2150,8 +2156,9 @@ async function run(command: string, raw: string[]) {
               resolve(mountPoint),
               '--drive',
               driveId,
+              // Only the origin: the client ignores the path, and a query could carry secrets.
               '--api',
-              connection.apiUrl,
+              originOf(connection.apiUrl)!,
               ...(args.values['read-only'] ? ['--read-only'] : []),
               '--foreground',
             ],
@@ -2248,6 +2255,15 @@ async function run(command: string, raw: string[]) {
             else {
               const lookup = AbortSignal.any([controller.signal, AbortSignal.timeout(2_000)]);
               const name = (await driveNames(client, lookup)).get(driveId) ?? driveId;
+              if (!controller.signal.aborted && process.env.AGENT_DRIVE_MOUNT_JOB === '1')
+                // Before "Mounted": `mount status` and `unmount` rely on this record.
+                await (
+                  await import('./mount-mac-service.js')
+                ).recordMountState(homedir(), {
+                  mountpoint: mount.requestedPath,
+                  actualPath: mount.actualPath,
+                  ...(mount.createdAlias ? { created: mount.createdAlias } : {}),
+                });
               if (!controller.signal.aborted) {
                 const home = homedir();
                 const shown = mountPoint.startsWith(`${home}/`)
@@ -2260,7 +2276,12 @@ async function run(command: string, raw: string[]) {
                 }
               }
             }
-            await mount.waitForExit();
+            const exit = await mount.waitForExit();
+            // A helper crash must fail the command so the background job is restarted.
+            if (!controller.signal.aborted && (exit.signal !== null || exit.code !== 0))
+              throw new Error(
+                `The Finder helper stopped unexpectedly (${exit.signal ?? `exit code ${exit.code}`}).`,
+              );
           }
         } finally {
           try {
@@ -2902,7 +2923,7 @@ if (!name || name === '--help' || name === '-h') {
   }
 } else {
   done = run(name, raw)
-    .catch((error: unknown) => {
+    .catch(async (error: unknown) => {
       if (error instanceof AgentDriveApiError) {
         process.stderr.write(`${apiErrorLines(error).join('\n')}\n`);
       } else {
@@ -2910,14 +2931,14 @@ if (!name || name === '--help' || name === '-h') {
       }
       process.exitCode = 1;
       // The macOS background mount job restarts only after a failed exit. A missing or revoked
-      // key will not fix itself, so exit 0 to stop launchd retrying; network errors still retry.
+      // key will not fix itself, so exit 0 to stop launchd retrying; transient errors still retry.
       if (
         name === 'mount' &&
         process.env.AGENT_DRIVE_MOUNT_JOB === '1' &&
-        !mountPreflightDone &&
-        !(error instanceof TypeError) &&
-        !(error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name)) &&
-        (!(error instanceof AgentDriveApiError) || [401, 403, 404].includes(error.status))
+        (await import('./mount-mac-service.js')).mountJobFailureIsPermanent(
+          error,
+          mountPreflightDone,
+        )
       )
         process.exitCode = 0;
     })

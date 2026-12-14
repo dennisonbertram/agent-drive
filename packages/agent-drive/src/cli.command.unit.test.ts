@@ -613,7 +613,8 @@ describe('mount command validation', () => {
       const service = {
         MOUNT_JOB_ENV: 'AGENT_DRIVE_MOUNT_JOB',
         startMountJob: vi.fn(async () => start),
-        temporaryInstallReason: vi.fn(() => undefined),
+        temporaryInstallReason: vi.fn(async () => undefined),
+        recordMountState: vi.fn(async () => {}),
         stableNodePath: vi.fn(async () => '/opt/homebrew/bin/node'),
         defaultMountJobDeps: vi.fn(() => ({})),
         mountJobStatus: vi.fn(async () => status),
@@ -621,7 +622,10 @@ describe('mount command validation', () => {
         unmountJob: vi.fn(async () => 'Unmounted ~/AgentDrive.'),
         beginMountJobRun: vi.fn(async () => {}),
       };
-      vi.doMock('./mount-mac-service.js', () => service);
+      vi.doMock('./mount-mac-service.js', async () => ({
+        ...(await vi.importActual<object>('./mount-mac-service.js')),
+        ...service,
+      }));
       const install = { ensureFinderHelper: vi.fn(async () => '/x'), revealInFinder: vi.fn() };
       vi.doMock('./mount-mac-install.js', () => install);
       return { service, install };
@@ -649,7 +653,7 @@ describe('mount command validation', () => {
         '--drive',
         A,
         '--api',
-        'https://x.test/api',
+        'https://x.test',
         '--foreground',
       ]);
       expect(JSON.stringify(spec)).not.toContain('tok');
@@ -761,6 +765,108 @@ describe('mount command validation', () => {
       const linux = await onPlatform('linux', () => cli(['unmount'], one));
       expect(linux.exitCode).toBe(1);
       expect(linux.err).toContain('on Linux, stop `agent-drive mount` with Ctrl-C');
+    });
+
+    it('writes only the API origin into the login item, never a query string', async () => {
+      mockMacMount();
+      const { service } = mockService();
+      const result = await onPlatform('darwin', () =>
+        inTerminal(() =>
+          cli(['mount', '--api', 'https://x.test/api?token=abc'], one, mountIdentity),
+        ),
+      );
+      expect(result.err).toBe('');
+      const [spec] = service.startMountJob.mock.calls[0] as unknown as [
+        { programArguments: string[] },
+      ];
+      expect(spec.programArguments).toContain('https://x.test');
+      expect(JSON.stringify(spec)).not.toMatch(/token/u);
+    });
+
+    it('refuses a relative mountpoint instead of installing a login item under this folder', async () => {
+      mockMacMount();
+      const { service } = mockService();
+      const result = await onPlatform('darwin', () =>
+        inTerminal(() => cli(['mount', 'relative/drive'], one, mountIdentity)),
+      );
+      expect(result.exitCode).toBe(1);
+      expect(result.err).toContain('Requested mountpoint must be absolute');
+      expect(service.startMountJob).not.toHaveBeenCalled();
+    });
+
+    it('mount status on Linux prints the macOS-only message and never mounts a path called status', async () => {
+      const runLinuxMount = vi.fn(async () => {});
+      vi.doMock('./mount.js', () => ({
+        MOUNT_MAX_READ_BYTES: 1024 * 1024,
+        MOUNT_MAX_WRITE_BYTES: 1024 * 1024,
+        createMountBridge: vi.fn(),
+        resolveMountHelper: () => '/synthetic/agent-drive-mount',
+        runLinuxMount,
+      }));
+      mockService();
+      const result = await onPlatform('linux', () => cli(['mount', 'status'], one, mountIdentity));
+      expect(result.exitCode).toBe(1);
+      expect(result.err).toContain('only on macOS');
+      expect(runLinuxMount).not.toHaveBeenCalled();
+      expect(result.calls).toEqual([]);
+    });
+
+    function jobMount(exit: { code: number | null; signal: NodeJS.Signals | null }) {
+      const startMacMount = vi.fn(async (options: { requestedMountpoint: string }) => ({
+        actualPath: '/Users/x/Library/CloudStorage/AgentDrive-Research',
+        requestedPath: options.requestedMountpoint,
+        createdAlias: { dev: 1, ino: 2 },
+        close: vi.fn(async () => {}),
+        waitForExit: vi.fn(async () => exit),
+      }));
+      vi.doMock('./mount.js', () => ({
+        MOUNT_MAX_READ_BYTES: 1024 * 1024,
+        MOUNT_MAX_WRITE_BYTES: 1024 * 1024,
+        createMountBridge: vi.fn(async () => ({
+          request: vi.fn(async () => ({})),
+          close: vi.fn(async () => {}),
+        })),
+        resolveMountHelper: () => '/synthetic/agent-drive-mount',
+        runLinuxMount: vi.fn(async () => {}),
+      }));
+      vi.doMock('./mount-mac.js', () => ({ startMacMount }));
+      return startMacMount;
+    }
+    const jobArgs = ['mount', join(homedir(), 'AgentDrive'), '--drive', A, '--foreground'];
+
+    it.each([
+      [{ code: 1, signal: null }, 1],
+      [{ code: null, signal: 'SIGKILL' as NodeJS.Signals }, 1],
+      [{ code: 0, signal: null }, undefined],
+    ])(
+      'as the background job, a Finder helper exit %o after readiness exits %s so launchd restarts crashes',
+      async (exit, exitCode) => {
+        jobMount(exit);
+        const { service } = mockService();
+        const result = await onPlatform('darwin', () =>
+          cli(jobArgs, one, mountIdentity, { AGENT_DRIVE_MOUNT_JOB: '1' }),
+        );
+        expect(result.exitCode).toBe(exitCode);
+        if (exitCode) expect(result.err).toContain('The Finder helper stopped unexpectedly');
+        expect(service.recordMountState).toHaveBeenCalledWith(homedir(), {
+          mountpoint: join(homedir(), 'AgentDrive'),
+          actualPath: '/Users/x/Library/CloudStorage/AgentDrive-Research',
+          created: { dev: 1, ino: 2 },
+        });
+      },
+    );
+
+    it('as the background job, an occupied mountpoint stops restarts', async () => {
+      const startMacMount = jobMount({ code: 0, signal: null });
+      startMacMount.mockRejectedValueOnce(
+        Object.assign(new Error('Requested mountpoint is already occupied'), { permanent: true }),
+      );
+      mockService();
+      const result = await onPlatform('darwin', () =>
+        cli(jobArgs, one, mountIdentity, { AGENT_DRIVE_MOUNT_JOB: '1' }),
+      );
+      expect(result.err).toContain('already occupied');
+      expect(result.exitCode).toBe(0);
     });
 
     it('leaves the Linux mount in the foreground even in a terminal', async () => {
