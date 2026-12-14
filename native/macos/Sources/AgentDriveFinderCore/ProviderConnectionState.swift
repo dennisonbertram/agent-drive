@@ -119,6 +119,17 @@ public actor ProviderConnectionState {
         )
     }
 
+    /// Like `activeSession()`, but fetches capabilities again (the offline list can change while
+    /// the mount runs); later operations then use the refreshed capabilities.
+    public func refreshedSession() async throws -> ActiveProviderSession {
+        // Never join a request that started before the caller's signal: drop the cache and any
+        // in-flight fetch (left running for its own awaiters) so a new request starts now.
+        capabilityGeneration &+= 1
+        inFlightCapability = nil
+        cachedCapabilities = nil
+        return try await activeSession()
+    }
+
     /// Runs an idempotent operation against the active bridge. If the call fails with
     /// `.unavailable` or `.rejected`, invalidates the cached session and retries once if
     /// `ConnectionStore` now holds a newer descriptor (e.g. after a helper restart).
@@ -217,6 +228,10 @@ public actor ProviderConnectionState {
         let task = Task<MountCapabilities, Error> {
             var capabilities = try await bridge.capabilities()
             capabilities.pathIdentity = pathIdentity
+            // A failed list fetch fails the session rather than reading as "nothing pinned".
+            if capabilities.offlineRevision != nil {
+                capabilities.offlinePaths = try await bridge.offlinePaths()
+            }
             return capabilities
         }
         inFlightCapability = (generation, sessionId, task)

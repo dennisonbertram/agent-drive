@@ -638,6 +638,71 @@ async function run(command: string, raw: string[]) {
     process.exitCode = status.mounted ? 0 : 1;
     return;
   }
+  if (command === 'offline') {
+    // Local only: the list lives in the config and the running mount re-reads it.
+    validateCommandOptions('offline', args, ['drive', 'api', 'json'], {
+      singleDrive: true,
+      helpTopic: 'offline',
+    });
+    const [mode, path] = args.positionals;
+    const usage =
+      'Usage: offline add PATH | offline remove PATH | offline list [--drive ID] [--json]';
+    if (
+      !(
+        ((mode === 'add' || mode === 'remove') && args.positionals.length === 2) ||
+        (mode === 'list' && args.positionals.length === 1)
+      )
+    )
+      throw new Error(usage);
+    const offline = await import('./offline.js');
+    if (path !== undefined) offline.normalizeOfflinePath(path);
+    const apiUrl = await resolveLoginApiUrl(args.values.api);
+    const driveId = resolveDriveId(args.values.drive?.[0], await readConfig(), apiUrl);
+    if (mode === 'list') {
+      const paths = await offline.readOfflinePaths(apiUrl, driveId);
+      process.stdout.write(
+        args.values.json
+          ? `${JSON.stringify({ driveId, paths })}\n`
+          : paths.map((entry) => `${entry}\n`).join(''),
+      );
+      return;
+    }
+    const shown = offline.normalizeOfflinePath(path!);
+    const result = await offline.changeOfflinePath(apiUrl, driveId, shown, mode === 'add');
+    const finder = !result.changed
+      ? ('unchanged' as const)
+      : process.platform !== 'darwin'
+        ? ('not-mac' as const)
+        : await offline.applyOfflineChange({
+            driveId,
+            apiUrl,
+            configPath: resolve(configPath()),
+          });
+    const minimum =
+      finder === 'update-app'
+        ? (await import('./mount-mac-install.js')).MIN_OFFLINE_APP_VERSION
+        : undefined;
+    const line =
+      mode === 'add'
+        ? !result.changed
+          ? `${shown} is already saved to be kept downloaded.`
+          : finder === 'signalled'
+            ? `Saved: Finder will keep ${shown} downloaded and starts downloading it in the background within a few seconds.`
+            : finder === 'next-mount'
+              ? `Saved: Finder will keep ${shown} downloaded once this drive is next mounted with \`agent-drive mount\`.`
+              : finder === 'update-app'
+                ? `Saved: ${shown} will be kept downloaded once Agent Drive for Finder is updated to ${minimum} or later (\`agent-drive mount\` installs updates).`
+                : `Saved: ${shown} will be kept downloaded when this drive is mounted in Finder on a Mac.`
+        : !result.changed
+          ? `${shown} was not an offline folder.`
+          : finder === 'signalled'
+            ? `Removed: Finder can free the space used by ${shown} again.`
+            : `Removed ${shown} from the offline folders.`;
+    process.stdout.write(
+      args.values.json ? `${JSON.stringify({ driveId, ...result, finder })}\n` : `${line}\n`,
+    );
+    return;
+  }
   if (command === 'mount' && process.env.AGENT_DRIVE_MOUNT_JOB === '1')
     await (await import('./mount-mac-service.js')).beginMountJobRun(homedir());
   if (command === 'jobs') {
@@ -2480,6 +2545,8 @@ async function run(command: string, raw: string[]) {
           void closeMacMount?.();
         },
         onDropped: (id) => keys.delete(id),
+        offlinePaths: async (id) =>
+          (await import('./offline.js')).readOfflinePaths(connection.apiUrl, id),
       });
       const revokedError = () =>
         Object.assign(
@@ -2587,6 +2654,7 @@ async function run(command: string, raw: string[]) {
           : undefined;
         try {
           const { startMacMount } = await import('./mount-mac.js');
+          const { readOfflinePaths, withOfflinePaths } = await import('./offline.js');
           // A Ctrl-C during setup or the Enable wait ends quietly with the signal's exit status.
           const mount =
             controller.signal.aborted || !bridge || !oneDrive
@@ -2594,7 +2662,10 @@ async function run(command: string, raw: string[]) {
               : await startMacMount({
                   driveId: oneDrive,
                   requestedMountpoint: mountPoint,
-                  dispatch: bridge.request,
+                  // A per-drive (pre-0.4.0) domain sees drive paths, so they stay unprefixed.
+                  dispatch: withOfflinePaths(bridge.request, () =>
+                    readOfflinePaths(connection.apiUrl, oneDrive),
+                  ),
                   signal: controller.signal,
                 }).catch((error: unknown) => {
                   if (controller.signal.aborted) return undefined;

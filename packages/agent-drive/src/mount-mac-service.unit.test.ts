@@ -306,6 +306,9 @@ describe('mountJobStatus', () => {
       driveId: DRIVE,
       driveName: 'Research',
       mountpoint: fake.mountpoint,
+      // `offline` signals Finder only for a job serving the same API origin and config file.
+      apiOrigin: 'https://agentdrive.xyz',
+      configPath: fake.spec.configPath,
     });
     expect(describeMountJobStatus(status, fake.home)).toBe(
       `Running: Research (${DRIVE}) is mounted at ~/AgentDrive.`,

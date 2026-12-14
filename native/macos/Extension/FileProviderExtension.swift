@@ -57,7 +57,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     return try manager.temporaryDirectoryURL()
                 },
                 onLegacyIdentifierEncountered: signalReenumeration,
-                onConflictRefresh: signalConflictRefresh
+                onConflictRefresh: signalConflictRefresh,
+                offlineSnapshots: OfflineSnapshotStore(
+                    storageURL: stateDirectory.appendingPathComponent("offline-snapshot-\(driveId.lowercased()).json")
+                )
             )
         } else {
             self.core = nil

@@ -5,6 +5,7 @@ import { mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { childEnvironment } from './mount-mac-install.js';
 import type { MountCapabilities } from './mount.js';
+import { mergeOfflinePaths, offlineRevision } from './offline.js';
 
 // One Finder location for every drive (macOS): the Finder helper's `connect-drives` domain sees
 // paths `/<driveId>/...`. This router strips the drive id and hands the request to that drive's
@@ -178,6 +179,8 @@ export function createDriveRouter(options: {
   onRevoked?(error: unknown): void;
   /** A hidden drive's bridge was closed; its key can be forgotten. */
   onDropped?(driveId: string): void;
+  /** One drive's offline folders (`agent-drive offline`), re-read on each request. */
+  offlinePaths?(driveId: string): Promise<string[]>;
 }) {
   const refreshMs = options.refreshMs ?? 30_000;
   const now = options.now ?? Date.now;
@@ -302,12 +305,38 @@ export function createDriveRouter(options: {
     if (!open.size && active && !drives.some((drive) => drive.id === driveId)) dropHidden();
   };
 
+  /**
+   * The mounted drives' offline paths as `/<driveId>/...`, merged within the extension's budget.
+   * If the config cannot be read, the last list is kept.
+   */
+  let lastOffline: string[] = [];
+  const offlinePaths = async (current: MountDrive[]) => {
+    const read = options.offlinePaths!;
+    try {
+      const lists = await Promise.all(
+        current.map(async (drive) => [drive.id, await read(drive.id)] as const),
+      );
+      lastOffline = mergeOfflinePaths(lists);
+    } catch {
+      // Keep lastOffline: a busy config must not unpin anything.
+    }
+    return lastOffline;
+  };
+
   async function request(input: unknown, signal?: AbortSignal): Promise<unknown> {
     if (!input || typeof input !== 'object' || Array.isArray(input)) return failure('', 'EINVAL');
     const rpc = input as Record<string, unknown>;
     const { id, op } = rpc;
+    if (op === 'offline') {
+      if (!options.offlinePaths) return failure(id, 'ENOSYS');
+      return { id, ok: true, offlinePaths: await offlinePaths(await refresh()) };
+    }
     if (op === 'capabilities') {
       const current = await refresh();
+      // Only a digest: the list itself comes from the optional `offline` call.
+      const offline = options.offlinePaths
+        ? { offlineRevision: offlineRevision(await offlinePaths(current)) }
+        : {};
       const perDrive = await Promise.all(current.map((drive) => capabilitiesFor(drive.id)));
       // One shared capability object plus the ids keeps the reply small for many drives; the
       // drives whose server cannot restore a pinned version keep Trash off.
@@ -330,6 +359,7 @@ export function createDriveRouter(options: {
           trashOffDriveIds: withTrash
             ? current.filter((_, index) => perDrive[index]!.trash !== true).map((drive) => drive.id)
             : [],
+          ...offline,
         },
       };
     }

@@ -2269,6 +2269,244 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
         XCTAssertTrue(harness.refreshed.value.contains(.trashContainer))
     }
 
+    // MARK: - Offline folders (working set)
+
+    /// A synthetic drive behind the stub bridge: pinned paths, entries by path, and one-shot
+    /// I/O failures per path.
+    private final class OfflineDrive: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _pinned: [String] = []
+        private var _entries: [String: [String: Any]] = [:]
+        private var _failOnce: Set<String> = []
+        var pinned: [String] {
+            get { lock.withLock { _pinned } }
+            set { lock.withLock { _pinned = newValue } }
+        }
+        func set(_ path: String, _ entry: [String: Any]?) { lock.withLock { _entries[path] = entry } }
+        func entry(_ path: String) -> [String: Any]? { lock.withLock { _entries[path] } }
+        func failOnce(_ path: String) { lock.withLock { _ = _failOnce.insert(path) } }
+        func takeFailure(_ path: String) -> Bool { lock.withLock { _failOnce.remove(path) != nil } }
+    }
+
+    private static func folder(_ name: String) -> [String: Any] {
+        ["name": name, "kind": "directory", "size": 0, "mtimeMs": 1]
+    }
+
+    private static func file(_ name: String, id: String, version: String, mtime: Int = 1) -> [String: Any] {
+        ["name": name, "kind": "file", "size": 5, "mtimeMs": mtime, "versionId": version, "fileId": id]
+    }
+
+    private func makeOfflineCore(
+        drive: OfflineDrive,
+        dir: URL,
+        snapshotURL: URL? = nil,
+        port: Int = 41020
+    ) throws -> (ProviderCore, MountSession) {
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: port, token: "token-1")
+        let mountSession = try store.startSession(try MountDescriptor(connection: conn, sessionId: session1Id))
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            let path = sent["path"] as? String ?? ""
+            func reply(_ json: [String: Any]) throws -> (HTTPURLResponse, Data) {
+                try LifecycleStubURLProtocol.jsonResponse(url: request.url!, json: ["id": id].merging(json) { $1 })
+            }
+            switch sent["op"] as? String {
+            case "capabilities":
+                var capabilities = Self.fullCapabilitiesJSON()
+                capabilities["offlineRevision"] = "r\(drive.pinned.joined(separator: "|").utf8.count)-\(drive.pinned.count)"
+                return try reply(["ok": true, "capabilities": capabilities])
+            case "offline":
+                return try reply(["ok": true, "offlinePaths": drive.pinned])
+            case "stat":
+                if drive.takeFailure(path) { return try reply(["ok": false, "errno": "EIO"]) }
+                if let entry = drive.entry(path) { return try reply(["ok": true, "entry": entry]) }
+                return try reply(["ok": false, "errno": "ENOENT"])
+            default:
+                return try reply(["ok": false, "errno": "ENOSYS"])
+            }
+        }
+        let state = ProviderConnectionState(
+            store: store, driveId: driveId, session: LifecycleStubURLProtocol.makeSession()
+        )
+        let core = ProviderCore(
+            connectionState: state,
+            identityStore: ItemIdentityStore(),
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir },
+            offlineSnapshots: OfflineSnapshotStore(storageURL: snapshotURL)
+        )
+        return (core, mountSession)
+    }
+
+    private func offlineSyncAnchor(_ enumerator: NSFileProviderEnumerator) async throws -> NSFileProviderSyncAnchor {
+        let anchor = await withCheckedContinuation { continuation in
+            enumerator.currentSyncAnchor! { continuation.resume(returning: $0) }
+        }
+        return try XCTUnwrap(anchor)
+    }
+
+    func testWorkingSetReportsOfflineItemsAndOnlyTheChangedOnesWithASmallAnchor() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let drive = OfflineDrive()
+        drive.pinned = ["/Projects"]
+        drive.set("/Projects", Self.folder("Projects"))
+        drive.set("/Notes/today.md", Self.file("today.md", id: fileIdA, version: version1))
+        let (core, mountSession) = try makeOfflineCore(drive: drive, dir: dir)
+        defer { try? mountSession.close() }
+        let workingSet = try core.enumerator(for: .workingSet)
+
+        let initial = try await enumerateAll(workingSet)
+        XCTAssertEqual(initial.map(\.canonicalPath), ["/Projects"])
+        XCTAssertEqual(initial.first?.contentPolicy, .downloadEagerlyAndKeepDownloaded)
+        let anchor = try await offlineSyncAnchor(workingSet)
+        XCTAssertLessThanOrEqual(anchor.rawValue.count, 500)
+
+        // `offline remove /Projects`, `offline add /Notes/today.md`, and a pin that never existed.
+        drive.pinned = ["/Notes/today.md", "/gone"]
+        let changes = await enumerateChanges(workingSet, from: anchor)
+        XCTAssertNil(changes.error)
+        XCTAssertEqual(
+            Dictionary(uniqueKeysWithValues: changes.updated.map { ($0.canonicalPath, $0.contentPolicy) }),
+            ["/Projects": .inherited, "/Notes/today.md": .downloadEagerlyAndKeepDownloaded]
+        )
+        XCTAssertEqual(changes.deleted, [])
+        let next = try XCTUnwrap(changes.nextAnchor)
+        XCTAssertNotEqual(next.rawValue, anchor.rawValue)
+        let current = try await offlineSyncAnchor(workingSet)
+        XCTAssertEqual(current.rawValue, next.rawValue)
+        // Later lookups see the refreshed list too.
+        let item = try await core.item(for: NSFileProviderItemIdentifier(ItemPath.directoryIdentifier(for: "/Projects")))
+        XCTAssertEqual(item.contentPolicy, .inherited)
+
+        let unchanged = await enumerateChanges(workingSet, from: next)
+        XCTAssertEqual(unchanged.updated.count + unchanged.deleted.count, 0)
+        XCTAssertEqual(unchanged.nextAnchor?.rawValue, next.rawValue)
+        // A stale anchor (or one from an older build) forces a full re-enumeration.
+        for stale in [anchor.rawValue, ProviderEnumerationState.initialSyncAnchor] {
+            let expired = await enumerateChanges(workingSet, from: NSFileProviderSyncAnchor(rawValue: stale))
+            XCTAssertEqual((expired.error as NSError?)?.code, NSFileProviderError.syncAnchorExpired.rawValue)
+        }
+    }
+
+    func testTransientStatFailureKeepsTheSnapshotAndTheNextPassReportsTheChange() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let drive = OfflineDrive()
+        drive.pinned = ["/doc.txt"]
+        drive.set("/doc.txt", Self.file("doc.txt", id: fileIdA, version: version1))
+        let (core, mountSession) = try makeOfflineCore(drive: drive, dir: dir, port: 41021)
+        defer { try? mountSession.close() }
+        let workingSet = try core.enumerator(for: .workingSet)
+        _ = try await enumerateAll(workingSet)
+        let anchor = try await offlineSyncAnchor(workingSet)
+
+        drive.set("/doc.txt", Self.file("doc.txt", id: fileIdA, version: version2, mtime: 2))
+        drive.failOnce("/doc.txt")
+        let failed = await enumerateChanges(workingSet, from: anchor)
+        XCTAssertNotNil(failed.error, "an I/O error must not read as 'deleted'")
+        XCTAssertEqual(failed.deleted, [])
+        let unchangedAnchor = try await offlineSyncAnchor(workingSet)
+        XCTAssertEqual(unchangedAnchor.rawValue, anchor.rawValue)
+
+        let retried = await enumerateChanges(workingSet, from: anchor)
+        XCTAssertNil(retried.error)
+        XCTAssertEqual(retried.updated.map(\.canonicalPath), ["/doc.txt"])
+        XCTAssertEqual(retried.updated.first?.itemVersion.contentVersion, Data(version2.utf8))
+        XCTAssertEqual(retried.deleted, [])
+    }
+
+    func testWorkingSetReconcilesCreatedReplacedAndRemovedPinnedItems() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileIdB = "44444444-4444-4444-8444-444444444444"
+        let drive = OfflineDrive()
+        drive.pinned = ["/Folder", "/doc.txt", "/later"]
+        drive.set("/Folder", Self.folder("Folder"))
+        drive.set("/doc.txt", Self.file("doc.txt", id: fileIdA, version: version1))
+        let snapshotURL = dir.appendingPathComponent("state/offline-snapshot.json")
+        let (core, mountSession) = try makeOfflineCore(drive: drive, dir: dir, snapshotURL: snapshotURL, port: 41022)
+        defer { try? mountSession.close() }
+        let initial = try await enumerateAll(try core.enumerator(for: .workingSet))
+        XCTAssertEqual(Set(initial.map(\.canonicalPath)), ["/Folder", "/doc.txt"])
+        let anchor = try await offlineSyncAnchor(try core.enumerator(for: .workingSet))
+
+        drive.set("/later", Self.folder("later"))                                    // created
+        drive.set("/doc.txt", Self.file("doc.txt", id: fileIdB, version: version2))  // replaced
+        drive.set("/Folder", nil)                                                    // removed
+
+        // A fresh enumerator over the persisted snapshot, as after an extension restart.
+        let restarted = ProviderCore(
+            connectionState: core.connectionState,
+            identityStore: ItemIdentityStore(),
+            domainDisplayName: "Agent Drive",
+            temporaryDirectoryProvider: { dir },
+            offlineSnapshots: OfflineSnapshotStore(storageURL: snapshotURL)
+        )
+        let changes = await enumerateChanges(try restarted.enumerator(for: .workingSet), from: anchor)
+        XCTAssertNil(changes.error)
+        XCTAssertEqual(Set(changes.updated.map(\.canonicalPath)), ["/later", "/doc.txt"])
+        XCTAssertEqual(
+            changes.updated.first { $0.canonicalPath == "/doc.txt" }?.itemIdentifier.rawValue,
+            "f:\(fileIdB)"
+        )
+        XCTAssertEqual(
+            Set(changes.deleted.map(\.rawValue)),
+            ["f:\(fileIdA)", ItemPath.directoryIdentifier(for: "/Folder")]
+        )
+    }
+
+    func testRefreshedSessionStartsANewCapabilityRequestInsteadOfJoiningASlowOne() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ConnectionStore(directory: dir)
+        let conn = try MountConnection(driveId: driveId, port: 41023, token: "token-1")
+        let mountSession = try store.startSession(try MountDescriptor(connection: conn, sessionId: session1Id))
+        defer { try? mountSession.close() }
+        let calls = ThreadSafeBox<Int>(0)
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        LifecycleStubURLProtocol.handler = { request in
+            let sent = try LifecycleStubURLProtocol.decodeJSON(request)
+            let id = try XCTUnwrap(sent["id"] as? String)
+            if sent["op"] as? String == "offline" {
+                return try LifecycleStubURLProtocol.jsonResponse(url: request.url!, json: [
+                    "id": id, "ok": true, "offlinePaths": [],
+                ])
+            }
+            let call = calls.modify { count -> Int in
+                count += 1
+                return count
+            }
+            if call == 1 {
+                entered.signal()
+                _ = release.wait(timeout: .now() + 2)
+            }
+            var capabilities = Self.fullCapabilitiesJSON()
+            capabilities["offlineRevision"] = call == 1 ? "before-signal" : "after-signal"
+            return try LifecycleStubURLProtocol.jsonResponse(
+                url: request.url!, json: ["id": id, "ok": true, "capabilities": capabilities]
+            )
+        }
+        let state = ProviderConnectionState(
+            store: store, driveId: driveId, session: LifecycleStubURLProtocol.makeSession()
+        )
+        let slow = Task { try await state.activeSession() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        let refreshing = Task { try await state.refreshedSession() }
+        // Let the refresh issue its own request before the old one finishes.
+        try await Task.sleep(nanoseconds: 100_000_000)
+        release.signal()
+        let refreshed = try await refreshing.value
+        _ = try? await slow.value
+        XCTAssertEqual(refreshed.capabilities.offlineRevision, "after-signal")
+        XCTAssertEqual(calls.value, 2)
+        let cached = await state.currentCachedCapabilities
+        XCTAssertEqual(cached?.offlineRevision, "after-signal")
+    }
+
     // MARK: - Helpers
 
     private func makeTempDir() -> URL {

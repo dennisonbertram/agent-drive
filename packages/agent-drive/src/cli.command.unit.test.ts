@@ -2766,3 +2766,203 @@ describe('credentials status and help', () => {
     expect(r.out).toContain('agent-drive-<id>.key.json');
   });
 });
+
+describe('offline folders', () => {
+  async function onPlatform<T>(platform: NodeJS.Platform, run: () => Promise<T>) {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { configurable: true, value: platform });
+    try {
+      return await run();
+    } finally {
+      Object.defineProperty(process, 'platform', original);
+    }
+  }
+
+  async function sharedConfig() {
+    const dir = await mkdtemp(join(tmpdir(), 'agent-drive-offline-cmd-'));
+    dirs.push(dir);
+    return { AGENT_DRIVE_CONFIG: join(dir, 'config.json') };
+  }
+
+  it('adds, lists and removes offline paths locally, idempotently, without contacting the API', async () => {
+    const env = await sharedConfig();
+    const linux = (argv: string[]) => onPlatform('linux', () => cli(argv, one, undefined, env));
+
+    const added = await linux(['offline', 'add', '/Projects/']);
+    expect(added.err).toBe('');
+    expect(added.exitCode).toBeUndefined();
+    expect(added.out).toBe(
+      'Saved: /Projects will be kept downloaded when this drive is mounted in Finder on a Mac.\n',
+    );
+    expect(added.calls).toEqual([]);
+    expect((await readConfig()).offlinePaths).toEqual({ 'https://x.test': { [A]: ['/Projects'] } });
+
+    const again = await linux(['offline', 'add', '/Projects']);
+    expect(again.out).toBe('/Projects is already saved to be kept downloaded.\n');
+
+    await linux(['offline', 'add', '/Notes/today.md', '--drive', A]);
+    expect((await linux(['offline', 'list'])).out).toBe('/Notes/today.md\n/Projects\n');
+    expect((await linux(['offline', 'list', '--json'])).out).toBe(
+      `${JSON.stringify({ driveId: A, paths: ['/Notes/today.md', '/Projects'] })}\n`,
+    );
+
+    const removed = await linux(['offline', 'remove', '/Projects', '--json']);
+    expect(JSON.parse(removed.out)).toEqual({
+      driveId: A,
+      changed: true,
+      paths: ['/Notes/today.md'],
+      finder: 'not-mac',
+    });
+    expect((await linux(['offline', 'remove', '/Projects'])).out).toBe(
+      '/Projects was not an offline folder.\n',
+    );
+    expect(
+      (await linux(['offline', 'list', '--api', 'https://other.test', '--drive', A])).out,
+    ).toBe('');
+  });
+
+  it('rejects bad paths, extra arguments and unknown subcommands before any request', async () => {
+    for (const [argv, expected] of [
+      [['offline', 'add', 'Projects'], 'start with /'],
+      [['offline', 'add', '/a/../b'], '..'],
+      [['offline', 'add'], 'Usage: offline add PATH'],
+      [['offline', 'list', '/x'], 'Usage: offline add PATH'],
+      [['offline', 'pin', '/x'], 'Usage: offline add PATH'],
+      [['offline', 'add', '/x', '--read-only'], 'Unsupported offline option: --read-only'],
+    ] as const) {
+      const result = await onPlatform('linux', () => cli([...argv], one));
+      expect(result.exitCode).toBe(1);
+      expect(result.err).toContain(expected);
+      expect(result.calls).toEqual([]);
+    }
+  });
+
+  it('signals only a capable verified app serving the same drive, API origin and config', async () => {
+    const env = await sharedConfig();
+    const HELPER = '/Applications/Agent Drive.app/Contents/MacOS/AgentDriveFinder';
+    const exec = vi.fn(async () => ({ code: 0, stdout: '', stderr: '' }));
+    const app = { app: '/Applications/Agent Drive.app', helper: HELPER, version: '0.4.0' };
+    const findFinderApp = vi.fn(async (): Promise<unknown> => app);
+    vi.doMock('./mount-mac-install.js', async () => ({
+      ...(await vi.importActual<object>('./mount-mac-install.js')),
+      defaultFinderSetupDeps: () => ({ exec }),
+      findFinderApp,
+    }));
+    // The one-location mount lists its drives; there is no single driveId.
+    const running = {
+      installed: true,
+      state: 'running',
+      mounted: true,
+      drives: [{ id: A, name: 'Research', path: '/Users/x/AgentDrive/Research' }],
+      apiOrigin: 'https://x.test',
+      configPath: env.AGENT_DRIVE_CONFIG,
+    };
+    const mountJobStatus = vi.fn(async (): Promise<Record<string, unknown>> => running);
+    vi.doMock('./mount-mac-service.js', async () => ({
+      ...(await vi.importActual<object>('./mount-mac-service.js')),
+      defaultMountJobDeps: vi.fn(() => ({})),
+      mountJobStatus,
+    }));
+    const mac = (argv: string[]) => onPlatform('darwin', () => cli(argv, one, undefined, env));
+    const next =
+      'Saved: Finder will keep /P downloaded once this drive is next mounted with `agent-drive mount`.\n';
+    try {
+      const signalled = await mac(['offline', 'add', '/P']);
+      expect(signalled.out).toBe(
+        'Saved: Finder will keep /P downloaded and starts downloading it in the background within a few seconds.\n',
+      );
+      expect(exec).toHaveBeenCalledWith(HELPER, ['signal', A]);
+
+      await mac(['offline', 'remove', '/P']);
+      exec.mockClear();
+      mountJobStatus.mockResolvedValueOnce({ ...running, configPath: '/other/config.json' });
+      expect((await mac(['offline', 'add', '/P'])).out).toBe(next);
+      expect(exec).not.toHaveBeenCalled();
+
+      await mac(['offline', 'remove', '/P']);
+      mountJobStatus.mockResolvedValueOnce({ ...running, apiOrigin: 'https://other.test' });
+      expect((await mac(['offline', 'add', '/P'])).out).toBe(next);
+
+      await mac(['offline', 'remove', '/P']);
+      exec.mockResolvedValueOnce({ code: 1, stdout: '', stderr: '' });
+      expect((await mac(['offline', 'add', '/P'])).out).toBe(next);
+
+      await mac(['offline', 'remove', '/P']);
+      exec.mockClear();
+      findFinderApp.mockResolvedValueOnce({ ...app, version: '0.3.1' });
+      expect((await mac(['offline', 'add', '/P'])).out).toBe(
+        'Saved: /P will be kept downloaded once Agent Drive for Finder is updated to 0.4.0 or later (`agent-drive mount` installs updates).\n',
+      );
+      expect(exec).not.toHaveBeenCalled();
+
+      findFinderApp.mockResolvedValueOnce({ blocked: '/Users/x/Applications/Agent Drive.app' });
+      const removed = await mac(['offline', 'remove', '/P', '--json']);
+      expect(JSON.parse(removed.out)).toMatchObject({ changed: true, finder: 'update-app' });
+    } finally {
+      vi.doUnmock('./mount-mac-install.js');
+      vi.doUnmock('./mount-mac-service.js');
+      vi.resetModules();
+    }
+  });
+
+  it("serves every mounted drive's offline list, prefixed, through a revision and the `offline` call", async () => {
+    const env = await sharedConfig();
+    const startMacMount = vi.fn(async (options: { requestedMountpoint: string }) => ({
+      actualPath: '/Users/synthetic/Library/CloudStorage/AgentDrive-synthetic',
+      requestedPath: options.requestedMountpoint,
+      close: vi.fn(async () => {}),
+      waitForExit: vi.fn(async () => ({ code: 0, signal: null })),
+    }));
+    vi.doMock('./mount.js', () => ({
+      MOUNT_MAX_READ_BYTES: 1024 * 1024,
+      MOUNT_MAX_WRITE_BYTES: 1024 * 1024,
+      createMountBridge: vi.fn(async () => ({
+        request: vi.fn(async (request: { id: number }) => ({
+          id: request.id,
+          ok: true,
+          capabilities: { readOnly: true, write: false, ops: ['capabilities'] },
+        })),
+        close: vi.fn(async () => {}),
+      })),
+      resolveMountHelper: () => '/synthetic/agent-drive-mount',
+      runLinuxMount: vi.fn(async () => {}),
+    }));
+    vi.doMock('./mount-mac.js', () => ({ startMacMount }));
+    try {
+      const identity = (path: string) =>
+        path === 'whoami'
+          ? { accountId: 'a', agentId: 'g', keyId: 'k', scopes: ['read'], driveIds: [A] }
+          : path === 'drives'
+            ? { items: [{ id: A, name: 'Research' }], nextCursor: null }
+            : {};
+      const result = await onPlatform('darwin', () =>
+        cli(['mount', '--foreground', '--no-open'], one, identity, env),
+      );
+      expect(result.exitCode).toBeUndefined();
+      const { dispatch } = startMacMount.mock.calls[0]![0] as unknown as {
+        dispatch: (request: unknown) => Promise<Record<string, unknown>>;
+      };
+      const { changeOfflinePath, offlineRevision } = await import('./offline.js');
+      expect(startMacMount.mock.calls[0]![0]).toMatchObject({ allDrives: true });
+      expect(await dispatch({ id: 1, op: 'capabilities' })).toMatchObject({
+        capabilities: { offlineRevision: offlineRevision([]) },
+      });
+      await changeOfflinePath('https://x.test/api', A, '/Projects', true);
+      const capabilities = await dispatch({ id: 2, op: 'capabilities' });
+      // The one-location domain sees `/<driveId>/<drive path>`.
+      expect(capabilities).toMatchObject({
+        capabilities: { offlineRevision: offlineRevision([`/${A}/Projects`]) },
+      });
+      expect(JSON.stringify(capabilities)).not.toContain('/Projects');
+      expect(await dispatch({ id: 3, op: 'offline' })).toEqual({
+        id: 3,
+        ok: true,
+        offlinePaths: [`/${A}/Projects`],
+      });
+    } finally {
+      vi.doUnmock('./mount.js');
+      vi.doUnmock('./mount-mac.js');
+      vi.resetModules();
+    }
+  });
+});

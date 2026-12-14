@@ -200,7 +200,11 @@ On a Mac terminal, `agent-drive mount` returns once mounted and keeps the drive 
 terminal closes and at login; check it with `agent-drive mount status --json` (exit 0 when mounted; `drives` lists `{id, name, path}`)
 and stop it with `agent-drive unmount`. If mounting or any command fails, run
 `agent-drive doctor --json`: it fixes what it safely can (Finder extension, background mount)
-and gives a one-line `fix` for the rest; `"ok": true` means everything works. Agents without a terminal, Linux, and `--foreground` keep
+and gives a one-line `fix` for the rest; `"ok": true` means everything works.
+`agent-drive offline add|remove PATH` saves a folder or file to be kept downloaded in Finder
+(`offline list --json` shows the list); Finder downloads it in the background once it picks up
+the change, and the `--json` output's `finder` field says when that is. Do not report files as
+available offline until Finder shows them downloaded. Agents without a terminal, Linux, and `--foreground` keep
 the mount in the foreground. Press Ctrl+C once and wait for it to exit cleanly; Linux can be
 unmounted with `fusermount3 -u MOUNTPOINT` if needed. Reads are authenticated ranges pinned to a
 file version, so existing ADRV v1 files remain readable. Saves are version-checked; `fsync` waits

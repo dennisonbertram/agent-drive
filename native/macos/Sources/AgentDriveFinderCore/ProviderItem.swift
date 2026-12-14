@@ -1,6 +1,47 @@
+import CryptoKit
 import FileProvider
 import Foundation
 import UniformTypeIdentifiers
+
+/// Offline folders (`agent-drive offline`): the pinned item itself is downloaded eagerly and kept;
+/// everything below it keeps `.inherited`, so the system applies the folder's policy to the whole
+/// subtree and unpinning needs only that one item re-reported.
+public enum OfflinePolicy {
+    public static func contentPolicy(for path: String, offlinePaths: [String]) -> NSFileProviderContentPolicy {
+        if offlinePaths.contains(path) { return .downloadEagerlyAndKeepDownloaded }
+        // The system defaults: the root has nothing to inherit from and downloads lazily on macOS.
+        return path == "/" ? .downloadLazily : .inherited
+    }
+
+    /// The policy for a domain path. In the multi-drive domain the CLI sends `/<driveId>/<path>`
+    /// and only paths inside a drive folder can be pinned (never the shared root); a per-drive
+    /// domain (a 0.3.1 `p:` domain included) keeps that drive's own, unprefixed paths.
+    public static func contentPolicy(for path: String, capabilities: MountCapabilities) -> NSFileProviderContentPolicy {
+        let pinned = capabilities.offlinePaths ?? []
+        if capabilities.isMultiDrive {
+            guard path != "/", let split = MultiDrive.split(path), MultiDrive.isDriveId(split.driveId) else {
+                return contentPolicy(for: path, offlinePaths: [])
+            }
+        }
+        return contentPolicy(for: path, offlinePaths: pinned)
+    }
+
+    /// The working-set sync anchor is a short revision token (sync anchors are limited to 500
+    /// bytes); the snapshot it names is persisted by `OfflineSnapshotStore`.
+    public static func anchor(revision: UInt64) -> Data {
+        Data("offline:\(revision)".utf8)
+    }
+
+    public static func revision(fromAnchor anchor: Data) -> UInt64? {
+        guard let text = String(data: anchor, encoding: .utf8), text.hasPrefix("offline:") else { return nil }
+        return UInt64(text.dropFirst("offline:".count))
+    }
+
+    /// Fixed-size (32-byte) digest: version components are limited to 128 bytes.
+    static func digest(_ parts: String...) -> Data {
+        Data(SHA256.hash(data: Data(parts.joined(separator: "\u{0}").utf8)))
+    }
+}
 
 public final class FileProviderItem: NSObject, NSFileProviderItem, @unchecked Sendable {
     public let itemIdentifier: NSFileProviderItemIdentifier
@@ -15,6 +56,8 @@ public final class FileProviderItem: NSObject, NSFileProviderItem, @unchecked Se
     public let stableFileId: String?
     /// A soft-deleted file shown in Finder's Trash; `canonicalPath` is where it was deleted from.
     public let isInTrash: Bool
+    /// `agent-drive offline`: eager for a pinned item, the system default otherwise.
+    public let contentPolicy: NSFileProviderContentPolicy
 
     public init(
         path: String,
@@ -60,12 +103,18 @@ public final class FileProviderItem: NSObject, NSFileProviderItem, @unchecked Se
             : UTType(filenameExtension: (entry.name as NSString).pathExtension) ?? .data
         documentSize = entry.kind == "file" ? NSNumber(value: entry.size) : nil
         contentModificationDate = Date(timeIntervalSince1970: Double(entry.mtimeMs) / 1_000)
+        contentPolicy = trashed ? .inherited : OfflinePolicy.contentPolicy(for: path, capabilities: mountCapabilities)
         let metadataVersion = entry.readOnly.map {
             "\(entry.name):\(entry.size):\(entry.mtimeMs):\($0)"
         } ?? "\(entry.name):\(entry.size):\(entry.mtimeMs)"
+        // Fixed-size digests: version components are limited to 128 bytes, and a long name or a
+        // `/<driveId>`-prefixed folder path can exceed that. The policy is part of the metadata,
+        // so a pinned or unpinned item re-reported by the working set counts as changed.
         itemVersion = NSFileProviderItemVersion(
-            contentVersion: Data((entry.versionId ?? "folder:\(path)").utf8),
-            metadataVersion: Data((trashed ? "trash:" + metadataVersion : metadataVersion).utf8)
+            contentVersion: entry.versionId.map { Data($0.utf8) } ?? OfflinePolicy.digest("folder", path),
+            // A Trash item keeps its literal `trash:` prefix (isTrashedItemVersion).
+            metadataVersion: (trashed ? Data("trash:".utf8) : Data())
+                + OfflinePolicy.digest(metadataVersion, String(contentPolicy.rawValue))
         )
 
         capabilities = trashed
