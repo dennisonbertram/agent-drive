@@ -1,7 +1,9 @@
+import CryptoKit
 import FileProvider
 import Foundation
 
 public enum ProviderEnumerationState {
+    /// The first anchor of builds before 0.4.1; it now always expires.
     public static let initialSyncAnchor = Data("initial".utf8)
     public static let defaultMaxPages = 4_096
 
@@ -19,22 +21,10 @@ public enum ProviderEnumerationState {
     public static func page(after cursor: String?) -> NSFileProviderPage? {
         cursor.map { NSFileProviderPage(rawValue: Data($0.utf8)) }
     }
-
-    public static func isCurrent(_ received: NSFileProviderSyncAnchor, expected: Data) -> Bool {
-        received.rawValue == expected
-    }
 }
 
 private struct UncheckedSendableBox<Value>: @unchecked Sendable {
     let value: Value
-}
-
-/// This enumerator's own listing of a folder: only a listing that started at page one here
-/// collects items, and only it publishes a snapshot when its last page arrives.
-private struct PendingEnumerationPass {
-    let listingId: UUID
-    var nextStep = 0
-    var items: [String: FileProviderItem] = [:]
 }
 
 /// Finder's page tokens for paged listings, shared by every enumerator of a domain.
@@ -182,22 +172,208 @@ public final class PageTokenTable: @unchecked Sendable {
     }
 }
 
-/// The last published snapshot and anchor per folder, shared by every enumerator the extension
-/// creates for it. macOS recreates enumerators often; without this each new one would start at
-/// `initial` and expire the anchor macOS holds, forcing a full rescan every time.
-public final class EnumerationStateCache: @unchecked Sendable {
-    private let lock = NSLock()
-    // ponytail: unbounded per enumerated folder for the extension's lifetime; add LRU if it grows.
-    private var states: [String: (snapshot: [String: FileProviderItem], anchor: Data)] = [:]
+/// An order-independent digest of a folder listing: the item count and the wrapping sum of a
+/// SHA-256 of what Finder shows for each item. Equal listings give equal digests, it is built
+/// page by page in O(1) memory, and it is all a folder's state needs to keep.
+///
+/// The modification time is left out on purpose: the bridge stamps a file still being written
+/// with the current time on every listing, which would make every listing differ and bring the
+/// expiry loop back. A committed change always comes with a new content version or size.
+struct ListingDigest: Equatable, Sendable {
+    private(set) var count: UInt64 = 0
+    private var lanes: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
 
-    public init() {}
-
-    func state(for key: String) -> (snapshot: [String: FileProviderItem], anchor: Data)? {
-        lock.withLock { states[key] }
+    mutating func add(_ items: [FileProviderItem]) {
+        for item in items {
+            var hasher = SHA256()
+            for field in [
+                Data(item.itemIdentifier.rawValue.utf8),
+                Data(item.filename.utf8),
+                Data("\(item.documentSize?.int64Value ?? -1)".utf8),
+                item.itemVersion.contentVersion,
+                Data("\(item.contentPolicy.rawValue):\(item.capabilities.rawValue):\(item.isInTrash)".utf8),
+            ] {
+                hasher.update(data: Data("\(field.count):".utf8))
+                hasher.update(data: field)
+            }
+            let bytes = Array(hasher.finalize())
+            func lane(_ index: Int) -> UInt64 {
+                bytes[(index * 8)..<(index * 8 + 8)].reduce(0) { $0 << 8 | UInt64($1) }
+            }
+            count &+= 1
+            lanes = (lanes.0 &+ lane(0), lanes.1 &+ lane(1), lanes.2 &+ lane(2), lanes.3 &+ lane(3))
+        }
     }
 
-    func publish(_ key: String, snapshot: [String: FileProviderItem], anchor: Data) {
-        lock.withLock { states[key] = (snapshot, anchor) }
+    static func == (lhs: ListingDigest, rhs: ListingDigest) -> Bool {
+        lhs.count == rhs.count && lhs.lanes == rhs.lanes
+    }
+}
+
+/// Change tracking for folders and the Trash, shared by every enumerator of a domain.
+///
+/// The protocol is "expire on change": a change scan never reports an update or a deletion.
+/// Per folder the extension keeps only a generation and the digest of the last complete listing
+/// (one that started at page 1 and reached the last page, on any enumerators). A scan from the
+/// current generation fetches a fresh listing: if it equals the digest, there is nothing to report
+/// and the anchor stays; if it differs, the generation moves on and the scan answers
+/// `syncAnchorExpired`, so Finder lists the folder again and reconciles additions and deletions
+/// itself. Finder reads the anchor before that listing, so its next scan finds no change.
+///
+/// The extension therefore never tells Finder an item is gone; only Finder's own full re-list
+/// removes items. An anchor from another process, another folder entry, an evicted entry or an
+/// older generation expires, with no bridge call.
+public final class EnumerationStateCache: @unchecked Sendable {
+    enum ScanResult: Equatable {
+        /// The folder matches the last complete listing: finish with the same anchor.
+        case unchanged
+        /// The folder changed, or the anchor no longer holds: expire the anchor.
+        case expired
+    }
+
+    private struct Folder {
+        let id: UInt64
+        var generation: UInt64 = 0
+        /// The digest of the last complete listing; nil until one completes.
+        var listed: ListingDigest?
+    }
+
+    private struct PendingListing {
+        let key: Data
+        var nextStep = 0
+        var digest = ListingDigest()
+    }
+
+    static let trashKey = Data("\u{0}trash".utf8)
+    private static let anchorPrefix = "ad3"
+    /// Unique to this cache, so no anchor from an earlier process (or cache) is ever accepted.
+    private let instance = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    private let maxFolders: Int
+    private let maxPendingListings: Int
+    private let lock = NSLock()
+    /// Keyed by the folder's exact bytes: Swift `String ==` would match `é` with `e` + accent.
+    private var folders: [Data: Folder] = [:]
+    /// Least recently used first.
+    private var order: [Data] = []
+    private var nextId: UInt64 = 0
+    /// Listings in progress, by the page table's listing id; oldest first.
+    private var pending: [UUID: PendingListing] = [:]
+    private var pendingOrder: [UUID] = []
+
+    public init(maxFolders: Int = 16_384, maxPendingListings: Int = 128) {
+        self.maxFolders = max(1, maxFolders)
+        self.maxPendingListings = max(1, maxPendingListings)
+    }
+
+    /// The state key of a folder path: its exact bytes.
+    static func key(folder path: String) -> Data { Data(path.utf8) }
+
+    /// The anchor for the folder's current generation (an entry is created if missing).
+    /// Reading it never changes anything.
+    func currentAnchor(for key: Data) -> Data {
+        lock.withLock { anchor(touch(key)) }
+    }
+
+    /// The generation an anchor names, when it is this process's anchor for the folder's
+    /// current entry and current generation; nil means it expires.
+    func currentGeneration(for key: Data, anchor: Data) -> UInt64? {
+        lock.withLock {
+            guard let folder = folders[key], let parsed = Self.parse(anchor),
+                  parsed.instance == instance, parsed.id == folder.id,
+                  parsed.generation == folder.generation
+            else { return nil }
+            _ = touch(key)
+            return folder.generation
+        }
+    }
+
+    /// Records a listing page sent to Finder. A listing that started at page 1 and reaches its
+    /// last page replaces the folder's digest; if that digest differs from a previous one, the
+    /// generation moves on (an anchor read before the listing expires once). A repeated page
+    /// changes nothing. A page of a listing this cache lost track of (evicted) clears the
+    /// digest, so the next scan expires once instead of trusting a digest Finder may not match.
+    func recordPage(_ items: [FileProviderItem], listing: UUID, step: Int, isLast: Bool, in key: Data) {
+        lock.withLock {
+            if step == 0, pending[listing] == nil {
+                pending[listing] = PendingListing(key: key)
+                pendingOrder.append(listing)
+                while pending.count > maxPendingListings, !pendingOrder.isEmpty {
+                    pending[pendingOrder.removeFirst()] = nil
+                }
+            }
+            guard var pass = pending[listing], pass.key == key, pass.nextStep == step else {
+                if pending[listing].map({ step > $0.nextStep }) ?? true, var folder = folders[key] {
+                    folder.listed = nil
+                    folders[key] = folder
+                }
+                return
+            }
+            pass.digest.add(items)
+            pass.nextStep = step + 1
+            guard isLast else {
+                pending[listing] = pass
+                return
+            }
+            pending[listing] = nil
+            pendingOrder.removeAll { $0 == listing }
+            var folder = touch(key)
+            if let listed = folder.listed, listed != pass.digest { folder.generation &+= 1 }
+            folder.listed = pass.digest
+            folders[key] = folder
+        }
+    }
+
+    /// The outcome of a scan from `generation` whose fresh listing has `digest`. Compare and
+    /// update happen in one step: a changed folder gets the new digest and the next generation.
+    func finishScan(_ digest: ListingDigest, generation: UInt64, for key: Data, anchor: Data) -> ScanResult {
+        lock.withLock {
+            guard var folder = folders[key], let parsed = Self.parse(anchor), parsed.id == folder.id,
+                  folder.generation == generation
+            else { return .expired }
+            if folder.listed == digest { return .unchanged }
+            folder.listed = digest
+            folder.generation &+= 1
+            folders[key] = folder
+            return .expired
+        }
+    }
+
+    /// The current generation of a folder entry, for tests.
+    func generation(for key: Data) -> UInt64? {
+        lock.withLock { folders[key]?.generation }
+    }
+
+    private func anchor(_ folder: Folder) -> Data {
+        Data("\(Self.anchorPrefix).\(instance).\(folder.id).\(folder.generation)".utf8)
+    }
+
+    private static func parse(_ anchor: Data) -> (instance: Substring, id: UInt64, generation: UInt64)? {
+        guard anchor.count <= 128, let text = String(data: anchor, encoding: .utf8) else { return nil }
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4, parts[0] == anchorPrefix,
+              let id = UInt64(parts[2]), let generation = UInt64(parts[3])
+        else { return nil }
+        return (parts[1], id, generation)
+    }
+
+    /// The folder's entry, created if missing, marked most recently used. Evicting the least
+    /// recently used entry expires its anchors once; Finder then lists that folder again.
+    private func touch(_ key: Data) -> Folder {
+        if let folder = folders[key] {
+            if order.last != key {
+                order.removeAll { $0 == key }
+                order.append(key)
+            }
+            return folder
+        }
+        nextId &+= 1
+        let folder = Folder(id: nextId)
+        folders[key] = folder
+        order.append(key)
+        while folders.count > maxFolders, !order.isEmpty {
+            folders[order.removeFirst()] = nil
+        }
+        return folder
     }
 }
 
@@ -209,18 +385,16 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
     /// Enumerates Finder's Trash (soft-deleted files) instead of a directory.
     private let listsTrash: Bool
     private let onFilesRemoved: @Sendable () -> Void
-    private let stateCache: EnumerationStateCache?
+    private let stateCache: EnumerationStateCache
     private let pageTokens: PageTokenTable
-    private static let workingSetKey = "\u{0}working-set"
-    private static let trashKey = "\u{0}trash"
-    /// This enumerator's entry in the shared state cache.
-    private var cacheKey: String { listsTrash ? Self.trashKey : (path ?? Self.workingSetKey) }
+    private static let workingSetKey = Data("\u{0}working-set".utf8)
+    /// This enumerator's entry in the shared state cache and page table: the folder's exact bytes.
+    private var cacheKey: Data {
+        listsTrash ? EnumerationStateCache.trashKey : path.map(EnumerationStateCache.key(folder:)) ?? Self.workingSetKey
+    }
     private let rootDisplayName: String
     private let offlineSnapshots: OfflineSnapshotStore
     private let lock = NSLock()
-    private var publishedSnapshot: [String: FileProviderItem] = [:]
-    private var publishedAnchor: Data = ProviderEnumerationState.initialSyncAnchor
-    private var pendingPass: PendingEnumerationPass?
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
     private var isInvalidated = false
 
@@ -231,7 +405,7 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         maxPages: Int = ProviderEnumerationState.defaultMaxPages,
         listsTrash: Bool = false,
         onFilesRemoved: @escaping @Sendable () -> Void = {},
-        stateCache: EnumerationStateCache? = nil,
+        stateCache: EnumerationStateCache = EnumerationStateCache(),
         pageTokens: PageTokenTable = PageTokenTable(),
         rootDisplayName: String = "Agent Drive",
         offlineSnapshots: OfflineSnapshotStore = OfflineSnapshotStore()
@@ -246,10 +420,6 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         self.offlineSnapshots = offlineSnapshots
         self.listsTrash = listsTrash
         self.stateCache = stateCache
-        if let cached = stateCache?.state(for: listsTrash ? Self.trashKey : (path ?? Self.workingSetKey)) {
-            publishedSnapshot = cached.snapshot
-            publishedAnchor = cached.anchor
-        }
     }
 
     /// One listing page as provider items. The Trash is empty when the key cannot use it.
@@ -276,19 +446,14 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         return (items, batch, page.nextCursor)
     }
 
-    /// Exposed for regression tests verifying that partial/failed enumerations do not mutate published state.
-    public var currentPublishedSnapshot: [String: FileProviderItem] {
-        lock.withLock { publishedSnapshot }
-    }
-
+    /// The folder's current anchor, as `currentSyncAnchor` returns it.
     public var currentPublishedAnchorData: Data {
-        lock.withLock { publishedAnchor }
+        stateCache.currentAnchor(for: cacheKey)
     }
 
     public func invalidate() {
         let tasksToCancel: [Task<Void, Never>] = lock.withLock {
             isInvalidated = true
-            pendingPass = nil
             let tasks = Array(activeTasks.values)
             activeTasks.removeAll()
             return tasks
@@ -319,9 +484,12 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
                         items.append(item)
                         if pinned.contains(path) { entries[path] = OfflineSnapshotEntry(item: item) }
                     }
-                    // Persisted before reporting: currentSyncAnchor then names this snapshot.
-                    await offlineSnapshots.replace(entries)
+                    // Stored after the items are sent and before the listing finishes: if the
+                    // extension stops in between, the old list stays and the next scan expires,
+                    // so an unpinned item's new policy is never lost. The revision (the anchor)
+                    // stays, so the anchor read before listing holds for the scan that follows.
                     observer.didEnumerate(items)
+                    await offlineSnapshots.setEntries(entries)
                     observer.finishEnumerating(upTo: nil)
                 } catch {
                     observer.finishEnumeratingWithError(providerError(error))
@@ -337,7 +505,7 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         // A later page is a token from the shared table, whichever enumerator issued it. A token
         // that is malformed, unknown, released or from another folder expires the page with no
         // bridge call, so Finder starts over at page one.
-        let folder = Data(cacheKey.utf8)
+        let folder = cacheKey
         let token: String?
         do {
             token = try ProviderEnumerationState.cursor(for: page)
@@ -355,12 +523,7 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         } else {
             request = pageTokens.start(folder: folder)
         }
-        let started: Bool = lock.withLock {
-            guard !isInvalidated else { return false }
-            if token == nil { pendingPass = PendingEnumerationPass(listingId: request.listingId) }
-            return true
-        }
-        guard started else {
+        guard !lock.withLock({ isInvalidated }) else {
             observer.finishEnumeratingWithError(cancelled)
             return
         }
@@ -419,38 +582,20 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         }
     }
 
-    /// Sends a page to Finder. Only this enumerator's own listing, at the step it expects,
-    /// collects the items; its last page publishes the snapshot and a new anchor. A page of a
-    /// listing that started elsewhere is only served: it never publishes and never deletes.
+    /// Sends a page to Finder, after recording it: a listing that started at page 1 and reaches
+    /// its last page (on any enumerators) becomes the folder's listing digest.
     private func deliver(
         _ page: PageTokenTable.Page,
         for request: PageTokenTable.Request,
         to observer: NSFileProviderEnumerationObserver
     ) {
-        let delivered: Bool = lock.withLock {
-            guard !isInvalidated else { return false }
-            guard var pass = pendingPass, pass.listingId == request.listingId,
-                  pass.nextStep == request.step
-            else { return true }
-            for item in page.items {
-                pass.items[item.itemIdentifier.rawValue] = item
-            }
-            guard page.next == nil else {
-                pass.nextStep = request.step + 1
-                pendingPass = pass
-                return true
-            }
-            // Final page of this enumerator's own listing: publish snapshot + new anchor.
-            publishedSnapshot = pass.items
-            publishedAnchor = Data(UUID().uuidString.utf8)
-            stateCache?.publish(cacheKey, snapshot: pass.items, anchor: publishedAnchor)
-            pendingPass = nil
-            return true
-        }
-        guard delivered else {
+        guard !lock.withLock({ isInvalidated }) else {
             observer.finishEnumeratingWithError(NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError))
             return
         }
+        stateCache.recordPage(
+            page.items, listing: request.listingId, step: request.step, isLast: page.next == nil, in: cacheKey
+        )
         observer.didEnumerate(page.items)
         observer.finishEnumerating(upTo: page.next)
     }
@@ -472,16 +617,18 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
             }
             return
         }
-        let value = lock.withLock { publishedAnchor }
-        completionHandler(NSFileProviderSyncAnchor(rawValue: value))
+        completionHandler(NSFileProviderSyncAnchor(rawValue: stateCache.currentAnchor(for: cacheKey)))
     }
 
+    /// Folders and the Trash: "expire on change" (see `EnumerationStateCache`). A scan never
+    /// reports an update or a deletion: an unchanged folder finishes with the same anchor, a
+    /// changed one expires the anchor so Finder lists it again and reconciles it itself. A failed
+    /// listing fails the scan with a retryable error and changes nothing.
     public func enumerateChanges(
         for observer: NSFileProviderChangeObserver,
         from anchor: NSFileProviderSyncAnchor
     ) {
-        let (invalidated, knownAnchor) = lock.withLock { (isInvalidated, publishedAnchor) }
-        guard !invalidated else {
+        guard !lock.withLock({ isInvalidated }) else {
             observer.finishEnumeratingWithError(
                 NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
             )
@@ -491,19 +638,17 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
             enumerateOfflineChanges(for: observer, from: anchor)
             return
         }
-        guard ProviderEnumerationState.isCurrent(anchor, expected: knownAnchor) else {
-            observer.finishEnumeratingWithError(
-                NSError(
-                    domain: NSFileProviderErrorDomain,
-                    code: NSFileProviderError.syncAnchorExpired.rawValue
-                )
-            )
+        let expired = NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.syncAnchorExpired.rawValue)
+        let key = cacheKey
+        // Not this process's anchor for the folder's current generation: expire, no bridge call.
+        guard let generation = stateCache.currentGeneration(for: key, anchor: anchor.rawValue) else {
+            observer.finishEnumeratingWithError(expired)
             return
         }
 
         let taskId = UUID()
         let observerBox = UncheckedSendableBox(value: observer)
-        let task = Task { [weak self] in
+        let task = Task { [weak self] () async -> Void in
             let observer = observerBox.value
             guard let self else { return }
             defer {
@@ -511,123 +656,47 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
             }
             do {
                 try Task.checkCancellation()
-                let previousSnapshot = self.lock.withLock { self.publishedSnapshot }
-                let (candidate, batchToRecord, movedItems, confirmedRemoved) =
-                    try await self.connectionState.withSession { session in
-                        var cursor: String?
-                        var seenCursors: Set<String> = []
-                        var pageCount = 0
-                        var items: [String: FileProviderItem] = [:]
-                        var batch: [(path: String, entry: BridgeEntry)] = []
-
-                        repeat {
-                            try Task.checkCancellation()
-                            pageCount += 1
-                            guard pageCount <= self.maxPages else {
+                let (digest, trashBatch) = try await self.connectionState.withSession { session in
+                    var cursor: String?
+                    var seenCursors: Set<String> = []
+                    var pageCount = 0
+                    var digest = ListingDigest()
+                    // Only the Trash needs its whole listing at once; folders record page by page.
+                    var trashBatch: [(path: String, entry: BridgeEntry)] = []
+                    repeat {
+                        try Task.checkCancellation()
+                        pageCount += 1
+                        guard pageCount <= self.maxPages else { throw BridgeClientError.malformedResponse }
+                        let page = try await self.fetchPage(session, cursor: cursor)
+                        if self.listsTrash {
+                            trashBatch.append(contentsOf: page.batch)
+                        } else {
+                            await self.identityStore.recordBatch(page.batch)
+                        }
+                        digest.add(page.items)
+                        if let nextCursor = page.nextCursor {
+                            guard nextCursor != cursor, seenCursors.insert(nextCursor).inserted else {
                                 throw BridgeClientError.malformedResponse
                             }
-                            let page = try await self.fetchPage(session, cursor: cursor)
-                            batch.append(contentsOf: page.batch)
-                            for item in page.items {
-                                items[item.itemIdentifier.rawValue] = item
-                            }
-                            if let nextCursor = page.nextCursor {
-                                guard nextCursor != cursor, seenCursors.insert(nextCursor).inserted else {
-                                    throw BridgeClientError.malformedResponse
-                                }
-                                cursor = nextCursor
-                            } else {
-                                cursor = nil
-                            }
-                        } while cursor != nil
-
-                        // Reconcile stable-ID items that disappeared from this directory using
-                        // only the local identity cache (never trigger a full-drive BFS scan on
-                        // deletions): if a file's cached path is now in another directory, confirm
-                        // via a single stat and emit an update instead of deleting its global ID.
-                        var relocated: [FileProviderItem] = []
-                        var deletions: [NSFileProviderItemIdentifier] = []
-                        for missingKey in previousSnapshot.keys where items[missingKey] == nil {
-                            let missingIdentifier = NSFileProviderItemIdentifier(rawValue: missingKey)
-                            guard let fileId = ItemPath.stableFileId(from: missingKey) else {
-                                deletions.append(missingIdentifier)
-                                continue
-                            }
-                            // A file that left the Trash was put back: look for it live, at its
-                            // cached path or the path it was deleted from.
-                            let candidatePath: String?
-                            if self.listsTrash {
-                                candidatePath = await self.identityStore.cachedPath(forFileId: fileId)
-                                    ?? previousSnapshot[missingKey]?.canonicalPath
-                            } else if let cachedPath = await self.identityStore.cachedPath(forFileId: fileId),
-                                      ItemPath.parentPath(for: cachedPath) != self.path {
-                                candidatePath = cachedPath
-                            } else {
-                                candidatePath = nil
-                            }
-                            if let cachedPath = candidatePath {
-                                do {
-                                    let relocatedEntry = try await session.bridge.stat(path: cachedPath)
-                                    if !relocatedEntry.isDirectory, relocatedEntry.stableFileId == fileId {
-                                        relocated.append(FileProviderItem(
-                                            path: cachedPath,
-                                            entry: relocatedEntry,
-                                            capabilities: session.capabilities
-                                        ))
-                                        continue
-                                    }
-                                } catch {
-                                    if error is CancellationError { throw error }
-                                    if let bridgeError = error as? BridgeClientError,
-                                       bridgeError == .unavailable || bridgeError == .rejected {
-                                        throw bridgeError
-                                    }
-                                }
-                            }
-                            deletions.append(missingIdentifier)
+                            cursor = nextCursor
+                        } else {
+                            cursor = nil
                         }
-
-                        return (items, batch, relocated, deletions)
-                    }
-
+                    } while cursor != nil
+                    return (digest, trashBatch)
+                }
                 try Task.checkCancellation()
-                if self.listsTrash {
-                    await self.identityStore.replaceTrashed(batchToRecord)
-                } else {
-                    await self.identityStore.recordBatch(batchToRecord)
+                if self.listsTrash { await self.identityStore.replaceTrashed(trashBatch) }
+                // An invalidated enumerator changes nothing.
+                guard !self.lock.withLock({ self.isInvalidated }) else { throw CancellationError() }
+                switch self.stateCache.finishScan(digest, generation: generation, for: key, anchor: anchor.rawValue) {
+                case .unchanged:
+                    observer.finishEnumeratingChanges(upTo: anchor, moreComing: false)
+                case .expired:
+                    // A file that left a folder may be in the Trash now.
+                    if !self.listsTrash { self.onFilesRemoved() }
+                    observer.finishEnumeratingWithError(expired)
                 }
-
-                let published: (old: [String: FileProviderItem], newAnchor: Data)? = self.lock.withLock {
-                    guard !self.isInvalidated else { return nil }
-                    let previous = self.publishedSnapshot
-                    let nextAnchor = Data(UUID().uuidString.utf8)
-                    self.publishedSnapshot = candidate
-                    self.publishedAnchor = nextAnchor
-                    self.stateCache?.publish(self.cacheKey, snapshot: candidate, anchor: nextAnchor)
-                    return (previous, nextAnchor)
-                }
-
-                guard let published else {
-                    observer.finishEnumeratingWithError(
-                        NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
-                    )
-                    return
-                }
-
-                var updates = candidate.compactMap { key, value in
-                    published.old[key]?.itemVersion == value.itemVersion ? nil : value
-                }
-                updates.append(contentsOf: movedItems)
-                if !updates.isEmpty { observer.didUpdate(updates) }
-                if !confirmedRemoved.isEmpty { observer.didDeleteItems(withIdentifiers: confirmedRemoved) }
-                if !self.listsTrash,
-                   confirmedRemoved.contains(where: { ItemPath.stableFileId(from: $0.rawValue) != nil }) {
-                    self.onFilesRemoved()
-                }
-                observer.finishEnumeratingChanges(
-                    upTo: NSFileProviderSyncAnchor(rawValue: published.newAnchor),
-                    moreComing: false
-                )
             } catch {
                 observer.finishEnumeratingWithError(providerError(error))
             }
@@ -645,10 +714,12 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
 
     // MARK: Working set: offline folders
 
-    /// Diffs the persisted snapshot against the current list and items; the CLI signals the
+    /// "Expire on change", like folders: compares the pinned items with what the last listing
+    /// sent. Equal: finish with the same anchor. Different: move to the next revision and expire,
+    /// so the system lists the working set again (pinned items, plus items just unpinned with
+    /// their new policy). A scan never reports an update or a deletion. The CLI signals the
     /// working set after `agent-drive offline add|remove`. Any error other than a confirmed
-    /// "not found" fails the pass without touching the snapshot, so the system retries from the
-    /// same anchor.
+    /// "not found" fails the pass and changes nothing.
     private func enumerateOfflineChanges(
         for observer: NSFileProviderChangeObserver,
         from anchor: NSFileProviderSyncAnchor
@@ -656,45 +727,29 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         let observerBox = UncheckedSendableBox(value: observer)
         runWorkingSetTask { [self] in
             let observer = observerBox.value
+            let expired = NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.syncAnchorExpired.rawValue)
             let snapshot = await offlineSnapshots.current
             guard OfflinePolicy.revision(fromAnchor: anchor.rawValue) == snapshot.revision else {
-                observer.finishEnumeratingWithError(
-                    NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.syncAnchorExpired.rawValue)
-                )
+                observer.finishEnumeratingWithError(expired)
                 return
             }
             do {
                 let session = try await connectionState.refreshedSession()
                 let pinned = Set(session.capabilities.offlinePaths ?? [])
-                var updates: [FileProviderItem] = []
-                var deletions: [NSFileProviderItemIdentifier] = []
                 var entries: [String: OfflineSnapshotEntry] = [:]
-                for path in pinned.union(snapshot.entries.keys).sorted() {
-                    let old = snapshot.entries[path]
-                    guard let item = try await offlineItem(at: path, session: session) else {
-                        // Confirmed gone: retire what the system was told about this path.
-                        if let old { deletions.append(NSFileProviderItemIdentifier(old.identifier)) }
-                        continue
-                    }
-                    let fresh = OfflineSnapshotEntry(item: item)
-                    if pinned.contains(path) { entries[path] = fresh }
-                    guard old != fresh else { continue }
-                    // Deleted and replaced under the same name: the old item is gone.
-                    if let old, old.identifier != fresh.identifier {
-                        deletions.append(NSFileProviderItemIdentifier(old.identifier))
-                    }
-                    updates.append(item)
+                for path in pinned.sorted() {
+                    guard let item = try await offlineItem(at: path, session: session) else { continue }
+                    entries[path] = OfflineSnapshotEntry(item: item)
                 }
-                var revision = snapshot.revision
-                if entries != snapshot.entries || !updates.isEmpty || !deletions.isEmpty {
-                    revision = await offlineSnapshots.replace(entries).revision
+                if entries == snapshot.entries {
+                    observer.finishEnumeratingChanges(upTo: anchor, moreComing: false)
+                } else {
+                    // The new list goes with the new revision: the system's rescan after the
+                    // expiry asks for each item (and its policy) itself, and may not list the
+                    // working set again, so the next scan must already find no change.
+                    await offlineSnapshots.advance(from: snapshot.revision, entries: entries)
+                    observer.finishEnumeratingWithError(expired)
                 }
-                if !updates.isEmpty { observer.didUpdate(updates) }
-                if !deletions.isEmpty { observer.didDeleteItems(withIdentifiers: deletions) }
-                observer.finishEnumeratingChanges(
-                    upTo: NSFileProviderSyncAnchor(rawValue: OfflinePolicy.anchor(revision: revision)),
-                    moreComing: false
-                )
             } catch {
                 observer.finishEnumeratingWithError(providerError(error))
             }
