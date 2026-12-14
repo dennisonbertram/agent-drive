@@ -25,6 +25,7 @@ import {
   mountJobPaths,
   mountJobStatus,
   recordMountState,
+  redactLogLine,
   renderMountJob,
   startMountJob,
   temporaryInstallReason,
@@ -494,5 +495,16 @@ describe('beginMountJobRun', () => {
     await beginMountJobRun(fake.home);
     stderr.mockRestore();
     expect((await stat(victim)).size).toBe(1024 * 1024 + 1);
+  });
+
+  it('redacts tokens, URL queries and fragments, and key-shaped strings from log lines', () => {
+    const token = `adk_${'0123456789abcdef'.repeat(4)}`;
+    const line = redactLogLine(
+      `Bearer ${token} at https://s.test/s/abc?sig=SIG#k=KEY for drive ${DRIVE} ${'Q'.repeat(43)} ${'x'.repeat(400)}`,
+    );
+    for (const secret of [token, 'SIG', 'KEY', 'Q'.repeat(43)]) expect(line).not.toContain(secret);
+    expect(line).toContain('https://s.test');
+    expect(line).toContain(DRIVE);
+    expect(line.length).toBeLessThanOrEqual(300);
   });
 });

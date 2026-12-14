@@ -583,13 +583,28 @@ async function run(command: string, raw: string[]) {
     validateCommandOptions('doctor', args, ['check', 'json', 'api'], { helpTopic: 'doctor' });
     if (args.positionals.length) throw new Error('Usage: doctor [--check] [--json] [--api URL]');
     const doctor = await import('./doctor.js');
-    const report = await doctor.runDoctor(await doctor.defaultDoctorDeps(args.values.api), {
-      fix: !args.values.check,
-    });
+    // Unref'd, so it never keeps doctor alive, but it fires if a hung filesystem call does.
+    const watchdog = setTimeout(() => {
+      process.stderr.write('agent-drive doctor gave up: a check did not finish in 60 seconds.\n');
+      process.exit(1);
+    }, 60_000);
+    watchdog.unref();
+    let report;
+    try {
+      report = await doctor.runDoctor(await doctor.defaultDoctorDeps(args.values.api), {
+        fix: !args.values.check,
+      });
+    } finally {
+      clearTimeout(watchdog);
+    }
     process.stdout.write(
-      args.values.json ? `${JSON.stringify(report)}\n` : doctor.formatDoctorReport(report),
+      args.values.json
+        ? `${JSON.stringify({ ok: report.ok, checks: report.checks })}\n`
+        : doctor.formatDoctorReport(report),
     );
     process.exitCode = report.ok ? 0 : 1;
+    // A probe left in a hung File Provider can hold the process open; leave once output drains.
+    if (report.stalled) setTimeout(() => process.exit(), 100).unref();
     return;
   }
   if (command === 'mount' && args.positionals[0] === 'status') {

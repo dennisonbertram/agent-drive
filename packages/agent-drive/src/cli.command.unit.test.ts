@@ -917,6 +917,19 @@ describe('mount command validation', () => {
       expect(doctor.runDoctor).toHaveBeenLastCalledWith({}, { fix: false });
     });
 
+    it('doctor exits explicitly after a stalled probe and keeps that out of the JSON', async () => {
+      const report = { ok: false, stalled: true, checks: [] };
+      vi.doMock('./doctor.js', () => ({
+        defaultDoctorDeps: vi.fn(async () => ({})),
+        runDoctor: vi.fn(async () => report),
+        formatDoctorReport: vi.fn(() => ''),
+      }));
+      const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+      const json = await cli(['doctor', '--json'], one);
+      expect(JSON.parse(json.out)).toEqual({ ok: false, checks: [] });
+      await vi.waitFor(() => expect(exit).toHaveBeenCalled());
+    });
+
     it('leaves the Linux mount in the foreground even in a terminal', async () => {
       const runLinuxMount = vi.fn(async () => {});
       vi.doMock('./mount.js', () => ({

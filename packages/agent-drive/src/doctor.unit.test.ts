@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { access, appendFile, chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, appendFile, chmod, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -29,19 +29,43 @@ type World = {
   platform?: NodeJS.Platform;
   configError?: string;
   apiKey?: boolean;
+  /** The saved config doctor reads when no API key applies to the requested origin. */
+  saved?: { apiUrl: string; apiKey: string };
   driveKey?: boolean;
   /** Key the drive's newest file was encrypted with; defaults to the saved key. */
   fileKey?: string;
+  /** Live files, newest first, each encrypted with its key; overrides fileKey. */
+  files?: { key?: string; wrappedKey?: string }[];
+  /** HTTP status for the drive's file listing (for example 403 for a write-only key). */
+  listStatus?: number;
+  scopes?: string[];
   whoami?: (signal: AbortSignal | undefined) => Response | Promise<Response>;
   app?: 'installed' | 'missing' | 'unsigned';
-  extension?: '+' | '-' | ' ' | 'none';
+  extension?: '+' | '-' | ' ' | '?' | '=' | 'none';
+  /** Exit status of `pluginkit -m`. */
+  pluginkitCode?: number;
   /** 'foreign' is a plist under our label that this CLI did not write. */
   job?: 'none' | 'mounted' | 'stopped' | 'stale' | 'foreign';
+  /** The job's API URL in its plist; defaults to the API doctor checks. */
+  jobApi?: string;
+  /** launchd has the job loaded (but not running) before doctor starts. */
+  loaded?: boolean;
+  /** The loaded service runs other arguments than the plist on disk. */
+  loadedDiffers?: boolean;
+  /** After a restart launchd says running, but the new run has not logged anything yet. */
+  restartSilent?: boolean;
+  /** Something installs a new plist while doctor stops the stale job. */
+  replaceOnStop?: boolean;
+  /** Last line of the job's log. */
+  logLine?: string;
   /** launchctl print fails with something other than "not found". */
   launchctlBroken?: boolean;
   /** PID written into the mount lock before doctor runs. */
   lockedBy?: number;
-  linux?: { helper?: boolean; devFuse?: boolean; fusermount?: boolean };
+  /** Error code when doctor stats the job's program paths. */
+  programError?: string;
+  probe?: 'ok' | 'missing' | 'timeout';
+  linux?: { helper?: boolean; devFuse?: boolean; fusermount?: boolean; present?: string[] };
 };
 
 async function makeApp(applications: string) {
@@ -66,12 +90,16 @@ async function world(w: World = {}) {
   if ((w.app ?? 'installed') !== 'missing') await makeApp(join(home, 'Applications'));
   let extension = w.extension ?? '+';
   const job = {
-    loaded: w.job === 'mounted',
+    loaded: w.job === 'mounted' || w.loaded === true,
     running: w.job === 'mounted',
   };
   const paths = mountJobPaths(home);
   const cli = join(root, 'cli.js');
   await writeFile(cli, '');
+  const configPath = join(home, '.config', 'agent-drive', 'config.json');
+  let programArguments: string[] = [];
+  const plistFor = (args: string[]) =>
+    renderMountJob({ programArguments: args, configPath, logPath: paths.log });
   if (w.job && w.job !== 'none') {
     await mkdir(join(home, 'AgentDrive'));
     await mkdir(paths.dir, { recursive: true, mode: 0o700 });
@@ -86,21 +114,18 @@ async function world(w: World = {}) {
       { mode: 0o600 },
     );
     if (w.lockedBy !== undefined) await writeFile(paths.lock, `${w.lockedBy}\n`, { mode: 0o600 });
-    const content = renderMountJob({
-      programArguments: [
-        process.execPath,
-        w.job === 'stale' ? join(root, 'gone', 'cli.js') : cli,
-        'mount',
-        join(home, 'AgentDrive'),
-        '--drive',
-        DRIVE,
-        '--api',
-        'https://x.test/api',
-        '--foreground',
-      ],
-      configPath: join(root, 'config.json'),
-      logPath: paths.log,
-    });
+    programArguments = [
+      process.execPath,
+      w.job === 'stale' ? join(root, 'gone', 'cli.js') : cli,
+      'mount',
+      join(home, 'AgentDrive'),
+      '--drive',
+      DRIVE,
+      '--api',
+      w.jobApi ?? 'https://x.test/api',
+      '--foreground',
+    ];
+    const content = plistFor(programArguments);
     await writeFile(
       paths.plist,
       w.job === 'foreign' ? content.replace('AGENT_DRIVE_MOUNT_JOB', 'SOMEONE_ELSE') : content,
@@ -109,10 +134,23 @@ async function world(w: World = {}) {
       paths.log,
       w.job === 'mounted'
         ? `${MOUNT_JOB_STARTED}\nMounted Research at ~/AgentDrive\n`
-        : `${MOUNT_JOB_STARTED}\nconnection reset\n`,
+        : w.restartSilent
+          ? `${MOUNT_JOB_STARTED}\nMounted Research at ~/AgentDrive\n`
+          : `${MOUNT_JOB_STARTED}\n${w.logLine ?? 'connection reset'}\n`,
       { mode: 0o600 },
     );
   }
+  const printed = () =>
+    [
+      `gui/501/xyz.agentdrive.mount = {`,
+      `\tstate = ${job.running ? 'running' : 'not running'}`,
+      `\targuments = {`,
+      ...(w.loadedDiffers ? [process.execPath, '/elsewhere/other.js'] : programArguments).map(
+        (arg) => `\t\t${arg}`,
+      ),
+      `\t}`,
+      `}`,
+    ].join('\n');
   const exec = vi.fn(async (file: string, args: string[]): Promise<ExecResult> => {
     const done = (stdout = '', code = 0) => ({ code, stdout, stderr: '' });
     if (file === '/usr/bin/ditto') {
@@ -125,7 +163,10 @@ async function world(w: World = {}) {
     if (file === '/usr/sbin/spctl')
       return { code: 0, stdout: '', stderr: 'accepted\nsource=Notarized Developer ID\n' };
     if (file === '/usr/bin/pluginkit' && args[0] === '-m')
-      return done(extension === 'none' ? '' : `${extension}    ${EXTENSION}(0.3.1)\n`);
+      return done(
+        extension === 'none' ? '' : `${extension}    ${EXTENSION}(0.3.1)\n`,
+        w.pluginkitCode ?? 0,
+      );
     if (file === '/usr/bin/pluginkit' && args[0] === '-a') {
       if (extension === 'none') extension = ' ';
       return done();
@@ -134,25 +175,36 @@ async function world(w: World = {}) {
     if (file === '/bin/launchctl') {
       const verb = args[0];
       if (verb === 'print' && w.launchctlBroken) return done('', 5);
-      if (verb === 'print')
-        return job.loaded
-          ? done(`state = ${job.running ? 'running' : 'not running'}\n`)
-          : done('', 113);
+      if (verb === 'print') return job.loaded ? done(printed()) : done('', 113);
       if (verb === 'bootstrap' || verb === 'kickstart') {
         job.loaded = true;
         job.running = true;
-        await appendFile(paths.log, `${MOUNT_JOB_STARTED}\nMounted Research at ~/AgentDrive\n`);
+        if (!w.restartSilent)
+          await appendFile(paths.log, `${MOUNT_JOB_STARTED}\nMounted Research at ~/AgentDrive\n`);
         return done();
       }
       if (verb === 'bootout') {
         job.loaded = false;
         job.running = false;
+        if (w.replaceOnStop)
+          await writeFile(
+            paths.plist,
+            plistFor([process.execPath, cli, ...programArguments.slice(2)]),
+          );
         return done();
       }
     }
     throw new Error(`unexpected ${file} ${args.join(' ')}`);
   });
-  const encrypted = await encryptFile(new Uint8Array([1, 2, 3]), w.fileKey ?? KEY);
+  const files = await Promise.all(
+    (w.files ?? [{ key: w.fileKey ?? KEY }]).map(async (file, index) => ({
+      path: `/file-${index}.md`,
+      versionId: `${VERSION.slice(0, -1)}${index}`,
+      wrappedKey:
+        file.wrappedKey ??
+        (await encryptFile(new Uint8Array([1, 2, 3]), file.key ?? KEY)).wrappedKey,
+    })),
+  );
   const json = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), {
       status,
@@ -170,30 +222,36 @@ async function world(w: World = {}) {
             accountId: 'acct',
             agentId: 'agent',
             keyId: 'key',
-            scopes: ['read', 'write'],
+            scopes: w.scopes ?? ['read', 'write'],
             driveIds: [DRIVE],
           });
-    if (path === `drives/${DRIVE}/recent`)
+    if (path === `drives/${DRIVE}/list`) {
+      if (w.listStatus)
+        return json({ error: { code: 'permission_denied', message: 'No.' } }, w.listStatus);
+      // The server's sort=modified order is newest first; anything else gets path order.
+      const ordered = url.searchParams.get('sort') === 'modified' ? files : [...files].reverse();
       return json({
-        items: [
-          {
-            id: 'e1',
-            operation: 'put',
-            path: '/notes.md',
-            previousPath: null,
-            versionId: VERSION,
-            agentId: 'agent',
-            agentName: null,
-            machineId: null,
-            userId: null,
-            createdAt: '2026-01-01T00:00:00.000Z',
-          },
-        ],
+        items: ordered.map((file) => ({
+          id: file.path,
+          path: file.path,
+          version_id: file.versionId,
+          ciphertext_size: 3,
+          agent_id: 'agent',
+          machine_id: null,
+          user_id: null,
+          tags: [],
+          description: null,
+          created_at: '2026-01-01T00:00:00.000Z',
+        })),
         nextCursor: null,
-        latestCursor: null,
       });
-    if (path === `drives/${DRIVE}/get`)
-      return json({ id: VERSION, path: '/notes.md', wrappedKey: encrypted.wrappedKey });
+    }
+    if (path === `drives/${DRIVE}/get`) {
+      const file = files.find((entry) => entry.versionId === url.searchParams.get('versionId'));
+      return file
+        ? json({ id: file.versionId, path: file.path, wrappedKey: file.wrappedKey })
+        : json({ error: { code: 'not_found', message: 'Not found.' } }, 404);
+    }
     return json({ error: { code: 'not_found', message: 'Not found.' } }, 404);
   });
   const linux = { helper: true, devFuse: true, fusermount: true, ...w.linux };
@@ -203,13 +261,16 @@ async function world(w: World = {}) {
       linux.helper && helperPath,
       linux.devFuse && '/dev/fuse',
       linux.fusermount && '/usr/bin/fusermount3',
+      ...(linux.present ?? []),
     ].filter(Boolean),
   );
   let clock = 0;
   const deps: DoctorDeps = {
     platform: w.platform ?? 'darwin',
     env: { PATH: '/usr/local/bin:/usr/bin' },
-    configPath: join(home, '.config', 'agent-drive', 'config.json'),
+    configPath,
+    requestedApiUrl: undefined,
+    savedConfig: async () => w.saved ?? {},
     connection: async () => {
       if (w.configError) throw new Error(w.configError);
       if (w.apiKey === false)
@@ -242,7 +303,8 @@ async function world(w: World = {}) {
     job: {
       home,
       // The real uid: the service checks that the plist, log and lock are owned by the user.
-      uid: process.getuid!(),
+      // (No getuid on Windows, where only the account checks run.)
+      uid: process.getuid?.() ?? 0,
       exec,
       sleep: async (ms) => void (clock += ms),
       now: () => clock,
@@ -253,6 +315,12 @@ async function world(w: World = {}) {
       if (!present.has(path)) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
     },
     mountHelper: () => helperPath,
+    statPath: async (path) => {
+      if (w.programError && path === cli)
+        throw Object.assign(new Error('denied'), { code: w.programError });
+      await stat(path);
+    },
+    probePath: async () => w.probe ?? 'ok',
   };
   const ran = () => exec.mock.calls.map(([file, args]) => `${file} ${args.join(' ')}`);
   return { deps, exec, fetch, home, paths, ran };
@@ -290,22 +358,31 @@ describe('agent-drive doctor', () => {
     expectNoSecrets(report);
   });
 
-  it('installs a missing Finder app, and --check only reports it', async () => {
-    const checked = await world({ app: 'missing' });
-    const report = await runDoctor(checked.deps, { fix: false });
+  it('sends a missing Finder app to `mount` instead of a long download', async () => {
+    const mac = await world({ app: 'missing' });
+    const report = await runDoctor(mac.deps, { fix: true });
     expect(byId(report)['finder-app']).toMatchObject({
       status: 'problem',
-      fix: 'Run `agent-drive doctor` to install it.',
+      fix: 'Run `agent-drive mount`; it installs the signed app.',
     });
     expect(report.ok).toBe(false);
-    await expect(access(join(checked.home, 'Applications', 'Agent Drive.app'))).rejects.toThrow();
-    expect(checked.ran().filter((line) => line.startsWith('/usr/bin/ditto'))).toEqual([]);
+    await expect(access(join(mac.home, 'Applications', 'Agent Drive.app'))).rejects.toThrow();
+    expect(mac.fetch.mock.calls.filter(([url]) => /github/u.test(String(url)))).toEqual([]);
+    expect(mac.ran().filter((line) => /ditto| -e /u.test(line))).toEqual([]);
+  });
 
-    const fixed = await world({ app: 'missing' });
-    const after = await runDoctor(fixed.deps, { fix: true });
-    expect(byId(after)['finder-app']!.status).toBe('fixed');
-    await access(join(fixed.home, 'Applications', 'Agent Drive.app'));
-    expect(after.ok).toBe(true);
+  it.each([
+    ['relative/AgentDriveFinder', 'problem'],
+    ['/nowhere/AgentDriveFinder', 'problem'],
+    ['APP_HELPER', 'ok'],
+  ])('checks AGENT_DRIVE_FINDER_HELPER=%s', async (value, status) => {
+    const mac = await world();
+    mac.deps.env.AGENT_DRIVE_FINDER_HELPER =
+      value === 'APP_HELPER'
+        ? join(mac.home, 'Applications', 'Agent Drive.app', 'Contents', 'MacOS', 'AgentDriveFinder')
+        : value;
+    const report = await runDoctor(mac.deps, { fix: true });
+    expect(byId(report)['finder-app']!.status).toBe(status);
   });
 
   it('never replaces an unsigned app the user put in ~/Applications', async () => {
@@ -494,6 +571,174 @@ describe('agent-drive doctor', () => {
     for (const id of ['fuse-helper', 'dev-fuse', 'fusermount'])
       expect(byId(after)[id]!.status).toBe('problem');
     expect(byId(after)['dev-fuse']!.fix).toContain('fuse3');
+  });
+
+  it('tests the newest live file, not the oldest event', async () => {
+    const mac = await world({ files: [{ key: generateDriveKey() }, { key: KEY }] });
+    const report = await runDoctor(mac.deps, { fix: true });
+    expect(byId(report)['drive-key']).toMatchObject({ status: 'problem' });
+    expect(byId(report)['drive-key']!.detail).toContain('cannot open');
+  });
+
+  it.each([
+    ['the listing is refused', { listStatus: 403 }],
+    ['the file key envelope is unreadable', { files: [{ wrappedKey: 'garbage' }] }],
+  ])('fails the drive-key check when %s', async (_, w) => {
+    const mac = await world(w);
+    const report = await runDoctor(mac.deps, { fix: true });
+    expect(byId(report)['drive-key']).toMatchObject({ status: 'problem' });
+    expect(report.ok).toBe(false);
+  });
+
+  it('needs read access before calling the API key good', async () => {
+    const mac = await world({ scopes: ['write'], job: 'stopped' });
+    const report = await runDoctor(mac.deps, { fix: true });
+    expect(byId(report)['api-key']).toMatchObject({ status: 'problem' });
+    expect(byId(report)['api-key']!.detail).toContain('read');
+    expect(mac.ran().filter((line) => /bootstrap|kickstart/u.test(line))).toEqual([]);
+  });
+
+  it('does not restart a job that uses another API or credentials from the environment', async () => {
+    const other = await world({ job: 'stopped', jobApi: 'https://other.test/api' });
+    const report = await runDoctor(other.deps, { fix: true });
+    expect(byId(report)['background-mount']).toMatchObject({ status: 'problem' });
+    expect(other.ran().filter((line) => /bootstrap|kickstart/u.test(line))).toEqual([]);
+
+    const env = await world({ job: 'stopped' });
+    env.deps.env.AGENT_DRIVE_API_KEY = 'adk_from_environment';
+    const after = await runDoctor(env.deps, { fix: true });
+    expect(byId(after)['background-mount']).toMatchObject({ status: 'problem' });
+    expect(env.ran().filter((line) => /bootstrap|kickstart/u.test(line))).toEqual([]);
+  });
+
+  it('waits for the restarted run, not the previous run, before calling it fixed', async () => {
+    const mac = await world({ job: 'stopped', restartSilent: true });
+    const report = await runDoctor(mac.deps, { fix: true });
+    expect(byId(report)['background-mount']).toMatchObject({ status: 'problem' });
+  });
+
+  it('leaves a loaded job alone when it runs something other than its plist', async () => {
+    const stopped = await world({ job: 'stopped', loaded: true, loadedDiffers: true });
+    const report = await runDoctor(stopped.deps, { fix: true });
+    expect(byId(report)['background-mount']!.detail).toContain('different program');
+    expect(stopped.ran().filter((line) => /bootout|bootstrap|kickstart/u.test(line))).toEqual([]);
+
+    const stale = await world({ job: 'stale', loaded: true, loadedDiffers: true });
+    const after = await runDoctor(stale.deps, { fix: true });
+    expect(byId(after)['background-mount']!.status).toBe('problem');
+    await access(stale.paths.plist);
+    expect(stale.ran().filter((line) => /bootout/u.test(line))).toEqual([]);
+  });
+
+  it('removes a stale job only when its program is really missing', async () => {
+    const mac = await world({ job: 'stale', programError: 'EACCES' });
+    mac.deps.statPath = async (path) => {
+      throw Object.assign(new Error('denied'), {
+        code: path === process.execPath ? 'EACCES' : 'ENOENT',
+      });
+    };
+    const report = await runDoctor(mac.deps, { fix: true });
+    expect(byId(report)['background-mount']).toMatchObject({ status: 'problem' });
+    await access(mac.paths.plist);
+  });
+
+  it('keeps a plist that was replaced while the stale job stopped', async () => {
+    const mac = await world({ job: 'stale', loaded: true, replaceOnStop: true });
+    const report = await runDoctor(mac.deps, { fix: true });
+    expect(byId(report)['background-mount']).toMatchObject({ status: 'problem' });
+    expect(byId(report)['background-mount']!.detail).toContain('changed');
+    await access(mac.paths.plist);
+  });
+
+  it('never prints secrets from the mount log', async () => {
+    const token = `adk_${'0123456789abcdef'.repeat(4)}`;
+    const mac = await world({
+      job: 'stopped',
+      logLine: `upload failed: Bearer ${token} https://s.test/s/abc?sig=SECRETSIG#k=SECRETKEY ${'Q'.repeat(43)}`,
+      whoami: () => new Response('{"error":{"code":"unauthorized"}}', { status: 401 }),
+    });
+    const report = await runDoctor(mac.deps, { fix: true });
+    expect(byId(report)['background-mount']!.detail).toContain('upload failed');
+    expectNoSecrets(report, token, 'SECRETSIG', 'SECRETKEY', 'Q'.repeat(43));
+  });
+
+  it('reports a mount folder that does not answer and marks the run as stalled', async () => {
+    const mac = await world({ job: 'mounted', probe: 'timeout' });
+    const report = await runDoctor(mac.deps, { fix: true });
+    expect(byId(report)['mount-folder']).toMatchObject({ status: 'problem' });
+    expect(report.stalled).toBe(true);
+  });
+
+  it.each([
+    ['an HTML 401 from another service', new Response('<html>', { status: 401 }), 'did not answer'],
+    [
+      'Agent Drive rate limiting',
+      new Response('{"error":{"code":"rate_limited","message":"Slow down."}}', { status: 429 }),
+      'too many requests',
+    ],
+  ])('tells %s apart from a revoked key', async (_, response, words) => {
+    const mac = await world({ whoami: () => response });
+    const report = await runDoctor(mac.deps, { fix: true });
+    expect(byId(report)['api-key']!.detail).toContain(words);
+    expect(byId(report)['api-key']!.detail).not.toContain('revoked');
+  });
+
+  it('says the saved key belongs to another API instead of "no key saved"', async () => {
+    const mac = await world({
+      apiKey: false,
+      saved: { apiUrl: 'https://saved.test/api', apiKey: API_KEY },
+    });
+    mac.deps.requestedApiUrl = 'https://x.test/api';
+    const report = await runDoctor(mac.deps, { fix: true });
+    expect(byId(report)['api-key']!.detail).toContain('https://saved.test');
+    expectNoSecrets(report);
+  });
+
+  it('keeps the report shape when whoami returns malformed drive IDs', async () => {
+    const mac = await world({
+      whoami: () =>
+        new Response(
+          JSON.stringify({
+            accountId: 'a',
+            agentId: 'b',
+            keyId: 'c',
+            scopes: ['read'],
+            driveIds: [7],
+          }),
+          { status: 200 },
+        ),
+    });
+    const report = await runDoctor(mac.deps, { fix: true });
+    expect(byId(report)['api-key']!.status).toBe('problem');
+    expect(byId(report)['drive-key']).toBeDefined();
+  });
+
+  it.each([
+    ['?', 0],
+    ['=', 0],
+    ['+', 1],
+  ] as const)(
+    'does not call the extension on for pluginkit state %s (exit %s)',
+    async (state, code) => {
+      const mac = await world({ extension: state, pluginkitCode: code });
+      const report = await runDoctor(mac.deps, { fix: true });
+      expect(byId(report)['finder-extension']!.status).toBe('problem');
+      expect(mac.ran().filter((line) => / -e /u.test(line))).toEqual([]);
+    },
+  );
+
+  it('finds fusermount where the Linux helper looks for it', async () => {
+    const fixed = await world({
+      platform: 'linux',
+      linux: { fusermount: false, present: ['/bin/fusermount'] },
+    });
+    expect(byId(await runDoctor(fixed.deps, { fix: true }))['fusermount']!.status).toBe('ok');
+
+    const override = await world({ platform: 'linux' });
+    override.deps.env.FUSERMOUNT_PATH = '/opt/fuse/fusermount3';
+    const report = await runDoctor(override.deps, { fix: true });
+    expect(byId(report)['fusermount']!.status).toBe('problem');
+    expect(byId(report)['fusermount']!.detail).toContain('FUSERMOUNT_PATH');
   });
 
   it('runs only the account checks on other platforms', async () => {

@@ -293,6 +293,39 @@ export async function registerFinderExtension(app: string, deps: FinderSetupDeps
   return result?.code === 0;
 }
 
+/**
+ * The user's choice for the Finder extension, from the first column of `pluginkit -m`:
+ * `+` on, `-` off, blank the system default, `=` superseded by another copy, `?` unknown.
+ * `none` means macOS has not registered it; `error` that pluginkit itself failed.
+ */
+export type ExtensionElection =
+  | 'on'
+  | 'off'
+  | 'default'
+  | 'superseded'
+  | 'unknown'
+  | 'none'
+  | 'error';
+
+export async function extensionElection(deps: FinderSetupDeps): Promise<ExtensionElection> {
+  const result = await deps
+    .exec('/usr/bin/pluginkit', ['-m', '-i', EXTENSION_BUNDLE_ID])
+    .catch(() => undefined);
+  if (!result || result.code !== 0) return 'error';
+  const line = result.stdout.split('\n').find((entry) => entry.includes(EXTENSION_BUNDLE_ID));
+  if (line === undefined) return 'none';
+  const marker = /^([+\-=?!])?\s/u.exec(line)?.[1];
+  return marker === '+'
+    ? 'on'
+    : marker === '-'
+      ? 'off'
+      : marker === '='
+        ? 'superseded'
+        : marker === undefined
+          ? 'default'
+          : 'unknown';
+}
+
 export type FoundFinderApp =
   | { app: string; helper: string }
   /** An unverified copy in ~/Applications: it blocks the install target and is never replaced. */
@@ -346,8 +379,13 @@ export async function ensureFinderHelper(
   }
   const app = await installFinderApp(deps, signal);
   throwIfAborted(signal);
-  // Enable only a copy this CLI just installed, so a later user "off" choice is respected.
-  if ((await registerFinderExtension(app, deps)) && !signal?.aborted)
+  // Enable only a copy this CLI just installed, and only when macOS holds no choice for the
+  // extension yet: an earlier "off" survives reinstalling the app and is respected.
+  if (
+    (await registerFinderExtension(app, deps)) &&
+    !signal?.aborted &&
+    ['none', 'default'].includes(await extensionElection(deps))
+  )
     await deps
       .exec('/usr/bin/pluginkit', ['-e', 'use', '-i', EXTENSION_BUNDLE_ID])
       .catch(() => undefined);

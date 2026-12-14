@@ -884,9 +884,10 @@ Output: One line on stdout.
 Check why mounting or using Agent Drive does not work, and fix what is safe to fix.
 Checks the config, the API key (offline, revoked or wrong API URL), the saved drive keys, and the mount
 setup: on macOS the Finder app, its extension, the background mount and ~/AgentDrive; on Linux the FUSE
-helper, /dev/fuse and fusermount3. It installs or registers the Finder app, restarts a stopped background
-mount and removes a login item whose agent-drive install is gone. It never changes keys or deletes files;
-for a key problem it prints the command to run. Each network request gives up after 5 seconds.
+helper, /dev/fuse and fusermount3. It registers the Finder extension, restarts a stopped background mount
+that uses the credentials it just checked, and removes a login item whose agent-drive install is gone. It
+never changes keys, deletes files, or touches a launchd job it did not write; for a key problem or a missing
+Finder app it prints the command to run. Each network request gives up after 5 seconds.
 
 Options:
   --check           Only report; change nothing
