@@ -811,8 +811,11 @@ export class AgentDriveClient {
     return this.request<Page<Agent>>(this.pagePath('agents', limit, cursor));
   }
 
-  async listDrives(limit?: number, cursor?: string) {
-    return this.request<Page<Drive>>(this.pagePath('drives', limit, cursor));
+  async listDrives(limit?: number, cursor?: string, signal?: AbortSignal) {
+    return this.request<Page<Drive>>(
+      this.pagePath('drives', limit, cursor),
+      signal ? { signal } : {},
+    );
   }
 
   async listKeys(limit?: number, cursor?: string) {

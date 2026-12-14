@@ -1,7 +1,17 @@
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { access, lstat, mkdir, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises';
+import {
+  access,
+  lstat,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -111,11 +121,18 @@ function allowedDownloadUrl(url: URL) {
   );
 }
 
+/** Thrown when the mount is cancelled; callers end quietly. */
+export function throwIfAborted(signal: AbortSignal | undefined) {
+  if (signal?.aborted)
+    throw Object.assign(new Error('Agent Drive mount was cancelled.'), { name: 'AbortError' });
+}
+
 const OFFLINE =
   'Could not download Agent Drive for Finder; check your internet connection and run `agent-drive mount` again.';
 
-async function download(deps: FinderSetupDeps): Promise<Buffer> {
-  const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+async function download(deps: FinderSetupDeps, cancel?: AbortSignal): Promise<Buffer> {
+  const timeout = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+  const signal = cancel ? AbortSignal.any([cancel, timeout]) : timeout;
   let url = new URL((deps.release ?? FINDER_APP_RELEASE).url);
   for (let hop = 0; ; hop += 1) {
     if (!allowedDownloadUrl(url))
@@ -126,6 +143,7 @@ async function download(deps: FinderSetupDeps): Promise<Buffer> {
     try {
       response = await deps.fetch(url, { redirect: 'manual', signal });
     } catch {
+      throwIfAborted(cancel);
       throw new Error(OFFLINE);
     }
     if (response.status >= 300 && response.status < 400) {
@@ -160,6 +178,7 @@ async function download(deps: FinderSetupDeps): Promise<Buffer> {
     } catch (error) {
       await reader.cancel().catch(() => undefined);
       if (error === tooLarge) throw error;
+      throwIfAborted(cancel);
       throw new Error(OFFLINE);
     }
     return Buffer.concat(chunks, size);
@@ -173,10 +192,30 @@ function codeRequirement(identifier: string, teamId: string) {
 async function mustSucceed(deps: FinderSetupDeps, file: string, args: string[], message: string) {
   const result = await deps.exec(file, args);
   if (result.code !== 0) throw new Error(message);
+  return result;
+}
+
+/** Checks the app and its extension carry the pinned team's Developer ID signature. */
+async function signatureVerifies(app: string, teamId: string, deps: FinderSetupDeps) {
+  const appCheck = await deps.exec('/usr/bin/codesign', [
+    '--verify',
+    '--deep',
+    '--strict',
+    `-R=${codeRequirement(APP_BUNDLE_ID, teamId)}`,
+    app,
+  ]);
+  if (appCheck.code !== 0) return false;
+  const extension = await deps.exec('/usr/bin/codesign', [
+    '--verify',
+    '--strict',
+    `-R=${codeRequirement(EXTENSION_BUNDLE_ID, teamId)}`,
+    join(app, EXTENSION_IN_APP),
+  ]);
+  return extension.code === 0;
 }
 
 /** Downloads, verifies and installs the pinned app into ~/Applications. Returns the app path. */
-async function installFinderApp(deps: FinderSetupDeps): Promise<string> {
+async function installFinderApp(deps: FinderSetupDeps, signal?: AbortSignal): Promise<string> {
   const release = deps.release ?? FINDER_APP_RELEASE;
   const userApplications = join(deps.home, 'Applications');
   const target = join(userApplications, APP_NAME);
@@ -186,7 +225,8 @@ async function installFinderApp(deps: FinderSetupDeps): Promise<string> {
   await mkdir(caches, { recursive: true });
   const work = await mkdtemp(join(caches, 'agent-drive-finder-'));
   try {
-    const zip = await download(deps);
+    const zip = await download(deps, signal);
+    throwIfAborted(signal);
     if (createHash('sha256').update(zip).digest('hex') !== release.sha256)
       throw new Error(
         'The Agent Drive for Finder download did not match its pinned checksum; nothing was installed.',
@@ -207,37 +247,21 @@ async function installFinderApp(deps: FinderSetupDeps): Promise<string> {
       throw new Error(
         'The Agent Drive for Finder download did not contain Agent Drive.app; nothing was installed.',
       );
-    const badSignature =
-      'The downloaded Agent Drive.app is not signed by Agent Drive; nothing was installed.';
-    await mustSucceed(
-      deps,
-      '/usr/bin/codesign',
-      [
-        '--verify',
-        '--deep',
-        '--strict',
-        `-R=${codeRequirement(APP_BUNDLE_ID, release.teamId)}`,
-        staged,
-      ],
-      badSignature,
-    );
-    await mustSucceed(
-      deps,
-      '/usr/bin/codesign',
-      [
-        '--verify',
-        '--strict',
-        `-R=${codeRequirement(EXTENSION_BUNDLE_ID, release.teamId)}`,
-        join(staged, EXTENSION_IN_APP),
-      ],
-      badSignature,
-    );
-    await mustSucceed(
+    if (!(await signatureVerifies(staged, release.teamId, deps)))
+      throw new Error(
+        'The downloaded Agent Drive.app is not signed by Agent Drive; nothing was installed.',
+      );
+    const gatekeeper = await mustSucceed(
       deps,
       '/usr/sbin/spctl',
-      ['--assess', '--type', 'execute', staged],
+      ['--assess', '--type', 'execute', '-vv', staged],
       'macOS Gatekeeper rejected the downloaded Agent Drive.app; nothing was installed.',
     );
+    if (!/^source=Notarized Developer ID$/mu.test(`${gatekeeper.stdout}\n${gatekeeper.stderr}`))
+      throw new Error(
+        'The downloaded Agent Drive.app is not notarized by Apple; nothing was installed.',
+      );
+    throwIfAborted(signal);
     await mkdir(userApplications, { recursive: true });
     try {
       await rename(staged, target);
@@ -257,44 +281,62 @@ async function installFinderApp(deps: FinderSetupDeps): Promise<string> {
   }
 }
 
-/** Registers the bundled File Provider extension and elects it; best effort. */
+/** Registers the extension of a verified bundle with macOS; true when pluginkit accepted it. */
 async function registerExtension(app: string, deps: FinderSetupDeps) {
-  await deps.exec('/usr/bin/pluginkit', ['-a', join(app, EXTENSION_IN_APP)]).catch(() => undefined);
-  await deps
-    .exec('/usr/bin/pluginkit', ['-e', 'use', '-i', EXTENSION_BUNDLE_ID])
+  const result = await deps
+    .exec('/usr/bin/pluginkit', ['-a', join(app, EXTENSION_IN_APP)])
     .catch(() => undefined);
+  return result?.code === 0;
 }
 
 /**
- * Finds Agent Drive.app in /Applications or ~/Applications, installing the pinned, verified
- * release into ~/Applications when neither exists, and returns the Finder helper path.
+ * Finds a correctly signed Agent Drive.app in /Applications or ~/Applications, installing the
+ * pinned, verified release into ~/Applications when neither has one, and returns the Finder
+ * helper path. Existing bundles are verified at their real path and never modified.
  */
 export async function ensureFinderHelper(
   deps: FinderSetupDeps = defaultFinderSetupDeps(),
+  signal?: AbortSignal,
 ): Promise<string> {
-  for (const directory of [deps.systemApplications, join(deps.home, 'Applications')]) {
-    const app = join(directory, APP_NAME);
-    if (!(await exists(app))) continue;
-    const helper = join(app, HELPER_IN_APP);
-    const usable = await stat(helper)
-      .then((metadata) => metadata.isFile() && access(helper, constants.X_OK).then(() => true))
-      .catch(() => false);
-    if (!usable)
+  const teamId = (deps.release ?? FINDER_APP_RELEASE).teamId;
+  const userApplications = join(deps.home, 'Applications');
+  for (const directory of [deps.systemApplications, userApplications]) {
+    const candidate = join(directory, APP_NAME);
+    if (!(await exists(candidate))) continue;
+    const app = await realpath(candidate).catch(() => undefined);
+    const helper = app && join(app, HELPER_IN_APP);
+    const usable =
+      helper !== undefined &&
+      (await stat(helper)
+        .then((metadata) => metadata.isFile() && access(helper, constants.X_OK).then(() => true))
+        .catch(() => false)) &&
+      (await signatureVerifies(app!, teamId, deps));
+    throwIfAborted(signal);
+    if (usable) {
+      await registerExtension(app!, deps);
+      return helper;
+    }
+    // An unverified copy in ~/Applications blocks our install target; never replace it.
+    if (directory === userApplications)
       throw new Error(
-        `${tilde(app, deps.home)} is incomplete; move it to the Trash and run \`agent-drive mount\` again.`,
+        `${tilde(candidate, deps.home)} failed signature verification; remove it or set AGENT_DRIVE_FINDER_HELPER to use your own build.`,
       );
-    await registerExtension(app, deps);
-    return helper;
   }
-  const app = await installFinderApp(deps);
-  await registerExtension(app, deps);
+  const app = await installFinderApp(deps, signal);
+  throwIfAborted(signal);
+  // Enable only a copy this CLI just installed, so a later user "off" choice is respected.
+  if ((await registerExtension(app, deps)) && !signal?.aborted)
+    await deps
+      .exec('/usr/bin/pluginkit', ['-e', 'use', '-i', EXTENSION_BUNDLE_ID])
+      .catch(() => undefined);
+  throwIfAborted(signal);
   return join(app, HELPER_IN_APP);
 }
 
-/** Shows a mounted folder in Finder; best effort. */
+/** Shows a mounted folder in Finder (always Finder, never another app); best effort. */
 export async function revealInFinder(
   path: string,
   deps: FinderSetupDeps = defaultFinderSetupDeps(),
 ) {
-  await deps.exec('/usr/bin/open', [path]).catch(() => undefined);
+  await deps.exec('/usr/bin/open', ['-a', 'Finder', path]).catch(() => undefined);
 }

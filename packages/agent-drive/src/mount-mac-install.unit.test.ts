@@ -1,11 +1,22 @@
 import { createHash } from 'node:crypto';
-import { access, chmod, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import {
+  access,
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   FINDER_APP_RELEASE,
   ensureFinderHelper,
+  revealInFinder,
   type ExecResult,
   type FinderSetupDeps,
 } from './mount-mac-install.js';
@@ -33,7 +44,11 @@ async function makeApp(applications: string, helperSource = '#!/bin/sh\nexit 0\n
 
 type Fake = {
   signedTeam?: string;
+  /** App bundle paths (real paths) whose signature does not verify. */
+  unsigned?: string[];
   spctlCode?: number;
+  spctlSource?: string;
+  pluginkitAddCode?: number;
   sha256?: string;
   helperSource?: string;
   fetch?: FinderSetupDeps['fetch'];
@@ -54,9 +69,19 @@ async function fakeMac(fake: Fake = {}) {
     }
     if (file === '/usr/bin/codesign') {
       const signedBy = `certificate leaf[subject.OU] = "${fake.signedTeam ?? FINDER_APP_RELEASE.teamId}"`;
-      return { code: args.some((arg) => arg.includes(signedBy)) ? 0 : 3, stdout: '', stderr: '' };
+      const target = args.at(-1)!;
+      const unsigned = (fake.unsigned ?? []).some((app) => target.startsWith(app));
+      const ok = !unsigned && args.some((arg) => arg.includes(signedBy));
+      return { code: ok ? 0 : 3, stdout: '', stderr: '' };
     }
-    if (file === '/usr/sbin/spctl') return { code: fake.spctlCode ?? 0, stdout: '', stderr: '' };
+    if (file === '/usr/sbin/spctl')
+      return {
+        code: fake.spctlCode ?? 0,
+        stdout: '',
+        stderr: `${args.at(-1)}: accepted\nsource=${fake.spctlSource ?? 'Notarized Developer ID'}\n`,
+      };
+    if (file === '/usr/bin/pluginkit' && args[0] === '-a')
+      return { code: fake.pluginkitAddCode ?? 0, stdout: '', stderr: '' };
     return { code: 0, stdout: '', stderr: '' };
   });
   const fetch = vi.fn(
@@ -115,6 +140,16 @@ describe('Finder app self-setup', () => {
     expect(caches.filter((name) => name.startsWith('agent-drive-finder-'))).toEqual([]);
   });
 
+  it('reveals the mount with Finder itself, never the default handler', async () => {
+    const mac = await fakeMac();
+    await revealInFinder('/synthetic/mount', mac.deps);
+    expect(mac.exec).toHaveBeenCalledExactlyOnceWith('/usr/bin/open', [
+      '-a',
+      'Finder',
+      '/synthetic/mount',
+    ]);
+  });
+
   it('pins the real release values', () => {
     expect(FINDER_APP_RELEASE.url).toMatch(/^https:\/\/github\.com\//u);
     expect(FINDER_APP_RELEASE.sha256).toMatch(/^[0-9a-f]{64}$/u);
@@ -125,13 +160,103 @@ describe('Finder app self-setup', () => {
     const mac = await fakeMac();
     await makeApp(mac.systemApplications);
     const helper = await ensureFinderHelper(mac.deps);
-    expect(helper.startsWith(mac.systemApplications)).toBe(true);
+    expect(helper.startsWith(await realpath(mac.systemApplications))).toBe(true);
     expect(mac.fetch).not.toHaveBeenCalled();
     expect(mac.progress).not.toHaveBeenCalled();
-    expect(mac.exec.mock.calls.map(([file]) => file)).toEqual([
-      '/usr/bin/pluginkit',
-      '/usr/bin/pluginkit',
+    // Verified before use, then registered; never re-enabled on later mounts.
+    expect(mac.exec.mock.calls.map(([file, args]) => [file, args[0]])).toEqual([
+      ['/usr/bin/codesign', '--verify'],
+      ['/usr/bin/codesign', '--verify'],
+      ['/usr/bin/pluginkit', '-a'],
     ]);
+  });
+
+  it('does not use an unverified app in /Applications and installs a verified copy instead', async () => {
+    const mac = await fakeMac();
+    const foreign = await makeApp(mac.systemApplications);
+    const helper = await ensureFinderHelper({
+      ...mac.deps,
+      exec: async (file, args) =>
+        file === '/usr/bin/codesign' && args.at(-1)!.startsWith(await realpath(foreign))
+          ? { code: 3, stdout: '', stderr: '' }
+          : mac.exec(file, args),
+    });
+    expect(helper.startsWith(join(mac.home, 'Applications'))).toBe(true);
+    expect(mac.fetch).toHaveBeenCalled();
+    await access(join(foreign, 'Contents', 'MacOS', 'AgentDriveFinder'));
+  });
+
+  it('refuses an unverified app in ~/Applications without touching it', async () => {
+    const mac = await fakeMac();
+    const app = await makeApp(join(mac.home, 'Applications'));
+    mac.deps.exec = async (file, args) =>
+      file === '/usr/bin/codesign'
+        ? { code: 3, stdout: '', stderr: '' }
+        : { code: 0, stdout: '', stderr: '' };
+    await expect(ensureFinderHelper(mac.deps)).rejects.toThrow(
+      /^~\/Applications\/Agent Drive\.app failed signature verification; remove it or set AGENT_DRIVE_FINDER_HELPER to use your own build\.$/u,
+    );
+    expect(mac.fetch).not.toHaveBeenCalled();
+    await access(join(app, 'Contents', 'MacOS', 'AgentDriveFinder'));
+  });
+
+  it('verifies a symlinked bundle at its real path', async () => {
+    const mac = await fakeMac();
+    const elsewhere = await makeApp(join(mac.home, 'elsewhere'));
+    await mkdir(join(mac.home, 'Applications'));
+    await symlink(elsewhere, join(mac.home, 'Applications', 'Agent Drive.app'));
+    const real = await realpath(elsewhere);
+    const helper = await ensureFinderHelper(mac.deps);
+    expect(helper).toBe(join(real, 'Contents', 'MacOS', 'AgentDriveFinder'));
+    const verified = mac.exec.mock.calls.filter(([file]) => file === '/usr/bin/codesign');
+    expect(verified.map(([, args]) => args.at(-1)!.startsWith(real))).toEqual([true, true]);
+  });
+
+  it('does not enable the extension when registering it failed', async () => {
+    const mac = await fakeMac({ pluginkitAddCode: 1 });
+    await ensureFinderHelper(mac.deps);
+    expect(mac.exec.mock.calls.map(([file, args]) => [file, args[0]]).at(-1)).toEqual([
+      '/usr/bin/pluginkit',
+      '-a',
+    ]);
+  });
+
+  it('installs and enables nothing once the mount is cancelled during download', async () => {
+    const controller = new AbortController();
+    const mac = await fakeMac({
+      fetch: async (url) => {
+        if (String(url) === FINDER_APP_RELEASE.url)
+          return new Response(null, { status: 302, headers: { location: ASSET_URL } });
+        controller.abort('SIGINT');
+        return new Response(ZIP);
+      },
+    });
+    await expect(ensureFinderHelper(mac.deps, controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(mac.exec.mock.calls.some(([file]) => file === '/usr/bin/pluginkit')).toBe(false);
+    await assertNothingInstalled(mac.home);
+  });
+
+  it('passes the cancellation signal to the download', async () => {
+    const controller = new AbortController();
+    const mac = await fakeMac({
+      fetch: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init!.signal!.addEventListener('abort', () => reject(new Error('aborted')));
+          controller.abort('SIGTERM');
+        }),
+    });
+    await expect(ensureFinderHelper(mac.deps, controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await assertNothingInstalled(mac.home);
+  });
+
+  it('rejects an app that Gatekeeper accepts without notarization', async () => {
+    const mac = await fakeMac({ spctlSource: 'Developer ID' });
+    await expect(ensureFinderHelper(mac.deps)).rejects.toThrow(/not notarized by Apple/u);
+    await assertNothingInstalled(mac.home);
   });
 
   it('uses an app already in ~/Applications without downloading', async () => {
@@ -145,7 +270,7 @@ describe('Finder app self-setup', () => {
     const mac = await fakeMac();
     await mkdir(join(mac.home, 'Applications', 'Agent Drive.app'), { recursive: true });
     await expect(ensureFinderHelper(mac.deps)).rejects.toThrow(
-      /~\/Applications\/Agent Drive\.app is incomplete/u,
+      /~\/Applications\/Agent Drive\.app failed signature verification/u,
     );
     expect(mac.fetch).not.toHaveBeenCalled();
   });

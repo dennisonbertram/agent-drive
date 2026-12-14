@@ -267,13 +267,13 @@ recover any pending local edits.
 
 ### macOS requirements and unmounting
 
-macOS 13 or later is required. Run `agent-drive mount`; nothing else is needed. If `Agent Drive.app` is not in `/Applications` or `~/Applications`, the CLI downloads the pinned release, checks its SHA-256 checksum, Developer ID signature, team ID and Gatekeeper notarization, and installs it into `~/Applications`. It refuses to install anything that fails a check. It then registers and enables the Finder extension.
+macOS 13 or later is required. Run `agent-drive mount`; nothing else is needed. The CLI uses `Agent Drive.app` from `/Applications` or `~/Applications` only when its signature matches the official Agent Drive Developer ID. Otherwise it downloads the pinned release, checks its SHA-256 checksum, signature and team ID, requires Gatekeeper to report it as notarized, and installs it into `~/Applications`. It refuses to install anything that fails a check and never replaces an existing app. It registers the Finder extension on each mount and turns it on only right after installing it, so if you turn the extension off later, it stays off.
 
 If Finder shows "Agent Drive is not enabled", click Agent Drive in the sidebar and choose **Enable**. The CLI waits up to two minutes and continues by itself.
 
 After mounting, the CLI prints `Mounted <drive> at ~/AgentDrive` and opens the folder in Finder. Pass `--no-open` to skip opening Finder; it never opens when output is not a terminal or `CI` is set. The mount stays in the foreground. Press Ctrl+C once and wait for it to disconnect.
 
-A custom `MOUNTPOINT` must be an absolute path. Finder chooses the actual provider location under **Locations**. When the requested path differs and is free, the CLI creates a symlink there and removes only that link when the command exits. To use your own build of the app, set `AGENT_DRIVE_FINDER_HELPER` to the absolute path of its `Contents/MacOS/AgentDriveFinder`; see the [macOS build and signing instructions](https://github.com/dennisonbertram/agent-drive/blob/main/native/macos/README.md).
+A custom `MOUNTPOINT` must be an absolute path. Finder chooses the actual provider location under **Locations**. When the requested path differs and is free, the CLI creates a symlink there and removes only that link when the command exits. Development and QA builds are not signed with the official team, so the CLI refuses them; to use one, set `AGENT_DRIVE_FINDER_HELPER` to the absolute path of its `Contents/MacOS/AgentDriveFinder`. That path is trusted as given; see the [macOS build and signing instructions](https://github.com/dennisonbertram/agent-drive/blob/main/native/macos/README.md).
 
 ### Reads, saves, and recovery
 

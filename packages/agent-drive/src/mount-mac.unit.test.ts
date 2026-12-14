@@ -80,6 +80,133 @@ describe('macOS Finder mount bridge', () => {
     ).rejects.toThrow(/File Provider extension is disabled.*System Settings/u);
   }, 20_000);
 
+  /** A helper that fails with `diagnostic` until it has run `failures` times, then mounts. */
+  async function flakyHelper(directory: string, diagnostic: string, failures: number) {
+    const actualPath = join(directory, 'finder-root');
+    await mkdir(actualPath);
+    const attempts = join(directory, 'attempts');
+    const helper = await writeHelper(
+      directory,
+      `
+import { appendFileSync, readFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(attempts)}, 'x');
+if (readFileSync(${JSON.stringify(attempts)}, 'utf8').length <= ${failures}) {
+  process.stderr.write('Agent Drive Finder could not connect (${diagnostic}).\\n');
+  process.exit(1);
+}
+${waitForSignal}
+process.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, protocolVersion: 2 }) + '\\n');
+`,
+    );
+    vi.stubEnv('AGENT_DRIVE_FINDER_HELPER', helper);
+    return {
+      attempts: async () => (await readFile(attempts, 'utf8').catch(() => '')).length,
+    };
+  }
+
+  const noSetup = (progress = vi.fn()) => ({
+    fetch,
+    exec: vi.fn(async () => ({ code: 0, stdout: '', stderr: '' })),
+    home: '/nonexistent',
+    systemApplications: '/nonexistent',
+    progress,
+  });
+
+  it('waits through the FileProvider domain-disabled error (-2011) too', async () => {
+    const directory = await fixture();
+    const helper = await flakyHelper(
+      directory,
+      'file-provider-registration-failed [FileProviderErrorDomain:-2011]',
+      1,
+    );
+    const handle = await startMacMount({
+      driveId: 'synthetic-drive',
+      requestedMountpoint: join(directory, 'requested-mount'),
+      dispatch: async () => ({}),
+      enableRetryDelayMs: 10,
+      setup: noSetup(),
+    });
+    expect(await helper.attempts()).toBe(2);
+    await handle.close();
+  }, 20_000);
+
+  it.each([
+    [
+      -2002,
+      /^Finder helper exited.*: macOS is running Agent Drive\.app from a temporary location; move it to \/Applications or ~\/Applications and run `agent-drive mount` again\.$/u,
+    ],
+    [
+      -2003,
+      /^Finder helper exited.*: A different version of the Agent Drive extension is running; restart your Mac or reinstall Agent Drive\.app, then run `agent-drive mount` again\.$/u,
+    ],
+    [
+      -2004,
+      /^Finder helper exited.*: A different version of the Agent Drive extension is running; restart your Mac or reinstall Agent Drive\.app, then run `agent-drive mount` again\.$/u,
+    ],
+  ])(
+    'reports FileProvider error %i at once instead of waiting',
+    async (code, message) => {
+      const directory = await fixture();
+      const helper = await flakyHelper(
+        directory,
+        `file-provider-extension-unavailable [FileProviderErrorDomain:${code}]`,
+        5,
+      );
+      const progress = vi.fn();
+      await expect(
+        startMacMount({
+          driveId: 'synthetic-drive',
+          requestedMountpoint: join(directory, 'requested-mount'),
+          dispatch: async () => ({}),
+          enableRetryDelayMs: 10,
+          setup: noSetup(progress),
+        }),
+      ).rejects.toThrow(message);
+      expect(await helper.attempts()).toBe(1);
+      expect(progress).not.toHaveBeenCalled();
+    },
+    20_000,
+  );
+
+  it('stops quietly when cancelled during the Enable wait', async () => {
+    const directory = await fixture();
+    const helper = await flakyHelper(
+      directory,
+      'file-provider-domain-disabled-in-system-settings [bootstrap:5]',
+      100,
+    );
+    const controller = new AbortController();
+    const progress = vi.fn(() => controller.abort('SIGINT'));
+    await expect(
+      startMacMount({
+        driveId: 'synthetic-drive',
+        requestedMountpoint: join(directory, 'requested-mount'),
+        dispatch: async () => ({}),
+        signal: controller.signal,
+        enableRetryDelayMs: 50,
+        setup: noSetup(progress),
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(await helper.attempts()).toBe(1);
+  }, 20_000);
+
+  it('does not launch the helper once the mount is cancelled', async () => {
+    const directory = await fixture();
+    const helper = await flakyHelper(directory, 'unused', 0);
+    const controller = new AbortController();
+    controller.abort('SIGTERM');
+    await expect(
+      startMacMount({
+        driveId: 'synthetic-drive',
+        requestedMountpoint: join(directory, 'requested-mount'),
+        dispatch: async () => ({}),
+        signal: controller.signal,
+        setup: noSetup(),
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(await helper.attempts()).toBe(0);
+  }, 20_000);
+
   it('waits for the user to turn the extension on, then mounts by itself', async () => {
     const directory = await fixture();
     const actualPath = join(directory, 'finder-root');
@@ -126,6 +253,8 @@ process.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, proto
     const zip = Buffer.from('synthetic zip');
     const helperSource = `#!${process.execPath}\n${waitForSignal}\nprocess.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, protocolVersion: 2 }) + '\\n');\n`;
     const exec = vi.fn(async (file: string, args: string[]) => {
+      if (file === '/usr/sbin/spctl')
+        return { code: 0, stdout: '', stderr: 'accepted\nsource=Notarized Developer ID\n' };
       if (file === '/usr/bin/ditto') {
         const macos = join(args[3]!, 'Agent Drive.app', 'Contents', 'MacOS');
         await mkdir(macos, { recursive: true });

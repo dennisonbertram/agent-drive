@@ -308,9 +308,12 @@ async function sealSavedConnectionAfterKeyChange() {
 }
 
 /** Drive names by canonical id for messages; empty when the key cannot list drives. */
-async function driveNames(client: AgentDriveClient): Promise<Map<string, string>> {
+async function driveNames(
+  client: AgentDriveClient,
+  signal: AbortSignal = AbortSignal.timeout(2_000),
+): Promise<Map<string, string>> {
   try {
-    const page = await client.listDrives(100);
+    const page = await client.listDrives(100, undefined, signal);
     return new Map(page.items.map((drive) => [canonicalDriveId(drive.id), drive.name]));
   } catch {
     return new Map();
@@ -2120,29 +2123,39 @@ async function run(command: string, raw: string[]) {
           capabilities: mountCapabilities,
         });
         try {
-          if (controller.signal.aborted) return;
           const { startMacMount } = await import('./mount-mac.js');
-          const mount = await startMacMount({
-            driveId,
-            requestedMountpoint: mountPoint,
-            dispatch: bridge.request,
-            signal: controller.signal,
-          });
-          closeMacMount = () => mount.close();
-          if (controller.signal.aborted) await closeMacMount();
-          else {
-            const name = (await driveNames(client)).get(driveId) ?? driveId;
-            const home = homedir();
-            const shown = mountPoint.startsWith(`${home}/`)
-              ? `~${mountPoint.slice(home.length)}`
-              : mountPoint;
-            process.stdout.write(`Mounted ${name} at ${shown}\n`);
-            if (process.stdout.isTTY && !args.values['no-open'] && !process.env.CI) {
-              const { revealInFinder } = await import('./mount-mac-install.js');
-              await revealInFinder(mountPoint);
+          // A Ctrl-C during setup or the Enable wait ends quietly with the signal's exit status.
+          const mount = controller.signal.aborted
+            ? undefined
+            : await startMacMount({
+                driveId,
+                requestedMountpoint: mountPoint,
+                dispatch: bridge.request,
+                signal: controller.signal,
+              }).catch((error: unknown) => {
+                if (controller.signal.aborted) return undefined;
+                throw error;
+              });
+          if (mount) {
+            closeMacMount = () => mount.close();
+            if (controller.signal.aborted) await closeMacMount();
+            else {
+              const lookup = AbortSignal.any([controller.signal, AbortSignal.timeout(2_000)]);
+              const name = (await driveNames(client, lookup)).get(driveId) ?? driveId;
+              if (!controller.signal.aborted) {
+                const home = homedir();
+                const shown = mountPoint.startsWith(`${home}/`)
+                  ? `~${mountPoint.slice(home.length)}`
+                  : mountPoint;
+                process.stdout.write(`Mounted ${name} at ${shown}\n`);
+                if (process.stdout.isTTY && !args.values['no-open'] && !process.env.CI) {
+                  const { revealInFinder } = await import('./mount-mac-install.js');
+                  await revealInFinder(mount.actualPath);
+                }
+              }
             }
+            await mount.waitForExit();
           }
-          await mount.waitForExit();
         } finally {
           try {
             await closeMacMount?.();

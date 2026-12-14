@@ -9,6 +9,7 @@ import {
   childEnvironment,
   defaultFinderSetupDeps,
   ensureFinderHelper,
+  throwIfAborted,
   type FinderSetupDeps,
 } from './mount-mac-install.js';
 
@@ -57,21 +58,40 @@ const SAFE_HELPER_STARTUP_DIAGNOSTICS = new Map<string, string>([
     'file-provider-server-unreachable [FileProviderErrorDomain:-1004]',
     'macOS cannot reach the Agent Drive File Provider. Check the extension in System Settings and retry.',
   ],
-  ...([-2001, -2002, -2003, -2004, -2014] as const).map(
+  ...([-2001, -2014] as const).map(
     (code) =>
       [
         `file-provider-extension-unavailable [FileProviderErrorDomain:${code}]`,
         'macOS could not start the Agent Drive File Provider extension. Enable it in System Settings, then retry.',
       ] as [string, string],
   ),
+  [
+    'file-provider-registration-failed [FileProviderErrorDomain:-2011]',
+    'The Agent Drive File Provider extension is disabled. Enable it in System Settings, then retry.',
+  ],
+  [
+    'file-provider-extension-unavailable [FileProviderErrorDomain:-2002]',
+    'macOS is running Agent Drive.app from a temporary location; move it to /Applications or ~/Applications and run `agent-drive mount` again.',
+  ],
+  ...([-2003, -2004] as const).map(
+    (code) =>
+      [
+        `file-provider-extension-unavailable [FileProviderErrorDomain:${code}]`,
+        'A different version of the Agent Drive extension is running; restart your Mac or reinstall Agent Drive.app, then run `agent-drive mount` again.',
+      ] as [string, string],
+  ),
 ]);
 
-/** Startup states the user fixes by turning the extension on; the mount retries meanwhile. */
+/**
+ * Startup states that clear by themselves or once the user clicks Enable: a disabled domain
+ * (the helper's own check, or FileProvider -2011) and an extension macOS has not yet
+ * discovered after install (-2001, -2014). The mount retries meanwhile.
+ */
 const WAIT_FOR_ENABLE_DIAGNOSTICS = new Set([
   'file-provider-domain-disabled-in-system-settings [bootstrap:5]',
-  ...[-2001, -2002, -2003, -2004, -2014].map(
-    (code) => `file-provider-extension-unavailable [FileProviderErrorDomain:${code}]`,
-  ),
+  'file-provider-registration-failed [FileProviderErrorDomain:-2011]',
+  'file-provider-extension-unavailable [FileProviderErrorDomain:-2001]',
+  'file-provider-extension-unavailable [FileProviderErrorDomain:-2014]',
 ]);
 const ENABLE_WAIT_MS = 120_000;
 const ENABLE_RETRY_DELAY_MS = 2_000;
@@ -91,7 +111,7 @@ export type StartMacMountOptions = {
   driveId: string;
   requestedMountpoint: string;
   dispatch(request: unknown, signal?: AbortSignal): Promise<unknown>;
-  /** Stops waiting for the user to enable the extension. */
+  /** Cancels setup, the Enable wait and helper launch; rejects with an AbortError. */
   signal?: AbortSignal;
   setup?: FinderSetupDeps;
   enableWaitMs?: number;
@@ -412,9 +432,9 @@ async function prepareAlias(
   }
 }
 
-async function readHelperPath(setup: FinderSetupDeps): Promise<string> {
+async function readHelperPath(setup: FinderSetupDeps, signal?: AbortSignal): Promise<string> {
   const configured = process.env.AGENT_DRIVE_FINDER_HELPER;
-  if (configured === undefined) return await ensureFinderHelper(setup);
+  if (configured === undefined) return await ensureFinderHelper(setup, signal);
   const helper = configured;
   if (!isAbsolute(helper)) throw new Error('Finder helper override must be an absolute path');
   const normalized = resolve(helper);
@@ -560,27 +580,24 @@ export async function startMacMount(options: StartMacMountOptions): Promise<MacM
     throw new Error('Requested mountpoint must be absolute');
   const requestedPath = resolve(options.requestedMountpoint);
   const setup = options.setup ?? defaultFinderSetupDeps();
-  const helper = await readHelperPath(setup);
+  const helper = await readHelperPath(setup, options.signal);
   // A fresh install starts with the extension off; keep retrying (bounded) while the user turns it on.
   const deadline = Date.now() + (options.enableWaitMs ?? ENABLE_WAIT_MS);
   let prompted = false;
   for (;;) {
+    throwIfAborted(options.signal);
     try {
       return await startHelper(options, requestedPath, helper);
     } catch (error) {
+      throwIfAborted(options.signal);
       if (!isRecord(error) || error.waitForEnable !== true || Date.now() >= deadline) throw error;
-      if (options.signal?.aborted) throw error;
       if (!prompted) {
         prompted = true;
         setup.progress(ENABLE_PROMPT);
       }
-      try {
-        await delay(options.enableRetryDelayMs ?? ENABLE_RETRY_DELAY_MS, undefined, {
-          signal: options.signal,
-        });
-      } catch {
-        throw error;
-      }
+      await delay(options.enableRetryDelayMs ?? ENABLE_RETRY_DELAY_MS, undefined, {
+        signal: options.signal,
+      }).catch(() => throwIfAborted(options.signal));
     }
   }
 }
