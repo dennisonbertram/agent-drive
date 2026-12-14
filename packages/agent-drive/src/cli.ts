@@ -2,7 +2,7 @@
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readFile, realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +37,7 @@ import {
   DEFAULT_API_URL,
   driveKeyEnvironmentName,
   driveRecordEntry,
+  isValidDriveKey,
   isValidKeyBackup,
   keysForOrigin,
   machineName,
@@ -1665,7 +1666,8 @@ async function run(command: string, raw: string[]) {
         args,
         ['name', 'drive', 'read-only', 'no-open', 'api', 'key-file', 'foreground', 'limit-rate'],
         {
-          singleDrive: true,
+          // macOS mounts several drives into one Finder location; Linux mounts one.
+          singleDrive: process.platform !== 'darwin',
           helpTopic: 'mount',
         },
       );
@@ -2111,8 +2113,16 @@ async function run(command: string, raw: string[]) {
     uploadRateLimiter: limiter,
   });
   if (command === 'mount') {
-    if (!args.values.drive?.length && !defaultDrive) {
-      const origin = originOf(connection.apiUrl);
+    // macOS shows every drive (or the --drive ones) as folders of one Finder location; Linux and
+    // registry mounts keep one drive per mountpoint.
+    const allDrives = process.platform === 'darwin' && registryMount === undefined;
+    const origin = originOf(connection.apiUrl);
+    const savedDriveIds = (config: AgentDriveConfig) =>
+      Object.keys(origin ? keysForOrigin(config, origin) : {}).map(canonicalDriveId);
+    const selectedDrives = args.values.drive?.length
+      ? [...new Set(args.values.drive.map(canonicalDriveId))]
+      : undefined;
+    if (!allDrives && !args.values.drive?.length && !defaultDrive) {
       const ids = Object.keys(connection.config.driveKeys ?? {}).filter(
         (id) => driveRecordEntry(connection.config.driveKeyOrigins, id) === origin,
       );
@@ -2125,7 +2135,12 @@ async function run(command: string, raw: string[]) {
         );
       }
     }
-    const driveId = requiredDrive(args);
+    // The one drive of a one-drive mount; an all-drives mount resolves its drives later.
+    const driveId = allDrives
+      ? selectedDrives?.length === 1
+        ? selectedDrives[0]!
+        : (defaultDrive ?? '')
+      : requiredDrive(args);
     const mountPoint =
       registryMount?.mountpoint ??
       (macDefaultMountpoint ? join(homedir(), 'AgentDrive') : args.positionals[0]!);
@@ -2150,7 +2165,11 @@ async function run(command: string, raw: string[]) {
     if (mountIdentity.driveIds === null && !mountIdentity.scopes.includes('manage')) {
       throw new Error('The mount drive permissions returned by the API are invalid.');
     }
-    if (mountIdentity.driveIds !== null && !mountIdentity.driveIds.includes(driveId)) {
+    const checkedDrives = allDrives ? (selectedDrives ?? []) : [driveId];
+    if (
+      mountIdentity.driveIds !== null &&
+      checkedDrives.some((id) => !mountIdentity.driveIds!.includes(id))
+    ) {
       throw new Error(
         'This API key is not scoped to the selected drive. Use a key with read access to the selected drive.',
       );
@@ -2170,6 +2189,40 @@ async function run(command: string, raw: string[]) {
     )
       throw new Error('The mount write-path permissions returned by the API are invalid.');
     mountPreflightDone = true;
+    /** Removes the older per-drive Finder locations once the one location is mounted. */
+    const tidyOldFinderLocations = async (helper?: string) => {
+      if (!allDrives) return;
+      try {
+        const drivesModule = await import('./mount-drives.js');
+        const helperPath =
+          helper ??
+          process.env.AGENT_DRIVE_FINDER_HELPER ??
+          (await (await import('./mount-mac-install.js')).ensureFinderHelper());
+        // An old location stays while its drive still has uploads waiting in a journal; a
+        // journal that cannot be tied to a drive keeps every old location.
+        const known = new Set(
+          [
+            ...Object.keys(connection.config.driveKeys ?? {}),
+            ...(mountIdentity.driveIds ?? []),
+          ].map(canonicalDriveId),
+        );
+        const pending = await drivesModule.pendingWriteback(
+          join(dirname(configPath()), 'mount-writeback'),
+          (id) => client.writebackScopeId(id),
+          known,
+        );
+        const report = await drivesModule.tidyLegacyFinderLocations({
+          helper: helperPath,
+          ...pending,
+        });
+        if (!report) return;
+        const names = report.keptForPendingUploads.length ? await driveNames(client) : undefined;
+        for (const line of drivesModule.describeTidyReport(report, names))
+          process.stdout.write(`${line}\n`);
+      } catch {
+        // Best effort: old locations stay until the next mount.
+      }
+    };
     // On a Mac terminal, hand the mount to a LaunchAgent so it outlives the terminal and returns
     // at login. --foreground, scripts (no TTY), CI and the job itself keep the blocking mount.
     if (
@@ -2185,17 +2238,25 @@ async function run(command: string, raw: string[]) {
       const { requireSavedAuthorization } = await import('./mount-registry.js');
       // The job reads only the saved config, so a key from the environment or --key-file would
       // mount with different credentials than the ones just checked.
+      const jobDrives = selectedDrives ?? savedDriveIds(connection.config);
       const explicitKey =
         args.values['key-file'] !== undefined ||
         Boolean(process.env.AGENT_DRIVE_API_KEY) ||
         Boolean(process.env.AGENT_DRIVE_KEY) ||
-        Boolean(process.env[driveKeyEnvironmentName(driveId)]);
+        jobDrives.some((id) => Boolean(process.env[driveKeyEnvironmentName(id)]));
       const savedAuthorization =
         !explicitKey &&
-        (await requireSavedAuthorization({ driveId, apiUrl: connection.apiUrl }).then(
-          () => true,
-          () => false,
-        ));
+        jobDrives.length > 0 &&
+        (
+          await Promise.all(
+            jobDrives.map((id) =>
+              requireSavedAuthorization({ driveId: id, apiUrl: connection.apiUrl }).then(
+                () => true,
+                () => false,
+              ),
+            ),
+          )
+        ).every(Boolean);
       // A login item must not point at a folder under wherever this terminal happened to be.
       if (!isAbsolute(mountPoint)) throw new Error('Requested mountpoint must be absolute');
       const reason =
@@ -2215,8 +2276,9 @@ async function run(command: string, raw: string[]) {
         const onSetupSigterm = () => setupAbort.abort('SIGTERM');
         process.on('SIGINT', onSetupSigint);
         process.on('SIGTERM', onSetupSigterm);
+        let helper: string;
         try {
-          await ensureFinderHelper(undefined, setupAbort.signal);
+          helper = await ensureFinderHelper(undefined, setupAbort.signal);
         } catch (error) {
           if (!setupAbort.signal.aborted) throw error;
           process.exitCode = setupAbort.signal.reason === 'SIGINT' ? 130 : 143;
@@ -2232,8 +2294,8 @@ async function run(command: string, raw: string[]) {
               cliPath,
               'mount',
               resolve(mountPoint),
-              '--drive',
-              driveId,
+              // No --drive: the job shows every drive, including ones added later.
+              ...(selectedDrives ?? []).flatMap((id) => ['--drive', id]),
               // Only the origin: the client ignores the path, and a query could carry secrets.
               '--api',
               originOf(connection.apiUrl)!,
@@ -2251,12 +2313,11 @@ async function run(command: string, raw: string[]) {
           process.exitCode = 1;
           return;
         }
-        const home = homedir();
         const target = resolve(mountPoint);
-        const shown = target.startsWith(`${home}/`) ? `~${target.slice(home.length)}` : target;
         process.stdout.write(
-          `Mounted ${result.driveName} at ${shown}. It stays mounted after you close this terminal and at login.\n`,
+          `${result.summary} It stays mounted after you close this terminal and at login.\n`,
         );
+        await tidyOldFinderLocations(helper);
         if (!args.values['no-open']) await revealInFinder(target);
         return;
       }
@@ -2283,13 +2344,14 @@ async function run(command: string, raw: string[]) {
     // Finder's Trash lists soft-deleted files and puts them back, so it needs a key that can
     // delete (which already implies write). Only the macOS File Provider uses it, and only
     // against a server whose trash listing supports a version-pinned restore (probed once).
-    const trashEnabled =
-      process.platform === 'darwin' &&
-      deleteEnabled &&
-      (await client.listTrash(driveId, 1).then(
+    // In the one location every drive is probed on its own (see mountAllDrives).
+    const probeTrash = (id: string, probeClient: AgentDriveClient = client) =>
+      probeClient.listTrash(id, 1).then(
         (page) => page.pinnedRestore === true,
         () => false,
-      ));
+      );
+    const trashPossible = process.platform === 'darwin' && deleteEnabled;
+    const trashEnabled = trashPossible && !allDrives && (await probeTrash(driveId));
     const mountCapabilities = {
       readOnly: !writeEnabled,
       write: writeEnabled,
@@ -2321,32 +2383,229 @@ async function run(command: string, raw: string[]) {
     const onSigterm = () => onSignal('SIGTERM');
     process.on('SIGINT', onSigint);
     process.on('SIGTERM', onSigterm);
+    const shownMountpoint = mountPoint.startsWith(`${homedir()}/`)
+      ? `~${mountPoint.slice(homedir().length)}`
+      : mountPoint;
+    /** One Finder location with a folder per drive; false when Agent Drive.app is too old for it. */
+    const mountAllDrives = async (): Promise<boolean> => {
+      const { startMacMount } = await import('./mount-mac.js');
+      const drivesModule = await import('./mount-drives.js');
+      const job = process.env.AGENT_DRIVE_MOUNT_JOB === '1';
+      const keys = new Map<string, string>();
+      let preflightIdentity: { driveIds: string[] | null } | undefined = mountIdentity;
+      // --key-file and AGENT_DRIVE_KEY hold one drive's key: they pin the mount to that one
+      // drive, so new uploads are never encrypted with a different key.
+      let shownDrives = selectedDrives;
+      if (args.values['key-file'] !== undefined || process.env.AGENT_DRIVE_KEY) {
+        shownDrives ??= savedDriveIds(connection.config);
+        if (shownDrives.length !== 1)
+          throw Object.assign(
+            new Error(
+              '--key-file and AGENT_DRIVE_KEY hold the key of one drive; add --drive ID to say which drive.',
+            ),
+            { permanent: true },
+          );
+      }
+      let revoked: unknown;
+      const driveClient = new AgentDriveClient({
+        apiUrl: connection.apiUrl,
+        apiKey: connection.apiKey,
+        machine: machineName(),
+        driveKey: (id) => keys.get(canonicalDriveId(id)),
+        // Every drive's uploads share the one --limit-rate cap.
+        ...(limiter ? { uploadRateLimiter: limiter } : {}),
+      });
+      // The saved config is read again at each refresh: a drive saved later shows up, and a
+      // drive whose key was removed disappears. A failed read keeps the last list.
+      const usableDriveIds = async () => {
+        const config = (await resolveConnection(args.values.api)).config;
+        const saved = origin ? keysForOrigin(config, origin) : {};
+        const usable: string[] = [];
+        for (const id of shownDrives ?? Object.keys(saved).map(canonicalDriveId)) {
+          const key =
+            shownDrives?.length === 1
+              ? await resolveDriveKey(id, connection.apiUrl, args.values['key-file'], config)
+              : process.env[driveKeyEnvironmentName(id)]?.trim() || driveRecordEntry(saved, id);
+          if (key && isValidDriveKey(key)) {
+            keys.set(id, key);
+            usable.push(id);
+          }
+        }
+        return usable;
+      };
+      let mount: Awaited<ReturnType<typeof startMacMount>> | undefined;
+      const record = async (drives: { id: string; name: string }[]) => {
+        if (!job || !mount) return;
+        const mountpoint = mount.requestedPath;
+        await (
+          await import('./mount-mac-service.js')
+        ).recordMountState(homedir(), {
+          mountpoint,
+          actualPath: mount.actualPath,
+          ...(mount.createdAlias ? { created: mount.createdAlias } : {}),
+          drives: drives.map((drive) => ({ ...drive, path: join(mountpoint, drive.name) })),
+        });
+      };
+      const router = drivesModule.createDriveRouter({
+        loadDrives: () => {
+          // The first load reuses the identity checked above; refreshes fetch it again.
+          const identity = preflightIdentity;
+          preflightIdentity = undefined;
+          return drivesModule.loadMountDrives({
+            client: driveClient,
+            driveIds: usableDriveIds,
+            namesPath: join(dirname(configPath()), 'mount-drive-names.json'),
+            ...(identity ? { identity } : {}),
+          });
+        },
+        openBridge: (id, capabilities) =>
+          createMountBridge(driveClient, id, { signal: controller.signal, capabilities }),
+        capabilities: mountCapabilities,
+        // Finder's Trash per drive: on only where that drive's server restores a pinned version.
+        driveCapabilities: async (id) =>
+          trashPossible && (await probeTrash(id, driveClient))
+            ? {
+                ...mountCapabilities,
+                trash: true,
+                ops: [...mountCapabilities.ops, 'trash', 'restore'],
+              }
+            : mountCapabilities,
+        onChange: (drives) => {
+          // The sandboxed Finder app cannot poll the CLI; it refreshes when told on its stdin.
+          mount?.refreshFinder();
+          void record(drives).catch(() => undefined);
+        },
+        onRevoked: (error) => {
+          revoked = error;
+          void closeMacMount?.();
+        },
+        onDropped: (id) => keys.delete(id),
+      });
+      const revokedError = () =>
+        Object.assign(
+          new Error(
+            'The API key no longer has access to these drives, so they were unmounted. Run `agent-drive login`, then `agent-drive mount`.',
+          ),
+          { permanent: true },
+        );
+      let refreshTimer: NodeJS.Timeout | undefined;
+      try {
+        const drives = await router.drives();
+        if (revoked) throw revokedError();
+        if (!drives.length)
+          throw Object.assign(
+            new Error(
+              `No drive key for ${origin ?? connection.apiUrl} is saved on this Mac. Save one with \`agent-drive login\`, or mount a drive with --drive ID.`,
+            ),
+            { permanent: true },
+          );
+        try {
+          // A Ctrl-C during setup or the Enable wait ends quietly with the signal's exit status.
+          mount = controller.signal.aborted
+            ? undefined
+            : await startMacMount({
+                allDrives: true,
+                requestedMountpoint: mountPoint,
+                dispatch: router.request,
+                signal: controller.signal,
+              });
+        } catch (error) {
+          if (controller.signal.aborted) return true;
+          if ((error as { code?: unknown }).code === 'EFINDERAPPOLD') return false;
+          throw error;
+        }
+        if (!mount) return true;
+        const started = mount;
+        closeMacMount = () => started.close();
+        if (controller.signal.aborted) {
+          await closeMacMount();
+          return true;
+        }
+        // The helper accepted the mount: only now do bridges start (and recover journals).
+        router.activate();
+        refreshTimer = setInterval(() => void router.drives().catch(() => undefined), 60_000);
+        refreshTimer.unref();
+        // Before "Mounted": `mount status` and `unmount` rely on this record.
+        await record(drives);
+        process.stdout.write(
+          `${drivesModule.formatMountedLine(
+            drives.map((drive) => drive.name),
+            shownMountpoint,
+          )}\n`,
+        );
+        if (process.stdout.isTTY && !args.values['no-open'] && !process.env.CI) {
+          const { revealInFinder } = await import('./mount-mac-install.js');
+          await revealInFinder(started.actualPath);
+        }
+        // Only in a terminal: the background job leaves this to the `mount` that started it.
+        if (!job && process.stdout.isTTY && !process.env.CI) await tidyOldFinderLocations();
+        const exit = await started.waitForExit();
+        if (revoked) throw revokedError();
+        // A helper crash must fail the command so the background job is restarted.
+        if (!controller.signal.aborted && (exit.signal !== null || exit.code !== 0))
+          throw new Error(
+            `The Finder helper stopped unexpectedly (${exit.signal ?? `exit code ${exit.code}`}).`,
+          );
+        return true;
+      } finally {
+        clearInterval(refreshTimer);
+        try {
+          await closeMacMount?.();
+        } finally {
+          await router.close();
+        }
+      }
+    };
+    /** With an Agent Drive.app too old for one location, mount one drive the older way. */
+    const fallbackDrive = async () => {
+      const { FINDER_APP_SINGLE_MOUNT_VERSION } = await import('./mount-mac-install.js');
+      const candidates = selectedDrives ?? savedDriveIds(connection.config);
+      const update = `Agent Drive.app is older than ${FINDER_APP_SINGLE_MOUNT_VERSION}, so it shows each drive as its own Finder location; update the app to see every drive in one place`;
+      if (candidates.length !== 1) {
+        const names = await driveNames(client);
+        throw Object.assign(
+          new Error(
+            `${update}, or add --drive with one of: ${candidates
+              .map((id) => (names.get(id) ? `${id} (${names.get(id)})` : id))
+              .join(', ')}.`,
+          ),
+          { permanent: true },
+        );
+      }
+      process.stderr.write(`${update}.\n`);
+      return candidates[0]!;
+    };
     try {
       if (process.platform === 'darwin') {
-        const bridge = await createMountBridge(client, driveId, {
-          signal: controller.signal,
-          capabilities: mountCapabilities,
-        });
+        let oneDrive = allDrives ? undefined : driveId;
+        if (allDrives && !(await mountAllDrives())) oneDrive = await fallbackDrive();
+        const bridge = oneDrive
+          ? await createMountBridge(client, oneDrive, {
+              signal: controller.signal,
+              capabilities: mountCapabilities,
+            })
+          : undefined;
         try {
           const { startMacMount } = await import('./mount-mac.js');
           // A Ctrl-C during setup or the Enable wait ends quietly with the signal's exit status.
-          const mount = controller.signal.aborted
-            ? undefined
-            : await startMacMount({
-                driveId,
-                requestedMountpoint: mountPoint,
-                dispatch: bridge.request,
-                signal: controller.signal,
-              }).catch((error: unknown) => {
-                if (controller.signal.aborted) return undefined;
-                throw error;
-              });
+          const mount =
+            controller.signal.aborted || !bridge || !oneDrive
+              ? undefined
+              : await startMacMount({
+                  driveId: oneDrive,
+                  requestedMountpoint: mountPoint,
+                  dispatch: bridge.request,
+                  signal: controller.signal,
+                }).catch((error: unknown) => {
+                  if (controller.signal.aborted) return undefined;
+                  throw error;
+                });
           if (mount) {
             closeMacMount = () => mount.close();
             if (controller.signal.aborted) await closeMacMount();
             else {
               const lookup = AbortSignal.any([controller.signal, AbortSignal.timeout(2_000)]);
-              const name = (await driveNames(client, lookup)).get(driveId) ?? driveId;
+              const name = (await driveNames(client, lookup)).get(oneDrive!) ?? oneDrive!;
               if (!controller.signal.aborted && process.env.AGENT_DRIVE_MOUNT_JOB === '1')
                 // Before "Mounted": `mount status` and `unmount` rely on this record.
                 await (
@@ -2355,13 +2614,11 @@ async function run(command: string, raw: string[]) {
                   mountpoint: mount.requestedPath,
                   actualPath: mount.actualPath,
                   ...(mount.createdAlias ? { created: mount.createdAlias } : {}),
+                  // One drive in its own location: the drive's folder is the mountpoint.
+                  drives: [{ id: oneDrive!, name, path: mount.requestedPath }],
                 });
               if (!controller.signal.aborted) {
-                const home = homedir();
-                const shown = mountPoint.startsWith(`${home}/`)
-                  ? `~${mountPoint.slice(home.length)}`
-                  : mountPoint;
-                process.stdout.write(`Mounted ${name} at ${shown}\n`);
+                process.stdout.write(`Mounted ${name} at ${shownMountpoint}\n`);
                 if (process.stdout.isTTY && !args.values['no-open'] && !process.env.CI) {
                   const { revealInFinder } = await import('./mount-mac-install.js');
                   await revealInFinder(mount.actualPath);
@@ -2379,7 +2636,7 @@ async function run(command: string, raw: string[]) {
           try {
             await closeMacMount?.();
           } finally {
-            await bridge.close();
+            await bridge?.close();
           }
         }
       } else {

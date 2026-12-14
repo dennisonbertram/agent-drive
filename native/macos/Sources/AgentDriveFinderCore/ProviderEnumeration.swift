@@ -36,6 +36,25 @@ private struct PendingEnumerationPass {
     var pageCount: Int = 0
 }
 
+/// The last published snapshot and anchor per folder, shared by every enumerator the extension
+/// creates for it. macOS recreates enumerators often; without this each new one would start at
+/// `initial` and expire the anchor macOS holds, forcing a full rescan every time.
+public final class EnumerationStateCache: @unchecked Sendable {
+    private let lock = NSLock()
+    // ponytail: unbounded per enumerated folder for the extension's lifetime; add LRU if it grows.
+    private var states: [String: (snapshot: [String: FileProviderItem], anchor: Data)] = [:]
+
+    public init() {}
+
+    func state(for key: String) -> (snapshot: [String: FileProviderItem], anchor: Data)? {
+        lock.withLock { states[key] }
+    }
+
+    func publish(_ key: String, snapshot: [String: FileProviderItem], anchor: Data) {
+        lock.withLock { states[key] = (snapshot, anchor) }
+    }
+}
+
 public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable {
     private let path: String?
     private let connectionState: ProviderConnectionState
@@ -44,6 +63,11 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
     /// Enumerates Finder's Trash (soft-deleted files) instead of a directory.
     private let listsTrash: Bool
     private let onFilesRemoved: @Sendable () -> Void
+    private let stateCache: EnumerationStateCache?
+    private static let workingSetKey = "\u{0}working-set"
+    private static let trashKey = "\u{0}trash"
+    /// This enumerator's entry in the shared state cache.
+    private var cacheKey: String { listsTrash ? Self.trashKey : (path ?? Self.workingSetKey) }
     private let lock = NSLock()
     private var publishedSnapshot: [String: FileProviderItem] = [:]
     private var publishedAnchor: Data = ProviderEnumerationState.initialSyncAnchor
@@ -57,7 +81,8 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         identityStore: ItemIdentityStore,
         maxPages: Int = ProviderEnumerationState.defaultMaxPages,
         listsTrash: Bool = false,
-        onFilesRemoved: @escaping @Sendable () -> Void = {}
+        onFilesRemoved: @escaping @Sendable () -> Void = {},
+        stateCache: EnumerationStateCache? = nil
     ) {
         self.onFilesRemoved = onFilesRemoved
         self.path = path
@@ -65,6 +90,11 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         self.identityStore = identityStore
         self.maxPages = max(1, maxPages)
         self.listsTrash = listsTrash
+        self.stateCache = stateCache
+        if let cached = stateCache?.state(for: listsTrash ? Self.trashKey : (path ?? Self.workingSetKey)) {
+            publishedSnapshot = cached.snapshot
+            publishedAnchor = cached.anchor
+        }
     }
 
     /// One listing page as provider items. The Trash is empty when the key cannot use it.
@@ -84,7 +114,7 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
         let page = try await session.bridge.list(path: path, cursor: cursor)
         var batch: [(path: String, entry: BridgeEntry)] = []
         let items = page.entries.map { entry -> FileProviderItem in
-            let childPath = path == "/" ? "/\(entry.name)" : "\(path)/\(entry.name)"
+            let childPath = ItemPath.childPath(parent: path, entry: entry)
             batch.append((childPath, entry))
             return FileProviderItem(path: childPath, entry: entry, capabilities: session.capabilities)
         }
@@ -222,6 +252,9 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
                         // Final page succeeded: atomically publish completed snapshot + new anchor.
                         self.publishedSnapshot = pass.items
                         self.publishedAnchor = Data(UUID().uuidString.utf8)
+                        self.stateCache?.publish(
+                            self.cacheKey, snapshot: pass.items, anchor: self.publishedAnchor
+                        )
                         self.pendingPass = nil
                         return .finished
                     }
@@ -286,6 +319,7 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
             let nextAnchor: Data = lock.withLock {
                 let value = Data(UUID().uuidString.utf8)
                 publishedAnchor = value
+                stateCache?.publish(cacheKey, snapshot: [:], anchor: value)
                 return value
             }
             observer.finishEnumeratingChanges(
@@ -397,6 +431,7 @@ public final class ProviderDirectoryEnumerator: NSObject, NSFileProviderEnumerat
                     let nextAnchor = Data(UUID().uuidString.utf8)
                     self.publishedSnapshot = candidate
                     self.publishedAnchor = nextAnchor
+                    self.stateCache?.publish(self.cacheKey, snapshot: candidate, anchor: nextAnchor)
                     return (previous, nextAnchor)
                 }
 

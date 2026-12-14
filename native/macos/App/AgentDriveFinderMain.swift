@@ -14,11 +14,20 @@ enum AgentDriveFinder {
             exit(0)
         }
         do {
-            guard CommandLine.arguments.dropFirst().first == "connect" else {
+            let command = CommandLine.arguments.dropFirst().first
+            if command == "tidy" {
+                try await tidyLegacyDomains()
+                return
+            }
+            // `connect-drives`: one `Agent Drive` domain with a folder per drive.
+            let multiDrive = command == "connect-drives"
+            guard multiDrive || command == "connect" else {
                 throw BootstrapError.invalidCommand
             }
             let input = try readOneLine(limit: 4_096)
-            let request = try JSONDecoder().decode(ConnectInput.self, from: input)
+            let request = multiDrive
+                ? try JSONDecoder().decode(ConnectDrivesInput.self, from: input).request
+                : try JSONDecoder().decode(ConnectInput.self, from: input)
             let connection = try MountConnection(
                 driveId: request.driveId,
                 port: request.port,
@@ -32,7 +41,12 @@ enum AgentDriveFinder {
             var registration: DomainRegistration?
             do {
                 let registered = try await registerDomain(
-                    driveId: connection.driveId,
+                    identifier: multiDrive
+                        ? MultiDrive.domainIdentifier
+                        : "agent-drive-\(connection.driveId)",
+                    displayName: multiDrive
+                        ? MultiDrive.displayName
+                        : "Agent Drive \(connection.driveId.prefix(8))",
                     temporaryDomain: request.temporaryDomain == true,
                     session: session
                 )
@@ -42,7 +56,20 @@ enum AgentDriveFinder {
                 let output = try JSONEncoder().encode(
                     ConnectOutput(path: root.path, protocolVersion: 2)
                 )
-                await waitForTermination {
+                // The sandboxed app cannot reach the CLI over loopback, so the CLI tells it on
+                // stdin (`refresh`) when the drive list changed, and Finder is asked to look again.
+                let manager = registered.manager
+                var onLine: (@Sendable (String) -> Void)?
+                if multiDrive {
+                    onLine = { line in
+                        guard line == "refresh" else { return }
+                        Task {
+                            try? await manager.signalEnumerator(for: .rootContainer)
+                            try? await manager.signalEnumerator(for: .workingSet)
+                        }
+                    }
+                }
+                await waitForTermination(onLine: onLine) {
                     FileHandle.standardOutput.write(output)
                     FileHandle.standardOutput.write(Data([0x0a]))
                     // Each real mount (including the login-time one) brings up the menu bar item.
@@ -101,16 +128,58 @@ enum AgentDriveFinder {
         return SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
     }
 
+    /// `tidy`: removes the older per-drive domains (`agent-drive-<uuid>`). A domain whose drive
+    /// still has pending CLI uploads, or that an older mount is using, is kept. macOS moves any
+    /// edits it has not synced yet to a preserved location, which is reported.
+    private static func tidyLegacyDomains() async throws {
+        let input = try readOneLine(limit: 64 * 1_024)
+        let request = try JSONDecoder().decode(TidyInput.self, from: input)
+        let store = try ConnectionStore(directory: appGroupDirectory())
+        let domains = try await availableDomains()
+        let plan = ProviderDomainCleanupPolicy.legacyCleanupPlan(
+            domainIdentifiers: domains.map(\.identifier.rawValue),
+            pendingDriveIds: Set(request.pendingDriveIds),
+            keepAll: request.keepAll == true,
+            isLocked: { store.isLocked(driveId: $0) }
+        )
+        // One JSON line per outcome, written at once: a preserved location is never lost to a
+        // later removal that stalls.
+        await ProviderDomainCleanupPolicy.runLegacyCleanup(
+            plan: plan,
+            store: store,
+            remove: { identifier in
+                guard let domain = domains.first(where: { $0.identifier.rawValue == identifier }) else {
+                    return nil
+                }
+                return try await NSFileProviderManager.remove(
+                    domain, mode: ProviderDomainCleanupPolicy.legacyRemovalMode
+                )
+            },
+            emit: { event in
+                let line: TidyLine
+                switch event {
+                case .kept(let driveId): line = TidyLine(event: "kept", driveId: driveId, preservedPath: nil)
+                case .removed(let driveId, let path):
+                    line = TidyLine(event: "removed", driveId: driveId, preservedPath: path)
+                case .busy(let driveId): line = TidyLine(event: "busy", driveId: driveId, preservedPath: nil)
+                case .failed(let driveId): line = TidyLine(event: "failed", driveId: driveId, preservedPath: nil)
+                }
+                if let data = try? JSONEncoder().encode(line) {
+                    FileHandle.standardOutput.write(data + Data([0x0a]))
+                }
+            }
+        )
+        FileHandle.standardOutput.write(Data("{\"event\":\"done\"}\n".utf8))
+    }
+
     private static func registerDomain(
-        driveId: String,
+        identifier rawIdentifier: String,
+        displayName: String,
         temporaryDomain: Bool,
         session: MountSession
     ) async throws -> DomainRegistration {
-        let identifier = NSFileProviderDomainIdentifier("agent-drive-\(driveId)")
-        let proposed = NSFileProviderDomain(
-            identifier: identifier,
-            displayName: "Agent Drive \(driveId.prefix(8))"
-        )
+        let identifier = NSFileProviderDomainIdentifier(rawIdentifier)
+        let proposed = NSFileProviderDomain(identifier: identifier, displayName: displayName)
         // Show soft-deleted files in Finder's Trash with Put Back. The extension only offers
         // Move to Trash and Put Back when the CLI's capabilities allow them.
         proposed.supportsSyncingTrash = true
@@ -222,9 +291,12 @@ enum AgentDriveFinder {
         throw BootstrapError.invalidInput
     }
 
-    private static func waitForTermination(reportReady: () -> Void) async {
+    private static func waitForTermination(
+        onLine: (@Sendable (String) -> Void)? = nil,
+        reportReady: () -> Void
+    ) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let waiter = SignalWaiter(continuation)
+            let waiter = SignalWaiter(continuation, onLine: onLine)
             // The signal sources retain their handler for the lifetime of the
             // wait; the handler retains the waiter until it resumes this task.
             waiter.start(reportReady: reportReady)
@@ -247,6 +319,7 @@ private func safeErrorDiagnostic(_ error: Error) -> String {
     if let error = error as? BridgeClientError {
         switch error {
         case .rejected: return "drive-already-mounted-or-shared-state-rejected [bridge:rejected]"
+        case .notPermitted: return "operation-not-permitted [bridge:not-permitted]"
         case .invalidConnection: return "invalid-startup-connection [bridge:invalid-connection]"
         case .invalidPath: return "invalid-mount-path [bridge:invalid-path]"
         case .unavailable: return "file-provider-service-unavailable [bridge:unavailable]"
@@ -284,6 +357,28 @@ private struct ConnectInput: Decodable {
     let temporaryDomain: Bool?
 }
 
+/// `connect-drives` takes no drive: the CLI routes `/<driveId>/...` paths itself.
+private struct ConnectDrivesInput: Decodable {
+    let port: Int
+    let token: String
+
+    var request: ConnectInput {
+        ConnectInput(driveId: MultiDrive.connectionKey, port: port, token: token, temporaryDomain: nil)
+    }
+}
+
+private struct TidyInput: Decodable {
+    let pendingDriveIds: [String]
+    /// The CLI found a pending journal it cannot attribute to a drive: keep every old domain.
+    let keepAll: Bool?
+}
+
+private struct TidyLine: Encodable {
+    let event: String
+    let driveId: String
+    let preservedPath: String?
+}
+
 private struct DomainRegistration {
     let domain: NSFileProviderDomain
     let manager: NSFileProviderManager
@@ -312,9 +407,27 @@ private final class SignalWaiter: @unchecked Sendable {
     private var inputSource: DispatchSourceRead?
     private var didStart = false
     private var didFinish = false
+    /// With a line handler, stdin carries commands and only EOF stops; without one, any input stops.
+    private let onLine: (@Sendable (String) -> Void)?
+    private var pending = Data()
 
-    init(_ continuation: CheckedContinuation<Void, Never>) {
+    init(_ continuation: CheckedContinuation<Void, Never>, onLine: (@Sendable (String) -> Void)? = nil) {
         self.continuation = continuation
+        self.onLine = onLine
+    }
+
+    private func readInput() {
+        guard let onLine else { return finish() }
+        var buffer = [UInt8](repeating: 0, count: 1_024)
+        let count = Darwin.read(STDIN_FILENO, &buffer, buffer.count)
+        guard count > 0 else { return finish() }
+        pending.append(contentsOf: buffer[0..<count])
+        while let newline = pending.firstIndex(of: 0x0a) {
+            let line = String(decoding: pending[pending.startIndex..<newline], as: UTF8.self)
+            pending.removeSubrange(pending.startIndex...newline)
+            onLine(line)
+        }
+        if pending.count > 4_096 { pending.removeAll() }
     }
 
     func start(reportReady: () -> Void) {
@@ -332,7 +445,7 @@ private final class SignalWaiter: @unchecked Sendable {
             source.resume()
         }
         let inputSource = DispatchSource.makeReadSource(fileDescriptor: STDIN_FILENO, queue: .main)
-        inputSource.setEventHandler { [self] in finish() }
+        inputSource.setEventHandler { [self] in readInput() }
         self.inputSource = inputSource
         inputSource.resume()
         reportReady()

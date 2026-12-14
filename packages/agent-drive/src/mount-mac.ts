@@ -105,11 +105,19 @@ export type MacMountHandle = {
   /** The alias symlink this start created at requestedPath, if any. */
   createdAlias?: { dev: number; ino: number };
   waitForExit(): Promise<MacMountExit>;
+  /** Tells a `connect-drives` helper the drive list changed so Finder looks again. */
+  refreshFinder(): void;
   close(): Promise<void>;
 };
 
 export type StartMacMountOptions = {
-  driveId: string;
+  /** The drive for the older one-drive-per-location helper protocol (`connect`). */
+  driveId?: string;
+  /**
+   * Mount every drive in one Finder location (`connect-drives`); requests then carry
+   * `/<driveId>/...` paths. Rejects with code `EFINDERAPPOLD` when the installed app predates it.
+   */
+  allDrives?: boolean;
   requestedMountpoint: string;
   dispatch(request: unknown, signal?: AbortSignal): Promise<unknown>;
   /** Cancels setup, the Enable wait and helper launch; rejects with an AbortError. */
@@ -147,7 +155,10 @@ function safeEqual(expected: string, received: string | undefined): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-type HelperStartupDiagnostic = { message: string; waitForEnable: boolean };
+type HelperStartupDiagnostic = { message: string; waitForEnable: boolean; unsupported?: boolean };
+
+/** The released 0.3.1 helper's answer to any command but `connect`. */
+const UNSUPPORTED_COMMAND = 'unsupported-command [bootstrap:1]';
 
 type HelperStartupDiagnosticCapture = {
   read(): HelperStartupDiagnostic | undefined;
@@ -169,6 +180,8 @@ function collectSafeHelperStartupDiagnostic(child: ChildProcess): HelperStartupD
       output = '';
       const match = /^Agent Drive Finder could not connect \(([^()\r\n]{1,192})\)\.$/u.exec(line);
       const key = match?.[1] ?? '';
+      if (key === UNSUPPORTED_COMMAND)
+        return { message: 'Agent Drive.app is too old.', waitForEnable: false, unsupported: true };
       const message = SAFE_HELPER_STARTUP_DIAGNOSTICS.get(key);
       return message ? { message, waitForEnable: WAIT_FOR_ENABLE_DIAGNOSTICS.has(key) } : undefined;
     },
@@ -536,6 +549,7 @@ async function receiveHelperPath(
       if (!diagnostic) return new Error(message);
       return Object.assign(new Error(`${message}: ${diagnostic.message}`), {
         waitForEnable: diagnostic.waitForEnable,
+        ...(diagnostic.unsupported ? { code: 'EFINDERAPPOLD' } : {}),
       });
     };
     const onClose = (code: number | null) => finish(exitedBeforeReady(code));
@@ -593,7 +607,8 @@ async function receiveHelperPath(
 }
 
 export async function startMacMount(options: StartMacMountOptions): Promise<MacMountHandle> {
-  if (!options.driveId || options.driveId.length > 256) throw new Error('Invalid drive id');
+  if (!options.allDrives && (!options.driveId || options.driveId.length > 256))
+    throw new Error('Invalid drive id');
   if (!isAbsolute(options.requestedMountpoint))
     throw new Error('Requested mountpoint must be absolute');
   const requestedPath = resolve(options.requestedMountpoint);
@@ -856,7 +871,7 @@ async function startHelper(
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     throw new Error('Could not bind Finder RPC server');
   }
-  const child = spawn(helper, ['connect'], {
+  const child = spawn(helper, [options.allDrives ? 'connect-drives' : 'connect'], {
     env: childEnvironment(),
     stdio: ['pipe', 'pipe', 'pipe'],
     shell: false,
@@ -879,7 +894,12 @@ async function startHelper(
   child.stdin?.on('error', (error) => {
     helperStdinError = error;
   });
-  const startup = JSON.stringify({ driveId: options.driveId, port: address.port, token }) + '\n';
+  const startup =
+    JSON.stringify(
+      options.allDrives
+        ? { port: address.port, token }
+        : { driveId: options.driveId, port: address.port, token },
+    ) + '\n';
   child.stdin?.write(startup);
 
   let actualPath: string;
@@ -901,6 +921,10 @@ async function startHelper(
     requestedPath,
     ...(alias ? { createdAlias: { dev: alias.dev, ino: alias.ino } } : {}),
     waitForExit: async () => childExit ?? (await exitPromise),
+    refreshFinder: () => {
+      // Only the new helper reads commands; the 0.3.1 helper stops on any input.
+      if (options.allDrives && child.stdin?.writable) child.stdin.write('refresh\n');
+    },
     close: async () => {
       closePromise ??= (async () => {
         await stopHelper(child);

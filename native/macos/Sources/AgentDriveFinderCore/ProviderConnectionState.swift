@@ -26,6 +26,11 @@ public actor ProviderConnectionState {
     private let loadDescriptor: @Sendable () throws -> MountDescriptor
     private let ownedSession: URLSession?
     private let makeBridge: @Sendable (MountConnection) -> DriveBridge
+    /// The multi-drive domain refetches capabilities so added or removed drives take effect.
+    private let capabilityLifetime: TimeInterval?
+    private let now: @Sendable () -> Date
+    private var capabilitiesFetchedAt: Date?
+    private let pathIdentity: Bool
 
     private var invalidated = false
     private var activeDescriptor: MountDescriptor?
@@ -36,9 +41,15 @@ public actor ProviderConnectionState {
 
     public init(
         loadDescriptor: @escaping @Sendable () throws -> MountDescriptor,
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        capabilityLifetime: TimeInterval? = nil,
+        now: @escaping @Sendable () -> Date = { Date() },
+        pathIdentity: Bool = false
     ) {
         self.loadDescriptor = loadDescriptor
+        self.pathIdentity = pathIdentity
+        self.capabilityLifetime = capabilityLifetime
+        self.now = now
         if let session {
             self.ownedSession = nil
             self.makeBridge = { connection in DriveBridge(connection: connection, session: session) }
@@ -49,8 +60,17 @@ public actor ProviderConnectionState {
         }
     }
 
-    public init(store: ConnectionStore, driveId: String, session: URLSession? = nil) {
-        self.init(loadDescriptor: { try store.load(driveId: driveId) }, session: session)
+    public init(
+        store: ConnectionStore,
+        driveId: String,
+        session: URLSession? = nil,
+        capabilityLifetime: TimeInterval? = nil
+    ) {
+        self.init(
+            loadDescriptor: { try store.load(driveId: driveId) },
+            session: session,
+            capabilityLifetime: capabilityLifetime
+        )
     }
 
     public var isInvalidated: Bool { invalidated }
@@ -76,6 +96,10 @@ public actor ProviderConnectionState {
         }
 
         let bridge = makeBridge(connection)
+        if let fetchedAt = capabilitiesFetchedAt, let capabilityLifetime,
+           now().timeIntervalSince(fetchedAt) >= capabilityLifetime {
+            cachedCapabilities = nil
+        }
         if let cachedCapabilities, activeDescriptor == descriptor {
             return ActiveProviderSession(
                 descriptor: descriptor,
@@ -189,8 +213,11 @@ public actor ProviderConnectionState {
         capabilityGeneration &+= 1
         let generation = capabilityGeneration
         let sessionId = descriptor.sessionId
+        let pathIdentity = self.pathIdentity
         let task = Task<MountCapabilities, Error> {
-            try await bridge.capabilities()
+            var capabilities = try await bridge.capabilities()
+            capabilities.pathIdentity = pathIdentity
+            return capabilities
         }
         inFlightCapability = (generation, sessionId, task)
         return try await awaitCapabilityTask(task, generation: generation, sessionId: sessionId)
@@ -207,6 +234,7 @@ public actor ProviderConnectionState {
                capabilityGeneration == generation,
                activeDescriptor?.sessionId == sessionId {
                 cachedCapabilities = capabilities
+                capabilitiesFetchedAt = now()
                 inFlightCapability = nil
             } else if inFlightCapability?.generation == generation {
                 inFlightCapability = nil

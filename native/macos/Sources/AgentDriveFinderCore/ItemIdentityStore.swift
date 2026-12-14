@@ -21,6 +21,8 @@ public struct ResolvedProviderItem: Sendable, Equatable {
 /// canonical paths, with optional atomic persistence so lookups survive extension restarts.
 public actor ItemIdentityStore {
     private let storageURL: URL?
+    /// A 0.3.1 per-drive domain: every item is identified by `p:<path>`.
+    public nonisolated let pathIdentity: Bool
     private let onLegacyIdentifierEncountered: @Sendable () -> Void
     private var pathByFileId: [String: String] = [:]
     private var fileIdByPath: [String: String] = [:]
@@ -30,9 +32,11 @@ public actor ItemIdentityStore {
 
     public init(
         storageURL: URL? = nil,
+        pathIdentity: Bool = false,
         onLegacyIdentifierEncountered: @escaping @Sendable () -> Void = {}
     ) {
         self.storageURL = storageURL
+        self.pathIdentity = pathIdentity
         self.onLegacyIdentifierEncountered = onLegacyIdentifierEncountered
         if let storageURL, let loaded = Self.loadPersisted(from: storageURL) {
             self.pathByFileId = loaded
@@ -182,11 +186,24 @@ public actor ItemIdentityStore {
             return ResolvedProviderItem(path: "/", entry: nil, stableFileId: nil)
         }
         let raw = identifier.rawValue
+        if pathIdentity {
+            // 0.3.1 identifiers resolve by path. Anything else (an id from a newer build that
+            // once served this domain) is one clean "no such item"; macOS drops it and the
+            // enumeration supplies the item under its path identifier.
+            guard ItemPath.isLegacyPathIdentifier(raw), let path = try? ItemPath(identifier: raw).path else {
+                throw BridgeClientError.remote("ENOENT")
+            }
+            let entry = try await bridge.stat(path: path)
+            return ResolvedProviderItem(path: path, entry: entry, stableFileId: nil)
+        }
         if let dirPath = ItemPath.directoryPath(from: raw) {
             return ResolvedProviderItem(path: dirPath, entry: nil, stableFileId: nil)
         }
         if let fileId = ItemPath.stableFileId(from: raw) {
-            if let cachedPath = pathByFileId[fileId] {
+            // A drive-scoped identifier accepts a cached path only inside its own drive folder.
+            let scope = ItemPath.fileDriveScope(from: raw)
+            if let cachedPath = pathByFileId[fileId],
+               scope == nil || MultiDrive.split(cachedPath)?.driveId == scope {
                 do {
                     let entry = try await bridge.stat(path: cachedPath)
                     if !entry.isDirectory, entry.stableFileId == fileId {
@@ -201,7 +218,9 @@ public actor ItemIdentityStore {
                     // Miss or stale path: fall through to bounded drive scan.
                 }
             }
-            if includeTrash, let trashed = trashedByFileId[fileId] {
+            // A drive-scoped identifier looks only at its own drive (live and trashed).
+            let inScope: (String) -> Bool = { path in scope == nil || MultiDrive.split(path)?.driveId == scope }
+            if includeTrash, let trashed = trashedByFileId[fileId], inScope(trashed.path) {
                 return ResolvedProviderItem(
                     path: trashed.path, entry: trashed.entry, stableFileId: fileId, isTrashed: true
                 )
@@ -209,12 +228,14 @@ public actor ItemIdentityStore {
             // The Trash listing is short next to a whole-drive scan, so check it first. Its
             // errors propagate (a failed read is retryable, never "does not exist").
             if includeTrash,
-               let trashed = try await scanTrashForFileId(fileId, bridge: bridge, maxPages: maxPages) {
+               let trashed = try await scanTrashForFileId(fileId, bridge: bridge, maxPages: maxPages),
+               inScope(trashed.path) {
                 return ResolvedProviderItem(
                     path: trashed.path, entry: trashed.entry, stableFileId: fileId, isTrashed: true
                 )
             }
-            if let discovered = try await scanForFileId(fileId, bridge: bridge, maxPages: maxPages) {
+            let scanRoot = scope.map { "/\($0)" } ?? "/"
+            if let discovered = try await scanForFileId(fileId, from: scanRoot, bridge: bridge, maxPages: maxPages) {
                 record(path: discovered.path, entry: discovered.entry)
                 return ResolvedProviderItem(
                     path: discovered.path,
@@ -257,6 +278,12 @@ public actor ItemIdentityStore {
         for identifier: NSFileProviderItemIdentifier
     ) throws -> String {
         if identifier == .rootContainer { return "/" }
+        if pathIdentity {
+            guard ItemPath.isLegacyPathIdentifier(identifier.rawValue),
+                  let path = try? ItemPath(identifier: identifier.rawValue).path
+            else { throw BridgeClientError.remote("ENOENT") }
+            return path
+        }
         if let dirPath = ItemPath.directoryPath(from: identifier.rawValue) {
             return dirPath
         }
@@ -269,11 +296,12 @@ public actor ItemIdentityStore {
 
     private func scanForFileId(
         _ targetFileId: String,
+        from root: String,
         bridge: DriveBridge,
         maxPages: Int
     ) async throws -> (path: String, entry: BridgeEntry)? {
-        var queue: [String] = ["/"]
-        var visitedDirectories: Set<String> = ["/"]
+        var queue: [String] = [root]
+        var visitedDirectories: Set<String> = [root]
         var pagesVisited = 0
         var discoveredBatch: [(path: String, entry: BridgeEntry)] = []
 
@@ -291,7 +319,7 @@ public actor ItemIdentityStore {
                 }
                 let page = try await bridge.list(path: directory, cursor: cursor)
                 for entry in page.entries {
-                    let childPath = directory == "/" ? "/\(entry.name)" : "\(directory)/\(entry.name)"
+                    let childPath = ItemPath.childPath(parent: directory, entry: entry)
                     if entry.isDirectory {
                         if visitedDirectories.insert(childPath).inserted {
                             queue.append(childPath)

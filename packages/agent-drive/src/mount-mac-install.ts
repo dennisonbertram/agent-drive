@@ -34,6 +34,12 @@ export const FINDER_APP_RELEASE = {
  */
 export const MIN_SAFE_FINDER_VERSION = '0.3.1';
 
+/**
+ * The first Agent Drive.app whose helper mounts every drive in one Finder location
+ * (`connect-drives`). Older apps mount one drive per location; the CLI detects that and falls back.
+ */
+export const FINDER_APP_SINGLE_MOUNT_VERSION = '0.4.0';
+
 const APP_NAME = 'Agent Drive.app';
 const APP_BUNDLE_ID = 'xyz.agentdrive.finder';
 export const EXTENSION_BUNDLE_ID = 'xyz.agentdrive.finder.fileprovider';

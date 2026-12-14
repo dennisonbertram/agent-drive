@@ -11,6 +11,21 @@ final class MountStatusTests: XCTestCase {
         ))
     }
 
+    func testTargetsTheOnlyMountedDriveFolderAndNoneWhenSeveralAreMounted() throws {
+        let one = #"{"installed":true,"state":"running","mounted":true,"mountpoint":"/Users/a/AgentDrive","drives":[{"id":"aaaaaaaa-1111-4111-8111-111111111111","name":"Notes","path":"/Users/a/AgentDrive/Notes"}]}"#
+        let single = try XCTUnwrap(MountStatus.parse(Data(one.utf8)))
+        XCTAssertEqual(single.targetDrive, MountedDrive(
+            id: "aaaaaaaa-1111-4111-8111-111111111111", name: "Notes", path: "/Users/a/AgentDrive/Notes"
+        ))
+        let two = #"{"installed":true,"state":"running","mounted":true,"drives":[{"id":"a1","name":"A","path":"/Users/a/AgentDrive/A"},{"id":"b2","name":"B","path":"/Users/a/AgentDrive/B"},{"id":"../x","name":"X","path":"/x"}]}"#
+        let several = try XCTUnwrap(MountStatus.parse(Data(two.utf8)))
+        XCTAssertEqual(several.drives.map(\.id), ["a1", "b2"])
+        XCTAssertNil(several.targetDrive, "uploads never guess between drives")
+        var named = several
+        named.driveId = "b2"
+        XCTAssertEqual(named.targetDrive?.path, "/Users/a/AgentDrive/B")
+    }
+
     func testRejectsOutputThatIsNotAStatusObject() {
         XCTAssertNil(MountStatus.parse(Data("Unknown option '--json'.".utf8)))
         XCTAssertNil(MountStatus.parse(Data(#"{"installed":"yes","state":"running","mounted":true}"#.utf8)))

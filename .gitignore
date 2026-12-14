@@ -16,6 +16,7 @@ apps/web/public/cli/
 apps/web/src/content/docs.generated.json
 packages/agent-drive/native/linux-*/
 native/mount/target/
+native/macos/.build/
 # UX review and design screenshot dumps belong outside git (e.g. CI artifacts or Agent Drive)
 docs/design/shots/
 docs/ux-*/

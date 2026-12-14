@@ -345,6 +345,57 @@ process.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, proto
     20_000,
   );
 
+  it('asks for every drive with connect-drives and no drive id', async () => {
+    const directory = await fixture();
+    const actualPath = join(directory, 'finder-root');
+    await mkdir(actualPath);
+    const helper = await writeHelper(
+      directory,
+      `
+const { createInterface } = await import('node:readline');
+if (process.argv[2] !== 'connect-drives') process.exit(40);
+const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const line = await new Promise((resolve) => input.once('line', resolve));
+if (Object.keys(JSON.parse(line)).sort().join(',') !== 'port,token') process.exit(41);
+const { writeFileSync } = await import('node:fs');
+input.on('line', (command) => writeFileSync(${JSON.stringify(directory)} + '/refresh-' + command, ''));
+input.on('close', () => process.exit(0));
+${waitForSignal}
+process.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, protocolVersion: 2 }) + '\\n');
+`,
+    );
+    vi.stubEnv('AGENT_DRIVE_FINDER_HELPER', helper);
+    const handle = await startMacMount({
+      allDrives: true,
+      requestedMountpoint: join(directory, 'requested-mount'),
+      dispatch: async () => ({}),
+    });
+    expect(handle.actualPath).toBe(actualPath);
+    // The drive list changed: the helper is told on stdin and keeps running.
+    handle.refreshFinder();
+    await vi.waitFor(() => access(join(directory, 'refresh-refresh')));
+    await handle.close();
+    expect(await handle.waitForExit()).toMatchObject({ code: 0 });
+  }, 20_000);
+
+  it('reports an Agent Drive.app too old for one location with code EFINDERAPPOLD', async () => {
+    const directory = await fixture();
+    // The released 0.3.1 helper answers anything but `connect` like this.
+    const helper = await writeHelper(
+      directory,
+      `process.stderr.write('Agent Drive Finder could not connect (unsupported-command [bootstrap:1]).\\n'); process.exit(1);`,
+    );
+    vi.stubEnv('AGENT_DRIVE_FINDER_HELPER', helper);
+    await expect(
+      startMacMount({
+        allDrives: true,
+        requestedMountpoint: join(directory, 'requested-mount'),
+        dispatch: async () => ({}),
+        enableWaitMs: 0,
+      }),
+    ).rejects.toMatchObject({ code: 'EFINDERAPPOLD' });
+  }, 20_000);
+
   it('keeps the helper control pipe open after the startup line', async () => {
     const directory = await fixture();
     const actualPath = join(directory, 'finder-root');

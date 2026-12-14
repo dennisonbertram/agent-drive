@@ -51,4 +51,21 @@ final class ConnectionStoreTests: XCTestCase {
         try current.close()
         XCTAssertThrowsError(try store.load(driveId: connection.driveId))
     }
+
+    func testIsLockedReportsADriveHeldByARunningMount() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ad-finder-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try ConnectionStore(directory: directory)
+        let driveId = "d1ed8a9e-82e0-4f68-900e-50737a5a6b40"
+        XCTAssertFalse(store.isLocked(driveId: driveId))
+        let connection = try MountConnection(driveId: driveId, port: 43210, token: "t")
+        let session = try store.startSession(
+            try MountDescriptor(connection: connection, sessionId: "11111111-1111-4111-8111-111111111111")
+        )
+        XCTAssertTrue(store.isLocked(driveId: driveId))
+        try session.close()
+        XCTAssertFalse(store.isLocked(driveId: driveId))
+        XCTAssertTrue(store.isLocked(driveId: "not-a-uuid"), "unknown means locked")
+    }
 }

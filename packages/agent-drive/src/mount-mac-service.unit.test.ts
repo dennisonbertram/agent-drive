@@ -186,6 +186,7 @@ describe('startMountJob', () => {
     await expect(startMountJob(fake.spec, fake.deps)).resolves.toEqual({
       state: 'mounted',
       driveName: 'Research',
+      summary: 'Mounted Research at ~/AgentDrive.',
     });
     expect(fake.verbs()).toContain('bootstrap');
     expect((await stat(fake.paths.plist)).mode & 0o777).toBe(0o644);
@@ -311,6 +312,37 @@ describe('mountJobStatus', () => {
     );
   });
 
+  it('reports every drive of the one Finder location under drives', async () => {
+    const fake = await fakeLaunchd(async (log, job, home) => {
+      await mountedJob(log, job, home);
+      const state = JSON.parse(await readFile(mountJobPaths(home).state, 'utf8'));
+      await recordMountState(home, {
+        ...state,
+        drives: [
+          { id: DRIVE, name: 'free-pi Claude Code', path: '/x/free-pi Claude Code' },
+          { id: 'bbbbbbbb-2222-4222-8222-222222222222', name: 'Notes', path: '/x/Notes' },
+        ],
+      });
+      await appendFile(log, 'Mounted 2 drives at ~/AgentDrive: free-pi Claude Code, Notes.\n');
+    });
+    await expect(startMountJob(fake.spec, fake.deps)).resolves.toMatchObject({
+      summary: 'Mounted 2 drives at ~/AgentDrive: free-pi Claude Code, Notes.',
+    });
+    const status = await mountJobStatus(fake.deps);
+    expect(status).toMatchObject({
+      mounted: true,
+      driveId: DRIVE,
+      drives: [
+        { id: DRIVE, name: 'free-pi Claude Code', path: '/x/free-pi Claude Code' },
+        { id: 'bbbbbbbb-2222-4222-8222-222222222222', name: 'Notes', path: '/x/Notes' },
+      ],
+    });
+    expect(status.driveName).toBeUndefined();
+    expect(describeMountJobStatus(status, fake.home)).toBe(
+      'Running: Agent Drive (free-pi Claude Code, Notes) is mounted at ~/AgentDrive.',
+    );
+  });
+
   it('is not mounted when the alias is gone or points somewhere else', async () => {
     const fake = await fakeLaunchd(mountedJob);
     await startMountJob(fake.spec, fake.deps);
@@ -321,6 +353,25 @@ describe('mountJobStatus', () => {
     });
     await symlink(fake.home, fake.mountpoint);
     await expect(mountJobStatus(fake.deps)).resolves.toMatchObject({ mounted: false });
+  });
+
+  it('never reports an old success line as the error of a stopped mount', async () => {
+    const fake = await fakeLaunchd(mountedJob);
+    await startMountJob(fake.spec, fake.deps);
+    fake.job.running = false;
+    const status = await mountJobStatus(fake.deps);
+    expect(status).toMatchObject({ state: 'stopped', mounted: false });
+    expect(status.lastError).toBeUndefined();
+    expect(describeMountJobStatus(status, fake.home)).toBe(
+      `Stopped: Research (${DRIVE}) is not mounted at ~/AgentDrive.`,
+    );
+    await appendFile(
+      fake.paths.log,
+      'The Finder helper stopped unexpectedly (exit code 1).\nTidied up 2 old Agent Drive locations.\n',
+    );
+    expect((await mountJobStatus(fake.deps)).lastError).toBe(
+      'The Finder helper stopped unexpectedly (exit code 1).',
+    );
   });
 
   it('reports a stopped mount with the last error line from the log', async () => {

@@ -413,7 +413,7 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
             )
             XCTFail("Expected rename without stable fileId to be rejected")
         } catch let error as BridgeClientError {
-            XCTAssertEqual(error, .rejected)
+            XCTAssertEqual(error, .notPermitted)
         }
     }
 
@@ -1972,7 +1972,7 @@ final class ProviderLifecycleAndStableIDTests: XCTestCase {
     }
 }
 
-private final class CollectingEnumerationObserver: NSObject, NSFileProviderEnumerationObserver {
+final class CollectingEnumerationObserver: NSObject, NSFileProviderEnumerationObserver {
     private let continuation: CheckedContinuation<(items: [FileProviderItem], next: NSFileProviderPage?, error: Error?), Never>
     private var items: [FileProviderItem] = []
 
@@ -1993,7 +1993,7 @@ private final class CollectingEnumerationObserver: NSObject, NSFileProviderEnume
     }
 }
 
-private final class CollectingChangeObserver: NSObject, NSFileProviderChangeObserver {
+final class CollectingChangeObserver: NSObject, NSFileProviderChangeObserver {
     private let continuation: CheckedContinuation<(updated: [FileProviderItem], deleted: [NSFileProviderItemIdentifier], nextAnchor: NSFileProviderSyncAnchor?, error: Error?), Never>
     private var updated: [FileProviderItem] = []
     private var deleted: [NSFileProviderItemIdentifier] = []
@@ -2019,7 +2019,7 @@ private final class CollectingChangeObserver: NSObject, NSFileProviderChangeObse
     }
 }
 
-private final class ThreadSafeBox<Value>: @unchecked Sendable {
+final class ThreadSafeBox<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var storage: Value
     init(_ value: Value) { self.storage = value }
@@ -2031,7 +2031,7 @@ private final class ThreadSafeBox<Value>: @unchecked Sendable {
     }
 }
 
-private final class LifecycleStubURLProtocol: URLProtocol {
+final class LifecycleStubURLProtocol: URLProtocol {
     nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
 
     override class func canInit(with request: URLRequest) -> Bool { true }

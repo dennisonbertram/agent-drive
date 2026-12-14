@@ -436,14 +436,30 @@ function logLines(log: string | undefined) {
 }
 
 /** Lines written since the job last started. */
+/** Lines a healthy mount writes to its log; never reported as the last error. */
+const SUCCESS_LINE =
+  /^(Mounted .+ at |Tidied up \d+ old Agent Drive |macOS kept changes from an old location|Kept the old location for |Agent Drive\.app is older than )/u;
+
 function lastRun(lines: string[]) {
   return lines.slice(lines.lastIndexOf(MOUNT_JOB_STARTED) + 1);
 }
 
-function mountedName(lines: string[], shown: string) {
-  const suffix = ` at ${shown}`;
-  const line = lines.filter((line) => line.startsWith('Mounted ') && line.endsWith(suffix)).at(-1);
-  return line?.slice('Mounted '.length, -suffix.length);
+/**
+ * The job's last mounted line: `Mounted Research at ~/AgentDrive` (one drive) or `Mounted 3
+ * drives at ~/AgentDrive: a, b, c.` (one location for every drive).
+ */
+function mountedLine(lines: string[], shown: string) {
+  const at = ` at ${shown}`;
+  const line = lines
+    .filter(
+      (line) =>
+        line.startsWith('Mounted ') &&
+        (line.endsWith(at) || line.endsWith(`${at}.`) || line.includes(`${at}: `)),
+    )
+    .at(-1);
+  if (!line) return undefined;
+  const label = line.slice('Mounted '.length, line.indexOf(at));
+  return { label, summary: line.endsWith('.') ? line : `${line}.` };
 }
 
 async function stopJob(deps: MountJobDeps, state: Awaited<ReturnType<typeof jobState>>) {
@@ -471,8 +487,8 @@ async function resetLog(deps: MountJobDeps) {
 }
 
 export type MountJobStart =
-  | { state: 'mounted'; driveName: string }
-  | { state: 'waiting-for-enable' };
+  /** `summary` is the job's mounted line, ending with a period. */
+  { state: 'mounted'; driveName: string; summary: string } | { state: 'waiting-for-enable' };
 
 /**
  * Installs (or restarts) the LaunchAgent and waits until the job reports its mount. It always
@@ -509,8 +525,8 @@ export async function startMountJob(
     let waitingForEnable = false;
     for (;;) {
       const run = lastRun(logLines(await readPrivate(paths.log, deps.uid)));
-      const driveName = mountedName(run, shown);
-      if (driveName !== undefined) return { state: 'mounted', driveName };
+      const mounted = mountedLine(run, shown);
+      if (mounted) return { state: 'mounted', driveName: mounted.label, summary: mounted.summary };
       if (!waitingForEnable && run.includes(ENABLE_PROMPT)) {
         waitingForEnable = true;
         deps.progress(ENABLE_PROMPT);
@@ -538,6 +554,8 @@ type MountState = {
   actualPath: string;
   /** The alias symlink this job created, identified by device and inode. */
   created?: { dev: number; ino: number };
+  /** The mounted drives, by id, folder name and local folder. */
+  drives?: { id: string; name: string; path: string }[];
 };
 
 async function readMountState(home: string, uid: number): Promise<MountState | undefined> {
@@ -579,7 +597,7 @@ export async function recordMountState(
   }
   await writeAtomically(
     paths.state,
-    `${JSON.stringify({ mountpoint: state.mountpoint, actualPath: state.actualPath, ...(created ? { created } : {}) })}\n`,
+    `${JSON.stringify({ mountpoint: state.mountpoint, actualPath: state.actualPath, ...(created ? { created } : {}), ...(state.drives ? { drives: state.drives } : {}) })}\n`,
     0o600,
   );
 }
@@ -602,6 +620,8 @@ export type MountJobStatus = {
   mounted: boolean;
   driveId?: string;
   driveName?: string;
+  /** The mounted drives with each one's local folder; empty when unknown. */
+  drives: { id: string; name: string; path: string }[];
   mountpoint?: string;
   lastError?: string;
   log: string;
@@ -616,18 +636,29 @@ export async function mountJobStatus(deps: MountJobDeps): Promise<MountJobStatus
       installed: false,
       state: running ? 'running' : 'stopped',
       mounted: false,
+      drives: [],
       log: paths.log,
     };
   const lines = logLines(await readPrivate(paths.log, deps.uid).catch(() => undefined));
   const shown = tilde(job.mountpoint, deps.home);
   const run = lastRun(lines);
-  const reported = running && mountedName(run, shown) !== undefined;
-  const problem = reported
-    ? await aliasProblem(await readMountState(deps.home, deps.uid), job.mountpoint, deps.home)
-    : undefined;
+  const reported = running && mountedLine(run, shown) !== undefined;
+  const mountState = await readMountState(deps.home, deps.uid);
+  const problem = reported ? await aliasProblem(mountState, job.mountpoint, deps.home) : undefined;
   const mounted = reported && problem === undefined;
-  const driveName = mountedName(lines, shown);
-  const last = run.at(-1);
+  // "3 drives" is a count, not a name; the drive folders are listed under `drives`.
+  const label = mountedLine(lines, shown)?.label;
+  const driveName = label && !/^\d+ drives?$/u.test(label) ? label : undefined;
+  const drives = Array.isArray(mountState?.drives)
+    ? mountState.drives.filter(
+        (drive) =>
+          typeof drive?.id === 'string' &&
+          typeof drive?.name === 'string' &&
+          typeof drive?.path === 'string',
+      )
+    : [];
+  // The last line that is not a success or progress note; an old "Mounted" line is no error.
+  const last = run.filter((line) => !SUCCESS_LINE.test(line)).at(-1);
   const lastError = mounted ? undefined : (problem ?? (last && redactLogLine(last)));
   return {
     installed: true,
@@ -635,6 +666,7 @@ export async function mountJobStatus(deps: MountJobDeps): Promise<MountJobStatus
     mounted,
     ...(job.driveId ? { driveId: job.driveId } : {}),
     ...(driveName ? { driveName } : {}),
+    drives,
     mountpoint: job.mountpoint,
     ...(lastError ? { lastError } : {}),
     log: paths.log,
@@ -644,8 +676,9 @@ export async function mountJobStatus(deps: MountJobDeps): Promise<MountJobStatus
 export function describeMountJobStatus(status: MountJobStatus, home: string): string {
   if (!status.installed || !status.mountpoint)
     return 'Stopped: no background mount is set up; run `agent-drive mount` to start one.';
-  const drive =
-    status.driveName && status.driveId
+  const drive = status.drives.length
+    ? `Agent Drive (${status.drives.map((entry) => entry.name).join(', ')})`
+    : status.driveName && status.driveId
       ? `${status.driveName} (${status.driveId})`
       : (status.driveName ?? status.driveId ?? 'Agent Drive');
   const shown = tilde(status.mountpoint, home);
