@@ -160,11 +160,11 @@ process.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, proto
     ],
     [
       -2003,
-      /^Finder helper exited.*: A different version of the Agent Drive extension is running; restart your Mac or reinstall Agent Drive\.app, then run `agent-drive mount` again\.$/u,
+      /^Finder helper exited.*: Finder is running a different version of the Agent Drive extension than Agent Drive\.app; run `agent-drive doctor` to switch Finder to the installed app, then run `agent-drive mount` again\.$/u,
     ],
     [
       -2004,
-      /^Finder helper exited.*: A different version of the Agent Drive extension is running; restart your Mac or reinstall Agent Drive\.app, then run `agent-drive mount` again\.$/u,
+      /^Finder helper exited.*: Finder is running a different version of the Agent Drive extension than Agent Drive\.app; run `agent-drive doctor` to switch Finder to the installed app, then run `agent-drive mount` again\.$/u,
     ],
   ])(
     'reports FileProvider error %i at once instead of waiting',
@@ -275,7 +275,15 @@ process.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, proto
     vi.stubEnv('AGENT_DRIVE_FINDER_HELPER', undefined);
     const zip = Buffer.from('synthetic zip');
     const helperSource = `#!${process.execPath}\n${waitForSignal}\nprocess.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, protocolVersion: 2 }) + '\\n');\n`;
+    let registered = '';
     const exec = vi.fn(async (file: string, args: string[]) => {
+      if (file === '/usr/bin/pluginkit' && args[0] === '-a') registered = args[1]!;
+      if (file === '/usr/bin/pluginkit' && args[0] === '-m' && registered)
+        return {
+          code: 0,
+          stdout: ` xyz.agentdrive.finder.fileprovider(0.3.1)\tU\tD\t${registered}\n`,
+          stderr: '',
+        };
       if (file === '/usr/sbin/spctl')
         return { code: 0, stdout: '', stderr: 'accepted\nsource=Notarized Developer ID\n' };
       if (file === '/usr/bin/plutil') return { code: 0, stdout: '0.3.1\n', stderr: '' };

@@ -18,10 +18,11 @@ import {
 import { envelopeVersion, unwrapFileKey } from './crypto.js';
 import {
   defaultFinderSetupDeps,
+  electedFinderExtension,
   ENABLE_PROMPT,
   extensionElection,
   findFinderApp,
-  registerFinderExtension,
+  switchFinderExtension,
   type FinderSetupDeps,
 } from './mount-mac-install.js';
 import {
@@ -470,17 +471,52 @@ async function finderChecks(deps: DoctorDeps, fix: boolean): Promise<DoctorCheck
       ),
     ];
   const checks = [ok('finder-app', 'Agent Drive for Finder is installed and signed.')];
+  const describe = (path: string, version: string | undefined) =>
+    `Agent Drive for Finder ${version ?? '(unknown version)'} at ${tilde(path.replace(/\/Contents\/PlugIns\/[^/]+$/u, ''), finder.home)}`;
   let election = await extensionElection(finder);
-  if (election === 'none' && fix && (await registerFinderExtension(found.app, finder))) {
+  let state = await electedFinderExtension(found, finder).catch(() => undefined);
+  const wrongCopy = state?.elected !== undefined && !state.serves;
+  if ((election === 'none' || wrongCopy) && fix) {
+    // The same routine `mount` runs: it unregisters only verified older copies, never files.
+    try {
+      await switchFinderExtension(found, finder);
+    } catch (error) {
+      checks.push(problem('finder-extension', (error as Error).message));
+      return checks;
+    }
     election = await extensionElection(finder);
-    if (election === 'on' || election === 'default') {
-      checks.push(fixed('finder-extension', 'Registered the Finder extension with macOS.'));
+    state = await electedFinderExtension(found, finder).catch(() => undefined);
+    if (state?.serves && (election === 'on' || election === 'default')) {
+      checks.push(
+        fixed(
+          'finder-extension',
+          wrongCopy
+            ? `Switched Finder to ${describe(found.app, found.version)}.`
+            : 'Registered the Finder extension with macOS.',
+        ),
+      );
       return checks;
     }
   }
+  const elected = state?.elected;
+  if (elected && !state?.serves) {
+    checks.push(
+      problem(
+        'finder-extension',
+        `Finder runs ${describe(elected.path, elected.version)}, not the installed ${found.version ?? '(unknown version)'} at ${tilde(found.app, finder.home)}.`,
+        'Run `agent-drive doctor` to switch it.',
+      ),
+    );
+    return checks;
+  }
   checks.push(
     election === 'on' || election === 'default'
-      ? ok('finder-extension', 'The Finder extension is on.')
+      ? ok(
+          'finder-extension',
+          elected
+            ? `The Finder extension is on (${describe(elected.path, elected.version)}).`
+            : 'The Finder extension is on.',
+        )
       : election === 'off'
         ? problem('finder-extension', 'The Finder extension is turned off.', EXTENSION_OFF_FIX)
         : election === 'superseded'

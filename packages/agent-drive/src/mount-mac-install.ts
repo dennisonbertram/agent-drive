@@ -15,7 +15,8 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 /**
  * The signed, notarized Finder app release the CLI installs. Update all four values together
@@ -519,6 +520,155 @@ export async function registerFinderExtension(app: string, deps: FinderSetupDeps
   return result?.code === 0;
 }
 
+const LSREGISTER =
+  '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
+
+/** One copy of the Finder extension macOS has registered, from `pluginkit -m -v`. */
+export type RegisteredExtension = {
+  /** The .appex path. */
+  path: string;
+  version: string | undefined;
+  /** The election column: `+`, `-`, ` ` (default), `=` or another marker. */
+  marker: string;
+};
+
+/**
+ * Parses `pluginkit -m -v -i <id>` lines:
+ * `<marker>    <id>(<version>)\t<uuid>\t<date>\t<path>`; other lines are ignored.
+ */
+export function parseExtensionListing(stdout: string): RegisteredExtension[] {
+  const found: RegisteredExtension[] = [];
+  for (const line of stdout.split('\n')) {
+    const fields = line.split('\t');
+    const head = /^([+\-=?!])?\s*([\w.-]+)\(([^)]*)\)$/u.exec(fields[0] ?? '');
+    const path = fields.at(-1) ?? '';
+    // Exactly four fields, so a path cannot be read from the middle of an ambiguous row.
+    if (!head || head[2] !== EXTENSION_BUNDLE_ID || fields.length !== 4 || !path.startsWith('/'))
+      continue;
+    found.push({
+      path,
+      version: parseAppVersion(head[3]) ? head[3] : undefined,
+      marker: head[1] ?? ' ',
+    });
+  }
+  return found;
+}
+
+/** Every registered copy with `all`, otherwise the one macOS elects; undefined when pluginkit failed. */
+async function listExtensions(deps: FinderSetupDeps, all: boolean) {
+  const result = await deps
+    .exec('/usr/bin/pluginkit', ['-m', ...(all ? ['-D'] : []), '-v', '-i', EXTENSION_BUNDLE_ID])
+    .catch(() => undefined);
+  return result?.code === 0 ? parseExtensionListing(result.stdout) : undefined;
+}
+
+type Selected = { app: string; version: string | undefined };
+
+/**
+ * How a registered copy other than the selected app's relates to it: `older` (a verified older
+ * Agent Drive app, safe to unregister), `same` (it serves the same version), or why it is left alone.
+ */
+async function compareRegistered(
+  entry: RegisteredExtension,
+  selected: Selected,
+  deps: FinderSetupDeps,
+) {
+  const suffix = `/${EXTENSION_IN_APP}`;
+  const app = entry.path.endsWith(suffix) ? entry.path.slice(0, -suffix.length) : undefined;
+  // Re-verified with the same checks as a download before its registration is touched.
+  const verified = app ? await inspectApp(app, deps) : undefined;
+  if (!verified) return 'it is not a verified Agent Drive app';
+  if (verified.app === selected.app) return 'same';
+  // Unregister only the canonical path that was verified, never one reached through a symlink.
+  if (join(verified.app, EXTENSION_IN_APP) !== entry.path) return 'it is not at its real path';
+  if (verified.version === undefined || selected.version === undefined)
+    return 'its version could not be read';
+  const order = compareAppVersions(verified.version, selected.version);
+  return order < 0 ? 'older' : order === 0 ? 'same' : `it is newer (${verified.version})`;
+}
+
+/** The copy macOS elects and whether it serves `selected`; undefined when pluginkit failed. */
+export async function electedFinderExtension(selected: Selected, deps: FinderSetupDeps) {
+  const listing = await listExtensions(deps, false);
+  if (!listing) return undefined;
+  const elected = listing[0];
+  // After an in-place update the same path must also report the new version.
+  const serves =
+    elected !== undefined &&
+    (elected.path === join(selected.app, EXTENSION_IN_APP)
+      ? elected.version === undefined ||
+        selected.version === undefined ||
+        compareAppVersions(elected.version, selected.version) === 0
+      : (await compareRegistered(elected, selected, deps)) === 'same');
+  return { elected, serves };
+}
+
+const shellQuote = (path: string) => `'${path.replaceAll("'", `'\\''`)}'`;
+/** Paths come from the file system; control characters must not reach the terminal. */
+const printable = (path: string) => path.replace(/[\u0000-\u001f\u007f]/gu, '?');
+
+/**
+ * Makes macOS run the selected app's Finder extension: registers the app with LaunchServices,
+ * unregisters (never deletes) other registered copies that are verified older Agent Drive apps,
+ * registers the selected extension and confirms macOS elects it. Leaves unverified, unreadable and
+ * newer copies alone with one line each, never changes the user's on/off choice, and throws a
+ * `permanent` error when macOS still elects another copy. Cancellation stops it only before
+ * anything is unregistered.
+ */
+export async function switchFinderExtension(
+  selected: Selected,
+  deps: FinderSetupDeps,
+  signal?: AbortSignal,
+) {
+  const appex = join(selected.app, EXTENSION_IN_APP);
+  // Without a LaunchServices record macOS ignores the extension of an app outside /Applications.
+  await deps.exec(LSREGISTER, ['-f', selected.app]).catch(() => undefined);
+  throwIfAborted(signal);
+  const older: string[] = [];
+  for (const entry of (await listExtensions(deps, true)) ?? []) {
+    if (entry.path === appex) continue;
+    const relation = await compareRegistered(entry, selected, deps);
+    throwIfAborted(signal);
+    if (relation === 'older') older.push(entry.path);
+    else if (relation !== 'same')
+      deps.progress(
+        `Left the Agent Drive Finder extension at ${printable(tilde(entry.path, deps.home))} registered because ${relation}.`,
+      );
+  }
+  // No cancellation check from here on: an unregister is always followed by the registration.
+  const removed: string[] = [];
+  for (const path of older) {
+    const result = await deps.exec('/usr/bin/pluginkit', ['-r', path]).catch(() => undefined);
+    if (result?.code === 0) removed.push(path);
+  }
+  await registerFinderExtension(selected.app, deps);
+  let state = await electedFinderExtension(selected, deps);
+  // macOS can take a moment to elect a copy it has just registered.
+  for (let attempt = 0; attempt < 3 && !state?.serves; attempt += 1) {
+    await delay(500);
+    state = await electedFinderExtension(selected, deps);
+  }
+  if (!state?.serves) {
+    // Never leave the Mac with fewer registered copies than before.
+    for (const path of removed)
+      await deps.exec('/usr/bin/pluginkit', ['-a', path]).catch(() => undefined);
+    const elected = state?.elected;
+    throw Object.assign(
+      new Error(
+        elected
+          ? `Finder is using the Agent Drive extension at ${printable(elected.path)} (${versionLabel(elected.version)}) instead of ${printable(appex)}; run \`pluginkit -r ${printable(shellQuote(elected.path))}\` and then \`agent-drive mount\` again.`
+          : `macOS has not registered the Agent Drive Finder extension in ${tilde(selected.app, deps.home)}; restart the Mac and run \`agent-drive mount\` again.`,
+      ),
+      // A restart cannot fix this; the background job stops instead of looping.
+      { permanent: true },
+    );
+  }
+  for (const path of removed)
+    deps.progress(
+      `Switched Finder to Agent Drive for Finder ${versionLabel(selected.version)} (the older copy in ${tilde(dirname(path.slice(0, -EXTENSION_IN_APP.length - 1)), deps.home)} stays on disk but is no longer registered).`,
+    );
+}
+
 /**
  * The user's choice for the Finder extension, from the first column of `pluginkit -m`:
  * `+` on, `-` off, blank the system default, `=` superseded by another copy, `?` unknown.
@@ -674,9 +824,11 @@ export async function ensureLatestFinderApp(
   const release = deps.release ?? FINDER_APP_RELEASE;
   await recoverInterruptedUpdate(deps);
   throwIfAborted(signal);
-  const { verified, best, replace, blocked, inSystem } = await surveyFinderApps(deps, signal);
+  const { verified, best, replace, blocked } = await surveyFinderApps(deps, signal);
+  // Every mount re-checks which copy macOS runs, which also repairs an earlier failed switch.
   const use = async (found: FinderApp) => {
-    await registerFinderExtension(found.app, deps);
+    await switchFinderExtension(found, deps, signal);
+    throwIfAborted(signal);
     return plain(found);
   };
   if (!best) {
@@ -688,6 +840,7 @@ export async function ensureLatestFinderApp(
     // choice for the extension yet: an earlier "off" survives reinstalling the app.
     const { app, registered } = await installFinderApp(deps, signal, undefined);
     throwIfAborted(signal);
+    await switchFinderExtension(app, deps, signal);
     if (registered && ['none', 'default'].includes(await extensionElection(deps)))
       await deps
         .exec('/usr/bin/pluginkit', ['-e', 'use', '-i', EXTENSION_BUNDLE_ID])
@@ -737,11 +890,8 @@ export async function ensureLatestFinderApp(
     );
   }
   throwIfAborted(signal);
-  const older = verified.find((found) => inSystem(found.app));
-  if (older)
-    deps.progress(
-      `An older Agent Drive for Finder ${versionLabel(older.version)} remains in ${tilde(deps.systemApplications, deps.home)}; using the new copy in ~/Applications.`,
-    );
+  await switchFinderExtension(installed, deps, signal);
+  throwIfAborted(signal);
   return plain(installed);
 }
 

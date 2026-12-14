@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   FINDER_APP_RELEASE,
+  parseExtensionListing,
   MIN_SAFE_FINDER_VERSION,
   compareAppVersions,
   ensureFinderHelper,
@@ -64,8 +65,15 @@ type Fake = {
   spctlCode?: number;
   spctlSource?: string;
   pluginkitAddCode?: number;
-  /** `pluginkit -m` output: the user's existing election for the extension. */
-  election?: string;
+  /** macOS ignores every `pluginkit -a`. */
+  ignoreAdd?: boolean;
+  /**
+   * The real trap: macOS ignores `pluginkit -a` for an app LaunchServices has not registered
+   * (`lsregister -f`) and while another copy of the extension is registered.
+   */
+  trap?: boolean;
+  /** First column of `pluginkit -m` for newly registered copies: the user's election. */
+  marker?: string;
   sha256?: string;
   helperSource?: string;
   fetch?: FinderSetupDeps['fetch'];
@@ -75,8 +83,41 @@ type Fake = {
   downloaded?: string;
 };
 
+type Registered = { path: string; version: string; marker: string };
+
+/**
+ * `pluginkit -m` in the real format (captured on macOS 15). Without -D only the copy macOS
+ * elects (here the highest version, first registered on ties); with -v the uuid, date and path.
+ */
+function listing(registry: Registered[], args: string[]) {
+  const all = args.includes('-D');
+  const shown = all
+    ? registry
+    : registry
+        .reduce<
+          Registered[]
+        >((best, next) => (!best[0] || compareAppVersions(next.version, best[0].version) > 0 ? [next] : best), [])
+        .slice(0, 1);
+  if (shown.length === 0) return '';
+  const lines = shown.map(
+    ({ path, version, marker }) =>
+      `${marker}    xyz.agentdrive.finder.fileprovider(${version})${
+        args.includes('-v')
+          ? `\tA7142A46-B9A5-46FA-8CEB-86F745113E3D\t2026-12-14 13:27:37 +0000\t${path}`
+          : ''
+      }`,
+  );
+  return `${lines.join('\n')}\n (${shown.length} plug-in${shown.length === 1 ? '' : 's'})\n`;
+}
+
+const appexOf = (app: string) => join(app, 'Contents', 'PlugIns', 'AgentDriveFileProvider.appex');
+const LSREGISTER =
+  '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
+
 /** Synthetic Mac: temp home, fake network and fake system tools. */
 async function fakeMac(fake: Fake = {}) {
+  const registry: Registered[] = [];
+  const lsregistered = new Set<string>();
   const root = await mkdtemp(join(tmpdir(), 'agent-drive-finder-setup-'));
   directories.push(root);
   const home = join(root, 'home');
@@ -116,10 +157,32 @@ async function fakeMac(fake: Fake = {}) {
         stderr: `${target}: accepted\nsource=${(staged && fake.spctlSource) || 'Notarized Developer ID'}\n`,
       };
     }
-    if (file === '/usr/bin/pluginkit' && args[0] === '-a')
-      return { code: fake.pluginkitAddCode ?? 0, stdout: '', stderr: '' };
+    if (file === '/usr/bin/pluginkit' && args[0] === '-a') {
+      if (fake.pluginkitAddCode) return { code: fake.pluginkitAddCode, stdout: '', stderr: '' };
+      const path = args[1]!;
+      const version = await readFile(join(path, '..', '..', 'Info.plist'), 'utf8');
+      const ignored =
+        fake.ignoreAdd ||
+        (fake.trap &&
+          (!lsregistered.has(join(path, '..', '..', '..')) ||
+            registry.some((entry) => entry.path !== path)));
+      const known = registry.find((entry) => entry.path === path);
+      if (ignored) return { code: 0, stdout: '', stderr: '' };
+      if (known) known.version = version;
+      else registry.push({ path, version, marker: fake.marker ?? ' ' });
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (file === LSREGISTER) {
+      lsregistered.add(args[1]!);
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (file === '/usr/bin/pluginkit' && args[0] === '-r') {
+      const index = registry.findIndex((entry) => entry.path === args[1]);
+      if (index >= 0) registry.splice(index, 1);
+      return { code: 0, stdout: '', stderr: '' };
+    }
     if (file === '/usr/bin/pluginkit' && args[0] === '-m')
-      return { code: 0, stdout: fake.election ?? '', stderr: '' };
+      return { code: 0, stdout: listing(registry, args), stderr: '' };
     return { code: 0, stdout: '', stderr: '' };
   });
   const fetch = vi.fn(
@@ -142,8 +205,18 @@ async function fakeMac(fake: Fake = {}) {
       sha256: fake.sha256 ?? ZIP_SHA,
     },
   };
-  return { deps, exec, fetch, progress, home, systemApplications };
+  /** Registers an app's extension as if an earlier install had (by its real path). */
+  const register = async (app: string, marker = ' ') =>
+    registry.push({
+      path: appexOf(await realpath(app)),
+      version: await readFile(join(app, 'Contents', 'Info.plist'), 'utf8'),
+      marker,
+    });
+  return { deps, exec, fetch, progress, home, systemApplications, registry, register };
 }
+
+const enabledAny = (exec: { mock: { calls: [string, string[]][] } }) =>
+  exec.mock.calls.some(([file, args]) => file === '/usr/bin/pluginkit' && args[0] === '-e');
 
 async function assertNothingInstalled(home: string) {
   await expect(access(join(home, 'Applications', 'Agent Drive.app'))).rejects.toMatchObject({
@@ -184,6 +257,10 @@ describe('Finder app self-setup', () => {
       ['/usr/sbin/spctl', '--assess'],
       ['/usr/bin/plutil', '-extract'],
       ['/usr/bin/pluginkit', '-a'],
+      [LSREGISTER, '-f'],
+      ['/usr/bin/pluginkit', '-m'],
+      ['/usr/bin/pluginkit', '-a'],
+      ['/usr/bin/pluginkit', '-m'],
       ['/usr/bin/pluginkit', '-m'],
       ['/usr/bin/pluginkit', '-e'],
     ]);
@@ -227,7 +304,10 @@ describe('Finder app self-setup', () => {
       ['/usr/bin/codesign', '--verify'],
       ['/usr/sbin/spctl', '--assess'],
       ['/usr/bin/plutil', '-extract'],
+      [LSREGISTER, '-f'],
+      ['/usr/bin/pluginkit', '-m'],
       ['/usr/bin/pluginkit', '-a'],
+      ['/usr/bin/pluginkit', '-m'],
     ]);
   });
 
@@ -268,7 +348,9 @@ describe('Finder app self-setup', () => {
     const real = await realpath(elsewhere);
     const helper = await ensureFinderHelper(mac.deps);
     expect(helper).toBe(join(real, 'Contents', 'MacOS', 'AgentDriveFinder'));
-    const verified = mac.exec.mock.calls.filter(([file]) => file !== '/usr/bin/pluginkit');
+    const verified = mac.exec.mock.calls.filter(
+      ([file]) => file !== '/usr/bin/pluginkit' && file !== LSREGISTER,
+    );
     expect(verified.map(([, args]) => args.at(-1)!.startsWith(real))).toEqual([
       true,
       true,
@@ -277,17 +359,19 @@ describe('Finder app self-setup', () => {
     ]);
   });
 
-  it('does not enable the extension when registering it failed', async () => {
+  it('fails closed, and enables nothing, when macOS does not register the extension', async () => {
     const mac = await fakeMac({ pluginkitAddCode: 1 });
-    await ensureFinderHelper(mac.deps);
-    expect(mac.exec.mock.calls.map(([file, args]) => [file, args[0]]).at(-1)).toEqual([
-      '/usr/bin/pluginkit',
-      '-a',
-    ]);
+    await expect(ensureFinderHelper(mac.deps)).rejects.toMatchObject({
+      permanent: true,
+      message: expect.stringMatching(
+        /^macOS has not registered the Agent Drive Finder extension in .*; restart the Mac and run `agent-drive mount` again\.$/u,
+      ),
+    });
+    expect(enabledAny(mac.exec)).toBe(false);
   });
 
   it('keeps a turned-off extension off after a fresh install', async () => {
-    const mac = await fakeMac({ election: '-    xyz.agentdrive.finder.fileprovider(0.3.1)\n' });
+    const mac = await fakeMac({ marker: '-' });
     await ensureFinderHelper(mac.deps);
     expect(mac.exec.mock.calls.filter(([, args]) => args[0] === '-e')).toEqual([]);
   });
@@ -451,8 +535,9 @@ describe('Finder app upgrades', () => {
   });
 
   it('replaces an older verified app in ~/Applications, removes the backup and keeps the enable choice', async () => {
-    const mac = await fakeMac({ pinned: NEW });
+    const mac = await fakeMac({ pinned: NEW, trap: true });
     const app = await makeApp(userApps(mac.home), undefined, OLD);
+    await mac.register(app, '-');
     const real = await realpath(app);
     const found = await ensureLatestFinderApp(mac.deps);
     expect(found).toEqual({
@@ -466,11 +551,17 @@ describe('Finder app upgrades', () => {
     expect(mac.progress.mock.calls).toEqual([
       [`Updating Agent Drive for Finder from ${OLD} to ${NEW}…`],
     ]);
-    // The new bundle is registered, but an upgrade never turns the extension back on.
-    expect(mac.exec.mock.calls.at(-1)).toEqual([
-      '/usr/bin/pluginkit',
-      ['-a', join(real, 'Contents', 'PlugIns', 'AgentDriveFileProvider.appex')],
+    // The new bundle is registered again at the same path, but an upgrade never turns the
+    // extension back on.
+    expect(mac.exec.mock.calls.filter(([file]) => file === LSREGISTER).at(-1)).toEqual([
+      LSREGISTER,
+      ['-f', real],
     ]);
+    expect(mac.exec.mock.calls.filter(([, args]) => args[0] === '-a').at(-1)).toEqual([
+      '/usr/bin/pluginkit',
+      ['-a', appexOf(real)],
+    ]);
+    expect(mac.registry).toEqual([{ path: appexOf(real), version: NEW, marker: '-' }]);
     expect(enabled(mac.exec)).toBe(false);
   });
 
@@ -481,7 +572,7 @@ describe('Finder app upgrades', () => {
     expect(found.app).toBe(await realpath(join(userApps(mac.home), 'Agent Drive.app')));
     expect(await versionOf(system)).toBe(OLD);
     expect(mac.progress.mock.calls.at(-1)).toEqual([
-      `An older Agent Drive for Finder ${OLD} remains in ${mac.systemApplications}; using the new copy in ~/Applications.`,
+      `Updating Agent Drive for Finder from ${OLD} to ${NEW}…`,
     ]);
     // Next mount: the new copy wins and nothing is downloaded again.
     mac.fetch.mockClear();
@@ -621,6 +712,7 @@ describe('Finder app upgrades', () => {
   it('keeps the old app when macOS does not register the new extension', async () => {
     const mac = await fakeMac({ pinned: NEW, pluginkitAddCode: 1 });
     const app = await makeApp(userApps(mac.home), undefined, OLD);
+    await mac.register(app);
     const found = await ensureLatestFinderApp(mac.deps);
     expect(found).toMatchObject({ version: OLD, installed: false });
     expect(await versionOf(app)).toBe(OLD);
@@ -781,5 +873,189 @@ describe('Finder app upgrades', () => {
       ],
     ]);
     await access(join(blocker, 'Contents', 'MacOS', 'AgentDriveFinder'));
+  });
+});
+
+describe('Finder extension registration', () => {
+  const OLD = '0.3.1';
+  const NEW = '0.4.0';
+  const userApps = (home: string) => join(home, 'Applications');
+  const versionOf = (app: string) => readFile(join(app, 'Contents', 'Info.plist'), 'utf8');
+  const ran = (exec: { mock: { calls: [string, string[]][] } }, verb: string) =>
+    exec.mock.calls.filter(([file, args]) => file === '/usr/bin/pluginkit' && args[0] === verb);
+
+  /** `pluginkit -m -D -v -i xyz.agentdrive.finder.fileprovider` captured on macOS 15.6. */
+  const CAPTURED =
+    '     xyz.agentdrive.finder.fileprovider(0.3.1)\tA7142A46-B9A5-46FA-8CEB-86F745113E3D\t2026-12-14 13:27:37 +0000\t/Applications/Agent Drive.app/Contents/PlugIns/AgentDriveFileProvider.appex\n (1 plug-in)\n';
+
+  it('parses the real pluginkit listing', () => {
+    expect(parseExtensionListing(CAPTURED)).toEqual([
+      {
+        path: '/Applications/Agent Drive.app/Contents/PlugIns/AgentDriveFileProvider.appex',
+        version: '0.3.1',
+        marker: ' ',
+      },
+    ]);
+    expect(
+      parseExtensionListing(
+        `+    xyz.agentdrive.finder.fileprovider(0.4.0)\tU\tD\t/Users/x/Applications/Agent Drive.app/Contents/PlugIns/AgentDriveFileProvider.appex\n${CAPTURED}`,
+      ).map(({ version, marker }) => [version, marker]),
+    ).toEqual([
+      ['0.4.0', '+'],
+      ['0.3.1', ' '],
+    ]);
+    expect(parseExtensionListing('')).toEqual([]);
+    expect(parseExtensionListing('     com.other(1.0)\tU\tD\t/x.appex\n')).toEqual([]);
+  });
+
+  it('switches Finder from a verified older copy in /Applications to the new copy in ~/Applications', async () => {
+    const mac = await fakeMac({ pinned: NEW, trap: true });
+    const system = await makeApp(mac.systemApplications, undefined, OLD);
+    await mac.register(system);
+    const found = await ensureLatestFinderApp(mac.deps);
+    expect(found).toMatchObject({ version: NEW, installed: true });
+    expect(found.app).toBe(await realpath(join(userApps(mac.home), 'Agent Drive.app')));
+    // macOS now runs the new extension; the old app stays on disk.
+    expect(mac.registry.map(({ path, version }) => [path, version])).toEqual([
+      [appexOf(found.app), NEW],
+    ]);
+    expect(await versionOf(system)).toBe(OLD);
+    expect(mac.exec).toHaveBeenCalledWith(LSREGISTER, ['-f', found.app]);
+    expect(ran(mac.exec, '-r')).toEqual([
+      ['/usr/bin/pluginkit', ['-r', appexOf(await realpath(system))]],
+    ]);
+    expect(mac.progress.mock.calls.at(-1)).toEqual([
+      `Switched Finder to Agent Drive for Finder ${NEW} (the older copy in ${await realpath(mac.systemApplications)} stays on disk but is no longer registered).`,
+    ]);
+    // The next mount changes nothing and stays quiet.
+    mac.progress.mockClear();
+    mac.exec.mockClear();
+    await ensureLatestFinderApp(mac.deps);
+    expect(ran(mac.exec, '-r')).toEqual([]);
+    expect(mac.progress).not.toHaveBeenCalled();
+  });
+
+  it('repairs a previous failed switch at the start of the next mount', async () => {
+    const mac = await fakeMac({ pinned: NEW, trap: true });
+    const system = await makeApp(mac.systemApplications, undefined, OLD);
+    await makeApp(userApps(mac.home), undefined, NEW);
+    await mac.register(system);
+    const found = await ensureLatestFinderApp(mac.deps);
+    expect(mac.fetch).not.toHaveBeenCalled();
+    expect(mac.registry.map(({ path }) => path)).toEqual([appexOf(found.app)]);
+  });
+
+  it('leaves an unverifiable registered copy alone and says so', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agent-drive-foreign-'));
+    directories.push(root);
+    const foreign = await realpath(await makeApp(root, undefined, OLD));
+    const mac = await fakeMac({ pinned: NEW, unsigned: [foreign] });
+    await makeApp(userApps(mac.home), undefined, NEW);
+    await mac.register(foreign);
+    const found = await ensureLatestFinderApp(mac.deps);
+    expect(ran(mac.exec, '-r')).toEqual([]);
+    expect(mac.registry.map(({ path }) => path)).toEqual([appexOf(foreign), appexOf(found.app)]);
+    expect(mac.progress.mock.calls).toEqual([
+      [
+        `Left the Agent Drive Finder extension at ${appexOf(foreign)} registered because it is not a verified Agent Drive app.`,
+      ],
+    ]);
+  });
+
+  it('leaves a newer registered copy alone and fails closed when macOS keeps using it', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agent-drive-newer-'));
+    directories.push(root);
+    const newer = await realpath(await makeApp(root, undefined, '0.5.0'));
+    const mac = await fakeMac({ pinned: NEW });
+    const app = await realpath(await makeApp(userApps(mac.home), undefined, NEW));
+    await mac.register(newer);
+    await expect(ensureLatestFinderApp(mac.deps)).rejects.toMatchObject({
+      permanent: true,
+      message: `Finder is using the Agent Drive extension at ${appexOf(newer)} (0.5.0) instead of ${appexOf(app)}; run \`pluginkit -r '${appexOf(newer)}'\` and then \`agent-drive mount\` again.`,
+    });
+    expect(ran(mac.exec, '-r')).toEqual([]);
+    expect(mac.progress.mock.calls[0]).toEqual([
+      `Left the Agent Drive Finder extension at ${appexOf(newer)} registered because it is newer (0.5.0).`,
+    ]);
+  });
+
+  it('registers the older copy again when macOS ignores the new one', async () => {
+    const mac = await fakeMac({ pinned: NEW });
+    const system = await makeApp(mac.systemApplications, undefined, OLD);
+    const user = await realpath(await makeApp(userApps(mac.home), undefined, NEW));
+    await mac.register(system);
+    const exec = mac.deps.exec;
+    mac.deps.exec = async (file, args) =>
+      args[0] === '-a' && args[1] === appexOf(user)
+        ? { code: 0, stdout: '', stderr: '' }
+        : exec(file, args);
+    await expect(ensureLatestFinderApp(mac.deps)).rejects.toMatchObject({ permanent: true });
+    expect(mac.registry.map(({ path }) => path)).toEqual([appexOf(await realpath(system))]);
+    expect(mac.progress.mock.calls.flat().join('\n')).not.toMatch(/Switched/u);
+  });
+
+  it('fails closed with a permanent error when the final listing is still wrong', async () => {
+    const mac = await fakeMac({ pinned: NEW, ignoreAdd: true });
+    await makeApp(userApps(mac.home), undefined, NEW);
+    await expect(ensureLatestFinderApp(mac.deps, { upgrade: false })).rejects.toMatchObject({
+      permanent: true,
+      message: expect.stringMatching(/^macOS has not registered the Agent Drive Finder extension/u),
+    });
+  });
+
+  it('accepts a verified copy of the same version that macOS already elects', async () => {
+    const mac = await fakeMac({ pinned: NEW });
+    const system = await makeApp(mac.systemApplications, undefined, NEW);
+    const user = await makeApp(userApps(mac.home), undefined, NEW);
+    await mac.register(user);
+    const found = await ensureLatestFinderApp(mac.deps);
+    expect(found.app).toBe(await realpath(system));
+    expect(ran(mac.exec, '-r')).toEqual([]);
+    expect(mac.progress).not.toHaveBeenCalled();
+  });
+
+  it('respects an extension the user turned off', async () => {
+    const mac = await fakeMac({ pinned: NEW });
+    const app = await makeApp(userApps(mac.home), undefined, NEW);
+    await mac.register(app, '-');
+    await ensureLatestFinderApp(mac.deps);
+    expect(ran(mac.exec, '-e')).toEqual([]);
+    expect(ran(mac.exec, '-r')).toEqual([]);
+    expect(mac.registry.map(({ marker }) => marker)).toEqual(['-']);
+  });
+
+  it('never unregisters anything once cancelled while checking the other copy', async () => {
+    const controller = new AbortController();
+    const mac = await fakeMac({ pinned: NEW });
+    const system = await realpath(await makeApp(mac.systemApplications, undefined, OLD));
+    await makeApp(userApps(mac.home), undefined, NEW);
+    await mac.register(system);
+    const exec = mac.deps.exec;
+    let listed = false;
+    mac.deps.exec = async (file, args) => {
+      if (file === '/usr/bin/pluginkit' && args.includes('-D')) listed = true;
+      if (listed && file === '/usr/bin/codesign') controller.abort('SIGINT');
+      return exec(file, args);
+    };
+    await expect(
+      ensureLatestFinderApp(mac.deps, { signal: controller.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(ran(mac.exec, '-r')).toEqual([]);
+    expect(mac.registry.map(({ path }) => path)).toEqual([appexOf(system)]);
+  });
+
+  it('registers the selected copy even when cancelled after unregistering the old one', async () => {
+    const controller = new AbortController();
+    const mac = await fakeMac({ pinned: NEW, trap: true });
+    const system = await makeApp(mac.systemApplications, undefined, OLD);
+    const user = await realpath(await makeApp(userApps(mac.home), undefined, NEW));
+    await mac.register(system);
+    const exec = mac.deps.exec;
+    mac.deps.exec = async (file, args) => {
+      if (args[0] === '-r') controller.abort('SIGINT');
+      return exec(file, args);
+    };
+    await ensureLatestFinderApp(mac.deps, { signal: controller.signal }).catch(() => undefined);
+    expect(mac.registry.map(({ path }) => path)).toEqual([appexOf(user)]);
   });
 });

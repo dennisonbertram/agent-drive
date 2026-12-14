@@ -1,5 +1,15 @@
 import { createHash } from 'node:crypto';
-import { access, appendFile, chmod, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import {
+  access,
+  appendFile,
+  chmod,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,6 +24,8 @@ const API_KEY = 'adk_synthetic_secret_api_key';
 const KEY = generateDriveKey();
 const ZIP = Buffer.from('synthetic finder zip');
 const EXTENSION = 'xyz.agentdrive.finder.fileprovider';
+const LSREGISTER =
+  '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
 
 const directories: string[] = [];
 beforeEach(() => {
@@ -42,6 +54,8 @@ type World = {
   whoami?: (signal: AbortSignal | undefined) => Response | Promise<Response>;
   app?: 'installed' | 'missing' | 'unsigned';
   extension?: '+' | '-' | ' ' | '?' | '=' | 'none';
+  /** macOS runs the extension of an older verified copy in /Applications instead. */
+  elected?: 'system';
   /** Exit status of `pluginkit -m`. */
   pluginkitCode?: number;
   /** 'foreign' is a plist under our label that this CLI did not write. */
@@ -81,14 +95,26 @@ async function makeApp(applications: string) {
 
 /** A synthetic machine: temp home, fake API, fake macOS tools and launchd, fake Linux FS. */
 async function world(w: World = {}) {
-  const root = await mkdtemp(join(tmpdir(), 'agent-drive-doctor-'));
+  // A real path, as macOS reports extension paths (tmpdir is a symlink on macOS).
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'agent-drive-doctor-')));
   directories.push(root);
   const home = join(root, 'home');
   const systemApplications = join(root, 'Applications');
   await mkdir(home);
   await mkdir(systemApplications);
   if ((w.app ?? 'installed') !== 'missing') await makeApp(join(home, 'Applications'));
-  let extension = w.extension ?? '+';
+  if (w.elected === 'system') await makeApp(systemApplications);
+  const appexIn = (dir: string) =>
+    join(root, dir, 'Agent Drive.app', 'Contents', 'PlugIns', 'AgentDriveFileProvider.appex');
+  // pluginkit's registered copies; the first is the one macOS elects.
+  let registry =
+    (w.extension ?? '+') === 'none'
+      ? []
+      : [
+          w.elected === 'system'
+            ? { path: appexIn('Applications'), version: '0.3.1', marker: w.extension ?? '+' }
+            : { path: appexIn('home/Applications'), version: '0.4.0', marker: w.extension ?? '+' },
+        ];
   const job = {
     loaded: w.job === 'mounted' || w.loaded === true,
     running: w.job === 'mounted',
@@ -162,13 +188,26 @@ async function world(w: World = {}) {
       return done('', w.app === 'unsigned' && args.at(-1)!.includes('/home/Applications/') ? 3 : 0);
     if (file === '/usr/sbin/spctl')
       return { code: 0, stdout: '', stderr: 'accepted\nsource=Notarized Developer ID\n' };
+    if (file === '/usr/bin/plutil')
+      return done(args.at(-1)!.includes('/home/') ? '0.4.0\n' : '0.3.1\n');
+    if (file === LSREGISTER) return done();
     if (file === '/usr/bin/pluginkit' && args[0] === '-m')
       return done(
-        extension === 'none' ? '' : `${extension}    ${EXTENSION}(0.3.1)\n`,
+        (args.includes('-D') ? registry : registry.slice(0, 1))
+          .map(
+            ({ path, version, marker }) =>
+              `${marker}    ${EXTENSION}(${version})${args.includes('-v') ? `\tU\tD\t${path}` : ''}\n`,
+          )
+          .join(''),
         w.pluginkitCode ?? 0,
       );
     if (file === '/usr/bin/pluginkit' && args[0] === '-a') {
-      if (extension === 'none') extension = ' ';
+      if (!registry.some(({ path }) => path === args[1]))
+        registry.push({ path: args[1]!, version: '0.4.0', marker: ' ' });
+      return done();
+    }
+    if (file === '/usr/bin/pluginkit' && args[0] === '-r') {
+      registry = registry.filter(({ path }) => path !== args[1]);
       return done();
     }
     if (file === '/usr/bin/pluginkit') return done();
@@ -323,7 +362,7 @@ async function world(w: World = {}) {
     probePath: async () => w.probe ?? 'ok',
   };
   const ran = () => exec.mock.calls.map(([file, args]) => `${file} ${args.join(' ')}`);
-  return { deps, exec, fetch, home, paths, ran };
+  return { deps, exec, fetch, home, paths, ran, registered: () => registry, appexIn };
 }
 
 const byId = (report: DoctorReport) =>
@@ -404,6 +443,39 @@ describe('agent-drive doctor', () => {
     const after = await runDoctor(fixed.deps, { fix: true });
     expect(byId(after)['finder-extension']!.status).toBe('fixed');
     expect(fixed.ran().filter((line) => line.includes('pluginkit -e'))).toEqual([]);
+  });
+
+  it('names the copy macOS runs on a healthy Mac', async () => {
+    const mac = await world();
+    const report = await runDoctor(mac.deps, { fix: true });
+    expect(byId(report)['finder-extension']).toMatchObject({
+      status: 'ok',
+      detail:
+        'The Finder extension is on (Agent Drive for Finder 0.4.0 at ~/Applications/Agent Drive.app).',
+    });
+  });
+
+  it('reports when macOS runs an older copy, and switches Finder to the installed app', async () => {
+    const checked = await world({ elected: 'system' });
+    const report = await runDoctor(checked.deps, { fix: false });
+    expect(byId(report)['finder-extension']).toMatchObject({
+      status: 'problem',
+      detail: `Finder runs Agent Drive for Finder 0.3.1 at ${join(checked.deps.finder!.systemApplications, 'Agent Drive.app')}, not the installed 0.4.0 at ~/Applications/Agent Drive.app.`,
+      fix: 'Run `agent-drive doctor` to switch it.',
+    });
+    expect(checked.ran().filter((line) => / -[ar] /u.test(line))).toEqual([]);
+
+    const mac = await world({ elected: 'system' });
+    const after = await runDoctor(mac.deps, { fix: true });
+    expect(byId(after)['finder-extension']).toMatchObject({
+      status: 'fixed',
+      detail: 'Switched Finder to Agent Drive for Finder 0.4.0 at ~/Applications/Agent Drive.app.',
+    });
+    expect(mac.registered().map(({ path }) => path)).toEqual([mac.appexIn('home/Applications')]);
+    expect(mac.ran()).toContain(`/usr/bin/pluginkit -r ${mac.appexIn('Applications')}`);
+    expect(mac.ran().filter((line) => / -e /u.test(line))).toEqual([]);
+    // The app stays on disk; only its registration changed.
+    await access(join(mac.deps.finder!.systemApplications, 'Agent Drive.app'));
   });
 
   it('reports but never re-enables an extension the user turned off', async () => {
