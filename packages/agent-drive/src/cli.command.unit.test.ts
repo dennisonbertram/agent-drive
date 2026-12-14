@@ -555,7 +555,9 @@ describe('mount command validation', () => {
     const tty = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
     Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
     try {
-      await onPlatform('darwin', () => cli(['mount'], one, mountIdentity, { CI: '' }));
+      await onPlatform('darwin', () =>
+        cli(['mount', '--foreground'], one, mountIdentity, { CI: '' }),
+      );
     } finally {
       if (tty) Object.defineProperty(process.stdout, 'isTTY', tty);
       else delete (process.stdout as { isTTY?: boolean }).isTTY;
