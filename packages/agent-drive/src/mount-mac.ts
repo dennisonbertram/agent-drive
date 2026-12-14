@@ -78,7 +78,7 @@ const SAFE_HELPER_STARTUP_DIAGNOSTICS = new Map<string, string>([
     (code) =>
       [
         `file-provider-extension-unavailable [FileProviderErrorDomain:${code}]`,
-        'A different version of the Agent Drive extension is running; restart your Mac or reinstall Agent Drive.app, then run `agent-drive mount` again.',
+        'Finder is running a different version of the Agent Drive extension than Agent Drive.app; run `agent-drive doctor` to switch Finder to the installed app, then run `agent-drive mount` again.',
       ] as [string, string],
   ),
 ]);
