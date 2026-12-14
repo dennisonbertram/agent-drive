@@ -155,7 +155,12 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
     }
 
     private func refreshRecent() async {
-        guard let result = await run(CLICommand.recentFiles(driveId: status?.driveId), timeout: 20),
+        // Recent Files follow the one drive the menu targets; with several drives, none.
+        guard let drive = status?.targetDrive else {
+            recent = []
+            return render()
+        }
+        guard let result = await run(CLICommand.recentFiles(driveId: drive.id), timeout: 20),
               result.exitCode == 0
         else { return }
         recent = RecentFiles.parse(result.stdout)
@@ -288,8 +293,8 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
     }
 
     @objc private func revealRecent(_ sender: NSMenuItem) {
-        guard let path = sender.representedObject as? String, let mountpoint = status?.mountpoint,
-              let url = FinderLocation.file(path: path, mountpoint: mountpoint, home: NSHomeDirectory())
+        guard let path = sender.representedObject as? String, let drive = status?.targetDrive,
+              let url = FinderLocation.file(path: path, mountpoint: drive.path, home: NSHomeDirectory())
         else { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
@@ -386,8 +391,10 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
     // MARK: Uploads
 
     private func enqueue(_ urls: [URL]) {
-        guard let driveId = status?.driveId else {
-            lastResult = "Mount the drive first so uploads know which drive to use."
+        guard let driveId = status?.targetDrive?.id else {
+            lastResult = (status?.drives.count ?? 0) > 1
+                ? "Several drives are mounted. Drop files into a drive folder in Finder instead."
+                : "Mount the drive first so uploads know which drive to use."
             return render()
         }
         let folder = CLICommand.uploadFolder(date: Date())

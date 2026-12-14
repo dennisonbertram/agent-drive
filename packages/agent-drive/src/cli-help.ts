@@ -78,7 +78,7 @@ Sync & Backup:
 
 Mounts & Live Workspaces:
   mount [MOUNTPOINT] [--drive ID] [--read-only] [--foreground] [--limit-rate RATE]
-                                        Mount an encrypted drive locally (macOS: ~/AgentDrive, stays mounted at login)
+                                        Mount your drives locally (macOS: one Finder location, ~/AgentDrive, a folder per drive)
   mount status [--json]                 macOS: show whether the background mount is running
   unmount [MOUNTPOINT]                  macOS: stop the background mount and remove its login item
   doctor [--check] [--json]             Find and fix why mounting or using Agent Drive does not work
@@ -852,15 +852,18 @@ Output: Plain text ("would upload ..." lines on --dry-run, then "backup uploaded
 
 Mount an encrypted Agent Drive (or a saved mount/live workspace from mounts.json) into the local filesystem.
 Write scope enables edits unless --read-only is passed.
-On macOS, MOUNTPOINT defaults to ~/AgentDrive and the first run installs the Agent Drive app for Finder into ~/Applications.
-In a macOS terminal, mount hands the drive to a login item (LaunchAgent xyz.agentdrive.mount) and returns: it stays
+On macOS, one Finder location named Agent Drive holds a folder per drive, named after the drive: every drive with a key
+saved on this Mac, or only the --drive ones. Drives you add later appear without mounting again. MOUNTPOINT defaults to
+~/AgentDrive and the first run installs the Agent Drive app for Finder into ~/Applications.
+In a macOS terminal, mount hands the drives to a login item (LaunchAgent xyz.agentdrive.mount) and returns: it stays
 mounted after you close the terminal and comes back at login. Stop it with \`agent-drive unmount\`. One background mount
 at a time; mounting again restarts or replaces it. For several, use \`mounts add\` and \`mounts service install\`.
 Elsewhere (Linux, --foreground, --name, scripts without a terminal, CI) it runs in the foreground until Ctrl+C / SIGTERM.
 
 Options:
   --name NAME       Mount a saved entry from mounts.json (drive or live workspace)
-  --drive ID        Drive ID (optional when one drive key is configured)
+  --drive ID        Drive ID; on macOS repeat it to show only those drives (Linux: one drive, optional
+                    when one drive key is configured)
   --read-only       Force read-only mode
   --no-open         macOS: do not open the mounted folder in Finder
   --foreground      macOS: keep the mount in this terminal instead of the background
@@ -868,11 +871,14 @@ Options:
   --api URL         Override the API base URL
   --key-file PATH   Read the drive key from PATH (keeps the mount in the foreground)
 
-mount status (macOS) prints whether the background mount is running, its drive and mountpoint, and the last
-error from ~/Library/Logs/agent-drive/mount.log when not mounted. Exit code 0 when mounted, 1 when not; --json for agents.
+mount status (macOS) prints whether the background mount is running, its drives and mountpoint, and the last
+error from ~/Library/Logs/agent-drive/mount.log when not mounted. Exit code 0 when mounted, 1 when not; --json for
+agents (includes drives: [{id, name, path}]).
 If a mount does not work, run \`agent-drive doctor\` to find and fix the cause.
 
-Output: On macOS, prints "Mounted <drive> at <path>" once mounted; otherwise no stdout. Errors go to stderr.
+Output: On macOS, prints "Mounted 2 drives at ~/AgentDrive: Notes, Research." once mounted, and "Tidied up N old
+Agent Drive locations." when it removes the per-drive Finder locations of earlier versions; otherwise no stdout.
+Errors go to stderr.
 `,
   ],
   [

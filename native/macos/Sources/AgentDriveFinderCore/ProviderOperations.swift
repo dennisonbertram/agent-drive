@@ -9,6 +9,8 @@ public final class ProviderCore: Sendable {
     private let temporaryDirectoryProvider: @Sendable () throws -> URL
     private let fdOps: FileDescriptorOps
     private let maxPages: Int
+    /// Shared by every enumerator so a recreated one keeps the anchor macOS already has.
+    private let enumerationState = EnumerationStateCache()
     private let onLegacyIdentifierEncountered: @Sendable () -> Void
     private let onConflictRefresh: @Sendable (NSFileProviderItemIdentifier) -> Void
 
@@ -51,6 +53,12 @@ public final class ProviderCore: Sendable {
             path = nil
         } else if identifier == .rootContainer {
             path = "/"
+        } else if identityStore.pathIdentity {
+            // A 0.3.1 domain: folders are `p:<path>`; anything else is one clean "no such item".
+            guard ItemPath.isLegacyPathIdentifier(identifier.rawValue),
+                  let legacyPath = try? ItemPath(identifier: identifier.rawValue).path
+            else { throw BridgeClientError.remote("ENOENT") }
+            path = legacyPath
         } else if let dirPath = ItemPath.directoryPath(from: identifier.rawValue) {
             path = dirPath
         } else if ItemPath.isLegacyPathIdentifier(identifier.rawValue) {
@@ -67,7 +75,8 @@ public final class ProviderCore: Sendable {
             maxPages: maxPages,
             // A file that vanished from a folder was usually deleted elsewhere (CLI, console,
             // another agent); refresh Finder's Trash so it shows up there.
-            onFilesRemoved: { onConflictRefresh(.trashContainer) }
+            onFilesRemoved: { onConflictRefresh(.trashContainer) },
+            stateCache: enumerationState
         )
     }
 
@@ -119,7 +128,7 @@ public final class ProviderCore: Sendable {
         )
         let path = resolved.path
         guard session.capabilities.allowsReading(path) else {
-            throw BridgeClientError.rejected
+            throw BridgeClientError.notPermitted
         }
         let latest: BridgeEntry
         if let resolvedEntry = resolved.entry {
@@ -216,7 +225,7 @@ public final class ProviderCore: Sendable {
         )
         let path = resolved.path
         guard session.capabilities.allowsReading(path) else {
-            throw BridgeClientError.rejected
+            throw BridgeClientError.notPermitted
         }
         guard let requestedVersionId = String(data: requestedVersion.contentVersion, encoding: .utf8),
               let requestedUUID = UUID(uuidString: requestedVersionId)
@@ -297,11 +306,12 @@ public final class ProviderCore: Sendable {
         let parentPath = try await identityStore.resolveDirectoryPath(for: parentIdentifier)
         let path = try Self.childPath(parentPath: parentPath, name: filename)
         let session = try await connectionState.activeSession()
+        if session.capabilities.isMultiDrive && parentPath == "/" { throw BridgeClientError.remote("EROFS") }
         let entry: BridgeEntry
         if isDirectory {
             guard url == nil,
                   session.capabilities.allowsCreating(path, under: parentPath)
-            else { throw BridgeClientError.rejected }
+            else { throw BridgeClientError.notPermitted }
             try await session.bridge.mkdir(path: path)
             entry = BridgeEntry(
                 name: filename,
@@ -311,7 +321,7 @@ public final class ProviderCore: Sendable {
                 versionId: nil
             )
         } else {
-            guard session.capabilities.allowsWrite(path) else { throw BridgeClientError.rejected }
+            guard session.capabilities.allowsWrite(path) else { throw BridgeClientError.notPermitted }
             do {
                 let result = try await stageAndCommit(
                     client: session.bridge,
@@ -446,6 +456,12 @@ public final class ProviderCore: Sendable {
         if nameOrParentChanged {
             let newParentPath = try await identityStore.resolveDirectoryPath(for: parentIdentifier)
             proposedPath = try Self.childPath(parentPath: newParentPath, name: filename)
+            if session.capabilities.isMultiDrive {
+                if newParentPath == "/" { throw BridgeClientError.remote("EROFS") }
+                if MultiDrive.split(newParentPath)?.driveId != MultiDrive.split(oldPath)?.driveId {
+                    throw BridgeClientError.remote("EXDEV")
+                }
+            }
         } else {
             proposedPath = oldPath
         }
@@ -467,7 +483,7 @@ public final class ProviderCore: Sendable {
         if contentChanged {
             guard current.readOnly != true,
                   session.capabilities.allowsWrite(oldPath)
-            else { throw BridgeClientError.rejected }
+            else { throw BridgeClientError.notPermitted }
             do {
                 let committed = try await stageAndCommit(
                     client: session.bridge,
@@ -503,11 +519,13 @@ public final class ProviderCore: Sendable {
         if locationChanged {
             let destination = proposedPath
             // Enforce stable file UUID identity before allowing rename/reparent.
-            guard let stableId = resolved.stableFileId ?? current.stableFileId,
+            // A 0.3.1 (path-identity) domain renames by path, as 0.3.1 did.
+            let stableId = resolved.stableFileId ?? current.stableFileId
+            guard stableId != nil || identityStore.pathIdentity,
                   !current.isDirectory,
                   session.capabilities.allowsRename(from: oldPath, to: destination)
             else {
-                throw BridgeClientError.rejected
+                throw BridgeClientError.notPermitted
             }
             guard let sourceVersion = version.contentVersionString else {
                 throw BridgeClientError.invalidRead
@@ -518,7 +536,7 @@ public final class ProviderCore: Sendable {
                     destinationPath: destination,
                     ifSourceVersionId: sourceVersion
                 )
-                let finalFileId = UUID(uuidString: renamed.id)?.uuidString.lowercased() ?? stableId
+                let finalFileId = UUID(uuidString: renamed.id)?.uuidString.lowercased() ?? stableId ?? renamed.id
                 resultPath = renamed.path
                 entry = BridgeEntry(
                     name: filename,
@@ -573,7 +591,7 @@ public final class ProviderCore: Sendable {
             ))
         }
         guard session.capabilities.allowsDelete(path) else {
-            throw BridgeClientError.rejected
+            throw BridgeClientError.notPermitted
         }
         let current: BridgeEntry
         if let resolvedEntry = resolved.entry {
@@ -621,7 +639,7 @@ public final class ProviderCore: Sendable {
         guard !current.isDirectory, !changedFields.contains(.contents),
               let fileId = resolved.stableFileId ?? current.stableFileId,
               session.capabilities.allowsTrashing(path)
-        else { throw BridgeClientError.rejected }
+        else { throw BridgeClientError.notPermitted }
         guard let baseVersion = version.contentVersionString, UUID(uuidString: baseVersion) != nil else {
             throw BridgeClientError.invalidRead
         }
@@ -655,7 +673,7 @@ public final class ProviderCore: Sendable {
         guard let trashed = resolved.entry, let fileId = resolved.stableFileId ?? trashed.stableFileId,
               let versionId = trashed.versionId,
               session.capabilities.allowsRestoring(trashedPath)
-        else { throw BridgeClientError.rejected }
+        else { throw BridgeClientError.notPermitted }
         // Only put back what Finder showed in the Trash: a move based on a live item (the file was
         // trashed elsewhere meanwhile) or on an earlier deletion at another version is a conflict.
         guard version.isTrashedItemVersion, version.contentVersionString == versionId else {
@@ -669,7 +687,7 @@ public final class ProviderCore: Sendable {
         // Check the follow-up rename before restoring, so a refused move changes nothing.
         guard destination == trashedPath ||
             session.capabilities.allowsRename(from: trashedPath, to: destination)
-        else { throw BridgeClientError.rejected }
+        else { throw BridgeClientError.notPermitted }
         try Task.checkCancellation()
         let restored: RestoreResult
         do {
@@ -769,7 +787,7 @@ public final class ProviderCore: Sendable {
             let page = try await client.list(path: path, cursor: cursor)
             for entry in page.entries {
                 try Task.checkCancellation()
-                let childPath = path == "/" ? "/\(entry.name)" : "\(path)/\(entry.name)"
+                let childPath = ItemPath.childPath(parent: path, entry: entry)
                 if entry.isDirectory {
                     try await removeRecursivelyImpl(
                         path: childPath,
@@ -838,7 +856,7 @@ public final class ProviderCore: Sendable {
                 size = Int64(info.st_size)
             }
             defer { if source >= 0 { _ = Darwin.close(source) } }
-            guard capabilities.maxWriteBytes > 0 else { throw BridgeClientError.rejected }
+            guard capabilities.maxWriteBytes > 0 else { throw BridgeClientError.notPermitted }
             let chunkLimit = min(capabilities.maxWriteBytes, 1_048_576)
             try Task.checkCancellation()
             try await client.truncate(handleId: handle.handleId, size: size)

@@ -9,11 +9,15 @@ public struct MountStatus: Equatable, Sendable {
     public var driveName: String?
     public var mountpoint: String?
     public var lastError: String?
+    /// The mounted drives and the local folder of each (`drives` in the status JSON).
+    public var drives: [MountedDrive]
 
     public init(
         installed: Bool, running: Bool, mounted: Bool,
-        driveId: String?, driveName: String?, mountpoint: String?, lastError: String?
+        driveId: String?, driveName: String?, mountpoint: String?, lastError: String?,
+        drives: [MountedDrive] = []
     ) {
+        self.drives = drives
         self.installed = installed
         self.running = running
         self.mounted = mounted
@@ -39,8 +43,36 @@ public struct MountStatus: Equatable, Sendable {
             driveId: (object["driveId"] as? String).flatMap(validDriveId),
             driveName: (object["driveName"] as? String).flatMap { cleanText($0, limit: 80) },
             mountpoint: mountpoint,
-            lastError: (object["lastError"] as? String).flatMap { cleanText($0, limit: 500) }
+            lastError: (object["lastError"] as? String).flatMap { cleanText($0, limit: 500) },
+            drives: ((object["drives"] as? [[String: Any]]) ?? []).prefix(1_024).compactMap { drive in
+                guard let id = (drive["id"] as? String).flatMap(validDriveId),
+                      let path = (drive["path"] as? String).flatMap(safeAbsolutePath)
+                else { return nil }
+                let name = (drive["name"] as? String).flatMap { cleanText($0, limit: 80) } ?? "Agent Drive"
+                return MountedDrive(id: id, name: name, path: path)
+            }
         )
+    }
+
+    /// The one drive uploads and Recent Files use: the only mounted drive, or the one the
+    /// status names. With several drives in one location and none named, there is none.
+    public var targetDrive: MountedDrive? {
+        if drives.count == 1 { return drives[0] }
+        if let driveId { return drives.first { $0.id == driveId } }
+        return nil
+    }
+}
+
+public struct MountedDrive: Equatable, Sendable {
+    public var id: String
+    public var name: String
+    /// The drive's local folder: the mountpoint, or its drive folder in the one location.
+    public var path: String
+
+    public init(id: String, name: String, path: String) {
+        self.id = id
+        self.name = name
+        self.path = path
     }
 }
 

@@ -5,7 +5,11 @@ public enum BridgeClientError: Error, Equatable, Sendable {
     case invalidPath
     case invalidRead
     case unavailable
+    /// The CLI bridge refused this session's credentials (HTTP 401/403) or shared state.
     case rejected
+    /// The mount's capabilities do not allow this change (read-only key, outside the write
+    /// paths, the read-only root). Not a sign-in problem.
+    case notPermitted
     case malformedResponse
     case remote(String)
     case remoteFailure(RPCFailure)
@@ -93,13 +97,36 @@ public struct ItemPath: Equatable, Sendable {
         "d:" + Data(path.utf8).base64URLString
     }
 
+    /// `f:<driveId>:<fileId>`: a file inside one drive folder of the multi-drive domain.
+    public static func fileIdentifier(for fileId: String, driveId: String) -> String {
+        "f:\(driveId.lowercased()):\(fileId.lowercased())"
+    }
+
+    /// The file UUID of `f:<fileId>` or `f:<driveId>:<fileId>`.
     public static func stableFileId(from identifier: String) -> String? {
         guard identifier.hasPrefix("f:") else { return nil }
-        let raw = String(identifier.dropFirst(2))
-        guard let uuid = UUID(uuidString: raw), uuid.uuidString.lowercased() == raw else {
-            return nil
-        }
+        let parts = identifier.dropFirst(2).split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 1 || (parts.count == 2 && isLowercaseUUID(String(parts[0]))),
+              let raw = parts.last.map(String.init), isLowercaseUUID(raw)
+        else { return nil }
         return raw
+    }
+
+    /// The drive of a drive-scoped file identifier; nil for legacy `f:<fileId>`.
+    public static func fileDriveScope(from identifier: String) -> String? {
+        guard stableFileId(from: identifier) != nil else { return nil }
+        let parts = identifier.dropFirst(2).split(separator: ":")
+        return parts.count == 2 ? String(parts[0]) : nil
+    }
+
+    /// A listed child's path. At the multi-drive root a drive folder's path is its id, not its name.
+    public static func childPath(parent: String, entry: BridgeEntry) -> String {
+        if parent == "/", let driveId = entry.driveId { return "/\(driveId)" }
+        return parent == "/" ? "/\(entry.name)" : "\(parent)/\(entry.name)"
+    }
+
+    private static func isLowercaseUUID(_ value: String) -> Bool {
+        UUID(uuidString: value)?.uuidString.lowercased() == value
     }
 
     public static func directoryPath(from identifier: String) -> String? {
@@ -123,7 +150,8 @@ public struct ItemPath: Equatable, Sendable {
     }
 
     public static func isCanonical(_ path: String) -> Bool {
-        guard path.utf8.count <= 1_024, path.hasPrefix("/"), !path.contains("\\"),
+        // 1,024 bytes inside a drive, plus the `/<driveId>` prefix of the multi-drive domain.
+        guard path.utf8.count <= 1_024 + 37, path.hasPrefix("/"), !path.contains("\\"),
               !path.contains("\0"), !path.contains("//"),
               path == "/" || !path.hasSuffix("/")
         else { return false }
@@ -140,6 +168,8 @@ public struct BridgeEntry: Decodable, Equatable, Sendable {
     public let versionId: String?
     public let readOnly: Bool?
     public let fileId: String?
+    /// Set only on the drive folders listed at the multi-drive root.
+    public let driveId: String?
 
     public init(
         name: String,
@@ -148,7 +178,8 @@ public struct BridgeEntry: Decodable, Equatable, Sendable {
         mtimeMs: Int64,
         versionId: String?,
         readOnly: Bool? = nil,
-        fileId: String? = nil
+        fileId: String? = nil,
+        driveId: String? = nil
     ) {
         self.name = name
         self.kind = kind
@@ -157,6 +188,7 @@ public struct BridgeEntry: Decodable, Equatable, Sendable {
         self.versionId = versionId
         self.readOnly = readOnly
         self.fileId = fileId
+        self.driveId = driveId
     }
 
     public var isDirectory: Bool { kind == "directory" }
@@ -171,7 +203,8 @@ public struct BridgeEntry: Decodable, Equatable, Sendable {
               !name.contains("\\"), !name.contains("\0"), size >= 0,
               kind == "file" || kind == "directory",
               (kind == "directory" || (versionId?.isEmpty == false)),
-              fileId.map({ UUID(uuidString: $0) != nil }) ?? true
+              fileId.map({ UUID(uuidString: $0) != nil }) ?? true,
+              driveId.map({ kind == "directory" && UUID(uuidString: $0)?.uuidString.lowercased() == $0 }) ?? true
         else { throw BridgeClientError.malformedResponse }
     }
 }
@@ -235,6 +268,23 @@ public struct MountCapabilities: Decodable, Equatable, Sendable {
     /// The CLI allows Finder's Trash (list soft-deleted files and put them back). Absent from
     /// older CLIs, which fails closed.
     public var trash: Bool? = nil
+    /// Multi-drive domain only: each drive folder's own capabilities, keyed by drive id. The
+    /// top-level values then describe the root, which is read-only.
+    public var drives: [String: MountCapabilities]? = nil
+    /// Set by the extension, never decoded: a per-drive domain registered by Agent Drive.app
+    /// 0.3.1 keeps that release's `p:<path>` item identifiers, so macOS never has to replace
+    /// the items it already knows (see docs/plans/single-mount.md, Migration from 0.3.1).
+    public var pathIdentity = false
+
+    public var isMultiDrive: Bool { drives != nil }
+
+    private enum CodingKeys: String, CodingKey {
+        case readOnly, write, delete, writePaths, maxReadBytes, maxWriteBytes, ops, trash, drives
+        /// Compact form for many drives: one shared capability object and the drive ids.
+        case driveIds, driveCapabilities
+        /// Compact form: drives whose server cannot restore a pinned version keep Trash off.
+        case trashOffDriveIds
+    }
 
     public func validate() throws {
         guard (1...1_048_576).contains(maxReadBytes),
@@ -244,9 +294,36 @@ public struct MountCapabilities: Decodable, Equatable, Sendable {
               ops.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 64 &&
                   $0.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) })
         else { throw BridgeClientError.malformedResponse }
+        if let drives {
+            guard drives.count <= MultiDrive.maxDrives else { throw BridgeClientError.malformedResponse }
+            for (driveId, capabilities) in drives {
+                guard MultiDrive.isDriveId(driveId), capabilities.drives == nil else {
+                    throw BridgeClientError.malformedResponse
+                }
+                try capabilities.validate()
+            }
+        }
+    }
+
+    /// In the multi-drive domain: the drive's capabilities and the path inside it. A path
+    /// outside any known drive (the root, or a drive not yet refreshed) gets read-only rules.
+    private func routed(_ path: String) -> (capabilities: MountCapabilities, path: String)? {
+        guard let drives else { return nil }
+        guard let split = MultiDrive.split(path), let capabilities = drives[split.driveId] else {
+            return (MountCapabilities.readOnlyRoot(ops: ops, maxReadBytes: maxReadBytes), path)
+        }
+        return (capabilities, split.path)
+    }
+
+    private static func readOnlyRoot(ops: Set<String>, maxReadBytes: Int) -> MountCapabilities {
+        MountCapabilities(
+            readOnly: true, write: false, delete: false, writePaths: [],
+            maxReadBytes: maxReadBytes, maxWriteBytes: 0, ops: ops.intersection(["list", "stat", "read"])
+        )
     }
 
     public func allowsWrite(_ path: String) -> Bool {
+        if let route = routed(path) { return route.path != "/" && route.capabilities.allowsWrite(route.path) }
         guard !readOnly, write, maxWriteBytes > 0,
               ["openWrite", "write", "truncate", "finalizeWrite", "flushStatus", "closeWrite"].allSatisfy(ops.contains),
               ItemPath.isCanonical(path)
@@ -257,37 +334,56 @@ public struct MountCapabilities: Decodable, Equatable, Sendable {
     public var supportsIncompleteWrite: Bool { ops.contains("finalizeWrite") }
 
     public func allowsDelete(_ path: String) -> Bool {
+        if let route = routed(path) { return route.path != "/" && route.capabilities.allowsDelete(route.path) }
         guard !readOnly, delete, ops.contains("unlink"), ops.contains("rmdir"), ItemPath.isCanonical(path) else {
             return false
         }
         return writePaths.isEmpty || writePaths.contains(where: { contains($0, path: path) })
     }
 
+    /// A 0.3.1 (path-identity) domain never shows the Trash: a trashed file's `p:<path>` id
+    /// could collide with a live file at the same path.
     public var supportsTrash: Bool {
-        trash == true && ops.contains("trash") && ops.contains("restore")
+        !pathIdentity && trash == true && ops.contains("trash") && ops.contains("restore")
     }
 
-    /// Finder's "Move to Trash": a soft delete the file can later be put back from.
+    /// Finder's "Move to Trash": a soft delete the file can later be put back from. In the
+    /// multi-drive domain the drive's own capabilities decide (Trash can be off for one drive).
     public func allowsTrashing(_ path: String) -> Bool {
-        supportsTrash && allowsDelete(path)
+        if let route = routed(path) {
+            return supportsTrash && route.path != "/" && route.capabilities.allowsTrashing(route.path)
+        }
+        return supportsTrash && allowsDelete(path)
     }
 
     /// Finder's "Put Back": restores a soft-deleted file at its path.
     public func allowsRestoring(_ path: String) -> Bool {
-        supportsTrash && allowsWrite(path)
+        if let route = routed(path) {
+            return supportsTrash && route.path != "/" && route.capabilities.allowsRestoring(route.path)
+        }
+        return supportsTrash && allowsWrite(path)
     }
 
     public func allowsRename(from path: String, to destination: String) -> Bool {
+        if isMultiDrive {
+            guard let source = MultiDrive.split(path), let target = MultiDrive.split(destination),
+                  source.driveId == target.driveId, let capabilities = drives?[source.driveId],
+                  source.path != "/", target.path != "/"
+            else { return false }
+            return capabilities.allowsRename(from: source.path, to: target.path)
+        }
         guard allowsWrite(path), allowsWrite(destination), ops.contains("rename") else { return false }
         return true
     }
 
     public func allowsRenaming(_ path: String) -> Bool {
-        !readOnly && write && ops.contains("rename") && ItemPath.isCanonical(path) &&
+        if let route = routed(path) { return route.path != "/" && route.capabilities.allowsRenaming(route.path) }
+        return !readOnly && write && ops.contains("rename") && ItemPath.isCanonical(path) &&
             (writePaths.isEmpty || writePaths.contains(where: { contains($0, path: path) }))
     }
 
     public func allowsCreatingChildren(of path: String) -> Bool {
+        if let route = routed(path) { return route.capabilities.allowsCreatingChildren(of: route.path) }
         guard !readOnly, write, ops.contains("mkdir"), ItemPath.isCanonical(path) else { return false }
         return writePaths.isEmpty || writePaths.contains(where: { root in
             contains(root, path: path) || contains(path, path: root)
@@ -295,6 +391,12 @@ public struct MountCapabilities: Decodable, Equatable, Sendable {
     }
 
     public func allowsCreating(_ target: String, under parent: String) -> Bool {
+        if isMultiDrive {
+            guard parent != "/", let source = MultiDrive.split(parent), let child = MultiDrive.split(target),
+                  source.driveId == child.driveId, let capabilities = drives?[source.driveId]
+            else { return false }
+            return capabilities.allowsCreating(child.path, under: source.path)
+        }
         guard allowsCreatingChildren(of: parent), ItemPath.isCanonical(target), target != "/",
               (target as NSString).deletingLastPathComponent == parent
         else { return false }
@@ -302,15 +404,45 @@ public struct MountCapabilities: Decodable, Equatable, Sendable {
     }
 
     public func allowsListing(_ path: String) -> Bool {
-        ops.contains("list") && ops.contains("stat") && ItemPath.isCanonical(path)
+        if let route = routed(path) { return route.capabilities.allowsListing(route.path) }
+        return ops.contains("list") && ops.contains("stat") && ItemPath.isCanonical(path)
     }
 
     public func allowsReading(_ path: String) -> Bool {
-        ops.contains("read") && ops.contains("stat") && ItemPath.isCanonical(path)
+        if let route = routed(path) { return route.capabilities.allowsReading(route.path) }
+        return ops.contains("read") && ops.contains("stat") && ItemPath.isCanonical(path)
     }
 
     private func contains(_ root: String, path: String) -> Bool {
         root == "/" || path == root || path.hasPrefix(root + "/")
+    }
+}
+
+extension MountCapabilities {
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        readOnly = try container.decode(Bool.self, forKey: .readOnly)
+        write = try container.decode(Bool.self, forKey: .write)
+        delete = try container.decode(Bool.self, forKey: .delete)
+        writePaths = try container.decode([String].self, forKey: .writePaths)
+        maxReadBytes = try container.decode(Int.self, forKey: .maxReadBytes)
+        maxWriteBytes = try container.decode(Int.self, forKey: .maxWriteBytes)
+        ops = try container.decode(Set<String>.self, forKey: .ops)
+        trash = try container.decodeIfPresent(Bool.self, forKey: .trash)
+        drives = try container.decodeIfPresent([String: MountCapabilities].self, forKey: .drives)
+        if drives == nil, let ids = try container.decodeIfPresent([String].self, forKey: .driveIds) {
+            let shared = try container.decode(MountCapabilities.self, forKey: .driveCapabilities)
+            let trashOff = Set(try container.decodeIfPresent([String].self, forKey: .trashOffDriveIds) ?? [])
+            guard ids.count <= MultiDrive.maxDrives, trashOff.count <= MultiDrive.maxDrives else {
+                throw BridgeClientError.malformedResponse
+            }
+            var noTrash = shared
+            noTrash.trash = false
+            drives = Dictionary(
+                ids.map { ($0, trashOff.contains($0) ? noTrash : shared) },
+                uniquingKeysWith: { first, _ in first }
+            )
+        }
     }
 }
 
@@ -364,7 +496,12 @@ public struct DriveBridge: Sendable {
             throw BridgeClientError.invalidPath
         }
         let payload = try await request(op: "list", path: path, cursor: cursor)
-        let page = try JSONDecoder().decode(BridgePage.self, from: payload)
+        let decoded = try JSONDecoder().decode(BridgePage.self, from: payload)
+        // One entry Finder cannot show (a name with a backslash, say) is skipped, never the page.
+        let page = BridgePage(
+            entries: decoded.entries.filter { (try? $0.validate()) != nil },
+            nextCursor: decoded.nextCursor
+        )
         try page.validate()
         return page
     }

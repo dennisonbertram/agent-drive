@@ -9,18 +9,27 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
         let prefix = "agent-drive-"
-        if domain.identifier.rawValue.hasPrefix(prefix),
+        // The one `Agent Drive` domain with a folder per drive, or an older per-drive domain.
+        let multiDrive = domain.identifier.rawValue == MultiDrive.domainIdentifier
+        if multiDrive || domain.identifier.rawValue.hasPrefix(prefix),
            let group = Bundle.main.object(forInfoDictionaryKey: "AgentDriveAppGroup") as? String,
            !group.contains("$("),
            let container = FileManager.default.containerURL(
                forSecurityApplicationGroupIdentifier: group
            ) {
-            let driveId = String(domain.identifier.rawValue.dropFirst(prefix.count))
+            let driveId = multiDrive
+                ? MultiDrive.connectionKey
+                : String(domain.identifier.rawValue.dropFirst(prefix.count))
             let stateDirectory = container.appendingPathComponent("AgentDriveFinder", isDirectory: true)
-            let connectionState = ProviderConnectionState(loadDescriptor: {
-                let store = try ConnectionStore(directory: stateDirectory)
-                return try store.load(driveId: driveId)
-            })
+            let connectionState = ProviderConnectionState(
+                loadDescriptor: {
+                    let store = try ConnectionStore(directory: stateDirectory)
+                    return try store.load(driveId: driveId)
+                },
+                capabilityLifetime: multiDrive ? 60 : nil,
+                // A per-drive domain may hold items from Agent Drive.app 0.3.1: keep its ids.
+                pathIdentity: !multiDrive
+            )
             let signalReenumeration: @Sendable () -> Void = {
                 guard let manager = NSFileProviderManager(for: domain) else { return }
                 manager.signalEnumerator(for: .workingSet) { _ in }
@@ -34,6 +43,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             let indexURL = stateDirectory.appendingPathComponent("item-index-\(driveId.lowercased()).json")
             let identityStore = ItemIdentityStore(
                 storageURL: indexURL,
+                pathIdentity: !multiDrive,
                 onLegacyIdentifierEncountered: signalReenumeration
             )
             self.core = ProviderCore(

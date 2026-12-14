@@ -47,6 +47,14 @@ public func providerError(_ error: Error, context: ProviderErrorContext = .gener
                 domain: NSFileProviderErrorDomain,
                 code: NSFileProviderError.cannotSynchronize.rawValue
             )
+        case .notPermitted:
+            // File Provider retries create/modify errors outside a short list; cannotSynchronize
+            // is on that list and is not presented as a sign-in prompt like notAuthenticated.
+            return NSError(
+                domain: NSFileProviderErrorDomain,
+                code: NSFileProviderError.cannotSynchronize.rawValue,
+                userInfo: [NSLocalizedDescriptionKey: MultiDrive.notPermittedMessage]
+            )
         case .rejected:
             return NSError(
                 domain: NSFileProviderErrorDomain,
@@ -56,6 +64,18 @@ public func providerError(_ error: Error, context: ProviderErrorContext = .gener
             return NSError(
                 domain: NSFileProviderErrorDomain,
                 code: NSFileProviderError.serverUnreachable.rawValue
+            )
+        case .remote("EROFS"):
+            return NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileWriteVolumeReadOnlyError,
+                userInfo: [NSLocalizedDescriptionKey: MultiDrive.rootIsReadOnlyMessage]
+            )
+        case .remote("EXDEV"):
+            return NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileWriteUnknownError,
+                userInfo: [NSLocalizedDescriptionKey: MultiDrive.crossDriveMoveMessage]
             )
         case .remote("EACCES"):
             return NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)

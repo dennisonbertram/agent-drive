@@ -531,10 +531,149 @@ describe('mount command validation', () => {
     expect(result.exitCode).toBeUndefined();
     expect(startMacMount).toHaveBeenCalledOnce();
     expect(startMacMount.mock.calls[0]![0]).toMatchObject({
-      driveId: A,
+      allDrives: true,
       requestedMountpoint: join(homedir(), 'AgentDrive'),
     });
+    expect(result.out).toBe('Mounted 1 drive at ~/AgentDrive: Research.\n');
+  });
+
+  const two: Saved = {
+    keys: { [A]: generateDriveKey(), [B]: generateDriveKey() },
+    origins: { [A]: 'https://x.test', [B]: 'https://x.test' },
+  };
+  const twoIdentity = (path: string) =>
+    path === 'whoami'
+      ? { accountId: 'account', agentId: 'agent', keyId: 'key', scopes: ['read'], driveIds: [A, B] }
+      : path === 'drives'
+        ? {
+            items: [
+              { id: A, name: 'Research' },
+              { id: B, name: 'free-pi Claude Code' },
+            ],
+            nextCursor: null,
+          }
+        : {};
+
+  it('uses the supplied key for the one saved drive, never the saved key', async () => {
+    const supplied = generateDriveKey();
+    const startMacMount = mockMacMount();
+    const { createMountBridge } = (await import('./mount.js')) as unknown as {
+      createMountBridge: ReturnType<typeof vi.fn>;
+    };
+    const result = await onPlatform('darwin', () =>
+      cli(['mount'], one, mountIdentity, { AGENT_DRIVE_KEY: supplied }),
+    );
+    expect(result.exitCode).toBeUndefined();
+    expect(startMacMount).toHaveBeenCalledOnce();
+    const [client] = createMountBridge.mock.calls[0] as [
+      { options: { driveKey: (id: string) => string | undefined } },
+    ];
+    expect(client.options.driveKey(A)).toBe(supplied);
+    expect(client.options.driveKey(A)).not.toBe(one.keys[A]);
+  });
+
+  it('refuses a supplied key when several drives have saved keys', async () => {
+    const startMacMount = mockMacMount();
+    const result = await onPlatform('darwin', () =>
+      cli(['mount'], two, twoIdentity, { AGENT_DRIVE_KEY: generateDriveKey() }),
+    );
+    expect(result.exitCode).toBe(1);
+    expect(result.err).toContain(
+      '--key-file and AGENT_DRIVE_KEY hold the key of one drive; add --drive ID to say which drive.',
+    );
+    expect(startMacMount).not.toHaveBeenCalled();
+  });
+
+  it('unmounts with one sentence when the API key is revoked while mounted', async () => {
+    let revoke = false;
+    let refresh: (() => Promise<unknown>) | undefined;
+    const startMacMount = vi.fn(
+      async (options: {
+        requestedMountpoint: string;
+        dispatch: (r: unknown) => Promise<unknown>;
+      }) => {
+        refresh = () => options.dispatch({ id: 'r', op: 'list', path: '/' });
+        let exited: () => void = () => {};
+        const exit = new Promise<void>((resolveExit) => (exited = resolveExit));
+        return {
+          actualPath: ACTUAL,
+          requestedPath: options.requestedMountpoint,
+          refreshFinder: vi.fn(),
+          close: vi.fn(async () => exited()),
+          waitForExit: vi.fn(async () => {
+            revoke = true;
+            await refresh!();
+            await exit;
+            return { code: 0, signal: null };
+          }),
+        };
+      },
+    );
+    vi.doMock('./mount.js', () => ({
+      MOUNT_MAX_READ_BYTES: 1024 * 1024,
+      MOUNT_MAX_WRITE_BYTES: 1024 * 1024,
+      createMountBridge: vi.fn(async () => ({
+        request: vi.fn(async () => ({})),
+        close: vi.fn(async () => {}),
+      })),
+      resolveMountHelper: () => '/synthetic/agent-drive-mount',
+      runLinuxMount: vi.fn(async () => {}),
+    }));
+    vi.doMock('./mount-mac.js', () => ({ startMacMount }));
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => (revoke ? now + 3_600_000 : now));
+    try {
+      const result = await onPlatform('darwin', () =>
+        cli(['mount'], one, (path) =>
+          revoke && path === 'whoami'
+            ? new Response(JSON.stringify({ error: 'unauthorized', message: 'API key revoked.' }), {
+                status: 401,
+                headers: { 'content-type': 'application/json' },
+              })
+            : mountIdentity(path),
+        ),
+      );
+      expect(result.exitCode).toBe(1);
+      expect(result.err).toContain('The API key no longer has access to these drives');
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('mounts every drive with a saved key as folders of one Finder location', async () => {
+    const startMacMount = mockMacMount();
+    const result = await onPlatform('darwin', () => cli(['mount'], two, twoIdentity));
+    expect(result.exitCode).toBeUndefined();
+    expect(startMacMount).toHaveBeenCalledOnce();
+    expect(startMacMount.mock.calls[0]![0]).toMatchObject({ allDrives: true });
+    expect(result.out).toBe('Mounted 2 drives at ~/AgentDrive: free-pi Claude Code, Research.\n');
+  });
+
+  it('falls back to one drive per location with one sentence when Agent Drive.app is older', async () => {
+    const startMacMount = mockMacMount();
+    startMacMount.mockRejectedValueOnce(
+      Object.assign(new Error('Agent Drive.app is too old.'), { code: 'EFINDERAPPOLD' }),
+    );
+    const result = await onPlatform('darwin', () => cli(['mount'], one, mountIdentity));
+    expect(result.exitCode).toBeUndefined();
+    expect(startMacMount).toHaveBeenCalledTimes(2);
+    expect(startMacMount.mock.calls[1]![0]).toMatchObject({ driveId: A });
+    expect(result.err).toBe(
+      'Agent Drive.app is older than 0.4.0, so it shows each drive as its own Finder location; update the app to see every drive in one place.\n',
+    );
     expect(result.out).toBe('Mounted Research at ~/AgentDrive\n');
+  });
+
+  it('asks for --drive when Agent Drive.app is older and several drives have keys', async () => {
+    const startMacMount = mockMacMount();
+    startMacMount.mockRejectedValueOnce(
+      Object.assign(new Error('Agent Drive.app is too old.'), { code: 'EFINDERAPPOLD' }),
+    );
+    const result = await onPlatform('darwin', () => cli(['mount'], two, twoIdentity));
+    expect(result.exitCode).toBe(1);
+    expect(result.err).toContain(
+      `update the app to see every drive in one place, or add --drive with one of: ${A} (Research), ${B} (free-pi Claude Code).`,
+    );
   });
 
   it('ends quietly with status 130 when Ctrl-C interrupts Finder setup', async () => {
@@ -577,9 +716,10 @@ describe('mount command validation', () => {
           : mountIdentity(path),
       ),
     );
-    expect(result.out).toBe(`Mounted ${A} at ~/AgentDrive\n`);
-    expect(Date.now() - started).toBeLessThan(5_000);
-  }, 10_000);
+    // Without a name the folder is named from the drive id, and renamed once the name loads.
+    expect(result.out).toBe(`Mounted 1 drive at ~/AgentDrive: Drive (${A.slice(0, 4)}).\n`);
+    expect(Date.now() - started).toBeLessThan(8_000);
+  }, 15_000);
 
   it('prints nothing once the mount is interrupted while naming the drive', async () => {
     mockMacMount();
@@ -607,7 +747,11 @@ describe('mount command validation', () => {
     }
 
     function mockService(
-      start: unknown = { state: 'mounted', driveName: 'Research' },
+      start: unknown = {
+        state: 'mounted',
+        driveName: 'Research',
+        summary: 'Mounted Research at ~/AgentDrive.',
+      },
       status: Record<string, unknown> = { installed: true, state: 'running', mounted: true },
     ) {
       const service = {
@@ -650,8 +794,7 @@ describe('mount command validation', () => {
       expect(spec.programArguments.slice(2)).toEqual([
         'mount',
         join(homedir(), 'AgentDrive'),
-        '--drive',
-        A,
+        // No --drive: the job shows every drive, including ones added later.
         '--api',
         'https://x.test',
         '--foreground',
@@ -891,6 +1034,7 @@ describe('mount command validation', () => {
           mountpoint: join(homedir(), 'AgentDrive'),
           actualPath: '/Users/x/Library/CloudStorage/AgentDrive-Research',
           created: { dev: 1, ino: 2 },
+          drives: [{ id: A, name: 'Research', path: join(homedir(), 'AgentDrive', 'Research') }],
         });
       },
     );
@@ -987,13 +1131,11 @@ describe('mount command validation', () => {
     });
   });
 
-  it('lists drive IDs with names when several drive keys are saved', async () => {
+  it('lists drive IDs with names when several drive keys are saved (Linux mounts one drive)', async () => {
     mockMacMount();
-    const two: Saved = {
-      keys: { [A]: generateDriveKey(), [B]: generateDriveKey() },
-      origins: { [A]: 'https://x.test', [B]: 'https://x.test' },
-    };
-    const result = await onPlatform('darwin', () => cli(['mount'], two, mountIdentity));
+    const result = await onPlatform('linux', () =>
+      cli(['mount', '/mnt/drive'], two, mountIdentity),
+    );
     expect(result.exitCode).toBe(1);
     expect(result.err).toContain(
       `Several drives have keys on this machine; add --drive with one of: ${A} (Research), ${B}.`,

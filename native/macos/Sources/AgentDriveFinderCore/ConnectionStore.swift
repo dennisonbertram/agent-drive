@@ -72,6 +72,30 @@ public struct ConnectionStore: Sendable {
         }
     }
 
+    /// Whether a running mount holds this drive's lock (an older per-drive mount, for example).
+    /// Fails closed: anything but "no lock file" or "lock acquired" counts as locked.
+    public func isLocked(driveId: String) -> Bool {
+        guard let uuid = UUID(uuidString: driveId) else { return true }
+        let fd = open(lockURL(uuid.uuidString.lowercased()).path, O_RDWR | O_NOFOLLOW)
+        guard fd >= 0 else { return errno != ENOENT }
+        defer { _ = close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return true }
+        _ = flock(fd, LOCK_UN)
+        return false
+    }
+
+    /// Runs `body` while holding the drive's lock, so no per-drive mount can start meanwhile.
+    /// Returns nil without running it when the lock is held or cannot be taken.
+    public func withDriveLock<T>(driveId: String, _ body: () async throws -> T) async rethrows -> T? {
+        guard let uuid = UUID(uuidString: driveId) else { return nil }
+        let fd = open(lockURL(uuid.uuidString.lowercased()).path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return nil }
+        defer { _ = close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return nil }
+        defer { _ = flock(fd, LOCK_UN) }
+        return try await body()
+    }
+
     public func load(driveId: String) throws -> MountDescriptor {
         guard let uuid = UUID(uuidString: driveId) else { throw BridgeClientError.invalidConnection }
         let data = try readDescriptorData(driveId: uuid.uuidString.lowercased())
