@@ -135,21 +135,71 @@ process.stdout.write(JSON.stringify({ path: ${JSON.stringify(actualPath)}, proto
     progress,
   });
 
-  it('waits through the FileProvider domain-disabled error (-2011) too', async () => {
+  const ENABLE_PROMPT =
+    'Click Agent Drive in the Finder sidebar and choose Enable; the mount will continue by itself.';
+
+  it('waits through the FileProvider domain-disabled error (-2011) and asks for Enable at once', async () => {
     const directory = await fixture();
     const helper = await flakyHelper(
       directory,
       'file-provider-registration-failed [FileProviderErrorDomain:-2011]',
       1,
     );
+    const progress = vi.fn();
     const handle = await startMacMount({
       driveId: 'synthetic-drive',
       requestedMountpoint: join(directory, 'requested-mount'),
       dispatch: async () => ({}),
       enableRetryDelayMs: 10,
-      setup: noSetup(),
+      setup: noSetup(progress),
     });
     expect(await helper.attempts()).toBe(2);
+    expect(progress).toHaveBeenCalledExactlyOnceWith(ENABLE_PROMPT);
+    await handle.close();
+  }, 20_000);
+
+  it.each([-2001, -2014])(
+    'waits quietly while FileProvider error %i clears by itself',
+    async (code) => {
+      const directory = await fixture();
+      const helper = await flakyHelper(
+        directory,
+        `file-provider-extension-unavailable [FileProviderErrorDomain:${code}]`,
+        2,
+      );
+      const progress = vi.fn();
+      const handle = await startMacMount({
+        driveId: 'synthetic-drive',
+        requestedMountpoint: join(directory, 'requested-mount'),
+        dispatch: async () => ({}),
+        enableRetryDelayMs: 10,
+        setup: noSetup(progress),
+      });
+      expect(await helper.attempts()).toBe(3);
+      expect(progress).not.toHaveBeenCalled();
+      await handle.close();
+    },
+    20_000,
+  );
+
+  it('asks for Enable once FileProvider error -2001 outlasts the grace period', async () => {
+    const directory = await fixture();
+    const helper = await flakyHelper(
+      directory,
+      'file-provider-extension-unavailable [FileProviderErrorDomain:-2001]',
+      3,
+    );
+    const progress = vi.fn();
+    const handle = await startMacMount({
+      driveId: 'synthetic-drive',
+      requestedMountpoint: join(directory, 'requested-mount'),
+      dispatch: async () => ({}),
+      enableRetryDelayMs: 10,
+      enablePromptGraceMs: 1,
+      setup: noSetup(progress),
+    });
+    expect(await helper.attempts()).toBe(4);
+    expect(progress).toHaveBeenCalledExactlyOnceWith(ENABLE_PROMPT);
     await handle.close();
   }, 20_000);
 
