@@ -22,7 +22,8 @@ public enum FinderTarget: Equatable, Sendable {
 public enum QuickSearch {
     public static let perDriveLimit = 20
     public static let resultLimit = 30
-    public static let queryLimit = 200
+    /// The API's limit for `q`, in UTF-16 code units.
+    public static let queryLimit = 128
     public static let notMountedSentence = "Agent Drive is not mounted. Mount it from the menu."
     public static let installSentence = "Install the Agent Drive CLI: \(CLIMessage.installCommand)"
     public static let noMatchesSentence = "No matches"
@@ -37,7 +38,7 @@ public enum QuickSearch {
         case message(String)
     }
 
-    /// The text to search for: one line, no control characters, capped. Nil when empty.
+    /// The text to search for: one line, no control characters, within the API's limit. Nil when empty.
     public static func query(from text: String) -> String? {
         let scalars = text.unicodeScalars.compactMap { scalar -> Unicode.Scalar? in
             if CharacterSet.whitespacesAndNewlines.contains(scalar) { return " " }
@@ -45,7 +46,13 @@ public enum QuickSearch {
             return category == .control || category == .format ? nil : scalar
         }
         let flat = String(String.UnicodeScalarView(scalars)).split(separator: " ").joined(separator: " ")
-        return flat.isEmpty ? nil : String(flat.prefix(queryLimit))
+        guard !flat.isEmpty else { return nil }
+        var capped = ""
+        for character in flat {
+            guard capped.utf16.count + character.utf16.count <= queryLimit else { break }
+            capped.append(character)
+        }
+        return capped
     }
 
     /// `--query=TEXT` keeps the text one value even when it starts with `-`; the CLI takes no positionals.

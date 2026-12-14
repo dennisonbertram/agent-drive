@@ -82,6 +82,10 @@ final class QuickSearchController: NSObject, NSTextFieldDelegate, NSTableViewDat
     private var session = SearchSession()
     private var task: Task<Void, Never>?
     private var clickMonitor: Any?
+    /// A search is waiting or running; the rows on screen are for an older query.
+    private var pending = false
+    /// Return was pressed before the results arrived: open the first one when they do.
+    private var openWhenReady = false
 
     init(
         context: @escaping @MainActor () -> (MenuState, MountStatus?),
@@ -124,6 +128,8 @@ final class QuickSearchController: NSObject, NSTextFieldDelegate, NSTableViewDat
     func close() {
         task?.cancel()
         task = nil
+        pending = false
+        openWhenReady = false
         session.reset()
         if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
         clickMonitor = nil
@@ -137,10 +143,13 @@ final class QuickSearchController: NSObject, NSTextFieldDelegate, NSTableViewDat
         case .unchanged: return
         case .clear:
             task?.cancel()
+            pending = false
+            openWhenReady = false
             show(hits: [], message: nil)
             showUnavailableIfNeeded()
         case let .search(query, generation):
             task?.cancel()
+            pending = true
             task = Task { [weak self] in
                 // Wait for a typing pause; the next keystroke cancels this task and its processes.
                 try? await Task.sleep(for: .milliseconds(150))
@@ -153,14 +162,18 @@ final class QuickSearchController: NSObject, NSTextFieldDelegate, NSTableViewDat
     private func search(_ query: String, generation: Int) async {
         let (state, status) = context()
         if let sentence = QuickSearch.unavailableSentence(state: state, status: status) {
+            pending = false
             return show(hits: [], message: sentence)
         }
         let drives = QuickSearch.drives(in: status)
         if hits.isEmpty { show(hits: [], message: "Searching…") }
         let run = self.run
         let results = await withTaskGroup(of: (Int, QuickSearch.DriveResult).self) { group in
+            var ordered: [(Int, QuickSearch.DriveResult)] = []
             for (index, drive) in drives.enumerated() {
                 guard let arguments = QuickSearch.arguments(query: query, driveId: drive.id) else { continue }
+                // At most four CLI processes at once.
+                if index >= 4, let done = await group.next() { ordered.append(done) }
                 group.addTask {
                     guard let result = await run(arguments) else {
                         return (index, .failed("The Agent Drive CLI could not start. \(CLIMessage.updateSentence)"))
@@ -172,16 +185,19 @@ final class QuickSearchController: NSObject, NSTextFieldDelegate, NSTableViewDat
                     return (index, .failed(result.stderrText))
                 }
             }
-            var ordered: [(Int, QuickSearch.DriveResult)] = []
             for await result in group { ordered.append(result) }
             return ordered.sorted { $0.0 < $1.0 }.map(\.1)
         }
         guard !Task.isCancelled, session.isCurrent(generation) else { return }
+        pending = false
         showDrive = drives.count > 1
         switch QuickSearch.outcome(results) {
-        case let .results(found): show(hits: found, message: nil)
+        case let .results(found):
+            show(hits: found, message: nil)
+            if openWhenReady { open(row: 0) }
         case let .message(sentence): show(hits: [], message: sentence)
         }
+        openWhenReady = false
     }
 
     private func showUnavailableIfNeeded() {
@@ -189,7 +205,11 @@ final class QuickSearchController: NSObject, NSTextFieldDelegate, NSTableViewDat
         let (state, status) = context()
         if let sentence = QuickSearch.unavailableSentence(state: state, status: status) {
             show(hits: [], message: sentence)
-        } else if message.stringValue == QuickSearch.notMountedSentence || session.query == nil {
+        } else if message.stringValue == QuickSearch.notMountedSentence, session.query != nil {
+            // The drive was found after this query was refused: search it now.
+            session.reset()
+            controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+        } else if session.query == nil {
             show(hits: [], message: nil)
         }
     }
@@ -217,7 +237,8 @@ final class QuickSearchController: NSObject, NSTextFieldDelegate, NSTableViewDat
         switch selector {
         case #selector(NSResponder.moveDown(_:)): moveSelection(by: 1)
         case #selector(NSResponder.moveUp(_:)): moveSelection(by: -1)
-        case #selector(NSResponder.insertNewline(_:)): openSelected()
+        case #selector(NSResponder.insertNewline(_:)):
+            if pending { openWhenReady = true } else { open(row: max(table.selectedRow, 0)) }
         case #selector(NSResponder.cancelOperation(_:)): close()
         default: return false
         }
@@ -232,8 +253,11 @@ final class QuickSearchController: NSObject, NSTextFieldDelegate, NSTableViewDat
         announce(rowLabel(row))
     }
 
-    @objc private func openSelected() {
-        let row = table.clickedRow >= 0 ? table.clickedRow : max(table.selectedRow, 0)
+    @objc private func openClicked() {
+        if table.clickedRow >= 0 { open(row: table.clickedRow) }
+    }
+
+    private func open(row: Int) {
         guard row < hits.count else { return }
         switch QuickSearch.target(for: hits[row], home: NSHomeDirectory()) {
         case let .reveal(path)?:
@@ -353,7 +377,7 @@ final class QuickSearchController: NSObject, NSTextFieldDelegate, NSTableViewDat
         table.dataSource = self
         table.delegate = self
         table.target = self
-        table.doubleAction = #selector(openSelected)
+        table.doubleAction = #selector(openClicked)
         table.setAccessibilityLabel("Results")
         scroll.documentView = table
         scroll.drawsBackground = false

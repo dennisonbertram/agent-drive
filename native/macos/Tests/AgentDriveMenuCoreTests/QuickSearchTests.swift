@@ -19,7 +19,9 @@ final class QuickSearchQueryTests: XCTestCase {
         XCTAssertEqual(QuickSearch.query(from: "a\u{0}b\u{1B}c\u{202E}d"), "abcd")
         XCTAssertEqual(QuickSearch.query(from: "résumé 東京 📁"), "résumé 東京 📁")
         let long = try XCTUnwrap(QuickSearch.query(from: String(repeating: "é", count: 5_000)))
-        XCTAssertEqual(long.count, QuickSearch.queryLimit)
+        XCTAssertEqual(long.utf16.count, QuickSearch.queryLimit)
+        let emoji = try XCTUnwrap(QuickSearch.query(from: String(repeating: "📁", count: 100)))
+        XCTAssertEqual(emoji.utf16.count, QuickSearch.queryLimit, "the cap never splits a character")
     }
 }
 
