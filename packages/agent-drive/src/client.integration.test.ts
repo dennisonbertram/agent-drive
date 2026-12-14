@@ -857,6 +857,45 @@ describe('Phase 2 client and CLI against the real API and services', () => {
     const wrong = new AgentDriveClient({ apiUrl, apiKey: token, driveKey: generateDriveKey() });
     await expect(wrong.get(drive.id, path)).rejects.toMatchObject({ code: 'decryption_failed' });
   }, 60_000);
+
+  it('uploads a large file part by part, surviving a dropped part, and reads it back', async () => {
+    const manager = new AgentDriveClient({ apiUrl, apiKey: managementToken });
+    const agent = await manager.createAgent(`multipart-${randomUUID()}`);
+    const drive = await manager.createDrive(`multipart-${randomUUID()}`);
+    const driveKey = generateDriveKey();
+    const token = (await manager.createKey(agent.id, 'multipart', [drive.id], ['read', 'write']))
+      .token!;
+    const plaintext = randomBytes(70 * 1024 * 1024);
+    let dropped = false;
+    const partUrls: string[] = [];
+    const client = new AgentDriveClient({
+      apiUrl,
+      apiKey: token,
+      driveKey,
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        if (url.searchParams.has('partNumber')) {
+          partUrls.push(url.searchParams.get('partNumber')!);
+          // Drop the third part once, after storage has seen none of it.
+          if (url.searchParams.get('partNumber') === '3' && !dropped) {
+            dropped = true;
+            throw new TypeError('fetch failed');
+          }
+        }
+        return fetch(input, init);
+      },
+    });
+    async function* source() {
+      for (let offset = 0; offset < plaintext.byteLength; offset += 1024 * 1024)
+        yield plaintext.subarray(offset, offset + 1024 * 1024);
+    }
+    const version = await client.putStream(drive.id, '/large.bin', source(), plaintext.byteLength);
+    expect(dropped).toBe(true);
+    expect(partUrls.filter((part) => part === '3')).toHaveLength(2);
+    const read = await client.get(drive.id, '/large.bin');
+    expect(read.version.id).toBe(version.id);
+    expect(Buffer.from(read.bytes).equals(plaintext)).toBe(true);
+  }, 180_000);
 });
 
 async function mkdirSafe(path: string) {

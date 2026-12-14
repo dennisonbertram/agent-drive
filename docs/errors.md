@@ -81,49 +81,55 @@ A 409 `conflict` from put or commit has a `state`:
 
 Other 409 `conflict` responses have no `state`:
 
-| Message                                                                                                                                            | Cause                                                                  |
-| -------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `The source is missing or the destination exists.`                                                                                                 | Move. Check both paths.                                                |
-| `The destination exists.`                                                                                                                          | Copy or restore. Pick another destination.                             |
-| `The upload intent has expired.`                                                                                                                   | Commit came more than 10 minutes after put. Start the upload again.    |
-| `The staged ciphertext is not available.` / `Uploaded ciphertext size does not match the intent.` / `The staged ciphertext changed before commit.` | The upload step did not finish or changed. Start again with a new put. |
-| `An agent named "<name>" already exists; choose another name.`                                                                                     | Delegated key creation. Pick another name.                             |
-| `A drive with this name already exists.`                                                                                                           | Device approval. Pick another drive name.                              |
-| `The request changed; reload the page.`                                                                                                            | Device approval after a new offer. Review the request again.           |
-| `The account is being deleted.`                                                                                                                    | Console only.                                                          |
+| Message                                                                                                                                            | Cause                                                                                    |
+| -------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `The source is missing or the destination exists.`                                                                                                 | Move. Check both paths.                                                                  |
+| `The destination exists.`                                                                                                                          | Copy or restore. Pick another destination.                                               |
+| `The upload intent has expired.`                                                                                                                   | Commit came more than 10 minutes after put. Start the upload again.                      |
+| `The uploaded parts could not be assembled.`                                                                                                       | Multipart upload: a part or ETag is missing or wrong. Start again with a new put.        |
+| `The upload intent is already committed.`                                                                                                          | Multipart upload: a part was requested after commit. Nothing to do.                      |
+| `The uploaded parts exceed the declared size. Start again.`                                                                                        | Multipart upload: storage holds more than the intent reserved; the upload was aborted.   |
+| `The multipart upload is not available. Start again.`                                                                                              | Multipart upload: it was aborted, expired, or never started. Start again with a new put. |
+| `uploadId is not this intent's multipart upload.`                                                                                                  | Multipart upload: send the `uploadId` the first `put-part` returned for this intent.     |
+| `The staged ciphertext is not available.` / `Uploaded ciphertext size does not match the intent.` / `The staged ciphertext changed before commit.` | The upload step did not finish or changed. Start again with a new put.                   |
+| `An agent named "<name>" already exists; choose another name.`                                                                                     | Delegated key creation. Pick another name.                                               |
+| `A drive with this name already exists.`                                                                                                           | Device approval. Pick another drive name.                                                |
+| `The request changed; reload the page.`                                                                                                            | Device approval after a new offer. Review the request again.                             |
+| `The account is being deleted.`                                                                                                                    | Console only.                                                                            |
 
 See [Files, versions and sync](files-and-sync.md) for how versions work.
 
 ## Limits
 
-| Limit                        | Value                                                              | Source                          |
-| ---------------------------- | ------------------------------------------------------------------ | ------------------------------- |
-| List `limit`                 | 1 to 100, default 50                                               | `validation.ts`                 |
-| JSON request body            | 256 KiB                                                            | `validation.ts`                 |
-| Query string                 | 16 KiB                                                             | `validation.ts`                 |
-| File path                    | 1,024 characters                                                   | `validation.ts`                 |
-| One upload (ciphertext)      | 5 GiB                                                              | `validation.ts`                 |
-| Upload intent and upload URL | 10 minutes                                                         | `handler.ts`                    |
-| Download URL                 | 10 minutes                                                         | `storage.ts`                    |
-| Tags per version             | 32, each up to 64 characters                                       | `validation.ts`                 |
-| Description                  | 2,048 characters                                                   | `handler.ts`                    |
-| Write paths per key          | 16                                                                 | `validation.ts`                 |
-| Drives per key               | 100                                                                | `handler.ts`                    |
-| Agent name                   | 128 characters (`POST /agents`), 64 (`agentName`, `client_name`)   | `handler.ts`, `device.ts`       |
-| Drive name                   | 128 characters                                                     | `handler.ts`                    |
-| `known_drive_ids` at login   | 20                                                                 | `device.ts`                     |
-| Share link lifetime          | 60 seconds to 30 days, default 7 days                              | `handler.ts`                    |
-| Public share download URL    | up to 60 seconds                                                   | `handler.ts`                    |
-| Range download size & URL    | 8 MiB + 128 bytes; URL lasts 60 seconds                            | `handler.ts`, `storage.ts`      |
-| Trace-inbox challenge TTL    | 5 minutes                                                          | `handler.ts`                    |
-| Usage folders row cap        | 200 rows                                                           | `handler.ts`                    |
-| Webhook body                 | 4 MiB                                                              | `openrouter/[driveId]/route.ts` |
-| Requests per API key         | 600 per minute by default (`API_KEY_REQUESTS_PER_MINUTE`)          | `billing/ledger.ts`             |
-| Console requests per account | 600 per minute by default (`CONSOLE_REQUESTS_PER_MINUTE`)          | `billing/ledger.ts`             |
-| Public share requests        | 60 per minute per account by default (`SHARE_REQUESTS_PER_MINUTE`) | `billing/ledger.ts`             |
-| Device authorization starts  | 20 per IP address per hour                                         | `device.ts`                     |
-| Device calls per account     | 30 per 10 minutes, and 10 `not_found` results per 10 minutes       | `device.ts`                     |
-| Device request lifetime      | 600 seconds; poll every 5 seconds                                  | `device.ts`                     |
+| Limit                        | Value                                                                                                                                       | Source                          |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| List `limit`                 | 1 to 100, default 50                                                                                                                        | `validation.ts`                 |
+| JSON request body            | 256 KiB                                                                                                                                     | `validation.ts`                 |
+| Query string                 | 16 KiB                                                                                                                                      | `validation.ts`                 |
+| File path                    | 1,024 characters                                                                                                                            | `validation.ts`                 |
+| One upload (ciphertext)      | 5 GiB                                                                                                                                       | `validation.ts`                 |
+| Upload intent and upload URL | 10 minutes                                                                                                                                  | `handler.ts`                    |
+| Multipart upload             | 8 MiB parts (the last holds the rest), at most 640 for 5 GiB; each part request extends the intent 10 minutes, up to 12 hours after the put | `handler.ts`                    |
+| Download URL                 | 10 minutes                                                                                                                                  | `storage.ts`                    |
+| Tags per version             | 32, each up to 64 characters                                                                                                                | `validation.ts`                 |
+| Description                  | 2,048 characters                                                                                                                            | `handler.ts`                    |
+| Write paths per key          | 16                                                                                                                                          | `validation.ts`                 |
+| Drives per key               | 100                                                                                                                                         | `handler.ts`                    |
+| Agent name                   | 128 characters (`POST /agents`), 64 (`agentName`, `client_name`)                                                                            | `handler.ts`, `device.ts`       |
+| Drive name                   | 128 characters                                                                                                                              | `handler.ts`                    |
+| `known_drive_ids` at login   | 20                                                                                                                                          | `device.ts`                     |
+| Share link lifetime          | 60 seconds to 30 days, default 7 days                                                                                                       | `handler.ts`                    |
+| Public share download URL    | up to 60 seconds                                                                                                                            | `handler.ts`                    |
+| Range download size & URL    | 8 MiB + 128 bytes; URL lasts 60 seconds                                                                                                     | `handler.ts`, `storage.ts`      |
+| Trace-inbox challenge TTL    | 5 minutes                                                                                                                                   | `handler.ts`                    |
+| Usage folders row cap        | 200 rows                                                                                                                                    | `handler.ts`                    |
+| Webhook body                 | 4 MiB                                                                                                                                       | `openrouter/[driveId]/route.ts` |
+| Requests per API key         | 600 per minute by default (`API_KEY_REQUESTS_PER_MINUTE`)                                                                                   | `billing/ledger.ts`             |
+| Console requests per account | 600 per minute by default (`CONSOLE_REQUESTS_PER_MINUTE`)                                                                                   | `billing/ledger.ts`             |
+| Public share requests        | 60 per minute per account by default (`SHARE_REQUESTS_PER_MINUTE`)                                                                          | `billing/ledger.ts`             |
+| Device authorization starts  | 20 per IP address per hour                                                                                                                  | `device.ts`                     |
+| Device calls per account     | 30 per 10 minutes, and 10 `not_found` results per 10 minutes                                                                                | `device.ts`                     |
+| Device request lifetime      | 600 seconds; poll every 5 seconds                                                                                                           | `device.ts`                     |
 
 ## CLI exit codes and common messages
 

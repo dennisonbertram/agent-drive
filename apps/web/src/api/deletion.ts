@@ -10,7 +10,7 @@ import { getPool, withTransaction } from '../db/client';
 import { queueBillingDeliveries, billingState } from '../billing/ledger';
 import { closeStripeBillingForDeletion } from '../billing/providers';
 import { drainOutboxes } from '../billing/maintenance';
-import { storageBucket, storageClient } from './storage';
+import { abortMultipartUploads, storageBucket, storageClient } from './storage';
 import { consoleIdentityDeletionConfigured, deleteConsoleIdentity } from '../console/identity';
 
 const batchSize = 100;
@@ -102,6 +102,10 @@ async function assertSweepClaim(job: Pick<DeletionJob, 'id' | 'lease_until'>) {
 }
 
 export async function purgePrefix(store: S3Client, prefix: string) {
+  // Unfinished multipart uploads are not objects: object listings miss them, and their intents
+  // (which expiry cleanup would use to find them) cascade away with the drive. Abort them first;
+  // a failure leaves the job retryable rather than reporting the prefix empty.
+  if (prefix.startsWith('staging/')) await abortMultipartUploads(prefix, { under: true, store });
   let removed = 0;
   while (removed < batchSize) {
     let useVersions = versionListingSupported;

@@ -31,14 +31,14 @@ Errors use one shape, described in [Errors and limits](errors.md):
 
 Every route except the public share route needs an API key. A key has a list of scopes, a list of drive IDs, and an optional list of write paths.
 
-| Scope      | Allows                                                                                                                                              |
-| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `read`     | List drives; get, list, search, versions, recent and trace-inbox on a drive                                                                         |
-| `write`    | Put, commit, commit-job-claim, move, rename, copy, restore, create directories and key-backup (copy, restore and commit-job-claim also need `read`) |
-| `delete`   | Move files to the trash, remove empty directories and guarded unlink; rename replacement also needs this scope                                      |
-| `share`    | Create, list and revoke share links (creating also needs `read`)                                                                                    |
-| `manage`   | Create agents, drives and keys; list agents and keys; revoke keys                                                                                   |
-| `delegate` | Hand access to other agents (see [HTTP API: device login and delegation](api-device-login.md))                                                      |
+| Scope      | Allows                                                                                                                                                                      |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read`     | List drives; get, list, search, versions, recent and trace-inbox on a drive                                                                                                 |
+| `write`    | Put, put-part, put-complete, commit, commit-job-claim, move, rename, copy, restore, create directories and key-backup (copy, restore and commit-job-claim also need `read`) |
+| `delete`   | Move files to the trash, remove empty directories and guarded unlink; rename replacement also needs this scope                                                              |
+| `share`    | Create, list and revoke share links (creating also needs `read`)                                                                                                            |
+| `manage`   | Create agents, drives and keys; list agents and keys; revoke keys                                                                                                           |
+| `delegate` | Hand access to other agents (see [HTTP API: device login and delegation](api-device-login.md))                                                                              |
 
 A drive route needs both the scope and the drive: the drive ID must be in the key's drive list. If it is not, the API returns 403 `permission_denied` with `The API key is not scoped to this drive.` A missing scope returns 403 `permission_denied` with `The API key lacks the "<scope>" scope.`
 
@@ -70,6 +70,8 @@ Uploading takes three requests.
 3. `POST /drives/:id/commit` checks the staged object and creates the version.
 
 The intent and the upload URL expire after 10 minutes. The conditional-write check (`ifVersionId`) runs at commit, so a 409 appears there.
+
+Large files can go up in parts instead of one `PUT`, so a dropped connection costs one part rather than the whole file. See [Multipart uploads](#multipart-uploads).
 
 To create again at a path in Trash without an unconditional overwrite, set both `ifVersionId:null`
 and `allowTrashedCreate:true`. The intent records the trashed file's current version. Commit succeeds
@@ -118,6 +120,8 @@ All paths are relative to `/api/v1`. `:id` is a drive ID (a UUID). File paths ar
 | POST   | `/keys`                        | `manage`, or `delegate`                          |
 | DELETE | `/keys/:id`                    | `manage`                                         |
 | POST   | `/drives/:id/put`              | `write`                                          |
+| POST   | `/drives/:id/put-part`         | `write`                                          |
+| POST   | `/drives/:id/put-complete`     | `write`                                          |
 | POST   | `/drives/:id/commit`           | `write`                                          |
 | POST   | `/drives/:id/commit-job-claim` | `read` and `write`                               |
 | POST   | `/drives/:id/mkdir`            | `write`                                          |
@@ -244,6 +248,17 @@ Response 201: `{ intentId, uploadUrl, expiresAt, ciphertextSize }`. It returns 4
 `POST /drives/:id/commit` body: `{ "intentId": "<uuid>" }`. Only the key that created the intent can commit it, otherwise 404. Response 201: `{ "version": { ... } }`. Committing the same intent again returns the same version with 200. An expired intent, a missing upload, or an upload whose size differs from `ciphertextSize` returns 409 `conflict`. Start again with a new put.
 
 `POST /drives/:id/commit-job-claim` is the guarded variant a worker uses to land the job claim receipt at `/jobs/.agent-drive/claims/<jobId>.json`. Body: `{ "intentId": "<uuid>", "ifJobApprovalVersionId": "<uuid>" }`; no other fields are accepted. It needs `read` and `write`, and the intent must be a create-only put (`ifVersionId:null`, never `allowTrashedCreate`) for exactly that claims path — any other intent path or mode returns 400 `validation_error`, including intents that already committed, so the route never replays an ordinary intent. Otherwise it runs the same commit flow and returns the same response. Under the commit locks it resolves the live `/jobs/<jobId>/submitted.md`'s newest qualifying submission — the same approval a `get` with `jobApproval=1` returns — and when that approval is absent or no longer matches `ifJobApprovalVersionId` it returns 409 `job_approval_changed` and commits nothing. Repeating a committed claim intent returns its version with 200. A server without this route answers 404; worker clients must treat that as unsupported rather than fall back to `commit`, which has no approval check.
+
+#### Multipart uploads
+
+For large ciphertext, replace step 2 of the upload with an S3 multipart upload on the same intent. The CLI does this above 64 MiB. Parts are fixed by the intent's `ciphertextSize`: every part is 8 MiB (8,388,608 bytes) except the last, which holds the rest, so an intent has `ceil(ciphertextSize / 8 MiB)` parts.
+
+1. `POST /drives/:id/put-part` body: `{ "intentId": "<uuid>", "partNumber": 1 }`. Without `uploadId`, it starts the intent's multipart upload, or returns the one already started, so repeating a start after a lost response is safe. Response 200: `{ uploadId, partNumber, contentLength, uploadUrl, expiresAt }`. Send `uploadId` with every later part request: `{ "intentId", "partNumber", "uploadId" }`. Any other upload id returns 409 `conflict`, and a `partNumber` past the last part returns 400.
+2. `PUT` exactly `contentLength` bytes to `uploadUrl` (no API key) and keep the `ETag` response header. The length is signed into the URL, so storage refuses any other size. To retry a failed part, request a new URL for the same `partNumber` and send the same bytes again.
+3. `POST /drives/:id/put-complete` body: `{ "intentId", "uploadId", "parts": [{ "partNumber": 1, "etag": "\"…\"" }, …] }`, listing every part in order. Before assembling, the server checks storage's own list of parts: every part present, each the expected size, adding up to `ciphertextSize`, with the ETags you sent. Response 200: `{ intentId, completed: true }`. Repeating it after a lost response also returns 200, but only when the staged object is provably the assembly of those parts. Missing or mismatched parts return 409 `conflict`; parts larger than reserved also abort the upload. A temporary storage failure returns 503 with `Retry-After`; retry the same request.
+4. `POST /drives/:id/commit` as usual.
+
+Each `put-part` and `put-complete` request moves the intent's expiry to 10 minutes from now, up to 12 hours after the put, so a long upload does not expire while parts keep arriving. A client sending one slow part should repeat its `put-part` request (same `partNumber` and `uploadId`) every few minutes to keep the intent alive; the CLI does this every 4 minutes. An expired intent cannot be revived: its part requests return 409 `conflict`. Only the key that created the intent can send its parts, through the intent's own drive. Each `put-part` and `put-complete` request counts as an operation toward the plan's monthly allowance. Unfinished multipart uploads are aborted when their expired intent is cleaned up and when the drive or account is deleted.
 
 A version object:
 

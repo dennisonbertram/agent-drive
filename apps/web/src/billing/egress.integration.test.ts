@@ -3,6 +3,7 @@ import { Readable } from 'node:stream';
 import {
   GetObjectCommand,
   HeadObjectCommand,
+  ListMultipartUploadsCommand,
   ListObjectVersionsCommand,
   ListObjectsV2Command,
   S3Client,
@@ -124,6 +125,8 @@ it('uses bounded cursors for new and late old-named logs and retains only hashed
           .map(([Key, value]) => ({ Key, ETag: value.etag, Size: Buffer.byteLength(value.body) })),
       } as never;
     }
+    // The drive purge aborts unfinished multipart uploads under staging/ first; there are none.
+    if (command instanceof ListMultipartUploadsCommand) return { Uploads: [] } as never;
     if (command instanceof ListObjectVersionsCommand) {
       const error = new Error('Synthetic storage does not implement version listing.');
       error.name = 'NotImplemented';

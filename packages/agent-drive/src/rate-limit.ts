@@ -85,7 +85,7 @@ export class RateLimiter {
   }
 
   /** Yield `source` in slices, each sent only once the bucket allows it. */
-  async *throttle(source: AsyncIterable<Uint8Array>, signal?: AbortSignal) {
+  async *throttle(source: AsyncIterable<Uint8Array> | Iterable<Uint8Array>, signal?: AbortSignal) {
     for await (const chunk of source) {
       for (let offset = 0; offset < chunk.byteLength; offset += SLICE_BYTES) {
         const slice = chunk.subarray(offset, Math.min(chunk.byteLength, offset + SLICE_BYTES));
