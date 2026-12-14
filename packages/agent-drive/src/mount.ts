@@ -1341,6 +1341,18 @@ export async function createMountBridge(
           throw Object.assign(new Error('Unsupported operation.'), { code: 'EINVAL' });
         throw Object.assign(new Error('Unsupported operation.'), { code: 'EINVAL' });
       } catch (error) {
+        if ((input as { op?: unknown } | null)?.op === 'read' && !requestSignal?.aborted) {
+          // The background job's stderr is mount.log. No path, key or URL (signed URLs carry tokens).
+          const detail = `${error instanceof Error ? error.name : typeof error}: ${
+            error instanceof Error ? error.message : ''
+          }`
+            .replace(/https?:\/\/\S+/g, '<url>')
+            .replace(/\s+/g, ' ')
+            .slice(0, 200);
+          process.stderr.write(
+            `Agent Drive mount: a read failed (${mountErrno(error)}, ${detail}).\n`,
+          );
+        }
         return {
           id: fallbackId,
           ok: false,

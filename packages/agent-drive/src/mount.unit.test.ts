@@ -184,6 +184,40 @@ describe('mount bridge', () => {
     expect(reader.close).toHaveBeenCalledTimes(1);
   });
 
+  it('logs why a read failed without the path or any URL', async () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const client = {
+      browse: vi.fn(),
+      openRangeReader: vi
+        .fn()
+        .mockRejectedValue(
+          new TypeError(
+            'fetch failed for https://storage.example/obj?X-Amz-Signature=secret\nnext',
+          ),
+        ),
+    };
+    const bridge = await createMountBridge(client, DRIVE);
+    try {
+      await expect(
+        bridge.request({
+          id: 1,
+          op: 'read',
+          path: '/private/notes.md',
+          versionId: VERSION,
+          offset: 0,
+          size: 4,
+        }),
+      ).resolves.toMatchObject({ id: 1, ok: false, errno: 'EIO' });
+      const logged = stderr.mock.calls.map(([line]) => String(line)).join('');
+      expect(logged).toBe(
+        'Agent Drive mount: a read failed (EIO, TypeError: fetch failed for <url> next).\n',
+      );
+    } finally {
+      stderr.mockRestore();
+      await bridge.close();
+    }
+  });
+
   it('returns zero bytes for a pinned read at or past EOF without reading the range', async () => {
     const reader = {
       plaintextBytes: 3,

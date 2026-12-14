@@ -204,13 +204,14 @@ public struct AlignedByteRange: Equatable, Sendable {
         alignment: Int,
         fileSize: Int64
     ) throws -> AlignedByteRange {
-        guard offset >= 0, length > 0, fileSize >= 0, alignment > 0,
-              offset <= fileSize, length <= fileSize - offset
+        guard offset >= 0, length > 0, fileSize >= 0, alignment > 0, offset <= fileSize
         else { throw BridgeClientError.invalidRead }
 
         let unit = Int64(alignment)
         let start = (offset / unit) * unit
-        let requestedEnd = offset + length // Safe because length <= fileSize - offset.
+        // macOS requests whole pages, so the range often runs past the end of the file;
+        // clamp it there. min() also keeps offset + length from overflowing.
+        let requestedEnd = offset + min(length, fileSize - offset)
         let remainder = requestedEnd % unit
         let alignedEnd: Int64
         if remainder == 0 || requestedEnd == fileSize {
