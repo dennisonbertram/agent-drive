@@ -100,6 +100,95 @@ export async function cleanupExpiredUploads(
     );
     if (removed.rowCount === 1) cleaned += 1;
   }
+  return cleaned + (await cleanupExpiredRequestUploads(limit, accountId, options));
+}
+
+type ExpiredRequestUpload = {
+  id: string;
+  staging_key: string;
+  commit_object_key: string | null;
+  committed_version_id: string | null;
+};
+
+/**
+ * The same lease state machine for file request slots. An expired slot keeps its drive and
+ * account reservation (versions.ts, ledger.ts) until this deletes its staging object, then any
+ * commit copy no version references, and only then the row. A committed row is removed the same
+ * way once it expires, which also removes a staging object its presigned URL recreated.
+ */
+export async function cleanupExpiredRequestUploads(
+  limit = 25,
+  accountId?: string,
+  options: CleanupExpiredUploadsOptions = {},
+) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+    throw new RangeError('Cleanup limit must be an integer between 1 and 100.');
+  }
+  const leaseSeconds = options.leaseSeconds ?? 300;
+  const removeObject = options.deleteObject ?? deleteObject;
+  const leaseOwner = randomUUID();
+  const claimed = await withTransaction(async (client) => {
+    const params: unknown[] = [leaseOwner, leaseSeconds];
+    const accountClause = accountId
+      ? ` AND request_id IN (SELECT id FROM file_requests WHERE account_id = $${params.push(accountId)})`
+      : '';
+    params.push(limit);
+    const result = await client.query<ExpiredRequestUpload>(
+      `WITH candidates AS (
+         SELECT id FROM file_request_uploads
+          WHERE expires_at < now() - interval '60 seconds'
+            AND (cleanup_lease_until IS NULL OR cleanup_lease_until <= clock_timestamp())${accountClause}
+          ORDER BY expires_at, id
+          LIMIT $${params.length}
+          FOR UPDATE SKIP LOCKED
+       )
+       UPDATE file_request_uploads u
+          SET cleanup_lease_owner = $1::uuid,
+              cleanup_lease_until = clock_timestamp() + make_interval(secs => $2)
+         FROM candidates c
+        WHERE u.id = c.id
+        RETURNING u.id, u.staging_key, u.commit_object_key, u.committed_version_id`,
+      params,
+    );
+    return result.rows;
+  });
+
+  const release = (id: string) =>
+    getPool().query(
+      `UPDATE file_request_uploads
+          SET cleanup_lease_owner = NULL, cleanup_lease_until = NULL
+        WHERE id = $1 AND cleanup_lease_owner = $2::uuid`,
+      [id, leaseOwner],
+    );
+  let cleaned = 0;
+  for (const upload of claimed) {
+    const copy = upload.committed_version_id ? null : upload.commit_object_key;
+    if (!upload.staging_key.startsWith('staging/') || (copy && !copy.startsWith('objects/'))) {
+      await release(upload.id);
+      throw new Error('Refusing to remove an unexpected object.');
+    }
+    try {
+      await removeObject(upload.staging_key);
+      // An interrupted commit's copy: delete it only if no version points at it.
+      if (copy) {
+        const referenced = await getPool().query('SELECT 1 FROM versions WHERE object_key = $1', [
+          copy,
+        ]);
+        if (!referenced.rowCount) await removeObject(copy);
+      }
+    } catch (error) {
+      await release(upload.id);
+      throw error;
+    }
+    const removed = await getPool().query(
+      `DELETE FROM file_request_uploads
+        WHERE id = $1 AND cleanup_lease_owner = $2::uuid
+          AND cleanup_lease_until > clock_timestamp()
+        RETURNING id`,
+      [upload.id, leaseOwner],
+    );
+    if (removed.rowCount === 1) cleaned += 1;
+  }
   return cleaned;
 }
 
@@ -160,7 +249,7 @@ export async function cleanupDeviceAuthorizations() {
   return (removed.rowCount ?? 0) + (codes.rowCount ?? 0) + legacy;
 }
 
-// Cron hygiene for the token and webhook limiters' expired partner_rate_limits
+// Cron hygiene for the token, webhook and file request limiters' expired partner_rate_limits
 // buckets (billing limiter keys are left alone). Candidates are locked SKIP
 // LOCKED and expiry is rechecked in the DELETE, so a bucket being renewed is
 // never erased. ponytail: filters with a scan of partner_rate_limits (no
@@ -175,7 +264,7 @@ export async function cleanupPartnerRateLimits(limit = 1000) {
   const removed = await getPool().query(
     `WITH candidates AS MATERIALIZED (
        SELECT partner FROM partner_rate_limits
-        WHERE (partner LIKE 'oauth-token:%' OR partner LIKE 'webhook:%')
+        WHERE (partner LIKE 'oauth-token:%' OR partner LIKE 'webhook:%' OR partner LIKE 'request:%')
           AND window_start < now() - interval '1 hour'
         LIMIT $1 FOR UPDATE SKIP LOCKED
      )

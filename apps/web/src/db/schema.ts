@@ -458,6 +458,7 @@ export const fileRequests = pgTable(
       foreignColumns: [drives.id, drives.accountId],
     }).onDelete('cascade'),
     index('file_requests_drive_created_idx').on(table.driveId, table.createdAt, table.id),
+    index('file_requests_account_idx').on(table.accountId),
     check(
       'file_requests_expires_after_created_check',
       sql`${table.expiresAt} > ${table.createdAt}`,
@@ -473,8 +474,10 @@ export const fileRequests = pgTable(
   ],
 );
 
-// One row per upload slot a sender asked for. Committed rows point at the version they created;
-// uncommitted rows expire with their presigned URL (the `staging/` lifecycle rule removes objects).
+// One row per upload slot a sender asked for. `path` is the preferred path until the commit picks
+// the final one under the drive lock. Uncommitted rows reserve drive and account storage until the
+// cleanup worker has deleted their staging object (and any interrupted commit copy) and the row.
+// The commit claims the row with commit_lease_until and records commit_object_key before copying.
 export const fileRequestUploads = pgTable(
   'file_request_uploads',
   {
@@ -490,11 +493,22 @@ export const fileRequestUploads = pgTable(
     committedVersionId: uuid('committed_version_id').references(() => versions.id, {
       onDelete: 'set null',
     }),
+    commitLeaseUntil: timestamp('commit_lease_until', { withTimezone: true, mode: 'date' }),
+    commitObjectKey: text('commit_object_key'),
+    cleanupLeaseOwner: uuid('cleanup_lease_owner'),
+    cleanupLeaseUntil: timestamp('cleanup_lease_until', { withTimezone: true, mode: 'date' }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (table) => [
     uniqueIndex('file_request_uploads_staging_key_unique').on(table.stagingKey),
     index('file_request_uploads_request_created_idx').on(table.requestId, table.createdAt),
+    index('file_request_uploads_committed_version_idx')
+      .on(table.committedVersionId)
+      .where(sql`${table.committedVersionId} IS NOT NULL`),
+    index('file_request_uploads_pending_idx')
+      .on(table.requestId)
+      .where(sql`${table.committedVersionId} IS NULL`),
+    index('file_request_uploads_cleanup_idx').on(table.expiresAt, table.cleanupLeaseUntil),
     check('file_request_uploads_size_positive', sql`${table.ciphertextSize} > 0`),
   ],
 );

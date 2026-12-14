@@ -1175,7 +1175,12 @@ export class AgentDriveClient {
         },
       }),
     });
-    return { ...created, url: `${this.apiOrigin}/r/${created.id}#p=${record.publicKey}` };
+    // The id comes from the API: never let it carry URL delimiters into the link.
+    if (typeof created.id !== 'string' || !/^[A-Za-z0-9_-]{22}$/u.test(created.id))
+      throw new Error('The API returned an invalid file request id.');
+    const url = new URL(`/r/${created.id}`, this.apiOrigin);
+    url.hash = `p=${record.publicKey}`;
+    return { ...created, url: url.toString() };
   }
 
   async listFileRequests(driveId: string, limit?: number, cursor?: string) {

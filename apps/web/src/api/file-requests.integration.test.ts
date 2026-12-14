@@ -18,6 +18,7 @@ import {
 import { createTraceInbox } from '../../../../packages/agent-drive/src/trace-inbox.js';
 import { sealRequestFile } from '../share/request';
 import { presignedDownload } from './storage';
+import { cleanupExpiredRequestUploads } from './upload-cleanup';
 
 // Synthetic accounts only. Needs the local Postgres + MinIO services (pnpm services:up).
 const pool = new Pool({
@@ -85,7 +86,7 @@ async function createRequest(f: Fixture, extra: Record<string, unknown> = {}) {
   return (await json(created)).id as string;
 }
 
-async function send(f: Fixture, id: string, name: string, bytes: Uint8Array) {
+async function slot(f: Fixture, id: string, name: string, bytes: Uint8Array) {
   const sealed = await sealRequestFile(new Blob([bytes as Uint8Array<ArrayBuffer>]), {
     driveId: f.driveId,
     keyId: f.inbox.keyId,
@@ -103,12 +104,29 @@ async function send(f: Fixture, id: string, name: string, bytes: Uint8Array) {
       }),
     }),
   );
-  if (slot.status !== 201) return { slot, commit: undefined };
-  const { uploadId, uploadUrl } = await json(slot);
+  return { slot, sealed };
+}
+
+async function send(f: Fixture, id: string, name: string, bytes: Uint8Array) {
+  const { slot: response, sealed } = await slot(f, id, name, bytes);
+  if (response.status !== 201) return { slot: response, commit: undefined, uploadId: undefined };
+  const { uploadId, uploadUrl } = await json(response);
   const put = await fetch(uploadUrl, { method: 'PUT', body: sealed.ciphertext });
   expect(put.ok).toBe(true);
-  return { slot, commit: await handlePublicFileRequestCommit(id, uploadId) };
+  return {
+    slot: response,
+    commit: await handlePublicFileRequestCommit(id, uploadId),
+    uploadId: uploadId as string,
+  };
 }
+
+const requestAudits = async (accountId: string) =>
+  (
+    await pool.query(
+      "SELECT count(*)::int AS n FROM audit_events WHERE account_id = $1 AND action = 'request.access'",
+      [accountId],
+    )
+  ).rows[0].n as number;
 
 beforeAll(async () => {
   await migrate(drizzle(pool), { migrationsFolder: resolve(process.cwd(), 'apps/web/drizzle') });
@@ -117,6 +135,11 @@ beforeAll(async () => {
 afterAll(async () => {
   if (accountIds.length) {
     await pool.query('DELETE FROM audit_events WHERE account_id = ANY($1::uuid[])', [accountIds]);
+    // file_events reference drives without a cascade, as in the production deletion path.
+    await pool.query(
+      'DELETE FROM file_events WHERE drive_id IN (SELECT id FROM drives WHERE account_id = ANY($1::uuid[]))',
+      [accountIds],
+    );
     await pool.query('DELETE FROM drives WHERE account_id = ANY($1::uuid[])', [accountIds]);
     await pool.query('DELETE FROM billing_accounts WHERE account_id = ANY($1::uuid[])', [
       accountIds,
@@ -132,6 +155,10 @@ describe('file request links', () => {
     const readOnly = await f.makeKey(['read', 'share']);
     const denied = await bearerCall(readOnly, `drives/${f.driveId}/trace-inbox`, 'POST', f.inbox);
     expect(denied.status).toBe(403);
+    // A key confined to some folders cannot pick the drive-wide inbox.
+    const confined = await f.makeKey(['read', 'write', 'share'], ['/uploads']);
+    const narrow = await bearerCall(confined, `drives/${f.driveId}/trace-inbox`, 'POST', f.inbox);
+    expect(narrow.status).toBe(403);
     const created = await bearerCall(f.owner, `drives/${f.driveId}/trace-inbox`, 'POST', f.inbox);
     expect(created.status).toBe(201);
     const other = await createTraceInbox(f.driveId, f.driveKey);
@@ -181,29 +208,48 @@ describe('file request links', () => {
     expect(metadata).not.toHaveProperty('path');
   });
 
+  it('shows request ids only to keys that could create the link', async () => {
+    const f = await fixture();
+    await bearerCall(f.owner, `drives/${f.driveId}/trace-inbox`, 'POST', f.inbox);
+    const inUploads = await createRequest(f, { path: '/uploads/a' });
+    await createRequest(f, { path: '/inbox/b' });
+    const shareOnly = await f.makeKey(['share']);
+    expect((await bearerCall(shareOnly, `drives/${f.driveId}/requests`)).status).toBe(403);
+    const confined = await f.makeKey(['read', 'write', 'share'], ['/uploads']);
+    const listed = await json(await bearerCall(confined, `drives/${f.driveId}/requests`));
+    expect(listed.items.map((item: { id: string }) => item.id)).toEqual([inUploads]);
+  });
+
   it('stores sealed uploads the drive key opens, without overwriting owner files', async () => {
     const f = await fixture();
     await bearerCall(f.owner, `drives/${f.driveId}/trace-inbox`, 'POST', f.inbox);
     const id = await createRequest(f);
     const first = await send(f, id, '../report.pdf', new TextEncoder().encode('first'));
     expect(first.commit?.status).toBe(201);
-    expect(await json(first.commit!)).toEqual({ name: 'report.pdf' });
+    // Neither response names the stored file, so a sender learns nothing about existing names.
+    expect(await json(first.slot)).not.toHaveProperty('name');
+    expect(await json(first.commit!)).toEqual({ ok: true });
     const second = await send(f, id, 'report.pdf', new TextEncoder().encode('second'));
     expect(second.commit?.status).toBe(201);
-    const secondName = (await json(second.commit!)).name as string;
-    expect(secondName).toMatch(/^report-[0-9a-f]{6}\.pdf$/u);
+    expect(await json(second.commit!)).toEqual({ ok: true });
+    // Retrying a finished commit answers the same way.
+    const retry = await handlePublicFileRequestCommit(id, second.uploadId!);
+    expect(retry.status).toBe(200);
+    expect(await json(retry)).toEqual({ ok: true });
 
     const listed = await pool.query(
       `SELECT f.path, v.wrapped_key, v.object_key, v.tags, g.name AS agent
          FROM files f JOIN versions v ON v.id = f.current_version_id JOIN agents g ON g.id = v.agent_id
-        WHERE f.drive_id = $1 ORDER BY f.path`,
+        WHERE f.drive_id = $1`,
       [f.driveId],
     );
-    expect(listed.rows.map((row) => row.path)).toEqual([
-      '/inbox/client/report.pdf',
-      `/inbox/client/${secondName}`,
-    ]);
-    const row = listed.rows[0];
+    const paths = listed.rows.map((row) => row.path as string);
+    expect(paths).toHaveLength(2);
+    expect(paths).toContain('/inbox/client/report.pdf');
+    expect(paths.find((p) => p !== '/inbox/client/report.pdf')).toMatch(
+      /^\/inbox\/client\/report-[0-9a-f]{6}\.pdf$/u,
+    );
+    const row = listed.rows.find((r) => r.path === '/inbox/client/report.pdf')!;
     expect(row).toMatchObject({ tags: ['file-request'], agent: 'file-request' });
     const ciphertext = new Uint8Array(
       await (await fetch(await presignedDownload(row.object_key))).arrayBuffer(),
@@ -234,10 +280,61 @@ describe('file request links', () => {
       }),
     );
     expect(bad.status).toBe(400);
-    expect((await send(f, id, 'ok.txt', new Uint8Array(3))).commit?.status).toBe(201);
+    const ok = await send(f, id, 'ok.txt', new Uint8Array(3));
+    expect(ok.commit?.status).toBe(201);
     const full = await handlePublicFileRequest(id);
     expect(full.status).toBe(409);
     expect((await json(full)).error.code).toBe('request_limit');
+    // The commit that filled the link can still be retried.
+    expect((await handlePublicFileRequestCommit(id, ok.uploadId!)).status).toBe(200);
+  });
+
+  it('counts pending slots in the drive quota and hides owner billing details', async () => {
+    const f = await fixture();
+    await bearerCall(f.owner, `drives/${f.driveId}/trace-inbox`, 'POST', f.inbox);
+    const id = await createRequest(f);
+    const bytes = new Uint8Array(100);
+    await pool.query('UPDATE drives SET quota_bytes = $2 WHERE id = $1', [f.driveId, 250]);
+    const first = await slot(f, id, 'a.bin', bytes);
+    expect(first.slot.status).toBe(201);
+    // 141 bytes are reserved; a second 141-byte slot would exceed 250.
+    const second = await slot(f, id, 'b.bin', bytes);
+    expect(second.slot.status).toBe(413);
+    expect((await json(second.slot)).error).toEqual({
+      code: 'quota_exceeded',
+      message: "This link can't accept files right now.",
+    });
+  });
+
+  it('keeps metadata reads off the owner budget and audit log', async () => {
+    const f = await fixture();
+    await bearerCall(f.owner, `drives/${f.driveId}/trace-inbox`, 'POST', f.inbox);
+    const id = await createRequest(f);
+    const before = await requestAudits(f.accountId);
+    for (let i = 0; i < 5; i += 1) expect((await handlePublicFileRequest(id)).status).toBe(200);
+    expect(await requestAudits(f.accountId)).toBe(before);
+  });
+
+  it('reserves an expired slot until cleanup removes its staged object', async () => {
+    const f = await fixture();
+    await bearerCall(f.owner, `drives/${f.driveId}/trace-inbox`, 'POST', f.inbox);
+    const id = await createRequest(f, { maxFiles: 1 });
+    const pending = await slot(f, id, 'a.bin', new Uint8Array(10));
+    const { uploadId } = await json(pending.slot);
+    await pool.query(
+      `UPDATE file_request_uploads SET expires_at = now() - interval '2 minutes' WHERE id = $1`,
+      [uploadId],
+    );
+    // Still reserved: the link (max one file) is full while the slot waits for cleanup.
+    expect((await slot(f, id, 'b.bin', new Uint8Array(10))).slot.status).toBe(409);
+    const removed: string[] = [];
+    expect(
+      await cleanupExpiredRequestUploads(25, f.accountId, {
+        deleteObject: async (key) => void removed.push(key),
+      }),
+    ).toBe(1);
+    expect(removed).toEqual([`staging/${f.accountId}/${f.driveId}/${uploadId}`]);
+    expect((await slot(f, id, 'b.bin', new Uint8Array(10))).slot.status).toBe(201);
   });
 
   it('stops revoked, expired and re-keyed links without auditing them', async () => {
@@ -252,18 +349,11 @@ describe('file request links', () => {
               expires_at = now() - interval '1 second' WHERE id = $1`,
       [expired],
     );
-    const before = await pool.query(
-      "SELECT count(*)::int AS n FROM audit_events WHERE account_id = $1 AND action = 'request.access'",
-      [f.accountId],
-    );
+    const before = await requestAudits(f.accountId);
     expect((await json(await handlePublicFileRequest(revoked))).error.code).toBe('request_revoked');
     expect((await json(await handlePublicFileRequest(expired))).error.code).toBe('request_expired');
     expect((await handlePublicFileRequest('x'.repeat(22))).status).toBe(404);
-    const after = await pool.query(
-      "SELECT count(*)::int AS n FROM audit_events WHERE account_id = $1 AND action = 'request.access'",
-      [f.accountId],
-    );
-    expect(after.rows[0].n).toBe(before.rows[0].n);
+    expect(await requestAudits(f.accountId)).toBe(before);
 
     const active = await createRequest(f);
     expect((await handlePublicFileRequest(active)).status).toBe(200);
@@ -273,5 +363,10 @@ describe('file request links', () => {
       [f.driveId, other.publicKey, other.wrappedPrivateKey],
     );
     expect((await json(await handlePublicFileRequest(active))).error.code).toBe('request_revoked');
+    // The owner's list agrees with what senders see (same key id, different record).
+    const listed = await json(await bearerCall(f.owner, `drives/${f.driveId}/requests`));
+    expect(listed.items.find((item: { id: string }) => item.id === active).status).toBe(
+      'unavailable',
+    );
   });
 });

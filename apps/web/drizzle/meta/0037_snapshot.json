@@ -1,5 +1,5 @@
 {
-  "id": "1da2d8ac-1126-4c85-b597-3465473e6e5b",
+  "id": "03e09e01-9a72-4d60-915e-e1552681670e",
   "prevId": "7a97b425-6289-41d6-aa95-ee1cfd6d05f7",
   "version": "7",
   "dialect": "postgresql",
@@ -3704,6 +3704,30 @@
           "primaryKey": false,
           "notNull": false
         },
+        "commit_lease_until": {
+          "name": "commit_lease_until",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "commit_object_key": {
+          "name": "commit_object_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cleanup_lease_owner": {
+          "name": "cleanup_lease_owner",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cleanup_lease_until": {
+          "name": "cleanup_lease_until",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -3739,6 +3763,59 @@
             },
             {
               "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "file_request_uploads_committed_version_idx": {
+          "name": "file_request_uploads_committed_version_idx",
+          "columns": [
+            {
+              "expression": "committed_version_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"file_request_uploads\".\"committed_version_id\" IS NOT NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "file_request_uploads_pending_idx": {
+          "name": "file_request_uploads_pending_idx",
+          "columns": [
+            {
+              "expression": "request_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"file_request_uploads\".\"committed_version_id\" IS NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "file_request_uploads_cleanup_idx": {
+          "name": "file_request_uploads_cleanup_idx",
+          "columns": [
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "cleanup_lease_until",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -3911,6 +3988,21 @@
             },
             {
               "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "file_requests_account_idx": {
+          "name": "file_requests_account_idx",
+          "columns": [
+            {
+              "expression": "account_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"

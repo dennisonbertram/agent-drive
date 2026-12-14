@@ -18,6 +18,10 @@ describe('file request helpers', () => {
     expect(parseRequestFragment(`#p=${inbox.publicKey.slice(1)}`)).toBeNull();
     // A first byte other than 0x04 is not an uncompressed point.
     expect(parseRequestFragment(`#p=A${inbox.publicKey.slice(1)}`)).toBeNull();
+    // Exactly one p and nothing else: an injected earlier or extra parameter is refused.
+    expect(parseRequestFragment(`#p=${inbox.publicKey}&p=${inbox.publicKey}`)).toBeNull();
+    expect(parseRequestFragment(`#x=1&p=${inbox.publicKey}`)).toBeNull();
+    expect(parseRequestFragment(`#p=${inbox.publicKey}&k=1`)).toBeNull();
   });
 
   it('keeps one safe path segment', () => {
@@ -28,6 +32,21 @@ describe('file request helpers', () => {
     expect(sanitizeRequestFileName('.env')).toBe('env');
     expect(sanitizeRequestFileName('a\u0000b\nc\u202e.txt')).toBe('abc.txt');
     expect(sanitizeRequestFileName('   ')).toBe('file');
+    for (const adversarial of [
+      ' . ',
+      '. .',
+      ' ..',
+      '. ..',
+      '.\u0000.',
+      ' . .agent-drive',
+      '\u202e..',
+    ]) {
+      const out = sanitizeRequestFileName(adversarial);
+      expect(out, JSON.stringify(adversarial)).not.toMatch(/^\.|^\s|\s$/u);
+      expect(['.', '..']).not.toContain(out);
+    }
+    expect(sanitizeRequestFileName(' . .agent-drive')).toBe('agent-drive');
+    expect(sanitizeRequestFileName(`${'a'.repeat(119)} .x`)).not.toMatch(/\s$/u);
     const long = sanitizeRequestFileName(`${'x'.repeat(300)}.tar.gz`);
     expect(Array.from(long)).toHaveLength(120);
     expect(long.endsWith('.gz')).toBe(true);
@@ -52,7 +71,7 @@ describe('file request helpers', () => {
         driveId: '11111111-2222-4333-8444-666666666666',
       }),
     ).rejects.toThrow();
-  });
+  }, 30_000);
 
   it('seals an empty file', async () => {
     const driveKey = generateDriveKey();

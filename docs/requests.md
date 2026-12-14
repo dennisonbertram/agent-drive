@@ -18,7 +18,7 @@ The command prints JSON with `id`, `path`, the limits and `url`. Send `url` to t
 | `--max-files`  | Most files the link accepts.                                   | `20`     | Up to 1000                                   |
 | `--max-total`  | Most bytes the link accepts in total.                          | `1G`     | Up to `50G`                                  |
 
-Your API key needs the `read`, `write` and `share` scopes on the drive, and a write path that includes the folder if the key has write paths.
+Your API key needs the `read`, `write` and `share` scopes on the drive, and a write path that includes the folder if the key has write paths. The first link on a drive creates the drive's inbox, which needs a key without write-path restrictions; after that, a key confined to some folders can create links in them.
 
 MCP: call `request_create` with optional `path`, `expiresAt` (ISO 8601), `maxFiles`, `maxFileBytes` and `maxTotalBytes`. See [MCP server and tools](mcp-tools.md).
 
@@ -49,7 +49,7 @@ agent-drive request list
 agent-drive request revoke <request id>
 ```
 
-`request list` shows each link's `id`, `path`, limits, `filesReceived`, `bytesReceived`, `expiresAt`, `revokedAt`, `createdAt` and `status`:
+`request list` needs the same scopes as `request create`, and a key with write paths sees only links whose folder it can write, because a link's id is enough to send files. It shows each link's `id`, `path`, limits, `filesReceived`, `bytesReceived`, `expiresAt`, `revokedAt`, `createdAt` and `status`:
 
 | Status        | Meaning                                                         |
 | ------------- | --------------------------------------------------------------- |
@@ -71,7 +71,9 @@ This is the same inbox that [Capture traces](trace-capture.md) uses for the Open
 
 - **File names are visible.** Every path in a drive is metadata the service can see, and a received file's path includes the sender's file name. File contents are encrypted. The sender's page says so.
 - The service also sees each file's encrypted size, when it arrived and which link it came through. The page shows senders no owner name and no folder path.
-- Each request to a link counts as one API operation on your account and is rate-limited per account (`SHARE_REQUESTS_PER_MINUTE`, default 60 per minute, counted separately from share links). Stored files count against your drive quota and plan. When your drive or plan is full, senders see a clear message and nothing is stored.
+- Asking for an upload slot and saving an upload each count as one API operation on your account and are rate-limited per account (`SHARE_REQUESTS_PER_MINUTE`, default 60 per minute, counted separately from share links). Opening the page costs you no operation and is limited to 120 reads per minute per link.
+- Stored files count against your drive quota and plan. An upload in progress reserves its size from the moment the sender asks for a slot until the file is saved, or until cleanup has removed an abandoned upload (a few minutes after its 10-minute slot ends). When your drive or plan is full, senders see "This link can't accept files right now" and nothing is stored; the message shows no plan or usage details.
+- The service never tells a sender the stored name, so a sender cannot learn which names already exist in the folder.
 - Link pages and APIs require HTTPS and send `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, `X-Robots-Tag: noindex` and `Strict-Transport-Security`.
 - The audit log records requests against active links only, like share links.
 

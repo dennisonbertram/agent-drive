@@ -146,7 +146,11 @@ export async function checkDriveQuota(
   }
 }
 
-/** Throws quota_exceeded when stored versions plus active upload reservations exceed the drive quota. */
+/**
+ * Throws quota_exceeded when stored versions plus active upload reservations exceed the drive quota.
+ * File request slots reserve until the cleanup worker removes them (their staged bytes may still
+ * exist after the slot expires), so they count whether or not they have expired.
+ */
 export async function checkDriveQuotaWithReservations(
   client: PoolClient,
   driveId: string,
@@ -157,7 +161,10 @@ export async function checkDriveQuotaWithReservations(
     `SELECT (
        (SELECT COALESCE(SUM(ciphertext_size),0) FROM versions WHERE drive_id = $1) +
        (SELECT COALESCE(SUM(ciphertext_size),0) FROM upload_intents
-         WHERE drive_id = $1 AND committed_version_id IS NULL AND expires_at > now())
+         WHERE drive_id = $1 AND committed_version_id IS NULL AND expires_at > now()) +
+       (SELECT COALESCE(SUM(u.ciphertext_size),0)
+          FROM file_request_uploads u JOIN file_requests r ON r.id = u.request_id
+         WHERE r.drive_id = $1 AND u.committed_version_id IS NULL)
      )::bigint AS used`,
     [driveId],
   );

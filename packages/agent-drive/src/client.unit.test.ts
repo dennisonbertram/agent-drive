@@ -1492,7 +1492,7 @@ describe('AgentDriveClient.getJobApproval', () => {
 describe('AgentDriveClient.createFileRequest', () => {
   const driveId = '11111111-2222-4333-8444-555555555555';
 
-  function fake(existing: unknown) {
+  function fake(existing: unknown, requestId = 'R'.repeat(22)) {
     const calls: { method: string; path: string; body?: Record<string, unknown> }[] = [];
     const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input));
@@ -1504,7 +1504,7 @@ describe('AgentDriveClient.createFileRequest', () => {
       if (url.pathname.endsWith('/trace-inbox'))
         return new Response(JSON.stringify({ inbox: body }), { status: 201 });
       return new Response(
-        JSON.stringify({ id: 'R'.repeat(22), path: body.path ?? '/inbox', maxFiles: 20 }),
+        JSON.stringify({ id: requestId, path: body.path ?? '/inbox', maxFiles: 20 }),
         { status: 201 },
       );
     });
@@ -1530,6 +1530,19 @@ describe('AgentDriveClient.createFileRequest', () => {
     expect(calls[2]!.body).toMatchObject({ path: '/inbox/a', inbox });
     expect(created.url).toBe(`http://127.0.0.1:3000/r/${'R'.repeat(22)}#p=${inbox.publicKey}`);
     expect(JSON.stringify(calls)).not.toContain(driveKey);
+  });
+
+  it('refuses a request id from the API that could inject an earlier fragment key', async () => {
+    for (const bad of [`x#p=${'A'.repeat(87)}&`, 'R'.repeat(21), '../../s/x?y']) {
+      const { fetcher } = fake(null, bad);
+      const client = new AgentDriveClient({
+        apiUrl: 'http://127.0.0.1:3000',
+        apiKey: 'k',
+        driveKey: generateDriveKey(),
+        fetch: fetcher,
+      });
+      await expect(client.createFileRequest(driveId)).rejects.toThrow(/invalid file request id/u);
+    }
   });
 
   it('refuses an existing inbox that the drive key does not open', async () => {

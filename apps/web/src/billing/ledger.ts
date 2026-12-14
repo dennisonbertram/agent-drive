@@ -207,15 +207,24 @@ export async function enforceWriteBudget(
     bytes?: bigint;
     drives?: bigint;
     excludeIntentId?: string;
+    /** The file request slot being committed, so its own reservation is not counted twice. */
+    excludeRequestUploadId?: string;
     reserveOnly?: boolean;
   } = {},
 ) {
   const state = await billingState(client, accountId);
+  // File request slots reserve until cleanup removes them, expired or not (see versions.ts).
   const pending = await client.query<{ bytes: string }>(
-    `SELECT COALESCE(sum(ciphertext_size),0)::text AS bytes FROM upload_intents
-     WHERE account_id = $1 AND committed_version_id IS NULL AND expires_at > now()
-       AND ($2::uuid IS NULL OR id <> $2::uuid)`,
-    [accountId, options.excludeIntentId ?? null],
+    `SELECT (
+       (SELECT COALESCE(sum(ciphertext_size),0) FROM upload_intents
+         WHERE account_id = $1 AND committed_version_id IS NULL AND expires_at > now()
+           AND ($2::uuid IS NULL OR id <> $2::uuid)) +
+       (SELECT COALESCE(sum(u.ciphertext_size),0)
+          FROM file_request_uploads u JOIN file_requests r ON r.id = u.request_id
+         WHERE r.account_id = $1 AND u.committed_version_id IS NULL
+           AND ($3::uuid IS NULL OR u.id <> $3::uuid))
+     )::text AS bytes`,
+    [accountId, options.excludeIntentId ?? null, options.excludeRequestUploadId ?? null],
   );
   const stored = state.current.storageBytes + (options.bytes ?? 0n);
   const projected: Usage = {

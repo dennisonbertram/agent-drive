@@ -2632,6 +2632,10 @@ async function fileRequestEndpoint(request: Request, auth: Auth, driveId: string
     return response(fileRequestOutput(created), 201);
   }
   if (request.method === 'GET') {
+    // A request id is an upload credential, so only a key that could create the link itself
+    // (read, write and share, with a write path covering its folder) may see it.
+    need(auth, 'write', driveId);
+    need(auth, 'read', driveId);
     const { limit, cursor } = page(url);
     const decoded = decodeCursor(cursor, 'share');
     const params: unknown[] = [driveId];
@@ -2640,14 +2644,18 @@ async function fileRequestEndpoint(request: Request, auth: Auth, driveId: string
       params.push(decoded.value, decoded.id);
       where += ` AND (r.created_at, r.id) > ($2::timestamptz, $3)`;
     }
+    if (auth.writePaths.length) {
+      params.push(
+        auth.writePaths,
+        auth.writePaths.map((p) => `${escapeLikeLiteral(p)}/%`),
+      );
+      where += ` AND (r.folder = ANY($${params.length - 1}::text[]) OR r.folder LIKE ANY($${params.length}::text[]))`;
+    }
     params.push(limit + 1);
     const rows = await getPool().query(
-      `SELECT r.*, r.created_at::text AS cursor_created_at,
-              CASE WHEN r.revoked_at IS NOT NULL THEN 'revoked'
-                   WHEN r.expires_at <= now() THEN 'expired'
-                   WHEN r.files_received >= r.max_files OR r.bytes_received >= r.max_total_bytes THEN 'full'
-                   WHEN i.key_id IS DISTINCT FROM r.inbox_key_id THEN 'unavailable'
-                   ELSE 'active' END AS status
+      `SELECT r.*, r.created_at::text AS cursor_created_at, now() AS db_now,
+              i.key_id AS current_key_id, i.public_key AS current_public_key,
+              i.wrapped_private_key AS current_wrapped_key
          FROM file_requests r
          LEFT JOIN drive_trace_inboxes i ON i.drive_id = r.drive_id
         WHERE ${where}
@@ -2657,11 +2665,37 @@ async function fileRequestEndpoint(request: Request, auth: Auth, driveId: string
     );
     const output = collection(rows.rows as Row[], limit, (row) => row.cursor_created_at);
     return response({
-      items: output.items.map((row) => ({ ...fileRequestOutput(row), status: row.status })),
+      items: output.items.map((row) => ({
+        ...fileRequestOutput(row),
+        status: fileRequestStatus(row),
+      })),
       nextCursor: output.nextCursor,
     });
   }
   throw new ApiError('not_found', 'Endpoint not found.');
+}
+
+/** The same checks, in the same order, as public access (activeFileRequest). */
+function fileRequestStatus(row: Row) {
+  if (row.revoked_at) return 'revoked';
+  if (new Date(row.expires_at).getTime() <= new Date(row.db_now).getTime()) return 'expired';
+  if (!inboxMatches(row)) return 'unavailable';
+  if (
+    row.files_received >= row.max_files ||
+    Number(row.bytes_received) >= Number(row.max_total_bytes)
+  )
+    return 'full';
+  return 'active';
+}
+
+/** True while the drive's inbox is the exact record the link was bound to. */
+function inboxMatches(row: Row) {
+  return (
+    row.current_key_id === row.inbox_key_id &&
+    row.current_public_key !== null &&
+    inboxRecordDigest(row.current_key_id, row.current_public_key, row.current_wrapped_key) ===
+      row.inbox_record_hash
+  );
 }
 
 async function revokeFileRequest(auth: Auth, driveId: string, requestId: string) {
@@ -3052,6 +3086,13 @@ async function traceEndpoint(
     need(auth, 'read', driveId);
     need(auth, 'write', driveId);
     need(auth, 'share', driveId);
+    // The inbox is drive-wide and never replaced, so a key confined to some folders must not be
+    // able to choose it for the whole drive.
+    if (auth.writePaths.length)
+      throw new ApiError(
+        'permission_denied',
+        'Creating the drive inbox needs a key without write-path restrictions.',
+      );
     await ensureDrive(auth, driveId);
     const body = await jsonBody(request);
     onlyFields(body, ['keyId', 'publicKey', 'wrappedPrivateKey']);
@@ -4289,14 +4330,17 @@ export async function handlePublicShareRequest(shareId: string, metadataOnly = f
 // ---- Public file request endpoints: /api/requests/:id[/uploads[/:uploadId]] ----
 
 const REQUEST_UPLOAD_TTL_SECONDS = 600;
+const REQUEST_COMMIT_LEASE_SECONDS = 120;
+const REQUEST_METADATA_PER_MINUTE = 120;
 const FILE_REQUEST_AGENT = 'file-request';
 const UPLOAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+const VERSION_ID_AT_END = /\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/u;
 
 /** Loads a request that accepts uploads, or throws the error the sender sees. */
 async function activeFileRequest(
   client: PoolClient | ReturnType<typeof getPool>,
   id: string,
-  lock = false,
+  options: { lock?: boolean; capacity?: boolean } = {},
 ) {
   const result = await client.query(
     `SELECT r.*, now() AS db_now,
@@ -4306,47 +4350,77 @@ async function activeFileRequest(
        JOIN drives d ON d.id = r.drive_id AND d.deleting_at IS NULL
        JOIN accounts a ON a.id = r.account_id AND a.deleting_at IS NULL
        LEFT JOIN drive_trace_inboxes i ON i.drive_id = r.drive_id
-      WHERE r.id = $1${lock ? ' FOR UPDATE OF r' : ''}`,
+      WHERE r.id = $1${options.lock ? ' FOR UPDATE OF r' : ''}`,
     [id],
   );
   const row = result.rows[0] as Row | undefined;
   if (!row) throw new ApiError('not_found', 'This file request link does not exist.');
-  if (row.revoked_at)
+  const status = fileRequestStatus(row);
+  if (status === 'revoked')
     throw new ApiError('request_revoked', 'This file request link has been turned off.');
-  if (new Date(row.expires_at).getTime() <= new Date(row.db_now).getTime())
+  if (status === 'expired')
     throw new ApiError('request_expired', 'This file request link has expired.');
   // The link works only while the drive's inbox is the exact record the owner verified.
-  if (
-    row.current_key_id !== row.inbox_key_id ||
-    row.current_public_key === null ||
-    inboxRecordDigest(row.current_key_id, row.current_public_key, row.current_wrapped_key) !==
-      row.inbox_record_hash
-  )
+  if (status === 'unavailable')
     throw new ApiError('request_revoked', 'This file request link no longer works.');
-  if (
-    row.files_received >= row.max_files ||
-    Number(row.bytes_received) >= Number(row.max_total_bytes)
-  )
+  if (status === 'full' && options.capacity !== false)
     throw new ApiError('request_limit', 'This link has received all the files it accepts.');
   return row;
 }
 
-/** Same audit and rate-limit rules as share links: only valid, active links are audited. */
-async function publicFileRequest(id: string, work: (row: Row) => Promise<Response>) {
+/** The owner's plan, usage and quota are not the sender's business. */
+function publicFileRequestError(error: ApiError) {
+  if (error.code === 'payment_required' || error.code === 'quota_exceeded')
+    return new ApiError(error.code, "This link can't accept files right now.");
+  return error;
+}
+
+/** Per-link limit on metadata reads, which cost the owner no operation and leave no audit row. */
+async function enforceRequestMetadataLimit(id: string) {
+  const result = await getPool().query<{ requests: number; retry_after: number }>(
+    `INSERT INTO partner_rate_limits (partner, window_start, requests)
+       VALUES ($1, date_trunc('minute',now()), 1)
+     ON CONFLICT (partner) DO UPDATE SET
+       window_start = GREATEST(partner_rate_limits.window_start, date_trunc('minute',now())),
+       requests = CASE WHEN partner_rate_limits.window_start >= date_trunc('minute',now())
+         THEN LEAST(partner_rate_limits.requests + 1,10001) ELSE 1 END
+     RETURNING requests, GREATEST(1,CEIL(EXTRACT(EPOCH FROM (window_start + interval '1 minute' - now()))))::int AS retry_after`,
+    [`request:${id}`],
+  );
+  if (result.rows[0]!.requests > REQUEST_METADATA_PER_MINUTE)
+    throw new ApiError('rate_limited', 'This link is busy. Wait a minute and try again.', 429, {
+      retryAfter: result.rows[0]!.retry_after,
+    });
+}
+
+/**
+ * Same audit and rate-limit rules as share links for the requests that can store data: only
+ * valid, active links are audited, and each such request reserves one owner operation. A
+ * metadata read (`billable: false`) uses a per-link limit instead and writes no audit row.
+ */
+async function publicFileRequest(
+  id: string,
+  options: { billable: boolean; capacity?: boolean },
+  work: (row: Row) => Promise<Response>,
+) {
   const context: RequestContext = { action: 'request.access', status: 500 };
   let auditEligible = false;
   let output: Response;
   try {
     if (!REQUEST_ID_PATTERN.test(id))
       throw new ApiError('not_found', 'This file request link does not exist.');
-    const row = await activeFileRequest(getPool(), id);
+    const row = await activeFileRequest(getPool(), id, { capacity: options.capacity ?? true });
     context.accountId = row.account_id as string;
-    auditEligible = true;
-    await reserveOperation(context);
+    if (options.billable) {
+      auditEligible = true;
+      await reserveOperation(context);
+    } else await enforceRequestMetadataLimit(id);
     output = await work(row);
     context.status = output.status;
   } catch (error) {
-    const mapped = error instanceof ApiError ? error : errorFromDatabase(error);
+    const mapped = publicFileRequestError(
+      error instanceof ApiError ? error : errorFromDatabase(error),
+    );
     if (mapped.code === 'rate_limited' && !context.auditId) auditEligible = false;
     output = responseForError(mapped);
     context.status = mapped.status;
@@ -4365,7 +4439,7 @@ async function publicFileRequest(id: string, work: (row: Row) => Promise<Respons
 }
 
 export function handlePublicFileRequest(id: string) {
-  return publicFileRequest(id, async (row) =>
+  return publicFileRequest(id, { billable: false }, async (row) =>
     response({
       driveId: row.drive_id,
       keyId: row.inbox_key_id,
@@ -4388,30 +4462,33 @@ function requestEnvelope(value: unknown) {
   return value;
 }
 
-/** `<folder>/<name>`, or `<folder>/<stem>-<6 hex><ext>` when anything already uses that path. */
-async function freeRequestPath(client: PoolClient, row: Row, name: string) {
-  const preferred = `${row.folder}/${name}`;
+/**
+ * The final path, chosen at commit under the drive lock: the preferred `<folder>/<name>`, or
+ * `<folder>/<stem>-<6 hex><ext>` when anything already uses it. Never returned to the sender.
+ */
+async function freeRequestPath(client: PoolClient, driveId: string, preferred: string) {
   const taken = await client.query(
     `SELECT 1 FROM files WHERE drive_id = $1 AND (path = $2 OR path LIKE $3 ESCAPE '\\')
-     UNION ALL SELECT 1 FROM drive_directories WHERE drive_id = $1 AND path = $2
-     UNION ALL SELECT 1 FROM file_request_uploads
-       WHERE request_id = $4 AND path = $2 AND committed_version_id IS NULL AND expires_at > now()
+     UNION ALL SELECT 1 FROM drive_directories
+      WHERE drive_id = $1 AND (path = $2 OR path LIKE $3 ESCAPE '\\')
      LIMIT 1`,
-    [row.drive_id, preferred, `${escapeLikeLiteral(preferred)}/%`, row.id],
+    [driveId, preferred, `${escapeLikeLiteral(preferred)}/%`],
   );
   if (!taken.rowCount) return preferred;
+  const slash = preferred.lastIndexOf('/');
+  const name = preferred.slice(slash + 1);
   const dot = name.lastIndexOf('.');
   const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
-  return `${row.folder}/${stem}-${randomBytes(3).toString('hex')}${ext}`;
+  return `${preferred.slice(0, slash)}/${stem}-${randomBytes(3).toString('hex')}${ext}`;
 }
 
 export function handlePublicFileRequestUpload(id: string, request: Request) {
-  return publicFileRequest(id, async (row) => {
+  return publicFileRequest(id, { billable: true }, async (row) => {
     const body = await jsonBody(request);
     onlyFields(body, ['name', 'ciphertextSize', 'wrappedKey']);
     if (typeof body.name !== 'string' || body.name.length === 0 || body.name.length > 1024)
       throw new ApiError('validation_error', 'name must be a file name.');
-    const name = sanitizeRequestFileName(body.name);
+    const preferred = canonicalPath(`${row.folder}/${sanitizeRequestFileName(body.name)}`, 'name');
     const ciphertextSize = boundedSize(body.ciphertextSize, 'ciphertextSize');
     let plainBytes: number;
     try {
@@ -4429,16 +4506,17 @@ export function handlePublicFileRequestUpload(id: string, request: Request) {
     const stagingKey = `staging/${row.account_id}/${row.drive_id}/${uploadId}`;
     const created = await withTransaction(async (client) => {
       await lockBillingAccount(client, row.account_id);
-      const locked = await activeFileRequest(client, id, true);
+      const locked = await activeFileRequest(client, id, { lock: true });
       const drive = await client.query(
         'SELECT quota_bytes FROM drives WHERE id = $1 AND account_id = $2 AND deleting_at IS NULL FOR UPDATE',
         [locked.drive_id, locked.account_id],
       );
       if (!drive.rows[0]) throw new ApiError('not_found', 'This file request link does not exist.');
+      // Slots keep their reservation until cleanup removes them, expired or not.
       const pending = await client.query<{ files: number; bytes: string }>(
         `SELECT count(*)::int AS files, COALESCE(sum(ciphertext_size),0)::text AS bytes
            FROM file_request_uploads
-          WHERE request_id = $1 AND committed_version_id IS NULL AND expires_at > now()`,
+          WHERE request_id = $1 AND committed_version_id IS NULL`,
         [id],
       );
       const { files, bytes } = pending.rows[0]!;
@@ -4463,28 +4541,28 @@ export function handlePublicFileRequestUpload(id: string, request: Request) {
         ciphertextSize,
         BigInt(drive.rows[0].quota_bytes),
       );
-      const path = await freeRequestPath(client, locked, name);
       const inserted = await client.query(
         `INSERT INTO file_request_uploads
            (id, request_id, path, staging_key, ciphertext_size, wrapped_key, expires_at)
          VALUES ($1,$2,$3,$4,$5,$6, now() + ($7 * interval '1 second'))
-         RETURNING path, expires_at`,
-        [uploadId, id, path, stagingKey, ciphertextSize, wrappedKey, REQUEST_UPLOAD_TTL_SECONDS],
+         RETURNING expires_at`,
+        [
+          uploadId,
+          id,
+          preferred,
+          stagingKey,
+          ciphertextSize,
+          wrappedKey,
+          REQUEST_UPLOAD_TTL_SECONDS,
+        ],
       );
       return inserted.rows[0] as Row;
     });
     try {
+      // The URL expires with the slot. Until then it can only (re)write this one staging key at
+      // exactly ciphertextSize bytes, which the slot already reserves.
       const uploadUrl = await presignedUpload(stagingKey, ciphertextSize);
-      const path = String(created.path);
-      return response(
-        {
-          uploadId,
-          uploadUrl,
-          name: path.slice(path.lastIndexOf('/') + 1),
-          expiresAt: created.expires_at,
-        },
-        201,
-      );
+      return response({ uploadId, uploadUrl, expiresAt: created.expires_at }, 201);
     } catch (error) {
       await getPool().query('DELETE FROM file_request_uploads WHERE id = $1', [uploadId]);
       throw error;
@@ -4493,34 +4571,59 @@ export function handlePublicFileRequestUpload(id: string, request: Request) {
 }
 
 export function handlePublicFileRequestCommit(id: string, uploadId: string) {
-  return publicFileRequest(id, async (row) => {
+  // A retry of a commit that already succeeded must still answer, even if it filled the link.
+  return publicFileRequest(id, { billable: true, capacity: false }, async (row) => {
     const missing = () =>
       new ApiError('not_found', 'This upload was not found. Send the file again.');
-    if (!UPLOAD_ID.test(uploadId)) throw missing();
-    const found = await getPool().query(
-      'SELECT * FROM file_request_uploads WHERE id = $1 AND request_id = $2',
-      [uploadId, id],
-    );
-    const upload = found.rows[0] as Row | undefined;
-    if (!upload) throw missing();
-    const name = String(upload.path).slice(String(upload.path).lastIndexOf('/') + 1);
-    if (upload.committed_version_id) return response({ name });
     const late = () => new ApiError('conflict', 'This upload took too long. Send the file again.');
-    if (new Date(upload.expires_at).getTime() < Date.now()) throw late();
-    const staging = await objectInfo(upload.staging_key).catch(() => null);
-    if (!staging || staging.size !== Number(upload.ciphertext_size) || !staging.etag)
-      throw new ApiError('conflict', 'The file did not finish uploading. Send it again.');
-    const versionId = randomUUID();
-    const finalKey = `objects/${row.account_id}/${row.drive_id}/${versionId}`;
-    let copied = false;
-    let copyReferenced = false;
+    if (!UPLOAD_ID.test(uploadId)) throw missing();
+    const done = () => response({ ok: true });
+    // Claim the slot before any copy, so concurrent commits never copy the object twice. The
+    // destination key is recorded first, so an interrupted copy is found and removed by cleanup,
+    // and a retry after the lease lapses reuses the same key.
+    const candidateKey = `objects/${row.account_id}/${row.drive_id}/${randomUUID()}`;
+    const claimed = await getPool().query(
+      `UPDATE file_request_uploads
+          SET commit_lease_until = clock_timestamp() + ($3 * interval '1 second'),
+              commit_object_key = COALESCE(commit_object_key, $4)
+        WHERE id = $1 AND request_id = $2 AND committed_version_id IS NULL
+          AND expires_at > now() AND cleanup_lease_until IS NULL
+          AND (commit_lease_until IS NULL OR commit_lease_until < clock_timestamp())
+        RETURNING staging_key, ciphertext_size, commit_object_key`,
+      [uploadId, id, REQUEST_COMMIT_LEASE_SECONDS, candidateKey],
+    );
+    const upload = claimed.rows[0] as Row | undefined;
+    if (!upload) {
+      const found = await getPool().query(
+        'SELECT committed_version_id, expires_at FROM file_request_uploads WHERE id = $1 AND request_id = $2',
+        [uploadId, id],
+      );
+      const current = found.rows[0] as Row | undefined;
+      if (!current) throw missing();
+      if (current.committed_version_id) return done();
+      if (new Date(current.expires_at).getTime() <= Date.now()) throw late();
+      throw new ApiError('conflict', 'This file is still being saved. Check again in a moment.');
+    }
+    const finalKey = String(upload.commit_object_key);
+    const versionId = VERSION_ID_AT_END.exec(finalKey)?.[1];
+    if (!finalKey.startsWith(`objects/${row.account_id}/${row.drive_id}/`) || !versionId)
+      throw new Error('Unexpected commit object key.');
+    const release = () =>
+      getPool()
+        .query(
+          `UPDATE file_request_uploads SET commit_lease_until = NULL
+            WHERE id = $1 AND committed_version_id IS NULL`,
+          [uploadId],
+        )
+        .catch(() => undefined);
     try {
-      // The destination ends in a fresh random version id, so the copy can run unlocked.
+      const staging = await objectInfo(upload.staging_key).catch(() => null);
+      if (!staging || staging.size !== Number(upload.ciphertext_size) || !staging.etag)
+        throw new ApiError('conflict', 'The file did not finish uploading. Send it again.');
       await copyObject(upload.staging_key, finalKey, staging.etag);
-      copied = true;
       const result = await withTransaction(async (client) => {
         await lockBillingAccount(client, row.account_id);
-        const locked = await activeFileRequest(client, id, true);
+        const locked = await activeFileRequest(client, id, { lock: true, capacity: false });
         const drive = await client.query(
           'SELECT quota_bytes FROM drives WHERE id = $1 AND account_id = $2 AND deleting_at IS NULL FOR UPDATE',
           [locked.drive_id, locked.account_id],
@@ -4535,6 +4638,7 @@ export function handlePublicFileRequestCommit(id: string, uploadId: string) {
         ).rows[0] as Row | undefined;
         if (!lockedUpload) throw missing();
         if (lockedUpload.committed_version_id) return 'already';
+        if (lockedUpload.commit_object_key !== finalKey) throw late();
         if (new Date(lockedUpload.expires_at).getTime() < Date.now()) throw late();
         const size = Number(lockedUpload.ciphertext_size);
         if (
@@ -4542,10 +4646,14 @@ export function handlePublicFileRequestCommit(id: string, uploadId: string) {
           Number(locked.bytes_received) + size > Number(locked.max_total_bytes)
         )
           throw new ApiError('request_limit', 'This file would go over what this link accepts.');
-        await enforceWriteBudget(client, locked.account_id, { bytes: BigInt(size) });
+        await enforceWriteBudget(client, locked.account_id, {
+          bytes: BigInt(size),
+          excludeRequestUploadId: uploadId,
+        });
+        const path = await freeRequestPath(client, locked.drive_id, lockedUpload.path);
         // Create-only: never overwrites or restores an owner file, or nests under one.
         const mode: PutMode = { allowTrashedCreate: true, baseVersionId: null };
-        const file = await putConflict(client, locked.drive_id, lockedUpload.path, mode);
+        const file = await putConflict(client, locked.drive_id, path, mode);
         await checkDriveQuota(client, locked.drive_id, size, Number(drive.rows[0].quota_bytes));
         const agent = await client.query(
           `INSERT INTO agents (account_id, name) VALUES ($1, $2)
@@ -4553,11 +4661,10 @@ export function handlePublicFileRequestCommit(id: string, uploadId: string) {
            RETURNING id`,
           [locked.account_id, FILE_REQUEST_AGENT],
         );
-        copyReferenced = true;
         await commitPut(client, {
           accountId: locked.account_id,
           driveId: locked.drive_id,
-          path: lockedUpload.path,
+          path,
           objectKey: finalKey,
           ciphertextSize: size,
           wrappedKey: lockedUpload.wrapped_key,
@@ -4577,21 +4684,21 @@ export function handlePublicFileRequestCommit(id: string, uploadId: string) {
           [id, size],
         );
         await client.query(
-          'UPDATE file_request_uploads SET committed_version_id = $1 WHERE id = $2',
-          [versionId, uploadId],
+          `UPDATE file_request_uploads
+              SET committed_version_id = $1, path = $2, commit_lease_until = NULL
+            WHERE id = $3`,
+          [versionId, path, uploadId],
         );
         return 'committed';
       });
-      if (result === 'already') {
-        // A concurrent commit won; this copy is an orphan.
-        await deleteObject(finalKey).catch(() => undefined);
-        return response({ name });
-      }
-      void deleteObject(upload.staging_key).catch(() => undefined);
-      return response({ name }, 201);
+      // The presigned URL may still recreate the staging object; the cleanup worker removes it
+      // again when the slot expires.
+      await deleteObject(upload.staging_key).catch(() => undefined);
+      return result === 'already' ? done() : response({ ok: true }, 201);
     } catch (error) {
-      if (copied && !(error instanceof TransactionCommitUnknownError && copyReferenced))
-        await deleteObject(finalKey).catch(() => undefined);
+      // The copy at finalKey stays recorded on the row: a retry reuses it, and cleanup deletes it
+      // after the slot expires unless a version references it.
+      if (!(error instanceof TransactionCommitUnknownError)) await release();
       if (error instanceof ApiError && error.details.state)
         throw new ApiError(
           'conflict',

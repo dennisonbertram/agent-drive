@@ -26,7 +26,7 @@ Two steps: open the link, drop or choose files. For each file the page generates
 
 ## Where an upload lands
 
-- Path: `<folder>/<sanitized name>`. If a live, trashed or directory entry already holds that path, the service adds `-<6 random hex>` before the extension. The commit uses create-only mode, so an upload never overwrites or restores an owner file.
+- Path: `<folder>/<sanitized name>`. If a live, trashed or directory entry already holds that path, the service adds `-<6 random hex>` before the extension. The name is chosen at commit under the drive lock and never returned to the sender. The commit claims the slot before copying, uses create-only mode, and is idempotent, so an upload never overwrites or restores an owner file.
 - Attributed to an agent named `file-request` (like `openrouter` for webhooks), tagged `file-request`.
 - Name sanitizing: last path segment only, Unicode NFC, control characters, `/`, `\` and leading dots removed, at most 120 UTF-8-safe characters, `file` when nothing is left.
 
@@ -36,7 +36,7 @@ The file name is **plaintext**, because every drive path is plaintext metadata a
 
 ## Abuse limits
 
-- Per link: `max_files` (default 20, at most 1000), `max_file_bytes` (plaintext, default 100 MiB, at most 4 GiB so the ciphertext fits one presigned PUT), `max_total_bytes` (default 1 GiB, at most 50 GiB). Unexpired pending uploads count against the limits; the commit re-checks them under the request row lock.
+- Per link: `max_files` (default 20, at most 1000), `max_file_bytes` (plaintext, default 100 MiB, at most 4 GiB so the ciphertext fits one presigned PUT), `max_total_bytes` (default 1 GiB, at most 50 GiB). Pending uploads count against the link limits and against the shared drive-quota and account write-budget reservations (with `upload_intents`) until the cleanup worker deletes their staging object and row; the commit re-checks the limits under the request row lock. Metadata reads use a per-link limit and no owner operation; billing errors reach senders as a generic message.
 - Expiry 2 minutes to 30 days (default 7 days), and revocation.
 - Rate limit: the share pattern (`enforceShareRateLimit`) counted on its own action, `request.access`, per account (`SHARE_REQUESTS_PER_MINUTE`, default 60). Each public request also reserves one operation of the owner's budget.
 - Storage: the owner's drive quota and write budget are checked when the slot is issued and again at commit. Errors: `quota_exceeded` ("The owner's drive is full"), `payment_required` ("The owner's plan limit is reached").

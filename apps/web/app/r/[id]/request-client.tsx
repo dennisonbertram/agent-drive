@@ -197,7 +197,7 @@ export default function RequestClient({ id }: { id: string }) {
     try {
       update(item.key, { state: 'encrypting' });
       const sealed = await sealRequestFile(item.file, inbox);
-      const slot = await api<{ uploadId: string; uploadUrl: string; name: string }>(
+      const slot = await api<{ uploadId: string; uploadUrl: string }>(
         `/api/requests/${encodeURIComponent(id)}/uploads`,
         {
           name: item.file.name,

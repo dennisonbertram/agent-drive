@@ -791,6 +791,7 @@ Output: One line of JSON on stdout; send its url to the people who should send y
 
 List file request links in a drive with their status (active, expired, revoked, full or
 unavailable) and how many files each has received. The list does not include the URL.
+Needs read, write and share; a key with write paths sees only links into folders it can write.
 
 Options:
   --drive ID        Drive ID (optional when one drive key is configured)

@@ -456,19 +456,19 @@ A share link points to one version of one file. The file key travels in the link
 
 A file request link lets anyone add files to one folder. Senders seal each file key to the drive's trace inbox (envelope v2), so the owner reads uploads with the drive key. See [File request links](requests.md).
 
-`POST /drives/:id/trace-inbox` (`read`, `write` and `share`) body: `{ keyId, publicKey, wrappedPrivateKey }`. It creates the drive's inbox when it has none and returns 201 `{ inbox }`; an existing inbox is never replaced (409 `conflict`). Clients must check the record with the drive key before relying on it.
+`POST /drives/:id/trace-inbox` (`read`, `write` and `share`, and no write-path restrictions) body: `{ keyId, publicKey, wrappedPrivateKey }`. It creates the drive's inbox when it has none and returns 201 `{ inbox }`; an existing inbox is never replaced (409 `conflict`). Clients must check the record with the drive key before relying on it.
 
 `POST /drives/:id/requests` (`share`, `read` and `write`) body: `{ "inbox": { keyId, publicKey, wrappedPrivateKey }, "path"?, "expiresAt"?, "maxFiles"?, "maxFileBytes"?, "maxTotalBytes"?, "userId"? }`. `inbox` must equal the drive's stored inbox (409 otherwise); the link is bound to it. `path` defaults to `/inbox`, must be inside the key's write paths, and may not be under `/jobs` or contain a `.agent-drive` segment. Response 201: `{ id, path, maxFiles, maxFileBytes, maxTotalBytes, filesReceived, bytesReceived, expiresAt, revokedAt, createdAt }`. The client builds the URL `https://<origin>/r/<id>#p=<publicKey>`.
 
-`GET /drives/:id/requests` lists links with `status` (`active`, `full`, `expired`, `revoked` or `unavailable`). `DELETE /drives/:id/requests/:requestId` revokes one: `{ id, revokedAt }`.
+`GET /drives/:id/requests` (`share`, `read` and `write`; a key with write paths sees only links into folders it can write) lists links with `status` (`active`, `full`, `expired`, `revoked` or `unavailable`). `DELETE /drives/:id/requests/:requestId` revokes one: `{ id, revokedAt }`.
 
 Public routes, no API key, same rate limit and audit rules as shares (counted on `request.access`):
 
-- `GET /api/requests/:id` returns `{ driveId, keyId, publicKey, expiresAt, maxFileBytes, filesRemaining, bytesRemaining }`.
-- `POST /api/requests/:id/uploads` body `{ name, ciphertextSize, wrappedKey }`, where `wrappedKey` is a 183-character envelope v2. Response 201: `{ uploadId, uploadUrl, name, expiresAt }`. PUT the ciphertext to `uploadUrl` within 10 minutes.
-- `POST /api/requests/:id/uploads/:uploadId` stores the upload create-only and returns `{ name }`.
+- `GET /api/requests/:id` returns `{ driveId, keyId, publicKey, expiresAt, maxFileBytes, filesRemaining, bytesRemaining }`. It uses no owner operation and writes no audit row; it is limited to 120 requests per minute per link.
+- `POST /api/requests/:id/uploads` body `{ name, ciphertextSize, wrappedKey }`, where `wrappedKey` is a 183-character envelope v2. Response 201: `{ uploadId, uploadUrl, expiresAt }`. PUT the ciphertext to `uploadUrl` within 10 minutes. The slot reserves its size in the drive quota and plan until it is committed or cleaned up.
+- `POST /api/requests/:id/uploads/:uploadId` stores the upload create-only and returns `{ ok: true }` (201, or 200 when it was already stored). The stored name is never returned.
 
-Errors: 404 `not_found`, 410 `request_revoked` or `request_expired`, 409 `request_limit` or `conflict`, 413 `quota_exceeded`, 402 `payment_required`, 429 `rate_limited`.
+Errors: 404 `not_found`, 410 `request_revoked` or `request_expired`, 409 `request_limit` or `conflict`, 413 `quota_exceeded`, 402 `payment_required` (both with the generic message "This link can't accept files right now."), 429 `rate_limited`.
 
 ## Conditional writes and conflicts
 
