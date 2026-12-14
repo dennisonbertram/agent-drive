@@ -36,6 +36,15 @@ previously enabled. Lifecycle expires only `staging/` bytes and abandoned multip
 it never expires committed `objects/` data. Bucket retention protects against accidental stack
 deletion; deleting a CloudFormation stack is not an account-erasure procedure.
 
+Large CLI uploads use S3 multipart uploads on `staging/` keys (`put-part`, `put-complete`).
+`s3:PutObject` covers creating, uploading and completing them. Expired-intent cleanup also aborts
+unfinished uploads on the intent's key, which needs `s3:AbortMultipartUpload` on `staging/*` and
+`s3:ListBucketMultipartUploads` on the bucket. The managed policy in `infra/storage.cfn.json` does
+not grant those two yet; until it does, cleanup logs a warning and the existing
+`AbortIncompleteMultipartUpload` lifecycle rule (1 day on `staging/`) removes the parts. R2 API
+tokens with object read/write already allow both. Intents being uploaded in parts stay alive for at
+most 12 hours, inside that lifecycle window.
+
 For AWS S3, server access logs are delayed/best-effort and contain operational metadata. Keep them
 private; their retention is independent of account deletion. Verify actual log arrival and egress
 ingestion before enabling paid checkout. Static policy tests do not prove the deployed bucket's

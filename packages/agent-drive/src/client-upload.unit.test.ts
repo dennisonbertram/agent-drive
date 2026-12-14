@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { AgentDriveClient } from './client.js';
 import { RateLimiter, type RateClock } from './rate-limit.js';
@@ -101,5 +102,164 @@ describe('upload rate limit', () => {
     });
     setTimeout(() => controller.abort(new Error('cancelled by user')), 10);
     await expect(upload).rejects.toThrow('cancelled by user');
+  });
+});
+
+type Event = { kind: string; partNumber?: number; size?: number; hash?: string; body?: unknown };
+
+/** A fake API + S3 that speaks put-part / put-complete and records every step. */
+function multipartServer(options: { dropPart?: number; oldServer?: boolean } = {}) {
+  const events: Event[] = [];
+  let dropped = false;
+  const fetcher = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const readBody = async () => {
+      const body = init?.body;
+      if (body instanceof Uint8Array) return body;
+      const chunks: Uint8Array[] = [];
+      const reader = (body as ReadableStream<Uint8Array>).getReader();
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) break;
+        chunks.push(next.value);
+      }
+      return Buffer.concat(chunks);
+    };
+    if (url.pathname.endsWith('/put')) {
+      const { ciphertextSize } = JSON.parse(String(init?.body)) as { ciphertextSize: number };
+      return Response.json(
+        { intentId: 'i', uploadUrl: 'http://localhost:9000/single', ciphertextSize },
+        { status: 201 },
+      );
+    }
+    if (url.pathname.endsWith('/put-part')) {
+      if (options.oldServer)
+        return Response.json(
+          { error: { code: 'not_found', message: 'Endpoint not found.' } },
+          { status: 404 },
+        );
+      const body = JSON.parse(String(init?.body)) as { partNumber: number; uploadId?: string };
+      events.push({ kind: 'put-part', partNumber: body.partNumber, body });
+      return Response.json({
+        uploadId: 'up-1',
+        uploadUrl: `http://localhost:9000/part?partNumber=${body.partNumber}`,
+      });
+    }
+    if (url.pathname === '/part') {
+      const partNumber = Number(url.searchParams.get('partNumber'));
+      const bytes = await readBody();
+      const hash = createHash('sha256').update(bytes).digest('hex');
+      if (partNumber === options.dropPart && !dropped) {
+        dropped = true;
+        events.push({ kind: 'dropped', partNumber, hash });
+        throw new TypeError('fetch failed');
+      }
+      events.push({ kind: 'part', partNumber, size: bytes.byteLength, hash });
+      return new Response('', { status: 200, headers: { etag: `"e${partNumber}"` } });
+    }
+    if (url.pathname === '/single') {
+      events.push({ kind: 'single', size: (await readBody()).byteLength });
+      return new Response('', { status: 200 });
+    }
+    if (url.pathname.endsWith('/put-complete')) {
+      events.push({ kind: 'complete', body: JSON.parse(String(init?.body)) });
+      return Response.json({ intentId: 'i', completed: true });
+    }
+    events.push({ kind: 'commit' });
+    return Response.json({ version }, { status: 200 });
+  };
+  return { events, fetcher };
+}
+
+describe('multipart upload', () => {
+  const MiB = 1024 * 1024;
+
+  it('uploads a large file in 8 MiB parts, assembles the ETags, then commits', async () => {
+    const server = multipartServer();
+    const client = new AgentDriveClient({
+      apiUrl: 'http://localhost:3000',
+      apiKey: 'token',
+      driveKey,
+      fetch: server.fetcher,
+    });
+    const order: string[] = [];
+    await client.putStream('d', '/big', plaintext(65 * MiB), 65 * MiB, {
+      onUploadComplete: () => void order.push('upload-complete'),
+    });
+    const parts = server.events.filter((event) => event.kind === 'part');
+    expect(parts.map((part) => part.partNumber)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(parts.slice(0, 8).every((part) => part.size === 8 * MiB)).toBe(true);
+    expect(parts[8]!.size).toBeGreaterThan(MiB);
+    expect(server.events.some((event) => event.kind === 'single')).toBe(false);
+    const complete = server.events.find((event) => event.kind === 'complete')!;
+    expect(complete.body).toEqual({
+      intentId: 'i',
+      uploadId: 'up-1',
+      parts: parts.map((part) => ({ partNumber: part.partNumber, etag: `"e${part.partNumber}"` })),
+    });
+    // The upload starts with no uploadId, then every part names the one the server returned.
+    const requests = server.events.filter((event) => event.kind === 'put-part');
+    expect(requests[0]!.body).toEqual({ intentId: 'i', partNumber: 1 });
+    expect(
+      requests.slice(1).every((event) => (event.body as { uploadId?: string }).uploadId === 'up-1'),
+    ).toBe(true);
+    expect(server.events.at(-1)!.kind).toBe('commit');
+    expect(order).toEqual(['upload-complete']);
+  });
+
+  it('resends the same bytes for a part whose connection dropped', async () => {
+    const server = multipartServer({ dropPart: 2 });
+    const client = new AgentDriveClient({
+      apiUrl: 'http://localhost:3000',
+      apiKey: 'token',
+      driveKey,
+      fetch: server.fetcher,
+    });
+    await client.putStream('d', '/big', plaintext(65 * MiB), 65 * MiB);
+    const dropped = server.events.find((event) => event.kind === 'dropped')!;
+    const resent = server.events.find((event) => event.kind === 'part' && event.partNumber === 2)!;
+    expect(resent.hash).toBe(dropped.hash);
+    expect(server.events.filter((event) => event.kind === 'complete')).toHaveLength(1);
+  });
+
+  it('falls back to one PUT against a server without put-part', async () => {
+    const server = multipartServer({ oldServer: true });
+    const client = new AgentDriveClient({
+      apiUrl: 'http://localhost:3000',
+      apiKey: 'token',
+      driveKey,
+      fetch: server.fetcher,
+    });
+    await client.putStream('d', '/big', plaintext(65 * MiB), 65 * MiB);
+    expect(server.events.map((event) => event.kind)).toEqual(['single', 'commit']);
+  });
+
+  it('keeps small files on the single PUT', async () => {
+    const server = multipartServer();
+    const client = new AgentDriveClient({
+      apiUrl: 'http://localhost:3000',
+      apiKey: 'token',
+      driveKey,
+      fetch: server.fetcher,
+    });
+    await client.putStream('d', '/small', plaintext(MiB), MiB);
+    expect(server.events.map((event) => event.kind)).toEqual(['single', 'commit']);
+  });
+
+  it('goes part by part when a rate cap would keep one PUT open for over five minutes', async () => {
+    const server = multipartServer();
+    let time = 0;
+    const clock: RateClock = { now: () => time, sleep: async (ms) => void (time += ms) };
+    const client = new AgentDriveClient({
+      apiUrl: 'http://localhost:3000',
+      apiKey: 'token',
+      driveKey,
+      fetch: server.fetcher,
+      uploadRateLimiter: new RateLimiter(16 * 1024, clock),
+    });
+    await client.putStream('d', '/slow', plaintext(6 * MiB), 6 * MiB);
+    expect(server.events.filter((event) => event.kind === 'part')).toHaveLength(1);
+    // The cap applied to the part body: 6 MiB at 16 KiB/s is about 384 s.
+    expect(time / 1000).toBeGreaterThan(380);
   });
 });

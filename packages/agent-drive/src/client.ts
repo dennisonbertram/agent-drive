@@ -20,6 +20,13 @@ import {
 import type { TraceInbox, TraceInboxRecord } from './trace-inbox.js';
 import type { SealedDriveKey } from './seal.js';
 import type { RateLimiter } from './rate-limit.js';
+import {
+  MULTIPART_THRESHOLD,
+  SINGLE_PUT_MAX_SECONDS,
+  uploadParts,
+  withRetry,
+  type PartTarget,
+} from './multipart-upload.js';
 
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -519,6 +526,21 @@ function readText(response: Response, signal?: AbortSignal | null): Promise<stri
       .text()
       .then(resolve, reject)
       .finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+/** A fetch request body that pulls from an async iterable only as the socket drains. */
+function iterableBody(source: AsyncIterable<Uint8Array>) {
+  const iterator = source[Symbol.asyncIterator]();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const next = await iterator.next();
+      if (next.done) controller.close();
+      else controller.enqueue(next.value);
+    },
+    async cancel(reason) {
+      await iterator.return?.(reason);
+    },
   });
 }
 
@@ -1212,6 +1234,23 @@ export class AgentDriveClient {
     }
     await options.onIntent?.(intent.intentId);
     const limiter = this.options.uploadRateLimiter;
+    const size = encrypted.ciphertextSize;
+    if (
+      size > MULTIPART_THRESHOLD ||
+      (limiter && size / limiter.bytesPerSecond > SINGLE_PUT_MAX_SECONDS)
+    ) {
+      const uploaded = await this.uploadMultipart(
+        driveId,
+        intent.intentId,
+        encrypted.ciphertext,
+        options.signal,
+      );
+      if (uploaded) {
+        await options.onUploadComplete?.(intent.intentId);
+        return this.replayCommit(driveId, intent.intentId, options);
+      }
+      // An older server has no put-part route. Nothing was read yet, so one PUT still works.
+    }
     const ciphertext = limiter
       ? limiter.throttle(encrypted.ciphertext, options.signal)
       : encrypted.ciphertext;
@@ -1254,6 +1293,84 @@ export class AgentDriveClient {
     await uploadFinished;
     await options.onUploadComplete?.(intent.intentId);
     return this.replayCommit(driveId, intent.intentId, options);
+  }
+
+  /**
+   * Sends ciphertext as an S3 multipart upload on the intent's staging key, part by part, and
+   * assembles it. Returns false, having read nothing, when the server predates multipart.
+   */
+  private async uploadMultipart(
+    driveId: string,
+    intentId: string,
+    ciphertext: AsyncIterable<Uint8Array>,
+    signal?: AbortSignal,
+  ) {
+    const signalInit = signal ? { signal } : {};
+    const requestPart = async (partNumber: number, uploadId: string | undefined) => {
+      const target = await this.request<{ uploadId?: unknown; uploadUrl?: unknown }>(
+        `drives/${encode(driveId)}/put-part`,
+        {
+          method: 'POST',
+          body: JSON.stringify(
+            uploadId === undefined ? { intentId, partNumber } : { intentId, partNumber, uploadId },
+          ),
+          ...signalInit,
+        },
+      );
+      if (
+        typeof target.uploadId !== 'string' ||
+        !target.uploadId ||
+        typeof target.uploadUrl !== 'string'
+      )
+        throw new AgentDriveApiError('storage_error', 502, 'The part upload URL was missing.');
+      return { uploadId: target.uploadId, uploadUrl: target.uploadUrl };
+    };
+    let first: PartTarget;
+    try {
+      first = await requestPart(1, undefined);
+    } catch (error) {
+      if (
+        error instanceof AgentDriveApiError &&
+        error.status === 404 &&
+        error.code === 'not_found' &&
+        error.message === 'Endpoint not found.'
+      )
+        return false;
+      throw error;
+    }
+    const limiter = this.options.uploadRateLimiter;
+    const sendPart = async (uploadUrl: string, bytes: Uint8Array) => {
+      const response = await this.storage(uploadUrl, {
+        method: 'PUT',
+        // Each attempt re-sends the same buffered part; the cap applies to every attempt.
+        body: limiter ? iterableBody(limiter.throttle([bytes], signal)) : bytes,
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-length': String(bytes.byteLength),
+        },
+        ...(limiter ? { duplex: 'half' } : {}),
+        ...signalInit,
+      } as RequestInit);
+      const etag = response.headers.get('etag');
+      if (!etag) throw new AgentDriveApiError('storage_error', 502, 'Storage returned no ETag.');
+      return etag;
+    };
+    const retry = signal ? { signal } : {};
+    const { uploadId, parts } = await uploadParts(
+      ciphertext,
+      { requestPart, sendPart, ...retry },
+      { uploadId: first.uploadId },
+    );
+    await withRetry(
+      () =>
+        this.request(`drives/${encode(driveId)}/put-complete`, {
+          method: 'POST',
+          body: JSON.stringify({ intentId, uploadId, parts }),
+          ...signalInit,
+        }),
+      retry,
+    );
+    return true;
   }
 
   /** Idempotently commits an intent; a supplied job guard always uses its dedicated endpoint. */

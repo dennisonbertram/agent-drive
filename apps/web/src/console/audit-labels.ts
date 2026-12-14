@@ -2,6 +2,8 @@
 const LABELS: Record<string, string> = {
   'drive.put': 'Uploaded a file',
   'drive.commit': 'Finished an upload',
+  'drive.put_part': 'Uploaded part of a large file',
+  'drive.put_complete': 'Assembled a large upload',
   'drive.commit_job_claim': 'Claimed a submitted job',
   'drive.get': 'Downloaded a file',
   'drive.trace_inbox.read': 'Read the trace inbox',

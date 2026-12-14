@@ -1,10 +1,15 @@
 import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
   CopyObjectCommand,
+  CreateMultipartUploadCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListMultipartUploadsCommand,
   PutObjectCommand,
   S3Client,
+  UploadPartCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
@@ -117,4 +122,82 @@ export async function putObject(key: string, body: Uint8Array) {
 export async function deleteObject(key: string) {
   const settings = config();
   await storageClient().send(new DeleteObjectCommand({ Bucket: settings.bucket, Key: key }));
+}
+
+/** Starts a multipart upload on `key`; the upload id is bound to that exact key by S3. */
+export async function createMultipartUpload(key: string) {
+  const settings = config();
+  const response = await storageClient().send(
+    new CreateMultipartUploadCommand({ Bucket: settings.bucket, Key: key }),
+  );
+  if (!response.UploadId) throw new Error('Storage did not return a multipart upload id.');
+  return response.UploadId;
+}
+
+export async function presignedUploadPart(key: string, uploadId: string, partNumber: number) {
+  const settings = config();
+  return getSignedUrl(
+    storageClient(),
+    new UploadPartCommand({
+      Bucket: settings.bucket,
+      Key: key,
+      UploadId: uploadId,
+      PartNumber: partNumber,
+    }),
+    { expiresIn: 600 },
+  );
+}
+
+export async function completeMultipartUpload(
+  key: string,
+  uploadId: string,
+  parts: { partNumber: number; etag: string }[],
+) {
+  const settings = config();
+  await storageClient().send(
+    new CompleteMultipartUploadCommand({
+      Bucket: settings.bucket,
+      Key: key,
+      UploadId: uploadId,
+      MultipartUpload: {
+        Parts: parts.map((part) => ({ PartNumber: part.partNumber, ETag: part.etag })),
+      },
+    }),
+  );
+}
+
+/**
+ * Aborts every unfinished multipart upload on exactly `key` (an abandoned upload keeps its
+ * parts billed until aborted). Returns how many were aborted.
+ */
+export async function abortMultipartUploads(key: string) {
+  const settings = config();
+  let aborted = 0;
+  let keyMarker: string | undefined;
+  let uploadIdMarker: string | undefined;
+  for (;;) {
+    const page = await storageClient().send(
+      new ListMultipartUploadsCommand({
+        Bucket: settings.bucket,
+        Prefix: key,
+        ...(keyMarker ? { KeyMarker: keyMarker } : {}),
+        ...(uploadIdMarker ? { UploadIdMarker: uploadIdMarker } : {}),
+      }),
+    );
+    for (const upload of page.Uploads ?? []) {
+      if (upload.Key !== key || !upload.UploadId) continue;
+      await storageClient().send(
+        new AbortMultipartUploadCommand({
+          Bucket: settings.bucket,
+          Key: key,
+          UploadId: upload.UploadId,
+        }),
+      );
+      aborted += 1;
+    }
+    if (!page.IsTruncated) return aborted;
+    keyMarker = page.NextKeyMarker;
+    uploadIdMarker = page.NextUploadIdMarker;
+    if (!keyMarker && !uploadIdMarker) return aborted;
+  }
 }

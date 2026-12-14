@@ -38,12 +38,15 @@ import {
   assertDelegation,
 } from './validation';
 import {
+  completeMultipartUpload,
   copyObject,
+  createMultipartUpload,
   deleteObject,
   objectInfo,
   presignedDownload,
   presignedRangeDownload,
   presignedUpload,
+  presignedUploadPart,
 } from './storage';
 import {
   checkDriveQuota,
@@ -489,6 +492,8 @@ export function actionFor(method: string, parts: string[], bearer = false) {
     'POST:put': 'drive.put',
     'POST:commit': 'drive.commit',
     'POST:commit-job-claim': 'drive.commit_job_claim',
+    'POST:put-part': 'drive.put_part',
+    'POST:put-complete': 'drive.put_complete',
     'GET:get': 'drive.get',
     'GET:list': 'drive.list',
     'POST:move': 'drive.move',
@@ -2597,6 +2602,105 @@ async function putIntent(request: Request, auth: Auth, driveId: string) {
   }
 }
 
+const MAX_UPLOAD_PARTS = 10_000;
+const uploadIdPattern = /^[\x21-\x7e]{1,1024}$/u;
+
+function partNumberField(value: unknown, name = 'partNumber') {
+  if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > MAX_UPLOAD_PARTS)
+    throw new ApiError('validation_error', `${name} must be an integer from 1 to 10000.`);
+  return value as number;
+}
+
+function uploadIdField(body: Record<string, unknown>, required: boolean) {
+  const value = stringField(body, 'uploadId', { required, max: 1024 });
+  if (value !== undefined && !uploadIdPattern.test(value))
+    throw new ApiError('validation_error', 'uploadId must be printable ASCII without spaces.');
+  return value;
+}
+
+/**
+ * Keeps an intent that is being uploaded part by part alive: each part request moves its expiry
+ * to 10 minutes from now, but never past 12 hours after it was created (the staging/ lifecycle
+ * rule aborts multipart uploads after a day). An expired intent is never revived, so this cannot
+ * race the cleanup, which only claims intents expired for over a minute.
+ */
+async function refreshUploadingIntent(auth: Auth, driveId: string, intentId: string) {
+  const refreshed = await getPool().query(
+    `UPDATE upload_intents
+        SET expires_at = GREATEST(expires_at,
+              LEAST(now() + interval '10 minutes', created_at + interval '12 hours'))
+      WHERE id = $1 AND drive_id = $2 AND api_key_id = $3
+        AND committed_version_id IS NULL AND expires_at > now()
+      RETURNING staging_key, ciphertext_size, expires_at`,
+    [intentId, driveId, auth.keyId],
+  );
+  const intent = refreshed.rows[0] as Row | undefined;
+  if (intent) return intent;
+  const existing = await getPool().query(
+    'SELECT committed_version_id FROM upload_intents WHERE id = $1 AND drive_id = $2 AND api_key_id = $3',
+    [intentId, driveId, auth.keyId],
+  );
+  const row = existing.rows[0] as Row | undefined;
+  if (!row) throw new ApiError('not_found', 'Upload intent not found.');
+  if (row.committed_version_id)
+    throw new ApiError('conflict', 'The upload intent is already committed.');
+  throw new ApiError('conflict', 'The upload intent has expired.');
+}
+
+// Large uploads go to the intent's staging key as an S3 multipart upload. The first part request
+// (without uploadId) starts it; the client sends the returned uploadId with every later part and
+// with put-complete. S3 binds an upload id to its key, so a foreign id cannot reach another key.
+async function putPart(request: Request, auth: Auth, driveId: string) {
+  need(auth, 'write', driveId);
+  const body = await jsonBody(request);
+  onlyFields(body, ['intentId', 'partNumber', 'uploadId']);
+  const intentId = uuid(stringField(body, 'intentId', { required: true }), 'intentId');
+  const partNumber = partNumberField(body.partNumber);
+  const requestedUploadId = uploadIdField(body, false);
+  const intent = await refreshUploadingIntent(auth, driveId, intentId);
+  const stagingKey = String(intent.staging_key);
+  const uploadId = requestedUploadId ?? (await createMultipartUpload(stagingKey));
+  const uploadUrl = await presignedUploadPart(stagingKey, uploadId, partNumber);
+  return response({ uploadId, partNumber, uploadUrl, expiresAt: intent.expires_at });
+}
+
+async function putComplete(request: Request, auth: Auth, driveId: string) {
+  need(auth, 'write', driveId);
+  const body = await jsonBody(request);
+  onlyFields(body, ['intentId', 'uploadId', 'parts']);
+  const intentId = uuid(stringField(body, 'intentId', { required: true }), 'intentId');
+  const uploadId = uploadIdField(body, true)!;
+  if (!Array.isArray(body.parts) || body.parts.length < 1 || body.parts.length > MAX_UPLOAD_PARTS)
+    throw new ApiError('validation_error', 'parts must list 1 to 10000 uploaded parts.');
+  const parts = body.parts.map((part: unknown, index: number) => {
+    if (!part || typeof part !== 'object' || Array.isArray(part))
+      throw new ApiError('validation_error', 'Each part must be an object.');
+    const fields = part as Record<string, unknown>;
+    onlyFields(fields, ['partNumber', 'etag'], 'part');
+    const partNumber = partNumberField(fields.partNumber, 'parts[].partNumber');
+    if (partNumber !== index + 1)
+      throw new ApiError('validation_error', 'parts must be numbered 1, 2, 3, ... in order.');
+    return { partNumber, etag: stringField(fields, 'etag', { required: true, max: 256 })! };
+  });
+  const intent = await refreshUploadingIntent(auth, driveId, intentId);
+  const stagingKey = String(intent.staging_key);
+  try {
+    await completeMultipartUpload(stagingKey, uploadId, parts);
+  } catch (error) {
+    // A retry after a lost acknowledgement finds the upload already assembled.
+    const staged = await objectInfo(stagingKey).catch(() => undefined);
+    if (staged?.size !== Number(intent.ciphertext_size)) {
+      const status =
+        typeof error === 'object' && error !== null && '$metadata' in error
+          ? (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
+          : undefined;
+      if (status !== undefined && status >= 500) throw error;
+      throw new ApiError('conflict', 'The uploaded parts could not be assembled.');
+    }
+  }
+  return response({ intentId, completed: true });
+}
+
 async function commitIntent(request: Request, auth: Auth, driveId: string) {
   need(auth, 'write', driveId);
   const body = await jsonBody(request);
@@ -3051,6 +3155,10 @@ async function fileEndpoint(
     return commitIntent(request, auth, drive.id);
   if (operation === 'commit-job-claim' && request.method === 'POST')
     return commitJobClaim(request, auth, drive.id);
+  if (operation === 'put-part' && request.method === 'POST')
+    return putPart(request, auth, drive.id);
+  if (operation === 'put-complete' && request.method === 'POST')
+    return putComplete(request, auth, drive.id);
   if (operation === 'mkdir' && request.method === 'POST')
     return makeDirectory(request, auth, drive.id);
   if (operation === 'rmdir' && request.method === 'POST')

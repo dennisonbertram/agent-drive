@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { getPool, withTransaction } from '../db/client';
-import { deleteObject } from './storage';
+import { abortMultipartUploads, deleteObject } from './storage';
 import { deleteSpentLegacyKeys } from './oauth';
 
 type ExpiredIntent = { id: string; staging_key: string };
 
 export type CleanupExpiredUploadsOptions = {
   deleteObject?: (key: string) => Promise<void>;
+  abortMultipartUploads?: (key: string) => Promise<unknown>;
+  warn?: (message: string) => void;
   leaseSeconds?: number;
 };
 
@@ -14,8 +16,10 @@ export type CleanupExpiredUploadsOptions = {
  * S3 upload-cleanup state machine (no DB transaction held across S3 I/O):
  * 1. Claim tx: select expired intents with FOR UPDATE SKIP LOCKED where cleanup_lease_until is
  *    NULL or expired, stamp cleanup_lease_owner + cleanup_lease_until, and commit immediately.
- * 2. External S3 delete outside tx: verify staging/ prefix and still-owned lease, then call
- *    deleteObject (idempotent in S3). On failure, release the lease under the owner fence.
+ * 2. External S3 delete outside tx: verify staging/ prefix and still-owned lease, abort any
+ *    unfinished multipart upload on the staging key (best effort: the bucket lifecycle rule
+ *    AbortIncompleteMultipartUpload on staging/ is the backstop), then call deleteObject
+ *    (idempotent in S3). On delete failure, release the lease under the owner fence.
  * 3. Fenced completion: DELETE only if id, staging_key, cleanup_lease_owner, and live
  *    cleanup_lease_until all still match. Lease expiry makes worker crashes retryable.
  */
@@ -32,6 +36,8 @@ export async function cleanupExpiredUploads(
     throw new RangeError('Cleanup leaseSeconds must be an integer between 1 and 3600.');
   }
   const removeObject = options.deleteObject ?? deleteObject;
+  const abortUploads = options.abortMultipartUploads ?? abortMultipartUploads;
+  const warn = options.warn ?? ((message: string) => console.warn(message));
   const leaseOwner = randomUUID();
 
   const claimed = await withTransaction(async (client) => {
@@ -78,6 +84,14 @@ export async function cleanupExpiredUploads(
     );
     if (!stillOwned.rowCount) continue;
 
+    // An abandoned multipart upload keeps its parts billed until aborted. A failure here (for
+    // example a role without s3:AbortMultipartUpload) must not keep the intent or its staged
+    // object around; the bucket lifecycle rule aborts what is left after a day.
+    await abortUploads(intent.staging_key).catch(() =>
+      warn(
+        'Could not abort a multipart upload for an expired intent; the bucket lifecycle rule will.',
+      ),
+    );
     try {
       await removeObject(intent.staging_key);
     } catch (error) {

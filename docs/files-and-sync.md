@@ -52,6 +52,12 @@ producer-command > "$tmp" && agent-drive put "$tmp" /work/generated.bin
 
 With `--size`, the CLI creates the upload intent before it reads stdin. The intent expires 10 minutes after creation, so producing the input, uploading it, and committing it must all finish within that window. Without `--size`, stdin is fully spooled before the intent is created; a slow producer does not use the 10-minute window, but the storage upload and commit still must finish before it expires.
 
+### Large files
+
+Above 64 MiB of ciphertext (or when `--limit-rate` would keep a single upload open for more than five minutes), `put`, `sync`, `backup` and mount saves upload in 8 MiB parts. If a part fails or the connection drops, the CLI waits and sends that same part again, so the upload continues where it stopped instead of starting over. Each part keeps the upload intent alive, so a long upload is not cut off at 10 minutes. Only the part being sent is held in memory.
+
+Resuming works within one run of the command. If the process itself stops (Ctrl-C, a crash, a reboot), run the command again: it starts that file from the beginning.
+
 To replace a file, choose one of two flags. They cannot be combined.
 
 ```sh

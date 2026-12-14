@@ -15,6 +15,8 @@ describe('core API contract', () => {
         "POST /api/v1/drives/:id/put",
         "POST /api/v1/drives/:id/commit",
         "POST /api/v1/drives/:id/commit-job-claim",
+        "POST /api/v1/drives/:id/put-part",
+        "POST /api/v1/drives/:id/put-complete",
         "POST /api/v1/drives/:id/mkdir",
         "POST /api/v1/drives/:id/rmdir",
         "GET /api/v1/drives/:id/get",

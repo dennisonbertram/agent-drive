@@ -5,6 +5,22 @@ import {
   maybeCleanupExpiredUploads,
 } from './upload-cleanup';
 
+const db = vi.hoisted(() => ({
+  claimed: [] as { id: string; staging_key: string }[],
+  statements: [] as string[],
+}));
+vi.mock('../db/client', () => {
+  const query = vi.fn(async (sql: string) => {
+    db.statements.push(sql.trim().split(/\s+/u)[0]!);
+    return { rows: [], rowCount: 1 };
+  });
+  return {
+    getPool: () => ({ query }),
+    withTransaction: async (run: (client: unknown) => unknown) =>
+      run({ query: async () => ({ rows: db.claimed }) }),
+  };
+});
+
 describe('opportunistic expired upload cleanup', () => {
   it('exposes a per-process entry point for put handlers', () => {
     expect(typeof maybeCleanupExpiredUploads).toBe('function');
@@ -107,5 +123,36 @@ describe('explicit expired upload cleanup', () => {
     await expect(cleanupExpiredUploads(0)).rejects.toThrow(RangeError);
     await expect(cleanupExpiredUploads(101)).rejects.toThrow(RangeError);
     await expect(cleanupExpiredUploads(1.5)).rejects.toThrow(RangeError);
+  });
+});
+
+describe('expired multipart uploads', () => {
+  it('aborts unfinished multipart uploads on the staging key before deleting it', async () => {
+    db.claimed = [{ id: 'i1', staging_key: 'staging/a/d/i1' }];
+    db.statements = [];
+    const order: string[] = [];
+    const removed = await cleanupExpiredUploads(1, undefined, {
+      abortMultipartUploads: async (key) => void order.push(`abort ${key}`),
+      deleteObject: async (key) => void order.push(`delete ${key}`),
+    });
+    expect(removed).toBe(1);
+    expect(order).toEqual(['abort staging/a/d/i1', 'delete staging/a/d/i1']);
+    expect(db.statements.at(-1)).toBe('DELETE');
+  });
+
+  it('still deletes the staged object and intent when the abort is refused', async () => {
+    db.claimed = [{ id: 'i2', staging_key: 'staging/a/d/i2' }];
+    const warn = vi.fn();
+    const deleted: string[] = [];
+    const removed = await cleanupExpiredUploads(1, undefined, {
+      abortMultipartUploads: async () => {
+        throw Object.assign(new Error('AccessDenied'), { name: 'AccessDenied' });
+      },
+      deleteObject: async (key) => void deleted.push(key),
+      warn,
+    });
+    expect(removed).toBe(1);
+    expect(deleted).toEqual(['staging/a/d/i2']);
+    expect(warn).toHaveBeenCalledOnce();
   });
 });
