@@ -3083,9 +3083,12 @@ async function traceEndpoint(
     // File request links seal to this inbox. A key that may create request links (read, write and
     // share on the drive) may create the drive's inbox once. Create-only: an existing inbox is never
     // replaced, and the creating client checks the pair under its drive key before using it.
-    need(auth, 'read', driveId);
-    need(auth, 'write', driveId);
-    need(auth, 'share', driveId);
+    // Existing contract: keys that cannot create request links still see no such route (404).
+    if (
+      !auth.driveIds.includes(driveId) ||
+      !['read', 'write', 'share'].every((scope) => auth.scopes.includes(scope))
+    )
+      throw new ApiError('not_found', 'Endpoint not found.');
     // The inbox is drive-wide and never replaced, so a key confined to some folders must not be
     // able to choose it for the whole drive.
     if (auth.writePaths.length)

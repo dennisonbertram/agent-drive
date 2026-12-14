@@ -154,7 +154,8 @@ describe('file request links', () => {
     const f = await fixture();
     const readOnly = await f.makeKey(['read', 'share']);
     const denied = await bearerCall(readOnly, `drives/${f.driveId}/trace-inbox`, 'POST', f.inbox);
-    expect(denied.status).toBe(403);
+    // Keys without read, write and share keep the pre-existing 404 for this route.
+    expect(denied.status).toBe(404);
     // A key confined to some folders cannot pick the drive-wide inbox.
     const confined = await f.makeKey(['read', 'write', 'share'], ['/uploads']);
     const narrow = await bearerCall(confined, `drives/${f.driveId}/trace-inbox`, 'POST', f.inbox);
