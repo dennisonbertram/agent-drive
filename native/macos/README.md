@@ -14,6 +14,19 @@ agent-drive mount
 
 The CLI uses an installed app only if its signature matches the official team; otherwise it installs the released app into `~/Applications` and turns on the extension. It then mounts at `~/AgentDrive`. The mount runs from the per-user LaunchAgent `xyz.agentdrive.mount`, so it survives closing the terminal and returns at login; `agent-drive mount status` checks it and `agent-drive unmount` removes it. Use `agent-drive mount --foreground` to keep the mount in the terminal while testing a build. Locally signed builds are refused unless `AGENT_DRIVE_FINDER_HELPER` points at their `Contents/MacOS/AgentDriveFinder`.
 
+## Menu bar
+
+`Agent Drive.app` includes a menu bar item, `Contents/Library/LoginItems/Agent Drive Menu.app`. It appears by itself on each mount, including the one at login, and when you open Agent Drive from Finder or Spotlight. It opens at login by default; turn that off with **Open at Login**, and it then stays out of the menu bar after a mount until you open Agent Drive yourself. The Finder helper opens it only if its signature matches the helper's own team and the bundle ID `xyz.agentdrive.finder.menu`.
+
+- The icon shows the state: mounted, mounting or uploading, not mounted, or needs attention. The first line of the menu says it in words, for example "Research is mounted" or "Needs attention: Click Agent Drive in the Finder sidebar and choose Enable."
+- **Open Drive in Finder**, **Mount** and **Unmount** run `agent-drive mount` and `agent-drive unmount`. A failure shows the CLI's one-sentence reason.
+- **Recent Files** lists the ten newest files (`agent-drive ls --sort modified`). Choosing one shows it in Finder.
+- Drop files or folders on the icon, or choose **Upload Files…**, to upload them to `/uploads/<today>/` on the drive that was mounted when you dropped them. Files use `agent-drive put` and get a numbered name if one already exists; each folder gets its own free name (`Project`, `Project 2`, ...) and uses `agent-drive backup --prefix`. Links, pipes and devices are refused, and an item that changes between the drop and the upload is not uploaded. **Transfers** lists the results, with **Cancel Upload** for the running one and **Retry Failed Uploads** after a failure. Up to 500 uploads can wait at once.
+
+The menu app does everything through the installed `agent-drive` CLI and makes no network calls of its own. It looks for the CLI in `/opt/homebrew/bin`, `/usr/local/bin`, Volta, nvm (newest version first), `~/.npm-global/bin`, pnpm, `~/.local/bin` and Bun. It uses a CLI only if the CLI, the `node` it runs and every folder above them belong to you or root and cannot be changed by other users (Homebrew's `admin`-group folders are allowed); otherwise the menu names the path it refused. It runs the CLI directly, in its own process group so a timeout or Cancel stops its children too, never through a shell, with only `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `PATH`, `LANG` and `NO_COLOR` set, so no `AGENT_DRIVE_*` variable reaches it. It treats CLI output as untrusted: output is capped, JSON is schema-checked, and messages are cut to one line with anything that looks like a key removed. If the CLI is missing or too old, the menu says so and offers **Copy Install Command**. Unlike the Finder app, the menu app is not sandboxed, because the CLI needs your home folder and `launchctl`; it has no app group and never sees a key.
+
+The menu logic lives in `Sources/AgentDriveMenuCore` and is covered by `swift test --package-path native/macos`; `Menu/AgentDriveMenuApp.swift` is the AppKit layer.
+
 ### Publishing a new release
 
 The CLI pins the release in `FINDER_APP_RELEASE` (`packages/agent-drive/src/mount-mac-install.ts`): the zip URL, its SHA-256, and the signing team ID. After publishing a new notarized zip, update all three in one CLI release:

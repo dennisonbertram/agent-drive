@@ -22,6 +22,12 @@ targets:
       - target: AgentDriveFileProvider
         embed: true
         codeSign: true
+      - target: AgentDriveMenu
+        embed: true
+        codeSign: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Library/LoginItems
     info:
       path: App/Info.plist
       properties:
@@ -76,3 +82,29 @@ targets:
         MACOSX_DEPLOYMENT_TARGET: '13.0'
         CODE_SIGN_ENTITLEMENTS: Extension/FileProvider.entitlements
         APPLICATION_EXTENSION_API_ONLY: YES
+  # The menu bar app. Not sandboxed: it runs the user's installed agent-drive CLI, which needs the
+  # real home folder and launchctl. It has no app group and holds no keys. Embedded in Agent
+  # Drive.app so one signed bundle ships both.
+  AgentDriveMenu:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/AgentDriveMenuCore
+      - path: Menu
+    info:
+      path: Menu/Info.plist
+      properties:
+        CFBundleDisplayName: Agent Drive
+        CFBundleShortVersionString: '$(MARKETING_VERSION)'
+        CFBundleVersion: '$(CURRENT_PROJECT_VERSION)'
+        LSUIElement: true
+        LSMinimumSystemVersion: '13.0'
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: xyz.agentdrive.finder.menu
+        PRODUCT_NAME: 'Agent Drive Menu'
+        EXECUTABLE_NAME: AgentDriveMenu
+        # Embedded in Agent Drive.app only; an archive must contain a single top-level app.
+        SKIP_INSTALL: YES
+        SWIFT_VERSION: '6.0'
+        MACOSX_DEPLOYMENT_TARGET: '13.0'

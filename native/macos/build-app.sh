@@ -88,6 +88,8 @@ mkdir -p "$(dirname "$staged_project")"
 (cd "$staged_project" && xcodegen generate)
 project="$staged_project/Agent Drive.xcodeproj"
 
+menu_app='Contents/Library/LoginItems/Agent Drive Menu.app'
+
 assert_app_bundle() {
   local app_path="$1"
   local extension_path="$app_path/Contents/PlugIns/AgentDriveFileProvider.appex"
@@ -102,6 +104,7 @@ assert_app_bundle() {
       -expect bool "$extension_path/Contents/Info.plist" 2>/dev/null
   )" || fail 'embedded extension must declare NSExtensionFileProviderSupportsEnumeration as a Boolean under NSExtension'
   [[ "$supports_enumeration" == 'true' ]] || fail 'embedded extension must enable NSExtensionFileProviderSupportsEnumeration'
+  [[ -x "$app_path/$menu_app/Contents/MacOS/AgentDriveMenu" ]] || fail 'the menu bar app is missing from the app'
 }
 
 verify_signed_component() {
@@ -109,6 +112,7 @@ verify_signed_component() {
   local component_name="$2"
   local require_developer_id="$3"
   local require_hardened_runtime="$4"
+  local require_app_group="${5:-yes}"
   local details entitlements app_group
   details="$(/usr/bin/codesign --display --verbose=4 "$component" 2>&1)" || fail "cannot inspect signature for $component_name"
   [[ "$details" == *"TeamIdentifier=$team_id"* ]] || fail "$component_name was signed by a different team"
@@ -118,6 +122,8 @@ verify_signed_component() {
   if [[ "$require_hardened_runtime" == yes ]]; then
     [[ "$details" == *'flags='*'(runtime)'* ]] || fail "$component_name does not enable the hardened runtime"
   fi
+  # The menu bar app has no app group: it runs the CLI and never touches the shared container.
+  [[ "$require_app_group" == yes ]] || return 0
 
   entitlements="$temporary_root/$component_name.entitlements.plist"
   /usr/bin/codesign --display --entitlements :- "$component" >"$entitlements" 2>/dev/null || fail "$component_name has no readable entitlements"
@@ -158,6 +164,7 @@ case "$mode" in
     /usr/bin/codesign --verify --deep --strict "$app_path"
     verify_signed_component "$app_path" 'Agent Drive.app' no no
     verify_signed_component "$app_path/Contents/PlugIns/AgentDriveFileProvider.appex" 'AgentDriveFileProvider.appex' no no
+    verify_signed_component "$app_path/$menu_app" 'Agent Drive Menu.app' no no no
     /usr/bin/ditto "$app_path" "$output"
     ;;
   distribute)
@@ -186,11 +193,15 @@ case "$mode" in
       -exportOptionsPlist "$export_options" \
       -exportPath "$export_path"
 
+    # The menu app sets SKIP_INSTALL, so the archive holds exactly one app.
+    archived_apps="$(/bin/ls "$archive_path/Products/Applications")"
+    [[ "$archived_apps" == 'Agent Drive.app' ]] || fail "the archive must contain only Agent Drive.app, found: $archived_apps"
     app_path="$export_path/Agent Drive.app"
     assert_app_bundle "$app_path"
     /usr/bin/codesign --verify --deep --strict --verbose=2 "$app_path"
     verify_signed_component "$app_path" 'Agent Drive.app' yes yes
     verify_signed_component "$app_path/Contents/PlugIns/AgentDriveFileProvider.appex" 'AgentDriveFileProvider.appex' yes yes
+    verify_signed_component "$app_path/$menu_app" 'Agent Drive Menu.app' yes yes no
 
     notarization_zip="$temporary_root/Agent Drive.notarization.zip"
     /usr/bin/ditto -c -k --keepParent "$app_path" "$notarization_zip"
