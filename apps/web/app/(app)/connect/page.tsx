@@ -25,7 +25,12 @@ export default async function ConnectPage({
   return (
     <main className="connect-shell">
       <BrandMark />
-      <Connect key={userId} initialCode={initialCode} account={account} />
+      <Connect
+        key={userId}
+        initialCode={initialCode}
+        account={account}
+        owner={clerkConfigured() ? userId : null}
+      />
     </main>
   );
 }
