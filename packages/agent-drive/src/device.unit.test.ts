@@ -507,7 +507,8 @@ describe('deviceLogin', () => {
           driveKeyOrigins: { [D9]: 'https://x.test' },
         }),
       );
-      const starts: (string | undefined)[] = [];
+      const original = await readFile(path, 'utf8');
+      const starts: (string | null)[] = [];
       const out: string[] = [];
       const promise = deviceLogin({
         apiUrl: 'https://x.test/api',
@@ -515,7 +516,7 @@ describe('deviceLogin', () => {
         machine: 'box',
         fetch: (async (url: RequestInfo | URL, init?: RequestInit) => {
           if (String(url).endsWith('/oauth/device_authorization')) {
-            starts.push((init?.headers as Record<string, string>).authorization);
+            starts.push(new Headers(init?.headers).get('authorization'));
             return json(200, start);
           }
           return token(starts.length);
@@ -524,7 +525,7 @@ describe('deviceLogin', () => {
         log: (line) => out.push(line),
         openBrowser: false,
       });
-      return { path, starts, out, promise };
+      return { path, original, starts, out, promise };
     }
 
     it('starts one fresh login without the saved key and keeps the drive keys', async () => {
@@ -532,7 +533,7 @@ describe('deviceLogin', () => {
         attempt === 1 ? stale() : json(200, { access_token: 'adk_NEW', drive_ids: [D9] }),
       );
       await r.promise;
-      expect(r.starts).toEqual(['Bearer adk_OLD', undefined]);
+      expect(r.starts).toEqual(['Bearer adk_OLD', null]);
       expect(r.out).toContain(
         'Your saved key no longer matches this account, so signing in fresh.',
       );
@@ -546,8 +547,8 @@ describe('deviceLogin', () => {
     it('surfaces a second denial instead of looping, and leaves the config alone', async () => {
       const r = await login(() => stale());
       await expect(r.promise).rejects.toThrow(/previous key was revoked/u);
-      expect(r.starts).toEqual(['Bearer adk_OLD', undefined]);
-      expect(JSON.parse(await readFile(r.path, 'utf8')).apiKey).toBe('adk_OLD');
+      expect(r.starts).toEqual(['Bearer adk_OLD', null]);
+      expect(await readFile(r.path, 'utf8')).toBe(r.original);
     });
   });
 

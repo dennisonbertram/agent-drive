@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **`login` no longer gets stuck on a revoked saved key**: when the API key saved on this machine was revoked or belongs to a different agent or account, `agent-drive login` failed every time with "The previous key was revoked; run agent-drive login again." It now prints "Your saved key no longer matches this account, so signing in fresh." and starts one new login with a new code and link. The saved config is only replaced once that login succeeds, and drive keys already saved for the server are kept.
+- **`login` no longer gets stuck on a revoked saved key**: when the API key saved on this machine was revoked or belongs to a different agent or account, `agent-drive login` failed every time with "The previous key was revoked; run agent-drive login again." It now prints "Your saved key no longer matches this account, so signing in fresh." and starts one new login with a new code and link. If that login is denied again, the error is shown and the saved config is left as it was. Drive keys already saved for the server are kept.
 
 ## 0.7.0 (2026-12-14)
 
