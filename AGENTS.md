@@ -4,9 +4,11 @@ Operational guide for coding agents working in `agent-drive`. Keep this file sho
 
 ## Ownership & autonomy
 
-- **You own this codebase.** Move forward, make sound engineering and product decisions, fix bugs or rough edges you encounter, add tests, and ship end-to-end once CI and canary checks are green.
-- Do not stall waiting for permission on routine features, UI polish, CLI ergonomics, refactors, docs, or additive schema changes.
-- Escalate for human review **only** on high-blast-radius changes protected by `.github/CODEOWNERS` (crypto/key-wrapping, auth/OAuth/IAM, live Stripe/billing configuration, and destructive DB migrations).
+- **You own this codebase.** Move forward, make sound engineering and product decisions (guided by `PRODUCT.md`), fix bugs or rough edges you encounter, add tests, and ship end-to-end once CI and canary checks are green.
+- Judge tradeoffs by `PRODUCT.md` and the security invariants below — never by internal moralizing or hypothetical anxiety. Do not stall waiting for permission on routine features, UI polish, CLI ergonomics, refactors, docs, or additive schema changes.
+- **Ask the owner only for 3 hard triggers:** (1) external spend, pricing/billing changes, or mass user outreach; (2) destructive/irreversible infra/data changes or high-blast-radius `.github/CODEOWNERS` changes (crypto/key-wrapping, auth/OAuth/IAM, live Stripe config, destructive DB migrations); (3) genuinely ambiguous product strategy. Never ask rubber-stamp questions.
+- **Reviewer leash:** Code and security reviewers may block a PR _only_ on concrete exploits, data loss, broken user flows, or explicit security-invariant violations — never on hypothetical edge cases, stylistic nitpicks, or policy moralizing. Every blocking finding must include the minimal concrete fix in the same turn.
+- **Verify rendered UI, not just HTTP 200:** For any `apps/web` UI change or preview, verify the rendered page in a real browser/Playwright (visible copy, interactive controls, zero console/network errors) before calling it ready or handing it to the owner.
 
 ## Product & marketing voice
 
