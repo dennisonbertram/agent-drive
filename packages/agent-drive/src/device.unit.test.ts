@@ -490,6 +490,67 @@ describe('deviceLogin', () => {
     expect(headers[0]?.authorization).toBeUndefined();
   });
 
+  describe('when the saved key no longer matches the approved agent', () => {
+    const stale = () =>
+      json(400, {
+        error: 'access_denied',
+        error_description: 'The previous key was revoked; run agent-drive login again.',
+      });
+    async function login(token: (attempt: number) => Response) {
+      const path = await setup();
+      await writeFile(
+        path,
+        JSON.stringify({
+          apiUrl: 'https://x.test/api',
+          apiKey: 'adk_OLD',
+          driveKeys: { [D9]: K9 },
+          driveKeyOrigins: { [D9]: 'https://x.test' },
+        }),
+      );
+      const starts: (string | undefined)[] = [];
+      const out: string[] = [];
+      const promise = deviceLogin({
+        apiUrl: 'https://x.test/api',
+        name: 'bot',
+        machine: 'box',
+        fetch: (async (url: RequestInfo | URL, init?: RequestInit) => {
+          if (String(url).endsWith('/oauth/device_authorization')) {
+            starts.push((init?.headers as Record<string, string>).authorization);
+            return json(200, start);
+          }
+          return token(starts.length);
+        }) as typeof fetch,
+        sleep: async () => undefined,
+        log: (line) => out.push(line),
+        openBrowser: false,
+      });
+      return { path, starts, out, promise };
+    }
+
+    it('starts one fresh login without the saved key and keeps the drive keys', async () => {
+      const r = await login((attempt) =>
+        attempt === 1 ? stale() : json(200, { access_token: 'adk_NEW', drive_ids: [D9] }),
+      );
+      await r.promise;
+      expect(r.starts).toEqual(['Bearer adk_OLD', undefined]);
+      expect(r.out).toContain(
+        'Your saved key no longer matches this account, so signing in fresh.',
+      );
+      expect(r.out.filter((line) => line.startsWith('Open this link'))).toHaveLength(2);
+      const saved = JSON.parse(await readFile(r.path, 'utf8'));
+      expect(saved.apiKey).toBe('adk_NEW');
+      expect(saved.driveKeys[D9]).toBe(K9);
+      expect(r.out.join('\n')).not.toContain('adk_');
+    });
+
+    it('surfaces a second denial instead of looping, and leaves the config alone', async () => {
+      const r = await login(() => stale());
+      await expect(r.promise).rejects.toThrow(/previous key was revoked/u);
+      expect(r.starts).toEqual(['Bearer adk_OLD', undefined]);
+      expect(JSON.parse(await readFile(r.path, 'utf8')).apiKey).toBe('adk_OLD');
+    });
+  });
+
   it('does not send or count keys from another origin, or malformed (a missing origin is migrated)', async () => {
     const path = await setup();
     const good = '11111111-2222-4333-8444-555555555555';
