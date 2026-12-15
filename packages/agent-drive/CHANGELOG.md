@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`login` no longer gets stuck on a revoked saved key**: when the API key saved on this machine was revoked or belongs to a different agent or account, `agent-drive login` failed every time with "The previous key was revoked; run agent-drive login again." It now prints "Your saved key no longer matches this account, so signing in fresh." and starts one new login with a new code and link. If that login is denied again, the error is shown and the saved config is left as it was. Drive keys already saved for the server are kept.
+
 ## 0.7.0 (2026-12-14)
 
 - **Agent Drive for Finder 0.4.1 comes with `mount`**: besides the single Finder location, offline folders and Trash, the app now includes a menu bar app (mount and unmount, status, drop files on the icon to upload, recent files and transfers) and Control-Option-O quick search across your mounted drives.
