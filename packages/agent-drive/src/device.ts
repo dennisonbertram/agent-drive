@@ -142,7 +142,11 @@ function shownUrl(value: string) {
   }
 }
 
-export async function deviceLogin(options: DeviceLoginOptions) {
+export async function deviceLogin(
+  options: DeviceLoginOptions,
+  /** Internal: start without the saved key, after the server rejected it as stale. */
+  fresh = false,
+): Promise<{ unsealed: string[]; noKey: string[]; usable: string[]; newDriveId: string | null }> {
   const fetcher = options.fetch ?? globalThis.fetch.bind(globalThis);
   const sleep = options.sleep ?? ((ms) => new Promise<void>((done) => setTimeout(done, ms)));
   const now = options.now ?? Date.now;
@@ -193,7 +197,7 @@ export async function deviceLogin(options: DeviceLoginOptions) {
   const savedKeysCanonical = canonicalRecord(savedKeys);
   const snapshotDriveKeys = canonicalRecord(saved.driveKeys);
   const snapshotDriveKeyOrigins = canonicalRecord(saved.driveKeyOrigins);
-  const previousKey = sameOrigin(saved.apiUrl, base) ? saved.apiKey : undefined;
+  const previousKey = !fresh && sameOrigin(saved.apiUrl, base) ? saved.apiKey : undefined;
   const knownDriveIds = Object.keys(savedKeys).slice(0, 20);
   const { privateKey, publicKey } = await generateDeviceKeyPair();
   let started;
@@ -316,7 +320,17 @@ export async function deviceLogin(options: DeviceLoginOptions) {
     const code = result.data.error;
     if (code === 'authorization_pending') continue;
     if (code === 'slow_down') interval += 5;
-    else if (code === 'access_denied')
+    else if (
+      code === 'access_denied' &&
+      previousKey &&
+      typeof result.data.error_description === 'string' &&
+      result.data.error_description.startsWith('The previous key was revoked')
+    ) {
+      // The saved key is revoked or belongs to another agent, so the server refuses to rotate
+      // it. Start one new login without it; the config is untouched until that one succeeds.
+      options.log('Your saved key no longer matches this account, so signing in fresh.');
+      return deviceLogin(options, true);
+    } else if (code === 'access_denied')
       throw new Error(
         typeof result.data.error_description === 'string'
           ? safeTerminalText(result.data.error_description)
