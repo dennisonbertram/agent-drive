@@ -51,6 +51,7 @@ import {
   type LockReason,
 } from '@/src/console/vault';
 import { persistedAccountKey, vaultLockPeers } from '@/src/console/persisted-key';
+import { detectPasskey } from '@/src/console/passkey';
 import { PreviewBody, type PreviewView } from './preview-panel';
 import { PREVIEW_MAX_BYTES, PreviewPlaintext, previewKind } from '@/src/console/preview';
 import { FileIcon } from './file-icon';
@@ -525,25 +526,6 @@ function vaultFailure(reason: unknown, doing: string) {
   if ((reason as { code?: string } | null)?.code === 'reverification_cancelled')
     return `Confirm it’s you to ${doing}.`;
   return reason instanceof Error ? reason.message : 'Something went wrong. Please try again.';
-}
-
-/**
- * Can this browser run a passkey ceremony with the PRF extension? WebAuthn missing or an
- * explicit `extension:prf: false` means no; an unknown answer still gets the option — the
- * ceremony itself reports when this device cannot run it.
- */
-async function detectPasskey() {
-  if (
-    typeof PublicKeyCredential === 'undefined' ||
-    typeof navigator.credentials?.create !== 'function'
-  )
-    return false;
-  try {
-    const capabilities = await PublicKeyCredential.getClientCapabilities?.();
-    return capabilities?.['extension:prf'] !== false;
-  } catch {
-    return true;
-  }
 }
 
 // The Files list reads the address bar itself. After Back, the Next router can leave

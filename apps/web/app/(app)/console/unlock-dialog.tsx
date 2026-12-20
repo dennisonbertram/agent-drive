@@ -351,18 +351,21 @@ export function UnlockDialog({
  * 'passkey': a browser passkey prompt opens the account; the checkbox is the same "Keep this
  * browser unlocked" the passphrase form carries. The passphrase route stays one click away.
  */
-function PasskeyUnlockForm({
+export function PasskeyUnlockForm({
   note,
   onUnlock,
   onPassphrase,
   onCancel,
+  keepUnlockedDefault = true,
 }: {
   note?: string | undefined;
   onUnlock: (keepUnlocked: boolean) => Promise<string>;
   onPassphrase: () => void;
   onCancel?: (() => void) | undefined;
+  /** Initial state of "Keep this browser unlocked" (off on /connect). */
+  keepUnlockedDefault?: boolean;
 }) {
-  const [keepUnlocked, setKeepUnlocked] = useState(true);
+  const [keepUnlocked, setKeepUnlocked] = useState(keepUnlockedDefault);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   async function go() {

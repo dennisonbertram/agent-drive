@@ -37,6 +37,7 @@ export function PassphraseForm({
   onRecovery,
   onForgot,
   note,
+  keepUnlockedDefault = true,
 }: {
   email: string;
   /** The passphrase, then the "Keep this browser unlocked" checkbox. */
@@ -44,9 +45,11 @@ export function PassphraseForm({
   onRecovery: () => void;
   onForgot?: (() => void) | undefined;
   note?: string | undefined;
+  /** Initial state of "Keep this browser unlocked" (off on /connect). */
+  keepUnlockedDefault?: boolean;
 }) {
   const [value, setValue] = useState('');
-  const [keepUnlocked, setKeepUnlocked] = useState(true);
+  const [keepUnlocked, setKeepUnlocked] = useState(keepUnlockedDefault);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   async function submit(event: FormEvent) {

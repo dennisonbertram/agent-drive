@@ -66,6 +66,7 @@ Choose the handoff that fits.
 | Situation                                                                                                     | Use                                |
 | ------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
 | The new agent has a shell, a person is present, and an existing agent holds the `delegate` scope              | `grant`                            |
+| The new agent has a shell, a person is present, and the account passphrase or a passkey opens the drive       | Use my drive on the approval page  |
 | The new agent has a shell, a person is present, and they have the drive's recovery file or credentials bundle | Recovery file on the approval page |
 | The new agent is in a sandbox with no browser, and an existing agent holds `delegate`                         | `credentials issue`                |
 
@@ -83,6 +84,15 @@ The verification code is the one the new agent printed under its login code (`a1
 The command seals the drive key to the new login and prints the approval URL. A person still clicks Approve on that page, which shows "Offered by" with the agent name, the drive and the permissions, and asks for the same verification code. Nothing secret is printed or sent in the clear.
 
 The granting key needs the `delegate` scope. An agent cannot grant more than it holds, and cannot pass on `delegate`. If the granting key is limited to write paths, the new agent's write paths must be inside them.
+
+### Use my drive (a second Mac)
+
+1. On the new machine, run `agent-drive login --name "<new agent name>"`.
+2. Open the link. The page picks your existing drive. Pick another one if you have several.
+3. If the page asks, unlock with your account passphrase or passkey.
+4. Type the verification code from the terminal and click Approve agent.
+
+Your browser opens the drive key with your account and seals it to the new agent. Agent Drive never sees it. This works for every drive your agents added to your account; agent-only drives use a recovery file or `grant`.
 
 ### Use a recovery file on the approval page
 
