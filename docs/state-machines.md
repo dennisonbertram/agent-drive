@@ -31,15 +31,11 @@ discarded while preserving the original failure.
 
 ### Checkout reservations
 
-`createCheckout` persists its idempotency key before calling Stripe. A 400/404 rejection proves no
-session exists (Stripe replays a saved result for a reused key and does not save validation
-failures), so the reservation is cleared if the row still holds the same key and no session id. A
-401/403 only proves this attempt did not run, so it clears only a reservation this call created,
-never a reused key. Timeouts, connection, 5xx, 429, idempotency and 409 errors keep it and retry
-with the same key. If a concurrent call with the same key created a session after the row was
-cleared, it re-adopts the row inside the account lock; if the account is deleting, has a live
-subscription or another reservation, the session is expired instead (a failed expire is logged and
-raises an error).
+`createCheckout` stores its idempotency key before it calls Stripe. If Stripe refuses the request
+(400, 401, 403 or 404), the call that made the reservation clears it, so the customer can choose
+another plan or delete the account. A call that reuses the reservation changes its timestamp, and
+then nobody clears it, because one of the attempts may have created a session. All other failures,
+including timeouts and 409, 429 and 5xx answers, keep the reservation too.
 
 ### Leases are ownership, not exactly-once execution
 
