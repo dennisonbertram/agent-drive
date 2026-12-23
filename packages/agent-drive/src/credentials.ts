@@ -571,11 +571,33 @@ export async function confirmCredentials(method: 'stdout' | 'file' = 'stdout') {
 }
 
 /**
+ * Throws when the saved config already holds a DIFFERENT key for `driveId`. Drive ids are
+ * case-insensitive UUIDs and a saved record may still carry another spelling, so EVERY
+ * case-insensitive match must agree with the imported key. Returns whether any spelling matched
+ * (all with the same bytes). Call it inside writeConfig's guard so the decision is made under lock.
+ */
+function assertNoConflictingSavedKey(
+  saved: Record<string, string> | undefined,
+  driveId: string,
+  key: string,
+): boolean {
+  const matches = Object.entries(saved ?? {}).filter(
+    ([id]) => id.toLowerCase() === driveId.toLowerCase(),
+  );
+  for (const [, existing] of matches)
+    if (existing !== key)
+      throw new Error(
+        `This machine already has a different key for drive ${driveId}. Nothing was changed.`,
+      );
+  return matches.length > 0;
+}
+
+/**
  * Merges a credentials bundle or a console recovery file into the saved config and records where
  * each key came from. Imported keys count as backed up: the imported file is itself a copy that
  * exists off this machine. A recovery file names no origin, so its key is bound to the API the CLI
  * would use now (`apiUrl`, else AGENT_DRIVE_API_URL, else the saved apiUrl, else the default).
- * It never replaces a different key already saved for the same drive.
+ * It never replaces a different key already saved for the same drive, from either source.
  */
 export async function importCredentials(text: string, method: 'file' | 'stdout', apiUrl?: string) {
   const at = new Date().toISOString();
@@ -597,20 +619,8 @@ export async function importCredentials(text: string, method: 'file' | 'stdout',
         },
         {
           guard: (current) => {
-            // Drive ids are case-insensitive UUIDs; a saved record may still carry another
-            // spelling until the next write canonicalizes it. EVERY case-insensitive match
-            // must agree with the imported key before the already-saved no-op is allowed —
-            // checking only the first match could miss a second spelling holding a
-            // different key, which is a conflict, not a duplicate.
-            const existingEntries = Object.entries(current.driveKeys ?? {}).filter(
-              ([id]) => id.toLowerCase() === file.driveId.toLowerCase(),
-            );
-            for (const [, existing] of existingEntries)
-              if (existing !== file.key)
-                throw new Error(
-                  `This machine already has a different key for drive ${file.driveId}. Nothing was changed.`,
-                );
-            if (existingEntries.length > 0) throw SKIP_WRITE;
+            if (assertNoConflictingSavedKey(current.driveKeys, file.driveId, file.key))
+              throw SKIP_WRITE;
           },
         },
       );
@@ -675,6 +685,10 @@ export async function importCredentials(text: string, method: 'file' | 'stdout',
       // claim — it must also yield when the same key bytes have since been bound under the
       // lock, so a racing import's verified origin is never overwritten.
       guard: (current) => {
+        // First: never replace a different saved key. Checked before the staleness guards so
+        // the user sees the conflict, and nothing (API key, URL included) is written.
+        for (const [id, key] of Object.entries(bundle.driveKeys))
+          assertNoConflictingSavedKey(current.driveKeys, id, key);
         const currentKeys = canonicalizeDriveRecord(current.driveKeys ?? {});
         const currentOrigins = canonicalizeDriveRecord(current.driveKeyOrigins ?? {});
         for (const id of Object.keys(bundle.driveKeys))
