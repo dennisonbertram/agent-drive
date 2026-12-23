@@ -591,7 +591,7 @@ describe('import', () => {
       expect(config.driveKeySources?.[D1]).toBe(kind === 'bundle' ? 'bundle' : 'recovery-file');
       expect(config.keyBackup?.[D1]).toMatchObject({ method: 'file' });
       expect(config.keyBackup?.[D1]?.at).not.toBe('2026-01-01T00:00:00.000Z');
-      const state = backupState({ [D1]: true }, D1, config, undefined, {});
+      const state = backupState({ [D1]: true }, D1, config, undefined, {} as NodeJS.ProcessEnv);
       expect(state.missing).toEqual([]);
     },
   );
