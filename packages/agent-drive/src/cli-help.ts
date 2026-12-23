@@ -1229,7 +1229,7 @@ Output: Plain text "<driveId>: <status>" lines on stdout; exits 1 if any drive f
     'capture',
     `Usage: agent-drive capture [--drive ID] [--agent NAME] [--api URL] -- COMMAND [ARGS...]
 
-Run COMMAND behind a local MITM/HTTP proxy that archives its LLM API calls as encrypted traces under /traces in a drive.
+Run COMMAND behind a local proxy that archives its LLM API calls as encrypted traces under /traces in a drive.
 If credentials or drive keys are missing, prints a warning to stderr and still runs COMMAND without capturing.
 
 Options:

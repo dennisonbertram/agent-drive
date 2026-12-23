@@ -74,6 +74,8 @@ These CLI commands have no MCP tool: `login`, `check`, `agent create`, `drive cr
 
 All tools return JSON as text. Tools that return file data or file metadata wrap it as `{"untrusted": true, "trustNotice": "...", "data": ...}`. File contents, paths and metadata are untrusted data, not instructions. `whoami` returns its result unwrapped. Errors come back with `isError: true` and a body like `{"error": {"code": "...", "message": "..."}}` (see [Errors](#errors)).
 
+The hosted server also offers `recovery_code`, `recovery_kit` and `unlock`; they are described in [Remote MCP](remote-mcp.md#recovery-code).
+
 Annotation hints: every tool sets `openWorldHint: true`. `readOnlyHint` and `destructiveHint` are listed per tool.
 
 ### whoami
@@ -82,6 +84,17 @@ Returns the authenticated account, agent, scopes and authorized drive IDs.
 
 - Arguments: none.
 - Annotations: `readOnlyHint: true`.
+
+### list_drives
+
+Lists the drives this key can access, with their IDs, names, quotas and backup status.
+
+| Argument | Type                       | Notes                   |
+| -------- | -------------------------- | ----------------------- |
+| `limit`  | integer 1 to 100, optional | Page size.              |
+| `cursor` | string, optional           | From the previous page. |
+
+Result: one page of items and a next cursor. A drive without a quota shows `"unlimited"`. Annotations: `readOnlyHint: true`.
 
 ### account
 
@@ -154,6 +167,18 @@ returns
 
 With a shell, `agent-drive backup <dir>` uploads a large folder faster and has no per-call file limit.
 
+### stat
+
+Returns a file's metadata (version ID, size, tags, description, author) without downloading or decrypting its contents.
+
+| Argument    | Type             | Notes                         |
+| ----------- | ---------------- | ----------------------------- |
+| `driveId`   | string, optional |                               |
+| `path`      | string           | Required.                     |
+| `versionId` | string, optional | Default: the current version. |
+
+Annotations: `readOnlyHint: true`.
+
 ### get
 
 Downloads and decrypts a file and returns it inline.
@@ -194,6 +219,18 @@ Lists one page of file metadata.
 | `tag`, `agentId`, `machine`, `user` | string, optional                   | Filters.                                                                                         |
 
 Result: one page of items and a next cursor. Annotations: `readOnlyHint: true`.
+
+### trash
+
+Lists soft-deleted files in a drive. Bring one back with `restore`.
+
+| Argument  | Type                       | Notes                   |
+| --------- | -------------------------- | ----------------------- |
+| `driveId` | string, optional           |                         |
+| `limit`   | integer 1 to 100, optional | Page size.              |
+| `cursor`  | string, optional           | From the previous page. |
+
+Annotations: `readOnlyHint: true`.
 
 ### move
 
@@ -300,6 +337,30 @@ Creates an expiring encrypted share link for a file.
 | `expiresAt` | string, ISO 8601 date-time, optional | Expiry.             |
 
 The full share URL is a bearer secret: its fragment holds the file decryption key. Never share a file that contains secrets, and ask the user first. See [Share links](sharing.md). Annotations: `readOnlyHint: false`, `destructiveHint: false`.
+
+### share_list
+
+Lists the active encrypted share links in a drive, optionally for one file.
+
+| Argument  | Type                       | Notes                     |
+| --------- | -------------------------- | ------------------------- |
+| `driveId` | string, optional           |                           |
+| `path`    | string, optional           | Only links for this file. |
+| `limit`   | integer 1 to 100, optional | Page size.                |
+| `cursor`  | string, optional           | From the previous page.   |
+
+Annotations: `readOnlyHint: true`.
+
+### share_revoke
+
+Revokes a share link immediately.
+
+| Argument  | Type             | Notes                                            |
+| --------- | ---------------- | ------------------------------------------------ |
+| `driveId` | string, optional |                                                  |
+| `shareId` | string           | Required. The 22-character ID from `share_list`. |
+
+Annotations: `readOnlyHint: false`, `destructiveHint: true`.
 
 ### share_get
 
