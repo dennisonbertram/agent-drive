@@ -1,3 +1,4 @@
+import { answerKeyCheck } from './test-key-check-fetch.js';
 import { getEventListeners } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { AgentDriveClient, AgentDriveApiError, StreamSizeLimitError } from './client.js';
@@ -42,7 +43,7 @@ describe('AgentDriveClient transport guards', () => {
       apiUrl: 'http://127.0.0.1:3000',
       apiKey: 'secret-token',
       driveKey,
-      fetch: fetcher,
+      fetch: answerKeyCheck(fetcher),
     });
     await client.put('d', '/x', plaintext);
     expect(new Headers(calls[0]?.init?.headers).get('authorization')).toBe('Bearer secret-token');
@@ -327,7 +328,7 @@ describe('AgentDriveClient streaming transfers', () => {
       apiUrl: 'http://localhost:3000',
       apiKey: 'token',
       driveKey,
-      fetch: fetcher,
+      fetch: answerKeyCheck(fetcher),
     });
     const source = (async function* () {
       yield new TextEncoder().encode('stream data');
@@ -375,7 +376,7 @@ describe('AgentDriveClient streaming transfers', () => {
       apiUrl: 'http://localhost:3000',
       apiKey: 'token',
       driveKey,
-      fetch: fetcher,
+      fetch: answerKeyCheck(fetcher),
     });
     const source = (async function* () {
       yield new TextEncoder().encode('stream data');
@@ -430,7 +431,7 @@ describe('AgentDriveClient streaming transfers', () => {
       apiUrl: 'http://localhost:3000',
       apiKey: 'token',
       driveKey,
-      fetch: fetcher,
+      fetch: answerKeyCheck(fetcher),
     });
     const source = async function* () {
       yield new TextEncoder().encode('new');
@@ -511,7 +512,7 @@ describe('AgentDriveClient streaming transfers', () => {
       apiUrl: 'http://localhost:3000',
       apiKey: 'token',
       driveKey,
-      fetch: fetcher,
+      fetch: answerKeyCheck(fetcher),
     });
     const shortSource = (async function* () {
       yield new TextEncoder().encode('short');
@@ -906,7 +907,7 @@ describe('AgentDriveClient job-approval guarded claim writes', () => {
       apiUrl: 'http://localhost:3000',
       apiKey: 'token',
       driveKey,
-      fetch: fetcher,
+      fetch: answerKeyCheck(fetcher),
     });
 
   it('commits a guarded byte put through the dedicated claim endpoint, never plain commit', async () => {

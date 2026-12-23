@@ -1,3 +1,4 @@
+import { answerKeyCheck } from './test-key-check-fetch.js';
 import { describe, expect, it } from 'vitest';
 import { AgentDriveClient } from './client.js';
 import { RateLimiter, type RateClock } from './rate-limit.js';
@@ -53,7 +54,7 @@ describe('upload rate limit', () => {
       apiUrl: 'http://localhost:3000',
       apiKey: 'token',
       driveKey,
-      fetch: singlePutServer(chunks),
+      fetch: answerKeyCheck(singlePutServer(chunks)),
     });
     await client.putStream('d', '/x', plaintext(3 * 1024 * 1024), 3 * 1024 * 1024);
     expect(Math.max(...chunks)).toBeGreaterThan(1024 * 1024);
@@ -68,7 +69,7 @@ describe('upload rate limit', () => {
       apiUrl: 'http://localhost:3000',
       apiKey: 'token',
       driveKey,
-      fetch: singlePutServer(chunks),
+      fetch: answerKeyCheck(singlePutServer(chunks)),
       uploadRateLimiter: new RateLimiter(rate, clock),
     });
     await expect(
@@ -93,7 +94,7 @@ describe('upload rate limit', () => {
       apiUrl: 'http://localhost:3000',
       apiKey: 'token',
       driveKey,
-      fetch: singlePutServer([]),
+      fetch: answerKeyCheck(singlePutServer([])),
       uploadRateLimiter: new RateLimiter(16 * 1024, clock),
     });
     const upload = client.putStream('d', '/x', plaintext(1024 * 1024), 1024 * 1024, {
