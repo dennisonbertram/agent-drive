@@ -36,6 +36,8 @@ import {
   withinWritePaths,
   writePaths,
   assertDelegation,
+  isReservedAgentName,
+  RESERVED_AGENT_NAME_MESSAGE,
 } from './validation';
 import {
   copyObject,
@@ -986,6 +988,8 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
     manage(auth);
     const body = await jsonBody(request);
     const name = stringField(body, 'name', { required: true, max: 128 })!;
+    if (isReservedAgentName(name))
+      throw new ApiError('validation_error', RESERVED_AGENT_NAME_MESSAGE);
     const result = await withTransaction(async (client) => {
       // Account row first, as provisioning and claim merges take it before agent rows: inserting
       // the name first and then waiting on the account (the foreign key check) could deadlock
@@ -1153,6 +1157,8 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
     const agentName = delegated
       ? stringField(body, 'agentName', { required: true, max: 64 })!
       : undefined;
+    if (agentName && isReservedAgentName(agentName))
+      throw new ApiError('validation_error', RESERVED_AGENT_NAME_MESSAGE);
     const agentId = delegated
       ? undefined
       : uuid(stringField(body, 'agentId', { required: true }), 'agentId');

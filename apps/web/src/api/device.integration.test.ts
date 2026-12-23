@@ -280,6 +280,37 @@ describe('device authorization', () => {
     expect((await json(unknown)).error).toBe('invalid_grant');
   });
 
+  it('rejects reserved and disguised client names but accepts a normal one', async () => {
+    for (const client_name of ['__console__', ' __x', 'a\u202eb', 'a\u200bb', '   ']) {
+      const bad = await oauth('device_authorization', { client_name, public_key: publicKey });
+      expect(bad.status).toBe(400);
+      const body = await json(bad);
+      expect(body.error).toBe('invalid_request');
+      expect(body.error_description).toEqual(expect.any(String));
+    }
+    expect(
+      (await oauth('device_authorization', { client_name: 'a__b agent', public_key: publicKey }))
+        .status,
+    ).toBe(200);
+  });
+
+  it('refuses to approve an old pending request with a reserved name', async () => {
+    const started = await start({ client_name: `legacy-${suffix}` });
+    await pool.query('UPDATE device_authorizations SET client_name = $1 WHERE user_code = $2', [
+      '__console__',
+      started.user_code,
+    ]);
+    const approve = await consoleCall(ownerUser, `/device/${started.user_code}/approve`, 'POST', {
+      driveIds: [driveId],
+      scopes: ['read', 'write'],
+    });
+    expect(approve.status).toBe(400);
+    const row = await pool.query('SELECT status FROM device_authorizations WHERE user_code = $1', [
+      started.user_code,
+    ]);
+    expect(row.rows[0].status).toBe('pending');
+  });
+
   it('reports access_denied after a deny', async () => {
     const started = await start();
     const denied = await consoleCall(ownerUser, `/device/${started.user_code}/deny`, 'POST', {});

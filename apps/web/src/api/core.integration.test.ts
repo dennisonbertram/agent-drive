@@ -1985,6 +1985,14 @@ describe('Phase 1 core API', () => {
     expect((await request('/whoami', key.token)).status).toBe(401);
   });
 
+  it('refuses reserved agent names on POST /agents', async () => {
+    for (const name of ['__console__', ' __x']) {
+      const created = await request('/agents', manageToken, 'POST', { name });
+      expect(created.status).toBe(400);
+      expect((await json(created)).error.code).toBe('validation_error');
+    }
+  });
+
   it('lets a delegate key issue a narrower key for a new agent and refuses wider grants, existing names, and agentId', async () => {
     const agentId = (
       await json(await request('/agents', manageToken, 'POST', { name: `issuer-${randomUUID()}` }))
@@ -2015,6 +2023,11 @@ describe('Phase 1 core API', () => {
         writePaths: ['/outputs'],
         ...extra,
       });
+    for (const reserved of ['__console__', ' __x']) {
+      const refused = await issue(issuer, { agentName: reserved });
+      expect(refused.status).toBe(400);
+      expect((await json(refused)).error.code).toBe('validation_error');
+    }
     const issued = await issue(issuer);
     expect(issued.status).toBe(201);
     const body = await json(issued);

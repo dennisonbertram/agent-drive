@@ -22,6 +22,9 @@ import {
   trustedClientAddress,
   uuid,
   writePaths,
+  hasDisguisingCharacters,
+  isReservedAgentName,
+  RESERVED_AGENT_NAME_MESSAGE,
 } from './validation';
 
 // RFC 8628 device authorization for agent login. Contract: docs/agent-login.md section 2.
@@ -519,10 +522,18 @@ export async function handleOAuthRequest(request: Request): Promise<Response> {
       const publicKey = field(body, 'public_key', 128, true)!;
       if (!PUBLIC_KEY_PATTERN.test(publicKey))
         throw new OAuthError('invalid_request', 'public_key must be a base64url P-256 point.');
+      const clientName = field(body, 'client_name', 64, true)!;
+      if (!clientName.trim() || hasDisguisingCharacters(clientName))
+        throw new OAuthError('invalid_request', 'client_name is invalid.');
+      if (isReservedAgentName(clientName))
+        throw new OAuthError(
+          'invalid_request',
+          `client_name is invalid. ${RESERVED_AGENT_NAME_MESSAGE}`,
+        );
       output = reply(
         await startDeviceAuthorization(
           {
-            clientName: field(body, 'client_name', 64, true)!,
+            clientName,
             machine: field(body, 'machine', 128, false) ?? null,
             publicKey,
             knownDriveIds: knownDriveIds(body.known_drive_ids),
@@ -756,6 +767,9 @@ async function approve(
   );
   const candidate = peek.rows[0];
   if (!candidate) throw new ApiError('not_found', 'Device request not found.');
+  // Requests stored before reserved names were refused must never become the console's agent.
+  if (isReservedAgentName(candidate.client_name))
+    throw new ApiError('validation_error', RESERVED_AGENT_NAME_MESSAGE);
 
   // Recipient binding: the typed code is the human's commitment to the requesting device's
   // public key, carried through the terminal rather than the service. A request whose stored

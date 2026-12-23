@@ -113,6 +113,20 @@ export function stringField(
   return value;
 }
 
+// '__console__' is the internal agent behind the web console; names starting with '__' are
+// reserved for internal agents and may not be chosen by clients.
+export function isReservedAgentName(name: string) {
+  return name.trim().startsWith('__');
+}
+
+export const RESERVED_AGENT_NAME_MESSAGE = 'Names starting with "__" are reserved.';
+
+// Control characters, and format characters such as bidi overrides, that can disguise a name
+// on the approval page.
+export function hasDisguisingCharacters(name: string) {
+  return /[\p{Cc}\p{Cf}]/u.test(name);
+}
+
 export function optionalString(body: Record<string, unknown>, name: string, max = 256) {
   const value = body[name];
   if (value === undefined || value === null) return undefined;
