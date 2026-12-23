@@ -2,8 +2,8 @@
 // file's newest wrapped key, or its trace inbox private key. Used by the web console (pasted or
 // recovered keys) and by AgentDriveClient before its first encrypted write to a drive.
 // Every call is a metadata GET: no file bodies, and the key itself is never sent anywhere.
-import { DriveCryptoError, envelopeVersion, unwrapFileKey } from './crypto.js';
-import { verifyInboxKeypair, type TraceInbox, type TraceInboxRecord } from './trace-inbox.js';
+import { DriveCryptoError, envelopeVersion, unwrapFileKey } from './crypto.ts';
+import { verifyInboxKeypair, type TraceInbox, type TraceInboxRecord } from './trace-inbox.ts';
 
 /** Builds the inbox from explicit fields so a driveId inside the server record cannot win. */
 const inboxFor = (driveId: string, record: TraceInboxRecord): TraceInbox => ({

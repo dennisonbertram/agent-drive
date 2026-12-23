@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { AgentDriveApiError, AgentDriveClient } from './client.js';
+import { runCheck } from './check.js';
 import { DriveCryptoError, encryptFile, generateDriveKey } from './crypto.js';
 
 const DRIVE = '55555555-5555-4555-8555-555555555555';
@@ -155,5 +156,39 @@ describe('drive key check before writes', () => {
     await expect(c.put(DRIVE, '/a', new Uint8Array([1]))).rejects.toBeInstanceOf(DriveCryptoError);
     await expect(c.put(DRIVE, '/a', new Uint8Array([1]))).rejects.toBeInstanceOf(DriveCryptoError);
     expect(s.count('/put')).toBe(0);
+  });
+});
+
+describe('check with a wrong key when the recent feed is all check.txt writes', () => {
+  const feed = () =>
+    Response.json({
+      items: Array.from({ length: 50 }, (_, i) => ({
+        id: String(i),
+        operation: 'put',
+        path: '/.agent-drive/check.txt',
+      })),
+      nextCursor: null,
+      latestCursor: null,
+    });
+
+  it('fails at the client guard and sends no upload intent', async () => {
+    const s = server({ items: [{ wrappedKey: goodEnvelope }] });
+    const inner = s.fetch;
+    const fetch = async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes('/recent')
+        ? (s.urls.push(`GET ${String(input)}`), feed())
+        : inner(input, init);
+    const c = new AgentDriveClient({
+      apiUrl: 'http://localhost:3000',
+      apiKey: 'token',
+      driveKey: wrongKey,
+      fetch,
+    });
+    const error = await runCheck(c, DRIVE).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(DriveCryptoError);
+    expect((error as Error).message).toMatch(/does not match/);
+    expect(s.count('/recent')).toBe(1);
+    expect(s.count('POST')).toBe(0);
+    expect(s.count('localhost:9000')).toBe(0);
   });
 });

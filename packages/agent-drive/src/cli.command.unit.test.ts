@@ -6,7 +6,7 @@ import { Readable } from 'node:stream';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { generateDriveKey } from './crypto.js';
+import { encryptFile, generateDriveKey } from './crypto.js';
 import { readConfig, writeConfig, type DriveKeySource } from './config.js';
 import { encodeBundle, issueCredentials } from './credentials.js';
 import { unsealDriveKey, type SealedDriveKey } from './seal.js';
@@ -17,7 +17,10 @@ const A = '11111111-1111-4111-8111-111111111111';
 const B = '22222222-2222-4222-8222-222222222222';
 const ACCOUNT_KEY_ID = '33333333-3333-4333-8333-333333333333';
 const dirs: string[] = [];
+// Lets a test serve the client's pre-write drive-key check itself instead of the empty-drive stub.
+let liveKeyCheck = false;
 afterEach(async () => {
+  liveKeyCheck = false;
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -94,7 +97,8 @@ async function cli(
     'fetch',
     vi.fn(async (url: URL | string, init?: RequestInit) => {
       const parsed = new URL(String(url));
-      if (isKeyCheckRequest(parsed)) return answerKeyCheck(async () => new Response())(parsed);
+      if (!liveKeyCheck && isKeyCheckRequest(parsed))
+        return answerKeyCheck(async () => new Response())(parsed);
       const api = parsed.pathname.startsWith('/api/v1/');
       const path = api ? parsed.pathname.replace('/api/v1/', '') : `storage${parsed.pathname}`;
       paths.push(path);
@@ -2966,5 +2970,40 @@ describe('offline folders', () => {
       vi.doUnmock('./mount-mac.js');
       vi.resetModules();
     }
+  });
+});
+
+describe('a drive key that does not belong to the drive', () => {
+  const answer = async () => {
+    const { wrappedKey } = await encryptFile(new Uint8Array([1]), generateDriveKey());
+    return (path: string, _init?: RequestInit, search?: string) =>
+      path === `drives/${A}/search` && search === '?limit=5'
+        ? { items: [{ wrappedKey }], nextCursor: null }
+        : {};
+  };
+  const savedKey = one.keys[A] as string;
+
+  it('put prints the mismatch, exits 1 and requests no upload intent', async () => {
+    liveKeyCheck = true;
+    const input = Readable.from([Buffer.from('x')]);
+    vi.spyOn(process.stdin, Symbol.asyncIterator).mockReturnValue(input[Symbol.asyncIterator]());
+    const r = await cli(['put', '-', '/x.md', '--drive', A], one, await answer());
+    expect(r.err).toContain('does not match');
+    expect(r.err).toContain('Nothing was uploaded');
+    expect(r.exitCode).toBe(1);
+    expect(r.paths.some((p) => p.endsWith('/put') || p.startsWith('storage'))).toBe(false);
+    expect(r.err + r.out).not.toContain(savedKey);
+  });
+
+  it('backup prints the mismatch, exits 1 and requests no upload intent', async () => {
+    liveKeyCheck = true;
+    const dir = await mkdtemp(join(tmpdir(), 'agent-drive-bk-'));
+    dirs.push(dir);
+    await writeFile(join(dir, 'f.txt'), 'x');
+    const r = await cli(['backup', dir, '--drive', A, '--yes'], one, await answer());
+    expect(r.err).toContain('does not match');
+    expect(r.exitCode).toBe(1);
+    expect(r.paths.some((p) => p.endsWith('/put') || p.startsWith('storage'))).toBe(false);
+    expect(r.err + r.out).not.toContain(savedKey);
   });
 });
