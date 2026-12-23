@@ -16,6 +16,24 @@ describe('embedded public docs', () => {
       ); // fails when a doc changed: run `node apps/web/scripts/gen-docs.mjs`
   });
 
+  it('documents every MCP tool registered in mcp-server.ts', () => {
+    const server = readFileSync(
+      path.join(docsDir, '..', 'packages', 'agent-drive', 'src', 'mcp-server.ts'),
+      'utf8',
+    );
+    const tools = [...server.matchAll(/registerTool\(\s*'([a-z_]+)'/g)].map((m) => m[1]!);
+    expect(tools.length).toBeGreaterThan(20);
+    const reference = readFileSync(path.join(docsDir, 'mcp-tools.md'), 'utf8');
+    const remote = readFileSync(path.join(docsDir, 'remote-mcp.md'), 'utf8');
+    const hostedOnly = new Set(['recovery_code', 'recovery_kit', 'unlock']);
+    const missing = tools.filter((tool) =>
+      hostedOnly.has(tool)
+        ? !remote.includes(`\`${tool}\``)
+        : !new RegExp(`^### ${tool}$`, 'm').test(reference),
+    );
+    expect(missing).toEqual([]);
+  });
+
   it('never lists internal docs', () => {
     const priv = ['plan.md', 'deployment.md', 'simulation.md', 'user-stories.md', 'agent-login.md'];
     for (const d of allowlist) {

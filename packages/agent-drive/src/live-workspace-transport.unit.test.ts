@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import {
@@ -47,6 +48,7 @@ function fakeInstabox(
     changedMachineOnSecondLookup?: boolean;
     changedRootOnReconnect?: boolean;
     failInit?: boolean;
+    badHash?: boolean;
   } = {},
 ) {
   const children: FakeChild[] = [];
@@ -70,7 +72,7 @@ function fakeInstabox(
         output = JSON.stringify({ id, status: 'running' });
       } else if (args.includes('sha256sum')) {
         const hash = createHash('sha256').update(LIVE_WORKSPACE_HELPER_SOURCE).digest('hex');
-        output = `${hash}  ${args.at(-1)}\n`;
+        output = `${options.badHash ? '0'.repeat(64) : hash}  ${args.at(-1)}\n`;
       }
       setImmediate(() => child.finish(output));
       return child;
@@ -297,5 +299,97 @@ describe('Instabox live workspace transport', () => {
     } finally {
       await transport.close();
     }
+  });
+
+  it('has the helper remove its own upload directory at startup, so a killed CLI leaves nothing', async () => {
+    const fake = fakeInstabox();
+    const transport = createInstaboxLiveWorkspaceTransport({
+      sandboxId: 'm_synthetic',
+      root: '/work/project',
+      spawnProcess: fake.spawnFake,
+    });
+    try {
+      await transport.request({ id: 1, op: 'list', path: '/' });
+      const session = fake.argsSeen.find((args) => args.includes('python3'))!;
+      expect(session.at(-1)).toBe('--self-clean');
+      expect(session.at(-2)).toMatch(
+        /^\/tmp\/agent-drive-live-[0-9a-f-]+\/agent-drive-live-workspace-v1\.py$/,
+      );
+      // No extra remote round trip on the happy path.
+      expect(fake.argsSeen.some((args) => args.includes('rm'))).toBe(false);
+    } finally {
+      await transport.close();
+    }
+    expect(fake.argsSeen.some((args) => args.includes('rm'))).toBe(false);
+  });
+
+  it('removes the exact remote directory when startup fails before the helper runs', async () => {
+    const fake = fakeInstabox({ badHash: true });
+    const transport = createInstaboxLiveWorkspaceTransport({
+      sandboxId: 'm_synthetic',
+      root: '/work/project',
+      spawnProcess: fake.spawnFake,
+    });
+    try {
+      await expect(transport.request({ id: 1, op: 'list', path: '/' })).rejects.toThrow(
+        'integrity check failed',
+      );
+    } finally {
+      await transport.close();
+    }
+    const mkdir = fake.argsSeen.find((args) => args.includes('mkdir'))!;
+    const remoteDir = mkdir.at(-1)!;
+    expect(remoteDir).toMatch(/^\/tmp\/agent-drive-live-[0-9a-f-]+$/);
+    expect(fake.argsSeen.filter((args) => args.includes('rm'))).toEqual([
+      ['ssh', 'm_synthetic', '--', 'rm', '-rf', '--', remoteDir],
+    ]);
+  });
+
+  it('does not let a failing remote cleanup hide the startup error', async () => {
+    const fake = fakeInstabox({ badHash: true });
+    const failingRm = ((cmd: string, args: readonly string[]) => {
+      if (args.includes('rm')) {
+        const child = new FakeChild();
+        setImmediate(() => {
+          child.exitCode = 1;
+          child.stdout.end();
+          child.closed = true;
+          child.emit('close', 1, null);
+        });
+        return child;
+      }
+      return (fake.spawnFake as unknown as (c: string, a: readonly string[]) => FakeChild)(
+        cmd,
+        args,
+      );
+    }) as unknown as typeof import('node:child_process').spawn;
+    const transport = createInstaboxLiveWorkspaceTransport({
+      sandboxId: 'm_synthetic',
+      root: '/work/project',
+      spawnProcess: failingRm,
+    });
+    try {
+      await expect(transport.request({ id: 1, op: 'list', path: '/' })).rejects.toThrow(
+        'integrity check failed',
+      );
+    } finally {
+      await transport.close();
+    }
+  });
+
+  it('helper --self-clean deletes only its own agent-drive-live directory', () => {
+    const base = mkdtempSync('/tmp/agent-drive-live-test-');
+    // Not directly under /tmp with the expected prefix guard: must be left alone.
+    const dir = `${base}/agent-drive-live-x`;
+    mkdirSync(dir);
+    writeFileSync(`${dir}/h.py`, LIVE_WORKSPACE_HELPER_SOURCE);
+    execFileSync('python3', ['-I', `${dir}/h.py`, '--self-clean'], { input: '' });
+    expect(existsSync(dir)).toBe(true);
+
+    const own = `/tmp/agent-drive-live-${process.pid}-selfclean`;
+    mkdirSync(own);
+    writeFileSync(`${own}/h.py`, LIVE_WORKSPACE_HELPER_SOURCE);
+    execFileSync('python3', ['-I', `${own}/h.py`, '--self-clean'], { input: '' });
+    expect(existsSync(own)).toBe(false);
   });
 });
