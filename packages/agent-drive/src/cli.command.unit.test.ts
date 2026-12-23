@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { answerKeyCheck, isKeyCheckRequest } from './test-key-check-fetch.js';
 import { randomUUID, webcrypto } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
@@ -93,6 +94,7 @@ async function cli(
     'fetch',
     vi.fn(async (url: URL | string, init?: RequestInit) => {
       const parsed = new URL(String(url));
+      if (isKeyCheckRequest(parsed)) return answerKeyCheck(async () => new Response())(parsed);
       const api = parsed.pathname.startsWith('/api/v1/');
       const path = api ? parsed.pathname.replace('/api/v1/', '') : `storage${parsed.pathname}`;
       paths.push(path);

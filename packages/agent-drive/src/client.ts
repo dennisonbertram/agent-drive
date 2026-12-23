@@ -18,6 +18,7 @@ import {
   type RangeReaderOptions,
 } from './mount-range.js';
 import type { TraceInbox, TraceInboxRecord } from './trace-inbox.js';
+import { DriveKeyMismatchError, verifyDriveKey } from './drive-key-check.js';
 import type { SealedDriveKey } from './seal.js';
 import type { RateLimiter } from './rate-limit.js';
 
@@ -730,6 +731,36 @@ export class AgentDriveClient {
     return driveKeyFor(this.options.driveKey, driveId);
   }
 
+  private readonly keyChecks = new Map<string, Promise<void>>();
+
+  /**
+   * Before the first encrypted write to a drive, proves the key belongs to it using metadata
+   * already in the drive (see drive-key-check.ts). One check per client and drive; concurrent
+   * first writes share it and a failed check is dropped so the next write checks again.
+   * A drive with no evidence, or an API key that may not read (403), cannot be checked.
+   */
+  private ensureKeyMatchesDrive(driveId: string): Promise<void> {
+    const key = this.keyFor(driveId);
+    if (!key) return Promise.resolve(); // encryption reports the missing key itself
+    const cached = this.keyChecks.get(driveId);
+    if (cached) return cached;
+    const check = (async () => {
+      let result;
+      try {
+        result = await verifyDriveKey((path) => this.request<unknown>(path), driveId, key);
+      } catch (error) {
+        if (error instanceof AgentDriveApiError && error.status === 403) return;
+        throw error;
+      }
+      if (result === 'mismatch') throw new DriveKeyMismatchError(driveId);
+    })();
+    this.keyChecks.set(driveId, check);
+    check.catch(() => {
+      if (this.keyChecks.get(driveId) === check) this.keyChecks.delete(driveId);
+    });
+    return check;
+  }
+
   async whoami() {
     return this.request<Whoami>('whoami');
   }
@@ -1164,6 +1195,7 @@ export class AgentDriveClient {
       throw new TypeError('allowTrashedCreate requires create-only mode.');
     }
     checkJobClaimGuard(options, path);
+    await this.ensureKeyMatchesDrive(driveId);
     const encrypted = await encryptFile(plaintext, this.keyFor(driveId));
     return this.putEncrypted(driveId, path, encrypted.ciphertext, encrypted.wrappedKey, options);
   }
@@ -1183,6 +1215,7 @@ export class AgentDriveClient {
       throw new TypeError('allowTrashedCreate requires create-only mode.');
     }
     checkJobClaimGuard(options, path);
+    await this.ensureKeyMatchesDrive(driveId);
     const encrypted = await encryptFileStream(plaintext, plaintextBytes, this.keyFor(driveId));
     const body: Record<string, unknown> = {
       path,
@@ -1304,7 +1337,11 @@ export class AgentDriveClient {
     return committed.version;
   }
 
-  /** Uploads bytes that were already encrypted with `encryptFile`. */
+  /**
+   * Uploads bytes that were already encrypted with `encryptFile`. No drive-key check here: the
+   * caller encrypted elsewhere and this method never touches the drive key. Its one internal
+   * caller, the capture spool, seals each file key to the drive's trace inbox public key.
+   */
   async putEncrypted(
     driveId: string,
     path: string,

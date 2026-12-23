@@ -777,3 +777,30 @@ describe('backupDirectory', () => {
     },
   );
 });
+
+describe('backup with a key that does not match the drive', () => {
+  it('stops the run, exits as failed and records nothing in the manifest', async () => {
+    const { dir, root } = await fixture();
+    const { DriveKeyMismatchError } = await import('./drive-key-check.js');
+    const client = {
+      apiOrigin: 'https://x.test',
+      putStream: async () => {
+        throw new DriveKeyMismatchError('d');
+      },
+    } as unknown as AgentDriveClient;
+    const error = await backupDirectory(client, 'd', root, '/backups/m', { yes: true }).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(DriveKeyMismatchError);
+    const manifests = (await import('node:fs/promises'))
+      .readdir(join(dir, 'cfg'), { recursive: true })
+      .catch(() => [] as string[]);
+    for (const name of await manifests) {
+      if (String(name).startsWith('backup-')) {
+        const saved = JSON.parse(await readFile(join(dir, 'cfg', String(name)), 'utf8'));
+        expect(Object.keys(saved.files ?? {})).toEqual([]);
+      }
+    }
+  });
+});
