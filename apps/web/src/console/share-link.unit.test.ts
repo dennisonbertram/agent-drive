@@ -62,6 +62,39 @@ describe('createShareLink', () => {
     expect(seen).not.toContain(driveKey);
   });
 
+  it('requests and posts the listed version when one is given', async () => {
+    const { driveKey, calls, request } = await setup();
+    await createShareLink(request, {
+      origin: 'https://drive.test',
+      driveId: 'd1',
+      path: '/a.txt',
+      driveKey,
+      expiry: '7d',
+      versionId: 'ver-1',
+    });
+    expect(calls[0]!.path).toContain('&versionId=ver-1');
+    expect((calls.find((c) => c.method === 'POST')!.body as { versionId: string }).versionId).toBe(
+      'ver-1',
+    );
+  });
+
+  it('refuses without a POST when the server returns another version', async () => {
+    const { driveKey, calls, request } = await setup();
+    await expect(
+      createShareLink(request, {
+        origin: 'https://drive.test',
+        driveId: 'd1',
+        path: '/a.txt',
+        driveKey,
+        expiry: '7d',
+        versionId: 'ver-0',
+      }),
+    ).rejects.toThrow(
+      'This file changed since the list loaded. Refresh the file list and try again.',
+    );
+    expect(calls.some((c) => c.method === 'POST')).toBe(false);
+  });
+
   it('rejects a wrong drive key before any POST', async () => {
     const { calls, request } = await setup();
     await expect(

@@ -119,6 +119,7 @@ export function RevokeControl({
 export function ShareDialog({
   driveId,
   path,
+  versionId,
   driveKey,
   origin,
   request,
@@ -131,6 +132,8 @@ export function ShareDialog({
 }: {
   driveId: string;
   path: string;
+  /** Version shown in the file list; empty when unknown. */
+  versionId?: string;
   driveKey: string;
   origin: string;
   request: Request;
@@ -173,6 +176,7 @@ export function ShareDialog({
           path,
           driveKey,
           expiry,
+          versionId: versionId || undefined,
           inbox,
           onPrepared: (p) => {
             prepared = p;
