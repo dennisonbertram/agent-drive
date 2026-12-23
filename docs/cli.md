@@ -102,7 +102,7 @@ Drive commands accept an optional `--drive ID`. If you leave it out, the CLI use
 | `mounts add`          | Register a named local drive mount offline.                  | [Live workspace mounts](#live-workspace-mounts)              |
 | `mounts list`         | List saved local mount definitions.                          | [Live workspace mounts](#live-workspace-mounts)              |
 | `mounts status`       | Inspect a saved mountpoint.                                  | [Live workspace mounts](#live-workspace-mounts)              |
-| `mounts forget`       | Forget an offline live workspace registration.               | [Live workspace mounts](#live-workspace-mounts)              |
+| `mounts forget`       | Forget an offline saved mount.                               | [Live workspace mounts](#live-workspace-mounts)              |
 | `mounts wake`         | Change a saved live workspace's wake policy.                 | [Live workspace mounts](#live-workspace-mounts)              |
 | `mounts service`      | Install, check or remove login startup for a named mount.    | [Live workspace mounts](#live-workspace-mounts)              |
 | `jobs init`           | Create the jobs guide in a drive.                            | [Mounted jobs](#mounted-jobs)                                |
@@ -244,8 +244,8 @@ agent-drive mounts service remove coordinator
 ```
 
 After stopping the foreground mount and removing any login service, use
-`agent-drive mounts forget NAME` to forget its local definition. It does not change the sandbox or
-files in it. The command refuses to forget a mount while its service or mountpoint may still be
+`agent-drive mounts forget NAME` to forget its local definition, whether it is a drive mount from `mounts add` or a live
+workspace. It does not change the drive, the sandbox, their files, or saved keys. The command refuses to forget a mount while its service or mountpoint may still be
 active.
 
 `--persist` installs and activates the named login service. You can also install it after connecting

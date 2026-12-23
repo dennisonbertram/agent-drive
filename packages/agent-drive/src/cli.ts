@@ -1403,8 +1403,6 @@ async function run(command: string, raw: string[]) {
       const name = args.positionals[1];
       if (args.positionals.length !== 2 || !name) throw new Error('Usage: mounts forget NAME');
       const entry = await registry.findMountEntry(name);
-      if (entry.kind !== 'live-workspace')
-        throw new Error(`Mount '${name}' is not a live workspace.`);
       const service = await import('./workspace-service.js');
       const serviceStatus = await service.getWorkspaceServiceRuntimeStatus({
         name,

@@ -205,6 +205,69 @@ describe('live workspace CLI registration', () => {
     expect(JSON.parse(await readFile(result.registryPath, 'utf8')).mounts).toEqual([]);
   });
 
+  const driveEntry = (mountpoint: string) => ({
+    kind: 'drive',
+    name: 'research',
+    mountpoint,
+    driveId: '11111111-1111-4111-8111-111111111111',
+    apiUrl: 'https://agentdrive.xyz',
+    readOnly: false,
+    registeredAt: '2026-11-27T12:00:00.000Z',
+  });
+  const missingService = () =>
+    vi.doMock('./workspace-service.js', () => ({
+      getWorkspaceServiceRuntimeStatus: vi.fn(async () => ({
+        state: 'missing',
+        path: '/private/synthetic-service',
+        active: false,
+      })),
+    }));
+
+  it('forgets a saved drive mount and frees its name', async () => {
+    missingService();
+    const mountDir = await mkdtemp(join(tmpdir(), 'agent-drive-forget-drive-'));
+    directories.push(mountDir);
+    const result = await runCli(['mounts', 'forget', 'research'], {
+      version: 1,
+      mounts: [driveEntry(join(mountDir, 'mount'))],
+    });
+    expect(result.exitCode).toBeUndefined();
+    expect(JSON.parse(result.stdout)).toEqual({ forgotten: 'research' });
+    expect(JSON.parse(await readFile(result.registryPath, 'utf8')).mounts).toEqual([]);
+  });
+
+  it('refuses to forget a saved drive mount with an installed login service', async () => {
+    vi.doMock('./workspace-service.js', () => ({
+      getWorkspaceServiceRuntimeStatus: vi.fn(async () => ({
+        state: 'installed',
+        path: '/private/synthetic-service',
+        active: false,
+      })),
+    }));
+    const result = await runCli(['mounts', 'forget', 'research'], {
+      version: 1,
+      mounts: [driveEntry('/tmp/agent-drive-forget-drive-service')],
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toMatch(/login service is installed/i);
+    expect(JSON.parse(await readFile(result.registryPath, 'utf8')).mounts).toHaveLength(1);
+  });
+
+  it.skipIf(process.platform !== 'linux')(
+    'refuses to forget a saved drive mount while its mountpoint is active',
+    async () => {
+      missingService();
+      // /proc is a real, active mount on Linux.
+      const result = await runCli(['mounts', 'forget', 'research'], {
+        version: 1,
+        mounts: [driveEntry('/proc')],
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toMatch(/mountpoint is active/i);
+      expect(JSON.parse(await readFile(result.registryPath, 'utf8')).mounts).toHaveLength(1);
+    },
+  );
+
   it('refuses to forget a live workspace with an installed login service', async () => {
     vi.doMock('./workspace-service.js', () => ({
       getWorkspaceServiceRuntimeStatus: vi.fn(async () => ({
