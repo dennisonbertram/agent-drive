@@ -11,6 +11,9 @@ export const inboxFor = (driveId: string, record: TraceInboxRecord) => ({
   wrappedPrivateKey: record.wrappedPrivateKey,
 });
 
+export const STALE_VERSION =
+  'This file changed since the list loaded. Refresh the file list and try again.';
+
 export type ShareExpiry = '1h' | '24h' | '7d' | '30d';
 export const DEFAULT_EXPIRY: ShareExpiry = '7d';
 
@@ -113,6 +116,8 @@ export async function createShareLink(
     path: string;
     driveKey: string;
     expiry: ShareExpiry;
+    /** The version the file list showed; the link is made for exactly this version. */
+    versionId?: string | undefined;
     /** Loads the drive's trace inbox record; only called for a version-2 envelope. */
     inbox?: (driveId: string) => Promise<TraceInboxRecord | null>;
     now?: number;
@@ -123,8 +128,11 @@ export async function createShareLink(
 ): Promise<ShareLink> {
   const drive = `drives/${encodeURIComponent(args.driveId)}`;
   const meta = await request<{ id: string; wrappedKey: string }>(
-    `${drive}/get?path=${encodeURIComponent(args.path)}&metadataOnly=1`,
+    `${drive}/get?path=${encodeURIComponent(args.path)}&metadataOnly=1${
+      args.versionId ? `&versionId=${encodeURIComponent(args.versionId)}` : ''
+    }`,
   );
+  if (args.versionId && meta.id !== args.versionId) throw new Error(STALE_VERSION);
   // Unwrap before the POST so a wrong drive key fails without creating a share.
   let inbox;
   if (envelopeVersion(meta.wrappedKey) === 2) {

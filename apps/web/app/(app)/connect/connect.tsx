@@ -13,6 +13,7 @@ import {
 } from '../../../../../packages/agent-drive/src/verification.ts';
 import { driveKeyFromBundle, BUNDLE_PREFIX } from '@/src/console/credentials-bundle';
 import { parseRecoveryFile, sealDriveKey, type SealedKey } from '@/src/device/seal';
+import { signInUrl } from '@/src/console/sign-in-url';
 import { verifyDriveKey, type DriveKeyCheck } from '@/src/device/verify-key';
 
 type Drive = { id: string; name: string };
@@ -69,7 +70,7 @@ async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> 
       : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   });
   if (result.status === 401) {
-    window.location.assign('/sign-in');
+    window.location.assign(signInUrl(window.location.pathname, window.location.search));
     throw new HttpError(401, 'Your session expired. Sign in again.');
   }
   const data = await result.json().catch(() => ({}));
