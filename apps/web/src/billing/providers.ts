@@ -521,6 +521,26 @@ function checkoutKeyMatchesPlan(key: string | null | undefined, accountId: strin
   return !!key?.startsWith('checkout/') && key.includes(`/${accountId}/${plan}/`);
 }
 
+/**
+ * Whether a failed checkout.sessions.create call proves that no session exists.
+ * - invalid_request_error (400/404): Stripe validated and refused the request before creating
+ *   anything (bad price id, bad params). Excluded: 409 (lock_timeout / in-flight key; the first
+ *   request may still complete).
+ * - authentication_error (401) and permission_error (403): rejected before execution.
+ * NOT definitive: connection errors/timeouts (request may have been processed), api_error 5xx
+ * (Stripe may have created the session and cached the result under the key), rate_limit_error
+ * 429 (retry is safe but the state is not proven, keep the key), idempotency_error (a session
+ * from the original key may exist), and anything unrecognized.
+ */
+function isDefinitiveStripeRejection(error: unknown) {
+  const { type, statusCode } = (error ?? {}) as { type?: string; statusCode?: number };
+  return (
+    (type === 'StripeInvalidRequestError' && (statusCode === 400 || statusCode === 404)) ||
+    (type === 'StripeAuthenticationError' && statusCode === 401) ||
+    (type === 'StripePermissionError' && statusCode === 403)
+  );
+}
+
 export async function createCheckout(accountId: string, plan: 'developer' | 'team') {
   if (!checkoutConfigured()) throw new ApiError('conflict', 'Paid checkout is not configured.');
   const client = stripe();
@@ -707,13 +727,42 @@ export async function createCheckout(accountId: string, plan: 'developer' | 'tea
       if (renewed.rowCount) return createCheckout(accountId, plan);
       throw new ApiError('conflict', 'Checkout changed during recovery. Please retry.');
     }
+    if (isDefinitiveStripeRejection(error)) {
+      // No session can exist, so release the reservation; otherwise it would block plan changes,
+      // age into the 23-hour ambiguity error, and block account deletion. A concurrent call that
+      // shares this key and did create a session re-adopts the cleared row below.
+      await getPool().query(
+        `UPDATE billing_accounts SET checkout_idempotency_key = NULL, checkout_created_at = NULL
+          WHERE account_id = $1 AND checkout_idempotency_key = $2 AND checkout_session_id IS NULL`,
+        [accountId, reserved.idempotencyKey],
+      );
+    }
     throw error;
   }
-  if (!session.url) throw new ApiError('internal_error', 'Stripe did not return a checkout URL.');
-  await getPool().query(
+  const stored = await getPool().query(
     'UPDATE billing_accounts SET checkout_session_id = $2 WHERE account_id = $1 AND checkout_idempotency_key = $3',
     [accountId, session.id, reserved.idempotencyKey],
   );
+  if (!stored.rowCount) {
+    // The reservation was cleared (a concurrent call sharing this key was definitively rejected)
+    // or replaced. Re-adopt the session when no reservation exists; otherwise expire it so it
+    // cannot be paid for without being tracked.
+    const adopted = await getPool().query(
+      `UPDATE billing_accounts
+          SET checkout_idempotency_key = $3, checkout_session_id = $2, checkout_created_at = $4
+        WHERE account_id = $1 AND checkout_idempotency_key IS NULL AND checkout_session_id IS NULL`,
+      [accountId, session.id, reserved.idempotencyKey, reserved.createdAt ?? new Date()],
+    );
+    if (!adopted.rowCount) {
+      await client.checkout.sessions.expire(
+        session.id,
+        {},
+        { idempotencyKey: `checkout-expire/${session.id}` },
+      );
+      throw new ApiError('conflict', 'Checkout changed during creation. Please retry.');
+    }
+  }
+  if (!session.url) throw new ApiError('internal_error', 'Stripe did not return a checkout URL.');
   return { url: session.url };
 }
 

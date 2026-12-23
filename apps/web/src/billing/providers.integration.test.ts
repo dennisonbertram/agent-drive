@@ -5,7 +5,7 @@ import { DeleteObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import Stripe from 'stripe';
 import { handleApiRequest } from '../api/handler';
 
@@ -813,6 +813,170 @@ it.each([
     );
     stripeMocks.checkoutCreate.mockReset();
   }
+});
+
+const resetCheckoutRow = () =>
+  pool.query(
+    `UPDATE billing_accounts
+        SET checkout_idempotency_key = NULL, checkout_session_id = NULL, checkout_created_at = NULL
+      WHERE account_id = $1`,
+    [checkoutAccountId],
+  );
+const checkoutRow = async () =>
+  (
+    await pool.query<{
+      checkout_idempotency_key: string | null;
+      checkout_session_id: string | null;
+    }>(
+      'SELECT checkout_idempotency_key, checkout_session_id FROM billing_accounts WHERE account_id = $1',
+      [checkoutAccountId],
+    )
+  ).rows[0]!;
+const stripeFailure = (type: string, statusCode: number, extra: object = {}) =>
+  Object.assign(new Error(`${type} fixture`), { type, statusCode, ...extra });
+
+describe('definitive Stripe rejection of checkout session creation', () => {
+  beforeEach(async () => {
+    await resetCheckoutRow();
+    stripeMocks.checkoutCreate.mockReset();
+    stripeMocks.checkoutExpire.mockReset();
+  });
+  afterEach(async () => {
+    await resetCheckoutRow();
+    stripeMocks.checkoutCreate.mockReset();
+    stripeMocks.checkoutExpire.mockReset();
+  });
+
+  it.each([
+    ['StripeInvalidRequestError', 400],
+    ['StripeAuthenticationError', 401],
+    ['StripePermissionError', 403],
+  ])('clears the reservation after %s so the other plan can be chosen', async (type, status) => {
+    const failure = stripeFailure(type, status);
+    stripeMocks.checkoutCreate.mockRejectedValueOnce(failure).mockResolvedValueOnce({
+      id: 'cs_team_after_reject',
+      url: 'https://checkout.example.test/team',
+    });
+    await expect(createCheckout(checkoutAccountId, 'developer')).rejects.toBe(failure);
+    expect(await checkoutRow()).toEqual({
+      checkout_idempotency_key: null,
+      checkout_session_id: null,
+    });
+    await expect(createCheckout(checkoutAccountId, 'team')).resolves.toEqual({
+      url: 'https://checkout.example.test/team',
+    });
+    expect((await checkoutRow()).checkout_session_id).toBe('cs_team_after_reject');
+  });
+
+  it.each([
+    ['a timeout', new Error('timeout')],
+    ['a connection error', stripeFailure('StripeConnectionError', 0)],
+    ['a 5xx error', stripeFailure('StripeAPIError', 500)],
+    ['a rate limit', stripeFailure('StripeRateLimitError', 429)],
+    ['an idempotency error', stripeFailure('StripeIdempotencyError', 400)],
+    [
+      'a 409 lock timeout',
+      stripeFailure('StripeInvalidRequestError', 409, { code: 'lock_timeout' }),
+    ],
+  ])('keeps the reservation after %s and reuses the same key on retry', async (_l, failure) => {
+    stripeMocks.checkoutCreate.mockRejectedValueOnce(failure).mockResolvedValueOnce({
+      id: 'cs_retry_ok',
+      url: 'https://checkout.example.test/retry',
+    });
+    await expect(createCheckout(checkoutAccountId, 'developer')).rejects.toBe(failure);
+    const kept = await checkoutRow();
+    expect(kept.checkout_idempotency_key).toMatch(/^checkout\/v4\//u);
+    await expect(createCheckout(checkoutAccountId, 'team')).rejects.toMatchObject({
+      message: 'Resume the previous plan checkout before changing plans.',
+    });
+    await expect(createCheckout(checkoutAccountId, 'developer')).resolves.toEqual({
+      url: 'https://checkout.example.test/retry',
+    });
+    expect(stripeMocks.checkoutCreate.mock.calls[1]![1].idempotencyKey).toBe(
+      kept.checkout_idempotency_key,
+    );
+  });
+
+  it('does not clear a reservation whose key changed while the call was in flight', async () => {
+    const failure = stripeFailure('StripeInvalidRequestError', 400);
+    stripeMocks.checkoutCreate.mockImplementationOnce(async () => {
+      await pool.query(
+        `UPDATE billing_accounts SET checkout_idempotency_key = 'checkout/v4/other/key' WHERE account_id = $1`,
+        [checkoutAccountId],
+      );
+      throw failure;
+    });
+    await expect(createCheckout(checkoutAccountId, 'developer')).rejects.toBe(failure);
+    expect((await checkoutRow()).checkout_idempotency_key).toBe('checkout/v4/other/key');
+  });
+
+  it('still renews the anchor on a month-boundary validation error', async () => {
+    const key = `checkout/${checkoutAccountId}/developer/anchor-after-change`;
+    await pool.query(
+      `UPDATE billing_accounts SET checkout_idempotency_key = $2, checkout_created_at = $3 WHERE account_id = $1`,
+      [checkoutAccountId, key, new Date('2026-01-31T23:50:00.000Z')],
+    );
+    stripeMocks.checkoutCreate
+      .mockRejectedValueOnce(
+        stripeFailure('StripeInvalidRequestError', 400, {
+          param: 'subscription_data[billing_cycle_anchor]',
+        }),
+      )
+      .mockResolvedValueOnce({ id: 'cs_anchor', url: 'https://checkout.example.test/anchor' });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-02-01T00:05:00.000Z'));
+      await expect(createCheckout(checkoutAccountId, 'developer')).resolves.toEqual({
+        url: 'https://checkout.example.test/anchor',
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await checkoutRow()).toEqual({
+      checkout_idempotency_key: key,
+      checkout_session_id: 'cs_anchor',
+    });
+  });
+
+  it('re-adopts a session created by a concurrent call whose reservation was cleared', async () => {
+    const failure = stripeFailure('StripeInvalidRequestError', 400);
+    let releaseSuccess: (s: { id: string; url: string }) => void = () => undefined;
+    const success = new Promise<{ id: string; url: string }>((r) => (releaseSuccess = r));
+    stripeMocks.checkoutCreate.mockReturnValueOnce(success).mockRejectedValueOnce(failure);
+    const winner = createCheckout(checkoutAccountId, 'developer');
+    await vi.waitFor(() => expect(stripeMocks.checkoutCreate).toHaveBeenCalledTimes(1));
+    const loser = createCheckout(checkoutAccountId, 'developer');
+    await expect(loser).rejects.toBe(failure);
+    expect((await checkoutRow()).checkout_idempotency_key).toBeNull();
+    releaseSuccess({ id: 'cs_concurrent', url: 'https://checkout.example.test/concurrent' });
+    await expect(winner).resolves.toEqual({ url: 'https://checkout.example.test/concurrent' });
+    expect(await checkoutRow()).toMatchObject({
+      checkout_idempotency_key: stripeMocks.checkoutCreate.mock.calls[0]![1].idempotencyKey,
+      checkout_session_id: 'cs_concurrent',
+    });
+    expect(stripeMocks.checkoutExpire).not.toHaveBeenCalled();
+  });
+
+  it('expires a created session it cannot store because another reservation took over', async () => {
+    let releaseSuccess: (s: { id: string; url: string }) => void = () => undefined;
+    const success = new Promise<{ id: string; url: string }>((r) => (releaseSuccess = r));
+    stripeMocks.checkoutCreate.mockReturnValueOnce(success);
+    stripeMocks.checkoutExpire.mockResolvedValue({ id: 'cs_orphan', status: 'expired' });
+    const call = createCheckout(checkoutAccountId, 'developer');
+    await vi.waitFor(() => expect(stripeMocks.checkoutCreate).toHaveBeenCalledTimes(1));
+    await pool.query(
+      `UPDATE billing_accounts SET checkout_idempotency_key = 'checkout/v4/other/key' WHERE account_id = $1`,
+      [checkoutAccountId],
+    );
+    releaseSuccess({ id: 'cs_orphan', url: 'https://checkout.example.test/orphan' });
+    await expect(call).rejects.toMatchObject({ code: 'conflict' });
+    expect(stripeMocks.checkoutExpire).toHaveBeenCalledWith(
+      'cs_orphan',
+      {},
+      { idempotencyKey: 'checkout-expire/cs_orphan' },
+    );
+    expect((await checkoutRow()).checkout_idempotency_key).toBe('checkout/v4/other/key');
+  });
 });
 
 it('updates the existing base item for a paid-tier change and makes repeated targets a no-op', async () => {

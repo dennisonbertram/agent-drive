@@ -29,6 +29,15 @@ reinterpret this error as a definite rollback or retry a non-idempotent operatio
 An ordinary callback failure still rolls back. If rollback itself fails, the connection is
 discarded while preserving the original failure.
 
+### Checkout reservations
+
+`createCheckout` persists its idempotency key before calling Stripe. A definitive rejection
+(invalid request 400/404, authentication 401, permission 403) proves no session exists, so the
+reservation is cleared only if the row still holds the same key and no session id; ambiguous
+failures (timeouts, connection, 5xx, 429, idempotency, 409) keep it and retry with the same key.
+If a concurrent call with the same key created a session after the row was cleared, it re-adopts
+the empty row, or expires the session when another reservation has taken over.
+
 ### Leases are ownership, not exactly-once execution
 
 Use PostgreSQL's full-precision timestamp text as the claim value; round-tripping through a
