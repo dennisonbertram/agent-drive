@@ -13,6 +13,7 @@ import {
 import { fileKind } from '@/src/console/file-tree';
 import { validateDownloadUrl } from '@/src/share/url';
 import { parseShareFragment } from '@/src/share/fragment';
+import { shareDisplayError, shouldFetchMetadata } from '@/src/share/state';
 import {
   cleanupDownloadScratch,
   createDownloadSink,
@@ -184,8 +185,12 @@ export default function ShareClient({ id }: { id: string }) {
   }, []);
   useEffect(() => () => activeDownload.current?.abort(), []);
 
+  // The key is not needed to read metadata, only the fragment being known. Keying the effect on
+  // this boolean (not the key) means pasting the full link later does not refetch: active-link
+  // requests are audited and count against limits.
+  const fetchMetadata = shouldFetchMetadata(fragment);
   useEffect(() => {
-    if (!fileKey) return;
+    if (!fetchMetadata) return;
     let active = true;
     void fetchShare(id)
       .then((metadata) => {
@@ -206,7 +211,21 @@ export default function ShareClient({ id }: { id: string }) {
     return () => {
       active = false;
     };
-  }, [fileKey, id, attempt]);
+  }, [fetchMetadata, id, attempt]);
+
+  // A key that arrives by editing the address bar (not the paste form) refreshes the metadata, so a
+  // link revoked meanwhile is reported. The paste form already has it and must not cost another request.
+  const lastKey = useRef<string | null | undefined>(undefined);
+  const pastedKey = useRef<string | null>(null);
+  useEffect(() => {
+    if (fragment === null) return;
+    const previous = lastKey.current;
+    lastKey.current = fileKey;
+    if (previous === undefined || previous === fileKey || fileKey === pastedKey.current) return;
+    setError(null);
+    setErrorCode('');
+    setAttempt((n) => n + 1);
+  }, [fragment, fileKey]);
 
   async function download(key = fileKey, allowMemory = false) {
     if (!share || !key) return;
@@ -325,6 +344,7 @@ export default function ShareClient({ id }: { id: string }) {
       setPasteProblem(result.problem);
       return;
     }
+    pastedKey.current = result.key;
     // The key stays in this browser: update the fragment in place, never send it anywhere.
     window.history.replaceState(null, '', `${window.location.pathname}#k=${result.key}`);
     window.dispatchEvent(new HashChangeEvent('hashchange'));
@@ -332,12 +352,16 @@ export default function ShareClient({ id }: { id: string }) {
     setPasteProblem('');
     setError(null);
     setErrorCode('');
-    if (share) void download(result.key);
+    // Only a wrong key warrants an immediate retry; a link that had no key waits for the user.
+    if (share && errorCode === 'decryption-failed') void download(result.key);
   }
 
-  const displayError =
-    error ?? (fileKey || fragment === null ? null : 'This link is missing a valid decryption key.');
-  const displayErrorCode = errorCode || (fileKey || fragment === null ? '' : 'missing-key');
+  const { message: displayError, code: displayErrorCode } = shareDisplayError(
+    error,
+    errorCode,
+    fileKey,
+    fragment,
+  );
 
   const state = displayError ? 'error' : share ? 'ready' : 'loading';
 
