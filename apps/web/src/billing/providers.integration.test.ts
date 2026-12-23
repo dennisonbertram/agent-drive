@@ -957,6 +957,114 @@ describe('definitive Stripe rejection of checkout session creation', () => {
     expect(stripeMocks.checkoutExpire).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['StripeAuthenticationError', 401],
+    ['StripePermissionError', 403],
+  ])('keeps a reservation reused after a timeout when the retry gets %s', async (type, status) => {
+    const timeout = new Error('timeout');
+    const denied = stripeFailure(type, status);
+    stripeMocks.checkoutCreate
+      .mockRejectedValueOnce(timeout)
+      .mockRejectedValueOnce(denied)
+      .mockResolvedValueOnce({ id: 'cs_after_key_fix', url: 'https://checkout.example.test/ok' });
+    await expect(createCheckout(checkoutAccountId, 'developer')).rejects.toBe(timeout);
+    const kept = await checkoutRow();
+    await expect(createCheckout(checkoutAccountId, 'developer')).rejects.toBe(denied);
+    expect(await checkoutRow()).toEqual(kept);
+    await expect(createCheckout(checkoutAccountId, 'developer')).resolves.toEqual({
+      url: 'https://checkout.example.test/ok',
+    });
+    const keys = stripeMocks.checkoutCreate.mock.calls.map((c) => c[1].idempotencyKey);
+    expect(new Set(keys)).toEqual(new Set([kept.checkout_idempotency_key]));
+  });
+
+  it('clears a reservation reused after a timeout when the retry gets a 400', async () => {
+    const timeout = new Error('timeout');
+    const invalid = stripeFailure('StripeInvalidRequestError', 400);
+    stripeMocks.checkoutCreate.mockRejectedValueOnce(timeout).mockRejectedValueOnce(invalid);
+    await expect(createCheckout(checkoutAccountId, 'developer')).rejects.toBe(timeout);
+    await expect(createCheckout(checkoutAccountId, 'developer')).rejects.toBe(invalid);
+    expect((await checkoutRow()).checkout_idempotency_key).toBeNull();
+  });
+
+  describe('late session after the reservation was cleared', () => {
+    const lateSession = async (interfere: () => Promise<unknown>) => {
+      let release: (s: { id: string; url: string }) => void = () => undefined;
+      const pending = new Promise<{ id: string; url: string }>((r) => (release = r));
+      stripeMocks.checkoutCreate
+        .mockReturnValueOnce(pending)
+        .mockRejectedValueOnce(stripeFailure('StripeInvalidRequestError', 400));
+      const winner = createCheckout(checkoutAccountId, 'developer');
+      await vi.waitFor(() => expect(stripeMocks.checkoutCreate).toHaveBeenCalledTimes(1));
+      await expect(createCheckout(checkoutAccountId, 'developer')).rejects.toMatchObject({
+        statusCode: 400,
+      });
+      await interfere();
+      release({ id: 'cs_late', url: 'https://checkout.example.test/late' });
+      return winner;
+    };
+    const setDeleting = (on: boolean) =>
+      pool.query(`UPDATE accounts SET deleting_at = ${on ? 'now()' : 'NULL'} WHERE id = $1`, [
+        checkoutAccountId,
+      ]);
+    afterEach(async () => {
+      await setDeleting(false);
+      await pool.query(
+        `UPDATE billing_accounts SET stripe_subscription_id = NULL, subscription_status = NULL
+          WHERE account_id = $1`,
+        [checkoutAccountId],
+      );
+    });
+
+    it('expires the session and writes nothing when deletion started', async () => {
+      stripeMocks.checkoutExpire.mockResolvedValue({ id: 'cs_late', status: 'expired' });
+      await expect(lateSession(() => setDeleting(true))).rejects.toMatchObject({
+        code: 'conflict',
+      });
+      expect(stripeMocks.checkoutExpire).toHaveBeenCalledWith(
+        'cs_late',
+        {},
+        { idempotencyKey: 'checkout-expire/cs_late' },
+      );
+      expect(await checkoutRow()).toEqual({
+        checkout_idempotency_key: null,
+        checkout_session_id: null,
+      });
+    });
+
+    it('expires the session when a live subscription appeared meanwhile', async () => {
+      stripeMocks.checkoutExpire.mockResolvedValue({ id: 'cs_late', status: 'expired' });
+      await expect(
+        lateSession(async () => {
+          await pool.query(
+            `UPDATE billing_accounts SET stripe_subscription_id = 'sub_meanwhile',
+                    subscription_status = 'active' WHERE account_id = $1`,
+            [checkoutAccountId],
+          );
+        }),
+      ).rejects.toMatchObject({ code: 'conflict' });
+      expect(stripeMocks.checkoutExpire).toHaveBeenCalledTimes(1);
+      expect(await checkoutRow()).toEqual({
+        checkout_idempotency_key: null,
+        checkout_session_id: null,
+      });
+    });
+
+    it('reports a failed expire loudly and still throws', async () => {
+      const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      stripeMocks.checkoutExpire.mockRejectedValue(new Error('expire down'));
+      try {
+        await expect(lateSession(() => setDeleting(true))).rejects.toBeInstanceOf(Error);
+        expect(spy).toHaveBeenCalledWith(
+          expect.stringContaining('could not be expired'),
+          expect.stringContaining('cs_late'),
+        );
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
   it('expires a created session it cannot store because another reservation took over', async () => {
     let releaseSuccess: (s: { id: string; url: string }) => void = () => undefined;
     const success = new Promise<{ id: string; url: string }>((r) => (releaseSuccess = r));
