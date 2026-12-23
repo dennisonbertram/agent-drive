@@ -410,7 +410,7 @@ async function accountChecks(
         'drive-key',
         sentence(failed),
         results.includes('mismatch')
-          ? 'Import the right key with `agent-drive credentials import --from FILE` (the recovery file from the console).'
+          ? `Copy ${deps.configPath}, remove this drive's entry from "driveKeys" in it, then run \`agent-drive credentials import --from FILE\` with the recovery file from the console.`
           : 'Run `agent-drive doctor` again; if it repeats, check the key with `agent-drive whoami`.',
       ),
     );

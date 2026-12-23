@@ -18,6 +18,7 @@ import {
   resolveDriveKey,
   canonicalDriveId,
   driveKeyEnvironmentName,
+  configPath,
   driveRecordEntry,
   resolveDriveId,
   resolveLoginApiUrl,
@@ -587,7 +588,8 @@ function assertNoConflictingSavedKey(
   for (const [, existing] of matches)
     if (existing !== key)
       throw new Error(
-        `This machine already has a different key for drive ${driveId}. Nothing was changed.`,
+        `This machine already has a different key for drive ${driveId}. Nothing was changed. ` +
+          `To replace it, copy ${configPath()}, remove that drive's entry from "driveKeys" in it, then import again.`,
       );
   return matches.length > 0;
 }

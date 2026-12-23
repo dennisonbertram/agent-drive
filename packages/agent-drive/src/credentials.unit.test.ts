@@ -549,6 +549,53 @@ describe('import', () => {
     expect(await readFile(configPath(), 'utf8')).toBe(before);
   });
 
+  it.each(['recovery file', 'bundle'] as const)(
+    'replaces a wrong saved key by removing only its driveKeys entry, then importing a %s',
+    async (kind) => {
+      await setup();
+      const wrong = generateDriveKey();
+      const right = generateDriveKey();
+      // A wrong key with every record login/import leaves behind: origin, source, backup.
+      await writeFile(
+        configPath(),
+        JSON.stringify({
+          apiUrl: 'https://x.test/api',
+          apiKey: 'tok',
+          driveKeys: { [D1]: wrong },
+          driveKeyOrigins: { [D1]: 'https://old.test' },
+          driveKeySources: { [D1]: 'bundle' },
+          keyBackup: { [D1]: { at: '2026-01-01T00:00:00.000Z', method: 'clipboard' } },
+        }),
+      );
+      const text =
+        kind === 'bundle'
+          ? encodeBundle({
+              v: 1,
+              apiUrl: 'https://x.test/api',
+              apiKey: 'tok',
+              driveKeys: { [D1]: right },
+              driveKeyOrigins: { [D1]: 'https://x.test' },
+            })
+          : JSON.stringify({ format: 'agent-drive-key-v1', driveId: D1, key: right });
+      // Refused while the wrong key is saved; the error names the config file.
+      await expect(importCredentials(text, 'file')).rejects.toThrow(configPath());
+      // The documented manual path: copy the config, drop only this drive's driveKeys entry.
+      const raw = JSON.parse(await readFile(configPath(), 'utf8'));
+      await writeFile(`${configPath()}.copy`, JSON.stringify(raw));
+      delete raw.driveKeys[D1];
+      await writeFile(configPath(), JSON.stringify(raw));
+      await importCredentials(text, 'file');
+      const config = await readConfig();
+      expect(config.driveKeys?.[D1]).toBe(right);
+      expect(config.driveKeyOrigins?.[D1]).toBe('https://x.test');
+      expect(config.driveKeySources?.[D1]).toBe(kind === 'bundle' ? 'bundle' : 'recovery-file');
+      expect(config.keyBackup?.[D1]).toMatchObject({ method: 'file' });
+      expect(config.keyBackup?.[D1]?.at).not.toBe('2026-01-01T00:00:00.000Z');
+      const state = backupState({ [D1]: true }, D1, config, undefined, {});
+      expect(state.missing).toEqual([]);
+    },
+  );
+
   it('imports a console recovery file and records where the key came from', async () => {
     const { dir } = await setup();
     const key = generateDriveKey();
