@@ -57,6 +57,19 @@ MAX_LIST_BYTES = 4 * 1024 * 1024
 MAX_LISTINGS = 32
 LIST_TTL = 60
 STAGE_PREFIX = '.agent-drive-live-staging-v1-'
+
+def self_clean():
+    # Python has already read this file; drop only our own private upload dir.
+    try:
+        me = os.path.abspath(__file__)
+        here = os.path.dirname(me)
+        if os.path.dirname(here) == '/tmp' and os.path.basename(here).startswith('agent-drive-live-'):
+            os.unlink(me)
+            os.rmdir(here)
+    except Exception:
+        pass
+
+if len(sys.argv) > 1 and sys.argv[1] == '--self-clean': self_clean()
 ROOT = None
 ROOT_PATH = None
 ROOT_IDENTITY = None
@@ -584,11 +597,13 @@ export function createInstaboxLiveWorkspaceTransport(
   const shutdownController = new AbortController();
   const closedChildren = new WeakSet<ChildProcess>();
 
-  const runCli = (args: string[], signal?: AbortSignal) =>
+  const runCli = (args: string[], signal?: AbortSignal, ignoreShutdown = false) =>
     new Promise<string>((resolve, reject) => {
-      const effectiveSignal = signal
-        ? AbortSignal.any([signal, shutdownController.signal])
-        : shutdownController.signal;
+      const effectiveSignal = ignoreShutdown
+        ? (signal as AbortSignal)
+        : signal
+          ? AbortSignal.any([signal, shutdownController.signal])
+          : shutdownController.signal;
       const childProcess = spawnProcess(cliPath, args, {
         stdio: ['ignore', 'pipe', 'ignore'],
         env: liveWorkspaceInstaboxEnvironment(),
@@ -628,6 +643,18 @@ export function createInstaboxLiveWorkspaceTransport(
       if (effectiveSignal.aborted) abort();
     });
 
+  /**
+   * Best effort removal of the exact directory this process created, used only
+   * when the helper never got to remove it itself. Bounded, never throws.
+   */
+  const removeRemoteDir = async (machineId: string, remoteDir: string) => {
+    await runCli(
+      ['ssh', machineId, '--', 'rm', '-rf', '--', remoteDir],
+      AbortSignal.timeout(3000),
+      true,
+    ).catch(() => undefined);
+  };
+
   const start = async (signal?: AbortSignal) => {
     if (closed) throw new Error('Instabox workspace transport is closed.');
     if (startup) return startup;
@@ -639,6 +666,8 @@ export function createInstaboxLiveWorkspaceTransport(
         : shutdownController.signal;
       let attemptDir: string | undefined;
       let attemptChild: ChildProcess | undefined;
+      // Set once the remote dir exists; cleared when the helper answered (it removes itself).
+      let pendingRemoteDir: string | undefined;
       try {
         const lookupId = pinnedMachineId ?? sandboxId;
         const machine = parseMachineIdentity(
@@ -658,6 +687,7 @@ export function createInstaboxLiveWorkspaceTransport(
         await writeFile(helperPath, LIVE_WORKSPACE_HELPER_SOURCE, { mode: 0o600, flag: 'wx' });
         const remoteDir = `/tmp/agent-drive-live-${randomUUID()}`;
         const remotePath = `${remoteDir}/${HELPER_FILENAME}`;
+        pendingRemoteDir = remoteDir;
         await runCli(
           ['ssh', pinnedMachineId, '--', 'mkdir', '-m', '700', '--', remoteDir],
           startupSignal,
@@ -676,7 +706,7 @@ export function createInstaboxLiveWorkspaceTransport(
         decoder = new StringDecoder('utf8');
         const session = spawnProcess(
           cliPath,
-          ['ssh', pinnedMachineId, '--', 'python3', '-u', remotePath],
+          ['ssh', pinnedMachineId, '--', 'python3', '-u', remotePath, '--self-clean'],
           {
             stdio: ['pipe', 'pipe', 'ignore'],
             env: liveWorkspaceInstaboxEnvironment(),
@@ -753,6 +783,7 @@ export function createInstaboxLiveWorkspaceTransport(
           },
           signal,
         );
+        pendingRemoteDir = undefined;
         if (!init.ok)
           throw new Error(
             `Instabox workspace helper initialization failed (${String(init.errno ?? 'EIO')}).`,
@@ -772,6 +803,8 @@ export function createInstaboxLiveWorkspaceTransport(
         if (attemptDir)
           await rm(attemptDir, { recursive: true, force: true }).catch(() => undefined);
         clearSessionBuffers();
+        if (pendingRemoteDir && pinnedMachineId)
+          await removeRemoteDir(pinnedMachineId, pendingRemoteDir);
         throw error;
       }
     })();
