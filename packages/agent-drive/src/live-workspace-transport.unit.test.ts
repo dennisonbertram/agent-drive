@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import {
@@ -385,6 +385,7 @@ describe('Instabox live workspace transport', () => {
     writeFileSync(`${dir}/h.py`, LIVE_WORKSPACE_HELPER_SOURCE);
     execFileSync('python3', ['-I', `${dir}/h.py`, '--self-clean'], { input: '' });
     expect(existsSync(dir)).toBe(true);
+    rmSync(base, { recursive: true, force: true });
 
     const own = `/tmp/agent-drive-live-${process.pid}-selfclean`;
     mkdirSync(own);
