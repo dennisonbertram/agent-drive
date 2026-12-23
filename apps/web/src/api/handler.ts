@@ -36,6 +36,7 @@ import {
   withinWritePaths,
   writePaths,
   assertDelegation,
+  CONSOLE_AGENT_NAME,
   isReservedAgentName,
   RESERVED_AGENT_NAME_MESSAGE,
 } from './validation';
@@ -1184,10 +1185,12 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
     if (delegated) assertDelegation(auth, { driveIds: drives, scopes, writePaths: paths });
     if (agentId) {
       const agent = await getPool().query(
-        'SELECT id FROM agents WHERE id = $1 AND account_id = $2',
+        'SELECT name FROM agents WHERE id = $1 AND account_id = $2',
         [agentId, auth.accountId],
       );
       if (!agent.rows[0]) throw new ApiError('not_found', 'Agent not found.');
+      if (agent.rows[0].name === CONSOLE_AGENT_NAME)
+        throw new ApiError('validation_error', RESERVED_AGENT_NAME_MESSAGE);
     }
     const driveCheck = await getPool().query(
       'SELECT count(*)::int AS count FROM drives WHERE account_id = $1 AND deleting_at IS NULL AND id = ANY($2::uuid[])',

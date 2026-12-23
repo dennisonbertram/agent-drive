@@ -22,6 +22,7 @@ import {
   trustedClientAddress,
   uuid,
   writePaths,
+  CONSOLE_AGENT_NAME,
   hasDisguisingCharacters,
   isReservedAgentName,
   RESERVED_AGENT_NAME_MESSAGE,
@@ -246,6 +247,16 @@ async function exchangeDeviceCode(deviceCode: string, origin: string): Promise<I
           [row.agent_id, row.account_id],
         );
         if (!agent.rows[0]) return new OAuthError('invalid_grant');
+        // A request approved before reserved names were refused must not yield a console key.
+        if (agent.rows[0].name === CONSOLE_AGENT_NAME) {
+          await client.query("UPDATE device_authorizations SET status = 'denied' WHERE id = $1", [
+            row.id,
+          ]);
+          return new OAuthError(
+            'access_denied',
+            'This agent name is reserved; run agent-drive login again with another --name.',
+          );
+        }
         const drives = await client.query(
           `SELECT id FROM drives WHERE account_id = $1 AND deleting_at IS NULL AND id = ANY($2::uuid[])`,
           [row.account_id, row.drive_ids],
@@ -792,10 +803,12 @@ async function approve(
   let agentId = input.agentId;
   if (agentId) {
     const agent = await client.query(
-      'SELECT id FROM agents WHERE id = $1 AND account_id = $2 FOR UPDATE',
+      'SELECT id, name FROM agents WHERE id = $1 AND account_id = $2 FOR UPDATE',
       [agentId, accountId],
     );
     if (!agent.rows[0]) throw new ApiError('not_found', 'Agent not found.');
+    if (agent.rows[0].name === CONSOLE_AGENT_NAME)
+      throw new ApiError('validation_error', RESERVED_AGENT_NAME_MESSAGE);
   } else {
     agentId = (
       await client.query(

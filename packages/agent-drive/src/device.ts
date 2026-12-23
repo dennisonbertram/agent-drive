@@ -89,7 +89,9 @@ export type DeviceLoginOptions = {
 };
 
 export function defaultAgentName() {
-  return `${machineName().slice(0, 64 - ' agent'.length)} agent`;
+  // The server reserves names that start with two underscores.
+  const machine = machineName().replace(/^\s*__+/, '');
+  return `${machine.slice(0, 64 - ' agent'.length)} agent`.trim();
 }
 
 function sameOrigin(a: string | undefined, b: string) {

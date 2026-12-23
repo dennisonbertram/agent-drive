@@ -230,5 +230,8 @@ describe('reserved agent names', () => {
     for (const name of ['a\u202eb', 'a\u200bb', 'a\u0085b', 'a\u0007b'])
       expect(hasDisguisingCharacters(name)).toBe(true);
     expect(hasDisguisingCharacters('Mac mini agent')).toBe(false);
+    for (const name of ['Build \u{1F469}\u200D\u{1F4BB}', '\u{1F469}\u{1F3FD}\u200D\u{1F4BB}'])
+      expect(hasDisguisingCharacters(name)).toBe(false);
+    expect(hasDisguisingCharacters('a\u200Db')).toBe(true);
   });
 });

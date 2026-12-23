@@ -1993,6 +1993,23 @@ describe('Phase 1 core API', () => {
     }
   });
 
+  it('refuses a key for the console agent', async () => {
+    const consoleAgent = await pool.query(
+      `INSERT INTO agents (account_id, name)
+       SELECT account_id, '__console__' FROM drives WHERE id = $1
+       ON CONFLICT (account_id, name) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
+      [driveId],
+    );
+    const issued = await request('/keys', manageToken, 'POST', {
+      agentId: consoleAgent.rows[0].id,
+      label: 'console',
+      driveIds: [driveId],
+      scopes: ['read'],
+    });
+    expect(issued.status).toBe(400);
+    expect((await json(issued)).error.message).toContain('reserved');
+  });
+
   it('lets a delegate key issue a narrower key for a new agent and refuses wider grants, existing names, and agentId', async () => {
     const agentId = (
       await json(await request('/agents', manageToken, 'POST', { name: `issuer-${randomUUID()}` }))
