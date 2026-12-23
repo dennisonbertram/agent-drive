@@ -117,7 +117,7 @@ export async function createShareLink(
     driveKey: string;
     expiry: ShareExpiry;
     /** The version the file list showed; the link is made for exactly this version. */
-    versionId?: string;
+    versionId?: string | undefined;
     /** Loads the drive's trace inbox record; only called for a version-2 envelope. */
     inbox?: (driveId: string) => Promise<TraceInboxRecord | null>;
     now?: number;

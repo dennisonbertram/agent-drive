@@ -133,7 +133,7 @@ export function ShareDialog({
   driveId: string;
   path: string;
   /** Version shown in the file list; empty when unknown. */
-  versionId?: string;
+  versionId?: string | undefined;
   driveKey: string;
   origin: string;
   request: Request;
