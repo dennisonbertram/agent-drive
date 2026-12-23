@@ -458,8 +458,11 @@ describe('import', () => {
     // write must abort rather than overwrite the new key and its binding.
     const gate = holdNextConfigRead();
     const importPromise = importCredentials(bundleText, 'file');
+    // The conflict check runs first under the lock, so the user sees the "different key"
+    // refusal; the older "changed while ... imported" abort remains for same-bytes races.
+    // Either way nothing may be written.
     const rejection = expect(importPromise).rejects.toThrow(
-      /changed while the bundle was being imported/u,
+      /already has a different key for drive|changed while the bundle was being imported/u,
     );
     await gate.read;
     await writeConfig({
@@ -478,16 +481,120 @@ describe('import', () => {
     expect(unchanged.apiUrl).toBe('https://a.test/api');
     expect(unchanged.driveKeys?.[IA]).toBe(racedKey);
     expect(unchanged.driveKeyOrigins?.[IA]).toBe('https://a.test');
-    // A retry re-reads fresh state: the bundle's different key for IA is then a coherent
-    // replacement, bound to the bundle's own API origin.
-    await expect(importCredentials(bundleText, 'file')).resolves.toMatchObject({
-      kind: 'bundle',
-      driveIds: [IA],
-    });
-    const retried = await readConfig();
-    expect(retried.driveKeys?.[IA]).toBe(bundleKey);
-    expect(retried.driveKeyOrigins?.[IA]).toBe('https://bundle-b.test');
+    // A retry re-reads fresh state, but the bundle's key still differs from the saved one, and
+    // a different saved key is never replaced: the retry is refused and nothing changes.
+    await expect(importCredentials(bundleText, 'file')).rejects.toThrow(
+      `This machine already has a different key for drive ${IA}. Nothing was changed.`,
+    );
+    const afterRetry = await readConfig();
+    expect(afterRetry.driveKeys?.[IA]).toBe(racedKey);
+    expect(afterRetry.apiKey).toBe('a-token');
+    expect(afterRetry.apiUrl).toBe('https://a.test/api');
   });
+
+  it('refuses a bundle whose key differs from the saved key, leaving the config untouched', async () => {
+    await setup();
+    const before = await readFile(configPath(), 'utf8');
+    await expect(
+      importCredentials(
+        encodeBundle({
+          v: 1,
+          apiUrl: 'https://other.test/api',
+          apiKey: 'stale-token',
+          driveKeys: { [D1.toUpperCase()]: generateDriveKey() },
+          driveKeyOrigins: {},
+        }),
+        'file',
+      ),
+    ).rejects.toThrow(
+      /This machine already has a different key for drive .*\. Nothing was changed\./u,
+    );
+    expect(await readFile(configPath(), 'utf8')).toBe(before);
+  });
+
+  it('accepts a bundle carrying the same key as the saved one', async () => {
+    const { key } = await setup();
+    await expect(
+      importCredentials(
+        encodeBundle({
+          v: 1,
+          apiUrl: 'https://x.test/api',
+          apiKey: 'new-token',
+          driveKeys: { [D1]: key },
+          driveKeyOrigins: { [D1]: 'https://x.test' },
+        }),
+        'file',
+      ),
+    ).resolves.toMatchObject({ kind: 'bundle', driveIds: [D1] });
+    const config = await readConfig();
+    expect(config.apiKey).toBe('new-token');
+    expect(config.driveKeys?.[D1]).toBe(key);
+  });
+
+  it('writes nothing when a bundle has one conflicting and one new drive', async () => {
+    await setup();
+    const before = await readFile(configPath(), 'utf8');
+    await expect(
+      importCredentials(
+        encodeBundle({
+          v: 1,
+          apiUrl: 'https://other.test/api',
+          apiKey: 'stale-token',
+          driveKeys: { [D2]: generateDriveKey(), [D1]: generateDriveKey() },
+          driveKeyOrigins: {},
+        }),
+        'file',
+      ),
+    ).rejects.toThrow(/already has a different key for drive .*Nothing was changed\./u);
+    expect(await readFile(configPath(), 'utf8')).toBe(before);
+  });
+
+  it.each(['recovery file', 'bundle'] as const)(
+    'replaces a wrong saved key by removing only its driveKeys entry, then importing a %s',
+    async (kind) => {
+      await setup();
+      const wrong = generateDriveKey();
+      const right = generateDriveKey();
+      // A wrong key with every record login/import leaves behind: origin, source, backup.
+      await writeFile(
+        configPath(),
+        JSON.stringify({
+          apiUrl: 'https://x.test/api',
+          apiKey: 'tok',
+          driveKeys: { [D1]: wrong },
+          driveKeyOrigins: { [D1]: 'https://old.test' },
+          driveKeySources: { [D1]: 'bundle' },
+          keyBackup: { [D1]: { at: '2026-01-01T00:00:00.000Z', method: 'clipboard' } },
+        }),
+      );
+      const text =
+        kind === 'bundle'
+          ? encodeBundle({
+              v: 1,
+              apiUrl: 'https://x.test/api',
+              apiKey: 'tok',
+              driveKeys: { [D1]: right },
+              driveKeyOrigins: { [D1]: 'https://x.test' },
+            })
+          : JSON.stringify({ format: 'agent-drive-key-v1', driveId: D1, key: right });
+      // Refused while the wrong key is saved; the error names the config file.
+      await expect(importCredentials(text, 'file')).rejects.toThrow(configPath());
+      // The documented manual path: copy the config, drop only this drive's driveKeys entry.
+      const raw = JSON.parse(await readFile(configPath(), 'utf8'));
+      await writeFile(`${configPath()}.copy`, JSON.stringify(raw));
+      delete raw.driveKeys[D1];
+      await writeFile(configPath(), JSON.stringify(raw));
+      await importCredentials(text, 'file');
+      const config = await readConfig();
+      expect(config.driveKeys?.[D1]).toBe(right);
+      expect(config.driveKeyOrigins?.[D1]).toBe('https://x.test');
+      expect(config.driveKeySources?.[D1]).toBe(kind === 'bundle' ? 'bundle' : 'recovery-file');
+      expect(config.keyBackup?.[D1]).toMatchObject({ method: 'file' });
+      expect(config.keyBackup?.[D1]?.at).not.toBe('2026-01-01T00:00:00.000Z');
+      const state = backupState({ [D1]: true }, D1, config, undefined, {} as NodeJS.ProcessEnv);
+      expect(state.missing).toEqual([]);
+    },
+  );
 
   it('imports a console recovery file and records where the key came from', async () => {
     const { dir } = await setup();

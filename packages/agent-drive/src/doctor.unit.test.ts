@@ -610,6 +610,11 @@ describe('agent-drive doctor', () => {
     const report = await runDoctor(mac.deps, { fix: true });
     expect(byId(report)['drive-key']).toMatchObject({ status: 'problem' });
     expect(byId(report)['drive-key']!.detail).toContain('cannot open');
+    // The advice is a manual path that works with the import's refusal: copy the config, drop
+    // this drive's driveKeys entry, then import the console recovery file.
+    expect(byId(report)['drive-key']!.fix).toContain(mac.deps.configPath);
+    expect(byId(report)['drive-key']!.fix).toContain('"driveKeys"');
+    expect(byId(report)['drive-key']!.fix).toContain('agent-drive credentials import --from FILE');
     expectNoSecrets(report, wrong);
   });
 

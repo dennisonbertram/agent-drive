@@ -92,7 +92,7 @@ Mounts & Live Workspaces:
                                         Register a named drive mount in mounts.json (offline)
   mounts list                           List registered mounts without starting any (JSON)
   mounts status [NAME]                  Show mountpoint filesystem state for all mounts or NAME (JSON)
-  mounts forget NAME                    Forget an offline live workspace registration (JSON)
+  mounts forget NAME                    Forget an offline saved mount (JSON)
   mounts wake NAME on|off               Change saved wake-on-first-access policy locally (JSON)
   mounts service install|status|remove NAME
                                         Manage login-time background mount service for NAME (JSON)
@@ -973,7 +973,7 @@ Subcommands:
   add      Register a named drive mount offline
   list     List all registered mounts (JSON)
   status   Inspect mountpoint filesystem state for all mounts or NAME (JSON)
-  forget   Remove an offline live workspace registration (JSON)
+  forget   Remove an offline saved mount (JSON)
   wake     Toggle wake-on-first-access policy (on|off) for a live workspace (JSON)
   service  Install, inspect, or remove a login background service for NAME (JSON)
 `,
@@ -1015,7 +1015,8 @@ Output: One line of JSON on stdout.
     'mounts forget',
     `Usage: agent-drive mounts forget NAME
 
-Forget an offline live workspace registration from mounts.json.
+Forget an offline saved drive mount or live workspace registration from mounts.json.
+It never touches drive data, remote files, or saved keys.
 Requires its login service to be removed and its mountpoint to be unmounted first.
 
 Output: One line of JSON ({ "forgotten": NAME }) on stdout.
