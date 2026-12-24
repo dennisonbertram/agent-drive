@@ -10,6 +10,7 @@ on:
 permissions:
   contents: write
   issues: write
+  actions: read
 
 concurrency:
   group: auto-promote-prod
@@ -26,7 +27,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          # workflow_run: the exact commit that passed Regression checks.
+          # workflow_dispatch: current main head (verified in the gate step).
+          ref: ${{ github.event.workflow_run.head_sha || 'main' }}
           fetch-depth: 0
 
       - uses: actions/setup-node@v4
@@ -39,23 +42,57 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           git fetch origin main prod
-          main_sha=$(git rev-parse origin/main)
+          origin_main_sha=$(git rev-parse origin/main)
           prod_sha=$(git rev-parse origin/prod)
+
+          # Promote exactly the commit that passed, never "whatever main is now".
+          case "$EVENT_NAME" in
+            workflow_run)
+              if ! printf '%s' "$RUN_HEAD_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+                echo "Refusing to promote: invalid workflow_run head_sha." >&2
+                exit 1
+              fi
+              main_sha=$(git rev-parse --verify "${RUN_HEAD_SHA}^{commit}")
+              ;;
+            workflow_dispatch)
+              main_sha="$origin_main_sha"
+              passed=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${main_sha}&event=push&branch=main&status=completed&per_page=100" --jq '[.workflow_runs[] | select(.conclusion == "success" and .head_sha == "'"$main_sha"'" and .event == "push" and .head_branch == "main")] | length')
+              if [ "${passed:-0}" -lt 1 ]; then
+                echo "Refusing to promote $main_sha: no successful, completed 'Regression checks' push run on main exists for this exact SHA (checks may be pending or failed)." >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Refusing to promote: unsupported event $EVENT_NAME." >&2
+              exit 1
+              ;;
+          esac
           echo "main_sha=$main_sha" >> "$GITHUB_OUTPUT"
 
-          if [ "$main_sha" = "$prod_sha" ]; then
-            echo "prod is already up to date with main ($main_sha)."
+          if ! git merge-base --is-ancestor "$main_sha" "$origin_main_sha"; then
+            echo "Refusing to promote: $main_sha is not an ancestor of (or equal to) origin/main ($origin_main_sha)." >&2
+            exit 1
+          fi
+
+          # Already in prod (equal, or a newer commit was promoted first): never move prod backwards.
+          if git merge-base --is-ancestor "$main_sha" "$prod_sha"; then
+            echo "prod ($prod_sha) already contains $main_sha; nothing to promote."
             echo "promoted=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           if ! git merge-base --is-ancestor "$prod_sha" "$main_sha"; then
-            echo "Refusing to promote: origin/prod ($prod_sha) is not an ancestor of origin/main ($main_sha)." >&2
+            echo "Refusing to promote: origin/prod ($prod_sha) is not an ancestor of $main_sha." >&2
             exit 1
           fi
+
+          # Run everything below (scripts, migrations, CLI version) from the commit being promoted.
+          git checkout --detach --quiet "$main_sha"
 
           notify_blocked() {
             local reason="$1"
@@ -77,7 +114,7 @@ jobs:
             exit 1
           }
 
-          migrations=$(git diff --name-only "$prod_sha..$main_sha" -- 'apps/web/drizzle/*.sql' || true)
+          migrations=$(git diff --name-only "$prod_sha..$main_sha" -- 'apps/web/drizzle/*.sql')
           if [ -n "$migrations" ]; then
             echo "Pending SQL migrations detected:"
             echo "$migrations"
@@ -122,9 +159,10 @@ jobs:
         if: steps.gate.outputs.promoted == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          PROMOTED_SHA: ${{ steps.gate.outputs.main_sha }}
         run: |
           set -euo pipefail
-          sha="${{ steps.gate.outputs.main_sha }}"
+          sha="$PROMOTED_SHA"
           for i in $(seq 1 20); do
             state=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/status" --jq '[.statuses[] | select(.context == "Vercel")] | .[0].state // "pending"')
             echo "Check $i/20: Vercel status for ${sha:0:7} = $state"

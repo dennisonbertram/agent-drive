@@ -134,8 +134,12 @@ test('CLI share links download, expire, revoke, and never send fragment keys', a
     await page.getByRole('button', { name: 'Download' }).click();
     await expect(page.getByTestId('share-error-share_revoked')).toBeVisible();
 
+    // A revoked link that lost its key still says it was revoked.
     await page.goto(`${baseURL}/s/${shareA.id}`);
-    await expect(page.getByTestId('share-error-missing-key')).toBeVisible();
+    await expect(page.getByTestId('share-error-share_revoked')).toBeVisible();
+    await expect(page.getByTestId('share-error-missing-key')).toHaveCount(0);
+    await page.goto(`${baseURL}/s/AAAAAAAAAAAAAAAAAAAAAA`);
+    await expect(page.getByTestId('share-error-not_found')).toBeVisible();
     await page.goto(`${baseURL}/s/AAAAAAAAAAAAAAAAAAAAAA#k=${fileKeyA}`);
     await expect(page.getByTestId('share-error-not_found')).toBeVisible();
 
@@ -168,8 +172,19 @@ test('CLI share links download, expire, revoke, and never send fragment keys', a
     expect((await readFile(downloadedPathB!)).equals(fileB)).toBe(true);
 
     // Recovery: key removed from the link -> paste field -> full link works.
+    const metadataRequests: string[] = [];
+    page.on('request', (request) => {
+      if (request.url().includes(`/api/shares/${shareB.id}`)) metadataRequests.push(request.url());
+    });
     await page.goto(`${baseURL}/s/${shareB.id}`);
     await expect(page.getByTestId('share-error-missing-key')).toBeVisible();
+    // An active keyless link reveals no name, size or download, and sent only the metadata request.
+    await expect(page.getByText('b.bin')).toHaveCount(0);
+    await expect(page.getByText('SIZE')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Download' })).toHaveCount(0);
+    expect(metadataRequests).toHaveLength(1);
+    expect(metadataRequests[0]).toContain('metadataOnly=1');
+    expect(metadataRequests.join()).not.toContain(fileKeyB);
     const paste = page.getByLabel('Paste the full share link');
     // A malformed percent-escape is a validation error, not a thrown URIError.
     await paste.fill('https://example.test/s/%ZZ#k=abc');
@@ -182,6 +197,8 @@ test('CLI share links download, expire, revoke, and never send fragment keys', a
     await page.getByRole('button', { name: 'Use link' }).click();
     await expect(page.getByRole('button', { name: 'Download' })).toBeVisible();
     expect(page.url()).toContain(`#k=${fileKeyB}`);
+    // Pasting the full link reuses the metadata already loaded: no second audited request.
+    expect(metadataRequests).toHaveLength(1);
     // A failed object download keeps the card and offers Try again.
     const s3Origin = new URL(process.env.S3_ENDPOINT ?? 'http://127.0.0.1:9000').origin;
     let aborted = false;

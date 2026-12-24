@@ -18,6 +18,7 @@ import {
   type RangeReaderOptions,
 } from './mount-range.js';
 import type { TraceInbox, TraceInboxRecord } from './trace-inbox.js';
+import { DriveKeyMismatchError, verifyDriveKey } from './drive-key-check.js';
 import type { SealedDriveKey } from './seal.js';
 import type { RateLimiter } from './rate-limit.js';
 
@@ -730,6 +731,61 @@ export class AgentDriveClient {
     return driveKeyFor(this.options.driveKey, driveId);
   }
 
+  private readonly keyChecks = new Map<string, Promise<boolean>>();
+
+  /**
+   * Returns the key to encrypt a write with, after proving it belongs to the drive using metadata
+   * already there (see drive-key-check.ts). Only a proven key is remembered, per drive and key:
+   * an empty drive may get its first file, or the caller its key replaced, before the next write.
+   * An API key without the read scope cannot check, and never will.
+   */
+  private async verifiedKeyFor(driveId: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const key = this.keyFor(driveId);
+    if (!key) return key; // encryption reports the missing key itself
+    const id = `${driveId}:${key}`;
+    let check = this.keyChecks.get(id);
+    if (!check) {
+      const started = verifyDriveKey((path) => this.request<unknown>(path), driveId, key).then(
+        (result) => {
+          if (result === 'mismatch') throw new DriveKeyMismatchError(driveId);
+          return result !== 'unverifiable';
+        },
+        (error: unknown) => {
+          if (error instanceof AgentDriveApiError && error.code === 'permission_denied')
+            return true;
+          throw error;
+        },
+      );
+      const forget = () => {
+        if (this.keyChecks.get(id) === started) this.keyChecks.delete(id);
+      };
+      started.then((settled) => {
+        if (!settled) forget();
+      }, forget);
+      this.keyChecks.set(id, started);
+      check = started;
+    }
+    if (!signal) {
+      await check;
+      return key;
+    }
+    // The check is shared with other writes, so a cancelled write stops waiting without ending it.
+    let onAbort = () => {};
+    try {
+      await Promise.race([
+        check,
+        new Promise<never>((_, reject) => {
+          onAbort = () => reject(signal.reason);
+          signal.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+    return key;
+  }
+
   async whoami() {
     return this.request<Whoami>('whoami');
   }
@@ -1164,8 +1220,9 @@ export class AgentDriveClient {
       throw new TypeError('allowTrashedCreate requires create-only mode.');
     }
     checkJobClaimGuard(options, path);
-    const encrypted = await encryptFile(plaintext, this.keyFor(driveId));
-    return this.putEncrypted(driveId, path, encrypted.ciphertext, encrypted.wrappedKey, options);
+    const key = await this.verifiedKeyFor(driveId, options.signal);
+    const encrypted = await encryptFile(plaintext, key);
+    return this.uploadEncrypted(driveId, path, encrypted.ciphertext, encrypted.wrappedKey, options);
   }
 
   /** Encrypt and upload a bounded stream through the normal intent, upload and commit flow. */
@@ -1183,7 +1240,8 @@ export class AgentDriveClient {
       throw new TypeError('allowTrashedCreate requires create-only mode.');
     }
     checkJobClaimGuard(options, path);
-    const encrypted = await encryptFileStream(plaintext, plaintextBytes, this.keyFor(driveId));
+    const key = await this.verifiedKeyFor(driveId, options.signal);
+    const encrypted = await encryptFileStream(plaintext, plaintextBytes, key);
     const body: Record<string, unknown> = {
       path,
       ciphertextSize: encrypted.ciphertextSize,
@@ -1304,7 +1362,10 @@ export class AgentDriveClient {
     return committed.version;
   }
 
-  /** Uploads bytes that were already encrypted with `encryptFile`. */
+  /**
+   * Uploads bytes that were already encrypted with `encryptFile`. If this client has the drive's
+   * key, the key must match the drive and open `wrappedKey`; otherwise nothing is uploaded.
+   */
   async putEncrypted(
     driveId: string,
     path: string,
@@ -1319,6 +1380,26 @@ export class AgentDriveClient {
       throw new TypeError('allowTrashedCreate requires create-only mode.');
     }
     checkJobClaimGuard(options, path);
+    const key = await this.verifiedKeyFor(driveId, options.signal);
+    // A trace-inbox envelope (v2) is sealed to the inbox, not to the drive key.
+    if (key && envelopeVersion(wrappedKey) === 1) {
+      await unwrapFileKey(wrappedKey, key).catch(() => {
+        throw new DriveCryptoError(
+          'decryption_failed',
+          `This file was encrypted with a different key than drive ${driveId} uses. Nothing was uploaded.`,
+        );
+      });
+    }
+    return this.uploadEncrypted(driveId, path, ciphertext, wrappedKey, options);
+  }
+
+  private async uploadEncrypted(
+    driveId: string,
+    path: string,
+    ciphertext: Uint8Array<ArrayBuffer>,
+    wrappedKey: string,
+    options: PutOptions,
+  ) {
     const body: Record<string, unknown> = {
       path,
       ciphertextSize: ciphertext.byteLength,

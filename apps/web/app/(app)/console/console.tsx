@@ -4665,6 +4665,7 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
               inbox={loadDriveInbox}
               driveId={selected}
               path={shareFile.path}
+              versionId={shareFile.version_id}
               driveKey={driveKeys[selected]}
               origin={origin}
               request={api}

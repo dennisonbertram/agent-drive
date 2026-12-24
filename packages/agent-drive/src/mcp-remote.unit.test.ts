@@ -6,6 +6,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it } from 'vitest';
 import { AgentDriveClient } from './client.js';
 import { createMcpServer } from './mcp.js';
+import { answerKeyCheck } from './test-key-check-fetch.js';
 
 // Hosted /mcp must never reach the server's disk or environment.
 async function connect(remote: boolean, fetch: typeof globalThis.fetch) {
@@ -14,7 +15,7 @@ async function connect(remote: boolean, fetch: typeof globalThis.fetch) {
       apiUrl: 'http://127.0.0.1:3000',
       apiKey: 'remote-test',
       driveKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
-      fetch,
+      fetch: answerKeyCheck(fetch),
     }),
     (driveId) => driveId ?? '11111111-1111-4111-8111-111111111111',
     { remote },

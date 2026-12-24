@@ -269,6 +269,19 @@ describe('mount registry storage', () => {
     ]);
   });
 
+  it('removes a drive entry only while unchanged, freeing its name and mountpoint', async () => {
+    const dir = await authorizedConfig();
+    const entry = await registerMount(input(dir, { name: 'research' }));
+    const changed = { ...entry, readOnly: !entry.readOnly };
+    await expect(unregisterLiveWorkspaceIfUnchanged(changed)).resolves.toBe(false);
+    await expect(readMountRegistry()).resolves.toHaveLength(1);
+    await expect(unregisterLiveWorkspaceIfUnchanged(entry)).resolves.toBe(true);
+    await expect(readMountRegistry()).resolves.toEqual([]);
+    await expect(registerMount(input(dir, { name: 'research' }))).resolves.toMatchObject({
+      name: 'research',
+    });
+  });
+
   it('changes wake policy under the registry lock without contacting Instabox', async () => {
     const dir = await isolatedConfig();
     await registerLiveWorkspace({

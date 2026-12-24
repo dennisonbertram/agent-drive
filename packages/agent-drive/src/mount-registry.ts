@@ -423,9 +423,36 @@ export async function registerMount(input: RegisterMountInput): Promise<DriveMou
   );
 }
 
-/** Remove only the exact live-workspace registration created by this connect attempt. */
+function sameRegistryEntry(a: MountRegistryEntry, b: MountRegistryEntry): boolean {
+  if (a.kind === 'live-workspace' && b.kind === 'live-workspace')
+    return (
+      a.name === b.name &&
+      a.registeredAt === b.registeredAt &&
+      a.mountpoint === b.mountpoint &&
+      a.sandboxId === b.sandboxId &&
+      a.root === b.root &&
+      a.readOnly === b.readOnly &&
+      a.wakeOnAccess === b.wakeOnAccess
+    );
+  if (a.kind === 'drive' && b.kind === 'drive')
+    return (
+      a.name === b.name &&
+      a.registeredAt === b.registeredAt &&
+      a.mountpoint === b.mountpoint &&
+      a.driveId === b.driveId &&
+      a.apiUrl === b.apiUrl &&
+      a.sandboxId === b.sandboxId &&
+      a.readOnly === b.readOnly
+    );
+  return false;
+}
+
+/**
+ * Remove only the exact registration (drive or live workspace) the caller read, so a concurrent
+ * change is never removed. It touches the registry file only, never drive data or saved keys.
+ */
 export async function unregisterLiveWorkspaceIfUnchanged(
-  entry: LiveWorkspaceRegistryEntry,
+  entry: MountRegistryEntry,
 ): Promise<boolean> {
   const path = mountRegistryPath();
   assertRegistryPathSafe(path);
@@ -433,17 +460,7 @@ export async function unregisterLiveWorkspaceIfUnchanged(
     `${path}.lock.sqlite`,
     async () => {
       const mounts = await readRegistryFile(path);
-      const index = mounts.findIndex(
-        (current) =>
-          current.kind === 'live-workspace' &&
-          current.name === entry.name &&
-          current.registeredAt === entry.registeredAt &&
-          current.mountpoint === entry.mountpoint &&
-          current.sandboxId === entry.sandboxId &&
-          current.root === entry.root &&
-          current.readOnly === entry.readOnly &&
-          current.wakeOnAccess === entry.wakeOnAccess,
-      );
+      const index = mounts.findIndex((current) => sameRegistryEntry(current, entry));
       if (index < 0) return false;
       const next = [...mounts];
       next.splice(index, 1);

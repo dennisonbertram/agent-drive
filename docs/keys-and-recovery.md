@@ -87,3 +87,7 @@ What revoking does not do:
 - Revoking an API key does not remove a copy of the key from a backup bundle. The bundle's API key stops working, but the drive key in it stays valid.
 
 Agent Drive has no command or console action that rotates a drive key. [Encryption format](crypto.md) says a future rotation format has to be versioned. To move to a new drive key today, create a new drive, download each file from the old drive with `agent-drive get --output` and upload it to the new drive with `agent-drive put`, then delete the old drive. Deleting is queued, not immediate. See [Threat model](threat-model.md).
+
+## Writes check the key first
+
+Before its first encrypted write to a drive, the CLI, SDK and MCP server check your drive key against what the drive already holds: the key must open one of a few live files' wrapped keys, or the drive's trace inbox key. A key that belongs to another drive is refused before anything is uploaded, so nothing is committed under a key you cannot read back with. The check uses metadata only, runs once per drive and process, and is skipped for an empty drive or an API key without read access. If it fails, check `AGENT_DRIVE_KEY`, `AGENT_DRIVE_KEY_<DRIVE_ID>`, `--key-file` or the saved key.

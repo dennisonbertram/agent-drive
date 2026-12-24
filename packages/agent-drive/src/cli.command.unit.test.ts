@@ -1,11 +1,12 @@
 import { createRequire } from 'node:module';
+import { answerKeyCheck, isKeyCheckRequest } from './test-key-check-fetch.js';
 import { randomUUID, webcrypto } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { generateDriveKey } from './crypto.js';
+import { encryptFile, generateDriveKey } from './crypto.js';
 import { readConfig, writeConfig, type DriveKeySource } from './config.js';
 import { encodeBundle, issueCredentials } from './credentials.js';
 import { unsealDriveKey, type SealedDriveKey } from './seal.js';
@@ -16,7 +17,10 @@ const A = '11111111-1111-4111-8111-111111111111';
 const B = '22222222-2222-4222-8222-222222222222';
 const ACCOUNT_KEY_ID = '33333333-3333-4333-8333-333333333333';
 const dirs: string[] = [];
+// Lets a test serve the client's pre-write drive-key check itself instead of the empty-drive stub.
+let liveKeyCheck = false;
 afterEach(async () => {
+  liveKeyCheck = false;
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -93,6 +97,8 @@ async function cli(
     'fetch',
     vi.fn(async (url: URL | string, init?: RequestInit) => {
       const parsed = new URL(String(url));
+      if (!liveKeyCheck && isKeyCheckRequest(parsed))
+        return answerKeyCheck(async () => new Response())(parsed);
       const api = parsed.pathname.startsWith('/api/v1/');
       const path = api ? parsed.pathname.replace('/api/v1/', '') : `storage${parsed.pathname}`;
       paths.push(path);
@@ -1705,6 +1711,10 @@ describe('credential origin binding at the command level', () => {
   });
 });
 
+// A bundle import never replaces a different key already saved for a drive, so these sealing
+// tests start with no saved key for the drive the imported bundle carries.
+const noSavedKeys: Saved = { keys: {}, origins: {} };
+
 describe('automatic sealing follows the connection saved by the command', () => {
   it('seals same-origin environment-only keys with the saved connection', async () => {
     const savedKey = generateDriveKey();
@@ -1724,12 +1734,17 @@ describe('automatic sealing follows the connection saved by the command', () => 
       driveKeyOrigins: { [B]: 'https://production.test' },
     });
     const account = await accountKeyPair();
-    const r = await cli(['credentials', 'import', '--from', file], one, sealApi(account, [A, B]), {
-      AGENT_DRIVE_API_URL: 'https://staging.test/api',
-      AGENT_DRIVE_API_KEY: 'staging-token',
-      AGENT_DRIVE_CREDENTIALS: environment,
-      AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT: accountKeyFingerprint(account.publicKey),
-    });
+    const r = await cli(
+      ['credentials', 'import', '--from', file],
+      noSavedKeys,
+      sealApi(account, [A, B]),
+      {
+        AGENT_DRIVE_API_URL: 'https://staging.test/api',
+        AGENT_DRIVE_API_KEY: 'staging-token',
+        AGENT_DRIVE_CREDENTIALS: environment,
+        AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT: accountKeyFingerprint(account.publicKey),
+      },
+    );
 
     expect(r.out).toContain('imported 1 drive key');
     expect(r.exitCode).toBeUndefined();
@@ -1757,16 +1772,21 @@ describe('automatic sealing follows the connection saved by the command', () => 
       driveKeyOrigins: { [A]: 'https://production.test' },
     });
     const account = await accountKeyPair();
-    const r = await cli(['credentials', 'import', '--from', file], one, sealApi(account, [A]), {
-      AGENT_DRIVE_CREDENTIALS: encodeBundle({
-        v: 1,
-        apiUrl: 'https://production.test/api',
-        apiKey: 'bundle-token',
-        driveKeys: { [A]: envKey },
-        driveKeyOrigins: { [A]: 'https://production.test' },
-      }),
-      AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT: accountKeyFingerprint(account.publicKey),
-    });
+    const r = await cli(
+      ['credentials', 'import', '--from', file],
+      noSavedKeys,
+      sealApi(account, [A]),
+      {
+        AGENT_DRIVE_CREDENTIALS: encodeBundle({
+          v: 1,
+          apiUrl: 'https://production.test/api',
+          apiKey: 'bundle-token',
+          driveKeys: { [A]: envKey },
+          driveKeyOrigins: { [A]: 'https://production.test' },
+        }),
+        AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT: accountKeyFingerprint(account.publicKey),
+      },
+    );
 
     const opened = await openedSlots(r.calls, account);
     expect(opened.get(A)).toBe(savedKey);
@@ -1784,16 +1804,21 @@ describe('automatic sealing follows the connection saved by the command', () => 
       driveKeyOrigins: { [A]: 'https://production.test' },
     });
     const account = await accountKeyPair();
-    const r = await cli(['credentials', 'import', '--from', file], one, sealApi(account, [A, B]), {
-      AGENT_DRIVE_CREDENTIALS: encodeBundle({
-        v: 1,
-        apiUrl: 'https://production.test/api',
-        apiKey: 'bundle-token',
-        driveKeys: { [B]: foreignKey },
-        driveKeyOrigins: { [B]: 'https://foreign.test' },
-      }),
-      AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT: accountKeyFingerprint(account.publicKey),
-    });
+    const r = await cli(
+      ['credentials', 'import', '--from', file],
+      noSavedKeys,
+      sealApi(account, [A, B]),
+      {
+        AGENT_DRIVE_CREDENTIALS: encodeBundle({
+          v: 1,
+          apiUrl: 'https://production.test/api',
+          apiKey: 'bundle-token',
+          driveKeys: { [B]: foreignKey },
+          driveKeyOrigins: { [B]: 'https://foreign.test' },
+        }),
+        AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT: accountKeyFingerprint(account.publicKey),
+      },
+    );
 
     expect(new Set(r.calls.map((call) => call.origin)).size).toBe(1);
     expect(new Set(r.calls.map((call) => call.authorization))).toEqual(
@@ -1814,10 +1839,15 @@ describe('automatic sealing follows the connection saved by the command', () => 
       driveKeyOrigins: { [A]: 'https://production.test' },
     });
     const account = await accountKeyPair();
-    const r = await cli(['credentials', 'import', '--from', file], one, sealApi(account, [A]), {
-      AGENT_DRIVE_CREDENTIALS: 'not-a-valid-bundle',
-      AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT: accountKeyFingerprint(account.publicKey),
-    });
+    const r = await cli(
+      ['credentials', 'import', '--from', file],
+      noSavedKeys,
+      sealApi(account, [A]),
+      {
+        AGENT_DRIVE_CREDENTIALS: 'not-a-valid-bundle',
+        AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT: accountKeyFingerprint(account.publicKey),
+      },
+    );
 
     expect(r.out).toContain('imported 1 drive key');
     expect(r.exitCode).toBeUndefined();
@@ -1841,7 +1871,7 @@ describe('automatic sealing follows the connection saved by the command', () => 
     );
     const r = await cli(
       ['credentials', 'import', '--from', path],
-      one,
+      noSavedKeys,
       (endpoint) =>
         endpoint === 'drives'
           ? { items: [{ id: A, name: 'Research', agentOnly: false }], nextCursor: null }
@@ -2964,5 +2994,40 @@ describe('offline folders', () => {
       vi.doUnmock('./mount-mac.js');
       vi.resetModules();
     }
+  });
+});
+
+describe('a drive key that does not belong to the drive', () => {
+  const answer = async () => {
+    const { wrappedKey } = await encryptFile(new Uint8Array([1]), generateDriveKey());
+    return (path: string, _init?: RequestInit, search?: string) =>
+      path === `drives/${A}/search` && search === '?limit=5'
+        ? { items: [{ wrappedKey }], nextCursor: null }
+        : {};
+  };
+  const savedKey = one.keys[A] as string;
+
+  it('put prints the mismatch, exits 1 and requests no upload intent', async () => {
+    liveKeyCheck = true;
+    const input = Readable.from([Buffer.from('x')]);
+    vi.spyOn(process.stdin, Symbol.asyncIterator).mockReturnValue(input[Symbol.asyncIterator]());
+    const r = await cli(['put', '-', '/x.md', '--drive', A], one, await answer());
+    expect(r.err).toContain('does not match');
+    expect(r.err).toContain('Nothing was uploaded');
+    expect(r.exitCode).toBe(1);
+    expect(r.paths.some((p) => p.endsWith('/put') || p.startsWith('storage'))).toBe(false);
+    expect(r.err + r.out).not.toContain(savedKey);
+  });
+
+  it('backup prints the mismatch, exits 1 and requests no upload intent', async () => {
+    liveKeyCheck = true;
+    const dir = await mkdtemp(join(tmpdir(), 'agent-drive-bk-'));
+    dirs.push(dir);
+    await writeFile(join(dir, 'f.txt'), 'x');
+    const r = await cli(['backup', dir, '--drive', A, '--yes'], one, await answer());
+    expect(r.err).toContain('does not match');
+    expect(r.exitCode).toBe(1);
+    expect(r.paths.some((p) => p.endsWith('/put') || p.startsWith('storage'))).toBe(false);
+    expect(r.err + r.out).not.toContain(savedKey);
   });
 });

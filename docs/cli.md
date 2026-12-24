@@ -102,7 +102,7 @@ Drive commands accept an optional `--drive ID`. If you leave it out, the CLI use
 | `mounts add`          | Register a named local drive mount offline.                  | [Live workspace mounts](#live-workspace-mounts)              |
 | `mounts list`         | List saved local mount definitions.                          | [Live workspace mounts](#live-workspace-mounts)              |
 | `mounts status`       | Inspect a saved mountpoint.                                  | [Live workspace mounts](#live-workspace-mounts)              |
-| `mounts forget`       | Forget an offline live workspace registration.               | [Live workspace mounts](#live-workspace-mounts)              |
+| `mounts forget`       | Forget an offline saved mount.                               | [Live workspace mounts](#live-workspace-mounts)              |
 | `mounts wake`         | Change a saved live workspace's wake policy.                 | [Live workspace mounts](#live-workspace-mounts)              |
 | `mounts service`      | Install, check or remove login startup for a named mount.    | [Live workspace mounts](#live-workspace-mounts)              |
 | `jobs init`           | Create the jobs guide in a drive.                            | [Mounted jobs](#mounted-jobs)                                |
@@ -244,8 +244,8 @@ agent-drive mounts service remove coordinator
 ```
 
 After stopping the foreground mount and removing any login service, use
-`agent-drive mounts forget NAME` to forget its local definition. It does not change the sandbox or
-files in it. The command refuses to forget a mount while its service or mountpoint may still be
+`agent-drive mounts forget NAME` to forget its local definition, whether it is a drive mount from `mounts add` or a live
+workspace. It does not change the drive, the sandbox, their files, or saved keys. The command refuses to forget a mount while its service or mountpoint may still be
 active.
 
 `--persist` installs and activates the named login service. You can also install it after connecting
@@ -767,7 +767,7 @@ Needs the `delegate` scope. Creates a new agent named `NAME` with its own API ke
 ### credentials confirm, import and status
 
 - `confirm [--method stdout]` records that a `--stdout` or clipboard export was stored. `--method` accepts `stdout` or `file`.
-- `import [--from PATH]` merges a credentials bundle (`adcred1.…`) or a console recovery file (`agent-drive-<drive id>.key.json`) from a file — or from stdin if `--from` is omitted — into the config, and marks its drives as backed up. A recovery file is how a drive set up in the browser is given to a CLI: `agent-drive credentials import --from agent-drive-<drive id>.key.json`, then `agent-drive login`; the approval page says the agent already has the key for that drive and connects it, with no new drive. The import binds the key to the API the CLI uses at that moment, refuses to replace a different saved key for the same drive (`This machine already has a different key for drive <id>. Nothing was changed.`), and with no API credentials yet still saves the key and prints that next step. Anything else fails with `Not a recovery file (agent-drive-….key.json) or credentials bundle (adcred1.…).`
+- `import [--from PATH]` merges a credentials bundle (`adcred1.…`) or a console recovery file (`agent-drive-<drive id>.key.json`) from a file — or from stdin if `--from` is omitted — into the config, and marks its drives as backed up. A recovery file is how a drive set up in the browser is given to a CLI: `agent-drive credentials import --from agent-drive-<drive id>.key.json`, then `agent-drive login`; the approval page says the agent already has the key for that drive and connects it, with no new drive. The import binds the key to the API the CLI uses at that moment, refuses to replace a different saved key for the same drive, whether it comes from a recovery file or a bundle, and then writes nothing (`This machine already has a different key for drive <id>. Nothing was changed.`), and with no API credentials yet still saves the key and prints that next step. Anything else fails with `Not a recovery file (agent-drive-….key.json) or credentials bundle (adcred1.…).`
 - `status` prints JSON that shows, for each drive key, whether and when it was backed up, and `keyFrom` for a key that came from a recovery file, a credentials bundle, another agent, or the environment.
 
 ### grant

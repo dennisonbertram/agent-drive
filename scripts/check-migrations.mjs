@@ -10,7 +10,36 @@ const defaultDir = join(root, 'apps/web/drizzle');
 const ENFORCE_FROM_NUMBER = 34;
 
 function stripSqlComments(sql) {
-  return sql.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/--[^\n]*/g, ' ');
+  return sql.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/--[^\n\r]*/g, ' ');
+}
+
+// Automatic promotion runs migrations while the old app still serves traffic, so it accepts only
+// statements known to add things. Anything else, including SQL this cannot read, needs a person.
+function nonAdditiveStatements(sql) {
+  let body = sql.replace(/'(?:[^']|'')*'|"[^"]*"|--[^\n\r]*|\/\*[\s\S]*?\*\//g, (token) =>
+    /^['"]/.test(token) ? ' x ' : ' ',
+  );
+  if (/['"\\$]/.test(body) || /\\/.test(sql)) return ['SQL that cannot be checked automatically'];
+  while (/\([^()]*\)/.test(body)) body = body.replace(/\([^()]*\)/g, ' ');
+  return body
+    .split(';')
+    .map((statement) => statement.replace(/\s+/g, ' ').trim())
+    .filter((statement) => {
+      if (!statement || /^SET (LOCAL )?lock_timeout\b/i.test(statement)) return false;
+      if (/^CREATE (TABLE|(UNIQUE )?INDEX)\b/i.test(statement)) return false;
+      const actions = /^ALTER TABLE (?:IF EXISTS )?(?:ONLY )?\w+(?: ?\. ?\w+)? (.+)$/i.exec(
+        statement,
+      );
+      return !actions?.[1].split(',').every((raw) => {
+        const action = raw.trim();
+        if (/^ADD CONSTRAINT\b/i.test(action)) return true;
+        // The old app does not fill a new required column, so it needs a default.
+        return (
+          /^ADD COLUMN\b/i.test(action) &&
+          (!/\bNOT NULL\b/i.test(action) || /\bDEFAULT\b/i.test(action))
+        );
+      });
+    });
 }
 
 export function checkMigrationSql(filename, sql, { strictAdditive = false } = {}) {
@@ -32,6 +61,11 @@ export function checkMigrationSql(filename, sql, { strictAdditive = false } = {}
         `${filename}: destructive DDL (${name}) requires an explicit '-- allow-destructive-migration: <reason>' comment and human review.`,
       );
     }
+  }
+
+  if (strictAdditive && errors.length === 0) {
+    for (const statement of nonAdditiveStatements(sql))
+      errors.push(`${filename}: not a known additive statement: ${statement.slice(0, 80)}`);
   }
 
   const takesTableLock =

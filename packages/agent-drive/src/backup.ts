@@ -17,6 +17,7 @@ import { basename, dirname, join, matchesGlob, relative, resolve, sep } from 'no
 import { promisify } from 'node:util';
 import { configPath } from './config.js';
 import type { AgentDriveClient } from './client.js';
+import { DriveKeyMismatchError } from './drive-key-check.js';
 import { ensurePrivateStateDirectory, putStreamAfterPriming } from './sync.js';
 
 const execFileAsync = promisify(execFile);
@@ -401,7 +402,10 @@ export async function backupDirectory(
         });
     };
 
+    // A key that does not belong to the drive fails every upload: stop the run and surface it.
+    let keyMismatch: DriveKeyMismatchError | undefined;
     const processFile = async (file: ScannedFile, upload: boolean) => {
+      if (keyMismatch) return;
       const remote = `${remotePrefix}/${file.relativePath}`;
       try {
         if (file.info.size > MAX_BYTES) throw new Error('file exceeds the 5 GiB limit');
@@ -438,6 +442,10 @@ export async function backupDirectory(
         saveSoon();
       } catch (error) {
         result.failed++;
+        if (error instanceof DriveKeyMismatchError) {
+          keyMismatch ??= error;
+          return;
+        }
         options.log?.(`failed ${remote}: ${error instanceof Error ? error.message : 'error'}`);
       }
     };
@@ -490,6 +498,7 @@ export async function backupDirectory(
     } finally {
       clearInterval(timer);
     }
+    if (keyMismatch) throw keyMismatch;
     return result;
   } finally {
     clearInterval(refreshLock);
