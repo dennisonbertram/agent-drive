@@ -221,7 +221,9 @@ export default function ShareClient({ id }: { id: string }) {
     if (fragment === null) return;
     const previous = lastKey.current;
     lastKey.current = fileKey;
-    if (previous === undefined || previous === fileKey || fileKey === pastedKey.current) return;
+    const pasted = pastedKey.current;
+    pastedKey.current = null;
+    if (previous === undefined || previous === fileKey || fileKey === pasted) return;
     setError(null);
     setErrorCode('');
     setAttempt((n) => n + 1);

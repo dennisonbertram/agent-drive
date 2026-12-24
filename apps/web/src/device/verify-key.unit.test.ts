@@ -58,7 +58,7 @@ describe('verifyDriveKey', () => {
         items: [{ wrappedKey: 'corrupt-envelope' }],
         nextCursor: cursor,
       },
-      [`drives/${DRIVE}/search?limit=5&cursor=${cursor}`]: {
+      [`drives/${DRIVE}/search?limit=100&cursor=${cursor}`]: {
         items: [{ wrappedKey: envelope }],
         nextCursor: null,
       },
@@ -67,7 +67,7 @@ describe('verifyDriveKey', () => {
     expect(await verifyDriveKey(r.fn, DRIVE, driveKey)).toBe('file');
     expect(r.seen).toEqual([
       `drives/${DRIVE}/search?limit=5`,
-      `drives/${DRIVE}/search?limit=5&cursor=${cursor}`,
+      `drives/${DRIVE}/search?limit=100&cursor=${cursor}`,
     ]);
   });
 
@@ -93,21 +93,32 @@ describe('verifyDriveKey', () => {
     await expect(verifyDriveKey(r.fn, DRIVE, driveKey)).rejects.toThrow('unexpected request');
   });
 
-  it('bounds metadata sampling to two pages', async () => {
+  it('accepts the right key when many files under a wrong key sort first', async () => {
+    const wrong = (await encryptFile(new Uint8Array([9]), otherKey)).wrappedKey;
     const r = request({
-      [`drives/${DRIVE}/search?limit=5`]: { items: [], nextCursor: 'page-2' },
-      [`drives/${DRIVE}/search?limit=5&cursor=page-2`]: {
-        items: [],
-        nextCursor: 'page-3',
+      [`drives/${DRIVE}/search?limit=5`]: {
+        items: Array.from({ length: 5 }, () => ({ wrappedKey: wrong })),
+        nextCursor: 'more',
       },
-      [`drives/${DRIVE}/trace-inbox`]: { inbox: null },
+      [`drives/${DRIVE}/search?limit=100&cursor=more`]: {
+        items: [
+          ...Array.from({ length: 20 }, () => ({ wrappedKey: wrong })),
+          { wrappedKey: envelope },
+        ],
+        nextCursor: null,
+      },
     });
-    expect(await verifyDriveKey(r.fn, DRIVE, driveKey)).toBe('unverifiable');
-    expect(r.seen).toEqual([
-      `drives/${DRIVE}/search?limit=5`,
-      `drives/${DRIVE}/search?limit=5&cursor=page-2`,
-      `drives/${DRIVE}/trace-inbox`,
-    ]);
+    expect(await verifyDriveKey(r.fn, DRIVE, driveKey)).toBe('file');
+  });
+
+  it('bounds the metadata scan', async () => {
+    const seen: string[] = [];
+    const endless = async (path: string) => {
+      seen.push(path);
+      return path.endsWith('/trace-inbox') ? { inbox: null } : { items: [], nextCursor: 'next' };
+    };
+    expect(await verifyDriveKey(endless, DRIVE, driveKey)).toBe('unverifiable');
+    expect(seen).toHaveLength(12);
   });
 
   it('opens a v2 envelope through the drive’s trace inbox', async () => {

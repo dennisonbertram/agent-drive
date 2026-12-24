@@ -64,7 +64,8 @@ function setup(prodAt: 'base' | 'B') {
   mkdirSync(bin);
   for (const [name, body] of Object.entries({
     npm: 'exit 0',
-    gh: 'echo "${STUB_PASSED:-0}"',
+    // Only a query for this exact commit's push run on main finds a passed run.
+    gh: 'case "$*" in *"$STUB_PASSED_SHA"*) echo 1 ;; *) echo 0 ;; esac',
   })) {
     writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
     chmodSync(join(bin, name), 0o755);
@@ -110,7 +111,7 @@ describe('auto-promote-prod gate', () => {
 
   it('workflow_dispatch refuses a main SHA without a passed Regression checks run', () => {
     const s = setup('base');
-    const r = run(s, { EVENT_NAME: 'workflow_dispatch', STUB_PASSED: '0' }, s.b);
+    const r = run(s, { EVENT_NAME: 'workflow_dispatch', STUB_PASSED_SHA: s.a }, s.b);
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain(s.b);
     expect(r.prod).not.toBe(s.b);
@@ -118,7 +119,7 @@ describe('auto-promote-prod gate', () => {
 
   it('workflow_dispatch promotes main head when its checks passed', () => {
     const s = setup('base');
-    const r = run(s, { EVENT_NAME: 'workflow_dispatch', STUB_PASSED: '1' }, s.b);
+    const r = run(s, { EVENT_NAME: 'workflow_dispatch', STUB_PASSED_SHA: s.b }, s.b);
     expect(r.status, r.stderr).toBe(0);
     expect(r.prod).toBe(s.b);
   });

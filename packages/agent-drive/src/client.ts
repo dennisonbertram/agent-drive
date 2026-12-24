@@ -731,34 +731,59 @@ export class AgentDriveClient {
     return driveKeyFor(this.options.driveKey, driveId);
   }
 
-  private readonly keyChecks = new Map<string, Promise<void>>();
+  private readonly keyChecks = new Map<string, Promise<boolean>>();
 
   /**
-   * Before the first encrypted write to a drive, proves the key belongs to it using metadata
-   * already in the drive (see drive-key-check.ts). One check per client and drive; concurrent
-   * first writes share it and a failed check is dropped so the next write checks again.
-   * A drive with no evidence, or an API key that may not read (403), cannot be checked.
+   * Returns the key to encrypt a write with, after proving it belongs to the drive using metadata
+   * already there (see drive-key-check.ts). Only a proven key is remembered, per drive and key:
+   * an empty drive may get its first file, or the caller its key replaced, before the next write.
+   * An API key without the read scope cannot check, and never will.
    */
-  private ensureKeyMatchesDrive(driveId: string): Promise<void> {
+  private async verifiedKeyFor(driveId: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const key = this.keyFor(driveId);
-    if (!key) return Promise.resolve(); // encryption reports the missing key itself
-    const cached = this.keyChecks.get(driveId);
-    if (cached) return cached;
-    const check = (async () => {
-      let result;
-      try {
-        result = await verifyDriveKey((path) => this.request<unknown>(path), driveId, key);
-      } catch (error) {
-        if (error instanceof AgentDriveApiError && error.status === 403) return;
-        throw error;
-      }
-      if (result === 'mismatch') throw new DriveKeyMismatchError(driveId);
-    })();
-    this.keyChecks.set(driveId, check);
-    check.catch(() => {
-      if (this.keyChecks.get(driveId) === check) this.keyChecks.delete(driveId);
-    });
-    return check;
+    if (!key) return key; // encryption reports the missing key itself
+    const id = `${driveId}:${key}`;
+    let check = this.keyChecks.get(id);
+    if (!check) {
+      const started = verifyDriveKey((path) => this.request<unknown>(path), driveId, key).then(
+        (result) => {
+          if (result === 'mismatch') throw new DriveKeyMismatchError(driveId);
+          return result !== 'unverifiable';
+        },
+        (error: unknown) => {
+          if (error instanceof AgentDriveApiError && error.code === 'permission_denied')
+            return true;
+          throw error;
+        },
+      );
+      const forget = () => {
+        if (this.keyChecks.get(id) === started) this.keyChecks.delete(id);
+      };
+      started.then((settled) => {
+        if (!settled) forget();
+      }, forget);
+      this.keyChecks.set(id, started);
+      check = started;
+    }
+    if (!signal) {
+      await check;
+      return key;
+    }
+    // The check is shared with other writes, so a cancelled write stops waiting without ending it.
+    let onAbort = () => {};
+    try {
+      await Promise.race([
+        check,
+        new Promise<never>((_, reject) => {
+          onAbort = () => reject(signal.reason);
+          signal.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+    return key;
   }
 
   async whoami() {
@@ -1195,9 +1220,9 @@ export class AgentDriveClient {
       throw new TypeError('allowTrashedCreate requires create-only mode.');
     }
     checkJobClaimGuard(options, path);
-    await this.ensureKeyMatchesDrive(driveId);
-    const encrypted = await encryptFile(plaintext, this.keyFor(driveId));
-    return this.putEncrypted(driveId, path, encrypted.ciphertext, encrypted.wrappedKey, options);
+    const key = await this.verifiedKeyFor(driveId, options.signal);
+    const encrypted = await encryptFile(plaintext, key);
+    return this.uploadEncrypted(driveId, path, encrypted.ciphertext, encrypted.wrappedKey, options);
   }
 
   /** Encrypt and upload a bounded stream through the normal intent, upload and commit flow. */
@@ -1215,8 +1240,8 @@ export class AgentDriveClient {
       throw new TypeError('allowTrashedCreate requires create-only mode.');
     }
     checkJobClaimGuard(options, path);
-    await this.ensureKeyMatchesDrive(driveId);
-    const encrypted = await encryptFileStream(plaintext, plaintextBytes, this.keyFor(driveId));
+    const key = await this.verifiedKeyFor(driveId, options.signal);
+    const encrypted = await encryptFileStream(plaintext, plaintextBytes, key);
     const body: Record<string, unknown> = {
       path,
       ciphertextSize: encrypted.ciphertextSize,
@@ -1338,9 +1363,8 @@ export class AgentDriveClient {
   }
 
   /**
-   * Uploads bytes that were already encrypted with `encryptFile`. No drive-key check here: the
-   * caller encrypted elsewhere and this method never touches the drive key. Its one internal
-   * caller, the capture spool, seals each file key to the drive's trace inbox public key.
+   * Uploads bytes that were already encrypted with `encryptFile`. If this client has the drive's
+   * key, the key must match the drive and open `wrappedKey`; otherwise nothing is uploaded.
    */
   async putEncrypted(
     driveId: string,
@@ -1356,6 +1380,25 @@ export class AgentDriveClient {
       throw new TypeError('allowTrashedCreate requires create-only mode.');
     }
     checkJobClaimGuard(options, path);
+    const key = await this.verifiedKeyFor(driveId, options.signal);
+    if (key) {
+      await unwrapFileKey(wrappedKey, key).catch(() => {
+        throw new DriveCryptoError(
+          'decryption_failed',
+          `This file was encrypted with a different key than drive ${driveId} uses. Nothing was uploaded.`,
+        );
+      });
+    }
+    return this.uploadEncrypted(driveId, path, ciphertext, wrappedKey, options);
+  }
+
+  private async uploadEncrypted(
+    driveId: string,
+    path: string,
+    ciphertext: Uint8Array<ArrayBuffer>,
+    wrappedKey: string,
+    options: PutOptions,
+  ) {
     const body: Record<string, unknown> = {
       path,
       ciphertextSize: ciphertext.byteLength,

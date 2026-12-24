@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { checkMigrationsDir, checkMigrationSql } from '../scripts/check-migrations.mjs';
 
@@ -38,6 +40,25 @@ describe('check-migrations', () => {
       CREATE TABLE "example" ("id" uuid PRIMARY KEY);
     `;
     expect(checkMigrationSql('0035_comment_only.sql', sql)).toEqual([]);
+  });
+
+  it.each([
+    'DELETE FROM "files";',
+    'UPDATE "files" SET "path" = NULL;',
+    'ALTER TABLE "files" RENAME COLUMN "path" TO "name";',
+    'ALTER TABLE "files" ADD COLUMN "a" numeric(4,2), DROP CONSTRAINT "files_pk";',
+    'ALTER TABLE "files" ADD COLUMN "a" text NOT NULL;',
+    `ALTER TABLE "files" ADD COLUMN "a" text DEFAULT '--'; DELETE FROM "files";`,
+    'DO $$ BEGIN DELETE FROM files; END $$;',
+  ])('strict mode refuses %s', (statement) => {
+    const sql = `SET LOCAL lock_timeout = '5s';\n${statement}`;
+    expect(checkMigrationSql('0037_x.sql', sql, { strictAdditive: true })).toHaveLength(1);
+  });
+
+  it('strict mode accepts the additive 0036 migration', () => {
+    const name = '0036_billing_alerts_leases_and_indexes.sql';
+    const sql = readFileSync(join(__dirname, '../apps/web/drizzle', name), 'utf8');
+    expect(checkMigrationSql(name, sql, { strictAdditive: true })).toEqual([]);
   });
 
   it('passes on the repository migrations directory', () => {

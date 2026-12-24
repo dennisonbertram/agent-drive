@@ -3,6 +3,8 @@ import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/p
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { AgentDriveApiError, type PutOptions } from './client.js';
 import { configPath } from './config.js';
+import { DriveCryptoError } from './crypto.js';
+import { DriveKeyMismatchError } from './drive-key-check.js';
 import { writeFileSafely } from './safe-write.js';
 import { ensurePrivateStateDirectory } from './sync.js';
 
@@ -202,6 +204,9 @@ async function takeLock(dir: string) {
 }
 
 function classify(error: unknown): 'done' | 'invalid' | 'stop' | 'retry' {
+  // The wrong key is configured: keep the queue. A trace made with another key: set it aside.
+  if (error instanceof DriveKeyMismatchError) return 'stop';
+  if (error instanceof DriveCryptoError) return 'invalid';
   if (!(error instanceof AgentDriveApiError)) return 'retry';
   if (error.status === 409 && (error.state === 'exists' || error.code === 'exists')) return 'done';
   if (error.status === 400 && error.code === 'validation_error') return 'invalid';
@@ -360,7 +365,7 @@ export class Drainer {
     if (!this.canContinue()) return;
     if (!this.warnedInvalid) {
       this.warnedInvalid = true;
-      this.options.log(`capture warning: the server rejected a trace; moved it to ${invalid}`);
+      this.options.log(`capture warning: a trace could not be uploaded; moved it to ${invalid}`);
     }
   }
 
@@ -408,7 +413,10 @@ export class Drainer {
           if (verdict === 'stop') {
             this.blockedBy = 'provider';
             if (this.lifecycle !== 'finishing') this.lifecycle = 'blocked';
-            const cause = error instanceof AgentDriveApiError ? error.code : 'error';
+            const cause =
+              error instanceof AgentDriveApiError || error instanceof DriveCryptoError
+                ? error.code
+                : 'error';
             this.options.log(
               `capture: uploads stopped (${cause}); traces stay in ${this.spool.dir} for the next run`,
             );

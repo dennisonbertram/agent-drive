@@ -98,7 +98,7 @@ describe('drive key check before writes', () => {
     const s = server({
       search: () =>
         Response.json(
-          { error: { code: 'forbidden', message: 'insufficient scope' } },
+          { error: { code: 'permission_denied', message: 'insufficient scope' } },
           { status: 403 },
         ),
     });
@@ -124,8 +124,8 @@ describe('drive key check before writes', () => {
     expect(s.count('/put')).toBe(1);
   });
 
-  it('fails the write on 401 and 5xx', async () => {
-    for (const status of [401, 503]) {
+  it('fails the write on 401, 5xx and a 403 that is not about the key scope', async () => {
+    for (const status of [401, 403, 503]) {
       const s = server({
         search: () => Response.json({ error: { code: 'x', message: 'nope' } }, { status }),
       });
@@ -147,6 +147,54 @@ describe('drive key check before writes', () => {
       ],
     });
     await client(s).put(DRIVE, '/a', new Uint8Array([1]));
+    expect(s.count('/put')).toBe(1);
+  });
+
+  it('checks a replaced key again', async () => {
+    const s = server({ items: [{ wrappedKey: goodEnvelope }] });
+    let key = rightKey;
+    const c = new AgentDriveClient({
+      apiUrl: 'http://localhost:3000',
+      apiKey: 'token',
+      driveKey: () => key,
+      fetch: s.fetch,
+    });
+    await c.put(DRIVE, '/a', new Uint8Array([1]));
+    key = wrongKey;
+    await expect(c.put(DRIVE, '/b', new Uint8Array([1]))).rejects.toBeInstanceOf(DriveCryptoError);
+    expect(s.count('/put')).toBe(1);
+  });
+
+  it('checks again after the drive was empty', async () => {
+    const behavior: Behavior = { items: [] };
+    const s = server(behavior);
+    const c = client(s, wrongKey);
+    await c.put(DRIVE, '/a', new Uint8Array([1]));
+    behavior.items = [{ wrappedKey: goodEnvelope }];
+    await expect(c.put(DRIVE, '/b', new Uint8Array([1]))).rejects.toBeInstanceOf(DriveCryptoError);
+    expect(s.count('/put')).toBe(1);
+  });
+
+  it('stops waiting for a stalled check when the write is cancelled', async () => {
+    const s = server({ search: () => new Promise<Response>(() => {}) });
+    const abort = new AbortController();
+    const write = client(s).put(DRIVE, '/a', new Uint8Array([1]), { signal: abort.signal });
+    abort.abort(new Error('cancelled'));
+    await expect(write).rejects.toThrow('cancelled');
+    expect(s.count('/put')).toBe(0);
+  });
+
+  it('putEncrypted refuses a wrong drive key and a file made with another key', async () => {
+    const s = server({ items: [{ wrappedKey: goodEnvelope }] });
+    const bytes = new Uint8Array([1]);
+    await expect(
+      client(s, wrongKey).putEncrypted(DRIVE, '/a', bytes, otherEnvelope),
+    ).rejects.toThrow(/does not match/);
+    await expect(client(s).putEncrypted(DRIVE, '/a', bytes, otherEnvelope)).rejects.toMatchObject({
+      code: 'decryption_failed',
+    });
+    expect(s.count('/put')).toBe(0);
+    await client(s).putEncrypted(DRIVE, '/a', bytes, goodEnvelope);
     expect(s.count('/put')).toBe(1);
   });
 

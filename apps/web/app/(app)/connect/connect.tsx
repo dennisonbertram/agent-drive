@@ -227,6 +227,8 @@ export default function Connect({
       });
       return;
     }
+    // Keep a typed code through a sign-in redirect and a reload.
+    window.history.replaceState(null, '', `${window.location.pathname}?code=${code}`);
     setPhase('loading');
     try {
       const found = await api<DeviceRequest>(`device/${encodeURIComponent(code)}`);

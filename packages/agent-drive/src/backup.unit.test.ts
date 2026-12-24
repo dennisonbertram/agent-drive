@@ -793,14 +793,12 @@ describe('backup with a key that does not match the drive', () => {
       (e: unknown) => e,
     );
     expect(error).toBeInstanceOf(DriveKeyMismatchError);
-    const manifests = (await import('node:fs/promises'))
-      .readdir(join(dir, 'cfg'), { recursive: true })
-      .catch(() => [] as string[]);
-    for (const name of await manifests) {
-      if (String(name).startsWith('backup-')) {
-        const saved = JSON.parse(await readFile(join(dir, 'cfg', String(name)), 'utf8'));
-        expect(Object.keys(saved.files ?? {})).toEqual([]);
-      }
-    }
+    const names = await (
+      await import('node:fs/promises')
+    ).readdir(join(dir, 'cfg'), { recursive: true });
+    const manifests = names.filter((name) => /backup-[^/\\]+\.json$/u.test(name));
+    expect(manifests).toHaveLength(1);
+    const saved = JSON.parse(await readFile(join(dir, 'cfg', manifests[0]!), 'utf8'));
+    expect(Object.keys(saved.files ?? {})).toEqual([]);
   });
 });

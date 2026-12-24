@@ -47,30 +47,25 @@ export async function verifyDriveKey(
   driveId: string,
   key: string,
 ): Promise<DriveKeyCheck> {
-  // Search returns live files only (unlike list, which can lead with folders). Sample at most
-  // ten wrapped keys, since one damaged record must not reject a key that opens another file.
-  const sampleLimit = 5;
-  const maxSamples = 10;
-  const maxPages = Math.ceil(maxSamples / sampleLimit);
+  // Search returns live files only (unlike list, which can lead with folders). A right key usually
+  // opens one of the first five. Look further before calling a key wrong: files written earlier
+  // under a wrong key may sort first and must not lock out the right one.
+  // ponytail: gives up after 1,005 files; a drive-key fingerprint on the server would remove the scan.
+  const maxPages = 11;
   let cursor: string | undefined;
-  let sampled = 0;
-  let pagesRead = 0;
   let hadEvidence = false;
   let inboxPromise: Promise<TraceInboxRecord | null> | undefined;
   const loadInbox = () => (inboxPromise ??= inboxOf(request, driveId));
 
-  while (sampled < maxSamples && pagesRead < maxPages) {
+  for (let pagesRead = 0; pagesRead < maxPages; pagesRead += 1) {
     const path =
-      `drives/${driveId}/search?limit=${sampleLimit}` +
+      `drives/${driveId}/search?limit=${pagesRead === 0 ? 5 : 100}` +
       (cursor ? `&cursor=${encodeURIComponent(cursor)}` : '');
     const page = (await request(path)) as {
       items: { wrappedKey?: string }[];
       nextCursor: string | null;
     };
-    pagesRead += 1;
     for (const item of page.items) {
-      if (sampled >= maxSamples) break;
-      sampled += 1;
       const wrapped = item.wrappedKey;
       if (!wrapped) continue;
       hadEvidence = true;
@@ -98,9 +93,8 @@ export async function verifyDriveKey(
       } catch {
         // Bad envelopes and failed decryptions are isolated to this sample; keep checking.
       }
-      if (sampled >= maxSamples) break;
     }
-    if (!page.nextCursor || sampled >= maxSamples) break;
+    if (!page.nextCursor) break;
     cursor = page.nextCursor;
   }
 

@@ -114,7 +114,7 @@ jobs:
             exit 1
           }
 
-          migrations=$(git diff --name-only "$prod_sha..$main_sha" -- 'apps/web/drizzle/*.sql' || true)
+          migrations=$(git diff --name-only "$prod_sha..$main_sha" -- 'apps/web/drizzle/*.sql')
           if [ -n "$migrations" ]; then
             echo "Pending SQL migrations detected:"
             echo "$migrations"
