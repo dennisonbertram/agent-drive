@@ -22,6 +22,10 @@ import {
   trustedClientAddress,
   uuid,
   writePaths,
+  CONSOLE_AGENT_NAME,
+  hasDisguisingCharacters,
+  isReservedAgentName,
+  RESERVED_AGENT_NAME_MESSAGE,
 } from './validation';
 
 // RFC 8628 device authorization for agent login. Contract: docs/agent-login.md section 2.
@@ -243,6 +247,16 @@ async function exchangeDeviceCode(deviceCode: string, origin: string): Promise<I
           [row.agent_id, row.account_id],
         );
         if (!agent.rows[0]) return new OAuthError('invalid_grant');
+        // A request approved before reserved names were refused must not yield a console key.
+        if (agent.rows[0].name === CONSOLE_AGENT_NAME) {
+          await client.query("UPDATE device_authorizations SET status = 'denied' WHERE id = $1", [
+            row.id,
+          ]);
+          return new OAuthError(
+            'access_denied',
+            'This agent name is reserved; run agent-drive login again with another --name.',
+          );
+        }
         const drives = await client.query(
           `SELECT id FROM drives WHERE account_id = $1 AND deleting_at IS NULL AND id = ANY($2::uuid[])`,
           [row.account_id, row.drive_ids],
@@ -519,10 +533,18 @@ export async function handleOAuthRequest(request: Request): Promise<Response> {
       const publicKey = field(body, 'public_key', 128, true)!;
       if (!PUBLIC_KEY_PATTERN.test(publicKey))
         throw new OAuthError('invalid_request', 'public_key must be a base64url P-256 point.');
+      const clientName = field(body, 'client_name', 64, true)!;
+      if (!clientName.trim() || hasDisguisingCharacters(clientName))
+        throw new OAuthError('invalid_request', 'client_name is invalid.');
+      if (isReservedAgentName(clientName))
+        throw new OAuthError(
+          'invalid_request',
+          `client_name is invalid. ${RESERVED_AGENT_NAME_MESSAGE}`,
+        );
       output = reply(
         await startDeviceAuthorization(
           {
-            clientName: field(body, 'client_name', 64, true)!,
+            clientName,
             machine: field(body, 'machine', 128, false) ?? null,
             publicKey,
             knownDriveIds: knownDriveIds(body.known_drive_ids),
@@ -756,6 +778,9 @@ async function approve(
   );
   const candidate = peek.rows[0];
   if (!candidate) throw new ApiError('not_found', 'Device request not found.');
+  // Requests stored before reserved names were refused must never become the console's agent.
+  if (isReservedAgentName(candidate.client_name))
+    throw new ApiError('validation_error', RESERVED_AGENT_NAME_MESSAGE);
 
   // Recipient binding: the typed code is the human's commitment to the requesting device's
   // public key, carried through the terminal rather than the service. A request whose stored
@@ -778,10 +803,12 @@ async function approve(
   let agentId = input.agentId;
   if (agentId) {
     const agent = await client.query(
-      'SELECT id FROM agents WHERE id = $1 AND account_id = $2 FOR UPDATE',
+      'SELECT id, name FROM agents WHERE id = $1 AND account_id = $2 FOR UPDATE',
       [agentId, accountId],
     );
     if (!agent.rows[0]) throw new ApiError('not_found', 'Agent not found.');
+    if (agent.rows[0].name === CONSOLE_AGENT_NAME)
+      throw new ApiError('validation_error', RESERVED_AGENT_NAME_MESSAGE);
   } else {
     agentId = (
       await client.query(

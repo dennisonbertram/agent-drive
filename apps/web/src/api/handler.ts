@@ -36,6 +36,9 @@ import {
   withinWritePaths,
   writePaths,
   assertDelegation,
+  CONSOLE_AGENT_NAME,
+  isReservedAgentName,
+  RESERVED_AGENT_NAME_MESSAGE,
 } from './validation';
 import {
   copyObject,
@@ -986,6 +989,8 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
     manage(auth);
     const body = await jsonBody(request);
     const name = stringField(body, 'name', { required: true, max: 128 })!;
+    if (isReservedAgentName(name))
+      throw new ApiError('validation_error', RESERVED_AGENT_NAME_MESSAGE);
     const result = await withTransaction(async (client) => {
       // Account row first, as provisioning and claim merges take it before agent rows: inserting
       // the name first and then waiting on the account (the foreign key check) could deadlock
@@ -1153,6 +1158,8 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
     const agentName = delegated
       ? stringField(body, 'agentName', { required: true, max: 64 })!
       : undefined;
+    if (agentName && isReservedAgentName(agentName))
+      throw new ApiError('validation_error', RESERVED_AGENT_NAME_MESSAGE);
     const agentId = delegated
       ? undefined
       : uuid(stringField(body, 'agentId', { required: true }), 'agentId');
@@ -1178,10 +1185,12 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
     if (delegated) assertDelegation(auth, { driveIds: drives, scopes, writePaths: paths });
     if (agentId) {
       const agent = await getPool().query(
-        'SELECT id FROM agents WHERE id = $1 AND account_id = $2',
+        'SELECT name FROM agents WHERE id = $1 AND account_id = $2',
         [agentId, auth.accountId],
       );
       if (!agent.rows[0]) throw new ApiError('not_found', 'Agent not found.');
+      if (agent.rows[0].name === CONSOLE_AGENT_NAME)
+        throw new ApiError('validation_error', RESERVED_AGENT_NAME_MESSAGE);
     }
     const driveCheck = await getPool().query(
       'SELECT count(*)::int AS count FROM drives WHERE account_id = $1 AND deleting_at IS NULL AND id = ANY($2::uuid[])',

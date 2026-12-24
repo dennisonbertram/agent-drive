@@ -7,6 +7,8 @@ import {
   decodeCursor,
   encodeCursor,
   escapeLikeLiteral,
+  hasDisguisingCharacters,
+  isReservedAgentName,
   jsonBody,
   listDelimiter,
   listSort,
@@ -213,5 +215,23 @@ describe('sealedSlotField', () => {
   it('rejects non-object values', () => {
     for (const value of [null, 'AAAA', [], 42])
       expect(() => sealedSlotField(value)).toThrow(ApiError);
+  });
+});
+
+describe('reserved agent names', () => {
+  it('flags names that start with __ after trimming', () => {
+    for (const name of ['__console__', ' __x', '__', '\t__a'])
+      expect(isReservedAgentName(name)).toBe(true);
+    for (const name of ['claude-code', 'a__b', '_x', 'my agent'])
+      expect(isReservedAgentName(name)).toBe(false);
+  });
+
+  it('flags control and invisible formatting characters', () => {
+    for (const name of ['a\u202eb', 'a\u200bb', 'a\u0085b', 'a\u0007b'])
+      expect(hasDisguisingCharacters(name)).toBe(true);
+    expect(hasDisguisingCharacters('Mac mini agent')).toBe(false);
+    for (const name of ['Build \u{1F469}\u200D\u{1F4BB}', '\u{1F469}\u{1F3FD}\u200D\u{1F4BB}'])
+      expect(hasDisguisingCharacters(name)).toBe(false);
+    expect(hasDisguisingCharacters('a\u200Db')).toBe(true);
   });
 });

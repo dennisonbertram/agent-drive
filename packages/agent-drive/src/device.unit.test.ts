@@ -586,6 +586,11 @@ describe('deviceLogin', () => {
   it('defaults the agent name to "<machine> agent"', () => {
     vi.stubEnv('AGENT_DRIVE_MACHINE', 'laptop');
     expect(defaultAgentName()).toBe('laptop agent');
+    // The server reserves names that start with two underscores.
+    vi.stubEnv('AGENT_DRIVE_MACHINE', '__runner');
+    expect(defaultAgentName()).toBe('runner agent');
+    vi.stubEnv('AGENT_DRIVE_MACHINE', '__');
+    expect(defaultAgentName()).toBe('agent');
   });
 
   it('rejects malformed drive records in the token response', async () => {
