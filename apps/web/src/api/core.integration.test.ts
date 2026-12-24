@@ -1996,14 +1996,14 @@ describe('Phase 1 core API', () => {
   it('refuses a key for the console agent', async () => {
     const consoleAgent = await pool.query(
       `INSERT INTO agents (account_id, name)
-       SELECT account_id, '__console__' FROM drives WHERE id = $1
+       SELECT account_id, '__console__' FROM api_keys WHERE token_hash = $1
        ON CONFLICT (account_id, name) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
-      [driveId],
+      [tokenHash(manageToken)],
     );
     const issued = await request('/keys', manageToken, 'POST', {
       agentId: consoleAgent.rows[0].id,
       label: 'console',
-      driveIds: [driveId],
+      driveIds: [],
       scopes: ['read'],
     });
     expect(issued.status).toBe(400);

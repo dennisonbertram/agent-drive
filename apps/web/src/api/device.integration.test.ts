@@ -348,6 +348,8 @@ describe('device authorization', () => {
     const exchanged = await poll(started.device_code);
     expect((await json(exchanged)).error).toBe('access_denied');
     expect(await keys()).toBe(before);
+    // Later tests share this account's budget of device calls.
+    await pool.query('DELETE FROM device_console_limits WHERE account_id = $1', [ownerAccountId]);
   });
 
   it('reports access_denied after a deny', async () => {
