@@ -49,6 +49,7 @@ describe('check-migrations', () => {
     'ALTER TABLE "files" ADD COLUMN "a" numeric(4,2), DROP CONSTRAINT "files_pk";',
     'ALTER TABLE "files" ADD COLUMN "a" text NOT NULL;',
     `ALTER TABLE "files" ADD COLUMN "a" text DEFAULT '--'; DELETE FROM "files";`,
+    '-- note\rDELETE FROM files;',
     'DO $$ BEGIN DELETE FROM files; END $$;',
   ])('strict mode refuses %s', (statement) => {
     const sql = `SET LOCAL lock_timeout = '5s';\n${statement}`;

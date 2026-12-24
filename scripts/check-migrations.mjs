@@ -10,13 +10,13 @@ const defaultDir = join(root, 'apps/web/drizzle');
 const ENFORCE_FROM_NUMBER = 34;
 
 function stripSqlComments(sql) {
-  return sql.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/--[^\n]*/g, ' ');
+  return sql.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/--[^\n\r]*/g, ' ');
 }
 
 // Automatic promotion runs migrations while the old app still serves traffic, so it accepts only
 // statements known to add things. Anything else, including SQL this cannot read, needs a person.
 function nonAdditiveStatements(sql) {
-  let body = sql.replace(/'(?:[^']|'')*'|"[^"]*"|--[^\n]*|\/\*[\s\S]*?\*\//g, (token) =>
+  let body = sql.replace(/'(?:[^']|'')*'|"[^"]*"|--[^\n\r]*|\/\*[\s\S]*?\*\//g, (token) =>
     /^['"]/.test(token) ? ' x ' : ' ',
   );
   if (/['"\\$]/.test(body) || /\\/.test(sql)) return ['SQL that cannot be checked automatically'];

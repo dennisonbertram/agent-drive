@@ -1381,7 +1381,8 @@ export class AgentDriveClient {
     }
     checkJobClaimGuard(options, path);
     const key = await this.verifiedKeyFor(driveId, options.signal);
-    if (key) {
+    // A trace-inbox envelope (v2) is sealed to the inbox, not to the drive key.
+    if (key && envelopeVersion(wrappedKey) === 1) {
       await unwrapFileKey(wrappedKey, key).catch(() => {
         throw new DriveCryptoError(
           'decryption_failed',
