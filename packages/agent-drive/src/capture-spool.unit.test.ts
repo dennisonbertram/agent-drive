@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Drainer, Spool, SpoolFullError, type UploadClient } from './capture-spool.js';
 import { AgentDriveApiError } from './client.js';
 import { configPath } from './config.js';
+import { DriveCryptoError } from './crypto.js';
+import { DriveKeyMismatchError } from './drive-key-check.js';
 import { ensurePrivateStateDirectory } from './sync.js';
 
 const dirs: string[] = [];
@@ -111,6 +113,29 @@ describe('spool', () => {
       '1.json',
       '2.json',
     ]);
+  });
+
+  it('keeps every trace when a drive key is wrong', async () => {
+    const queued = await Spool.open(await tempDir());
+    await queued.add('1', bytes, meta('/p1'));
+    const logs: string[] = [];
+    await drainer(queued, async () => Promise.reject(new DriveKeyMismatchError('d')), logs).finish(
+      Date.now() + 2000,
+    );
+    expect(await names(queued.dir)).toEqual(expect.arrayContaining(['1.adrv', '1.json']));
+    expect(logs[0]).toContain('invalid_drive_key');
+
+    // The drive's key was fixed, but this trace was made with the old one.
+    const mixed = await Spool.open(await tempDir());
+    await mixed.add('1', bytes, meta('/old'));
+    await mixed.add('2', bytes, meta('/new'));
+    const uploaded: string[] = [];
+    await drainer(mixed, async (_d, path) => {
+      if (path === '/old') throw new DriveCryptoError('decryption_failed', 'other key');
+      uploaded.push(path);
+    }).finish(Date.now() + 2000);
+    expect(uploaded).toEqual(['/new']);
+    expect(await names(join(mixed.dir, 'invalid'))).toEqual(['1.adrv', '1.json']);
   });
 
   it('removes stale incomplete entries at startup but not fresh ones', async () => {
