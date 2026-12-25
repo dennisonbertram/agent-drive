@@ -1139,12 +1139,14 @@ export async function createMountBridge(
             });
           const stage = requireStagedHandle(request.handleId);
           const writer = requireWriteback();
-          // Settle a pending unlink from fresh evidence before publishing.
-          await reconcileUnlinkIntent(request.handleId);
           if (!writer.finalize)
             throw Object.assign(new Error('Finder finalization is unavailable.'), { code: 'EIO' });
           let version: { id: string; path: string };
           try {
+            // Settle a pending unlink before publishing. If that fails the
+            // intent stays set, so finalize refuses to publish but still
+            // keeps the bytes and releases the session and its path lock.
+            await reconcileUnlinkIntent(request.handleId).catch(() => undefined);
             version = await writer.finalize(request.handleId);
           } finally {
             activeWriteHandles.delete(request.handleId);

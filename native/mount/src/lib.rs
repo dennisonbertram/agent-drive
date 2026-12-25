@@ -2839,7 +2839,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         // A recovery path reported by an earlier failed staged mutation must
         // survive cleanup even when the close itself reports none.
         let mut recovery_path = staged.as_ref().and_then(|stage| stage.1.clone());
-        if let Some((handle_id, _, _recorded)) = staged {
+        if let Some((handle_id, _, recorded)) = staged {
             if self.capabilities.supports("closeWrite") {
                 let closed = self
                     .bridge
@@ -2859,10 +2859,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         // survives a close whose session was already gone.
                         if let Some(path) = path {
                             recovery_path = Some(path);
-                        } else {
-                            // The close kept nothing. An earlier recorded
-                            // path no longer names a recovery file, so it
-                            // must not be reported as retained.
+                        } else if detached_close || !recorded {
+                            // A detached close that names no path deleted the
+                            // stage, so an earlier recorded path is stale too.
                             recovery_path = None;
                         }
                     }
@@ -7046,10 +7045,9 @@ mod tests {
     }
 
     #[test]
-    fn a_close_that_keeps_nothing_clears_a_prior_recovery_path() {
-        // closeWrite succeeds without reporting a path, so the writeback
-        // discarded the stage. A path an earlier failed staged mutation
-        // recorded no longer names a recovery file and must be cleared.
+    fn failed_stage_cleanup_preserves_a_prior_recovery_path() {
+        // closeWrite succeeds without reporting a path; the recovery path an
+        // earlier failed staged mutation recorded must not be dropped.
         let input = "{\"id\":1,\"ok\":true}\n";
         let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
         let capabilities = write_capabilities(MAX_WRITE, &["closeWrite"]);
@@ -7073,7 +7071,43 @@ mod tests {
             },
         );
 
-        assert_eq!(fs.close_handle_without_flush(5), None);
+        assert_eq!(
+            fs.close_handle_without_flush(5).as_deref(),
+            Some("/tmp/stage-prior")
+        );
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert!(fs.mount_activity().is_idle());
+    }
+
+    #[test]
+    fn a_detached_close_that_keeps_nothing_clears_a_prior_recovery_path() {
+        // closeWrite succeeds without reporting a path, so the writeback
+        // discarded the stage. A path an earlier failed staged mutation
+        // recorded no longer names a recovery file and must be cleared.
+        let input = "{\"id\":1,\"ok\":true}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(MAX_WRITE, &["closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/report.txt");
+        insert_file_node(&fs, &node);
+        fs.state.write().unwrap().handles.insert(
+            5,
+            FileHandleState {
+                node,
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "stage-9".into(),
+                    recovery_path: Some("/tmp/stage-prior".into()),
+                    recovery_path_recorded: true,
+                    current_version_id: None,
+                    dirty: true,
+                    detached: true,
+                }),
+            },
+        );
+
+        assert_eq!(fs.close_detached_handle(5), None);
         assert!(fs.state.read().unwrap().handles.is_empty());
         assert!(fs.mount_activity().is_idle());
     }

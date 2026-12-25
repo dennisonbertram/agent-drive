@@ -4375,7 +4375,7 @@ process.stdin.on('data', (chunk) => {
     }
   });
 
-  it('retires the handle when release cannot settle its intent', async () => {
+  it.each(['release', 'finalizeWrite'])('retires the handle when %s cannot settle', async (op) => {
     const writeback = {
       openWrite: vi.fn(async () => ({ handleId: 'h1', recoveryPath: '/private/s', size: 0 })),
       write: vi.fn(),
@@ -4383,6 +4383,9 @@ process.stdin.on('data', (chunk) => {
       readStaged: vi.fn(),
       flush: vi.fn(async () => ({ id: VERSION, path: '/docs/f.txt' })),
       release: vi.fn(),
+      finalize: vi.fn(async () => {
+        throw Object.assign(new Error('intent still set'), { code: 'EIO' });
+      }),
       closeWithoutFlush: vi.fn(),
       listStaged: vi.fn(async () => []),
       resolveUnlinkVersion: vi.fn(async () => ({ versionId: VERSION })),
@@ -4413,7 +4416,10 @@ process.stdin.on('data', (chunk) => {
       }),
     };
     const bridge = await createMountBridge(client as never, DRIVE, {
-      capabilities: unlinkCapabilities,
+      capabilities: {
+        ...unlinkCapabilities,
+        ops: [...unlinkCapabilities.ops, 'finalizeWrite'],
+      },
       writeback: writeback as never,
     });
     try {
@@ -4431,12 +4437,14 @@ process.stdin.on('data', (chunk) => {
         ifVersionId: `staged:${handleId}`,
       });
       const flushesBeforeRelease = writeback.flush.mock.calls.length;
-      await expect(bridge.request({ id: 3, op: 'release', handleId })).resolves.toMatchObject({
+      await expect(
+        bridge.request({ id: 3, op, handleId, operationId: VERSION }),
+      ).resolves.toMatchObject({
         ok: false,
       });
-      // The failed settle must not leak the session: release still ran and
+      // The failed settle must not leak the session: the closing call still ran and
       // nothing was published.
-      expect(writeback.release).toHaveBeenCalledTimes(1);
+      expect(op === 'release' ? writeback.release : writeback.finalize).toHaveBeenCalledTimes(1);
       expect(writeback.flush.mock.calls.length).toBe(flushesBeforeRelease);
     } finally {
       await bridge.close();
