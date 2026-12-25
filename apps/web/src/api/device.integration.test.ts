@@ -708,14 +708,13 @@ describe('one-click connect (contract v2)', () => {
     await pool.query(
       `INSERT INTO api_keys (account_id, agent_id, label, token_hash, drive_ids, scopes)
        VALUES ($1, $2, 'console manage', $3, $4::uuid[], ARRAY['manage', 'read']::text[])`,
-      [
-        account,
-        first.agent_id,
-        createHash('sha256').update(manageToken).digest('hex'),
-        [held],
-      ],
+      [account, first.agent_id, createHash('sha256').update(manageToken).digest('hex'), [held]],
     );
-    const again = await start({ client_name: name, known_drive_ids: [held] }, nextIp(), manageToken);
+    const again = await start(
+      { client_name: name, known_drive_ids: [held] },
+      nextIp(),
+      manageToken,
+    );
     const info = await json(await consoleCall(user, `/device/${again.user_code}`));
     expect(info.scopes).toEqual(['read']);
     expect((await approveEmpty(again.user_code)).status).toBe(200);
