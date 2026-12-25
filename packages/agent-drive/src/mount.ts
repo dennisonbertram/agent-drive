@@ -221,6 +221,22 @@ function mountErrno(error: unknown): string {
   return 'EIO';
 }
 
+/**
+ * Whether the server definitively rejected a mutation without applying it.
+ * Anything else — a dropped connection, an abort, a timeout (408), a rate
+ * limit (429), or a 5xx — leaves it unknown whether the delete landed, so the
+ * caller must keep its fail-closed intent rather than clear it.
+ */
+function definitivelyRefused(error: unknown) {
+  return (
+    error instanceof AgentDriveApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408 &&
+    error.status !== 429
+  );
+}
+
 function mountErrorDetails(error: unknown) {
   const record = error as { recoveryPath?: unknown; currentVersionId?: unknown } | undefined;
   return {
@@ -1291,425 +1307,28 @@ export async function createMountBridge(
           // leave a journal that republishes post-unlink writes over a copy
           // restored from trash. A failed persist fails the unlink closed.
           if (stagedHandleId) {
-            const stage = stagedHandles.get(stagedHandleId);
-            if (stage && stage.path !== path)
-              throw Object.assign(new Error('The staged read path does not match its handle.'), {
-                code: 'EINVAL',
-              });
-            if (stage) canWrite(stage.path);
-            if (stage && writeback) {
-              try {
-                const result = await writeback.readStaged(
-                  stagedHandleId,
-                  request.offset as number,
-                  requestedSize,
-                );
-                if (
-                  !(result.data instanceof Uint8Array) ||
-                  result.data.byteLength > requestedSize ||
-                  typeof result.eof !== 'boolean'
-                )
-                  throw Object.assign(new Error('The staged reader returned invalid data.'), {
-                    code: 'EIO',
-                  });
-                const encoded = Buffer.from(result.data);
-                const data = encoded.toString('base64');
-                encoded.fill(0);
-                return { id: request.id, ok: true, data };
-              } catch (error) {
-                if (mountErrno(error) !== 'EBADF') throw error;
-              }
-            }
-            const committed = stagedTokenVersions.get(stagedHandleId);
-            if (!committed || committed.path !== path)
-              throw Object.assign(new Error('The staged file handle is no longer available.'), {
-                code: 'ESTALE',
-              });
-            canWrite(committed.path);
-            const reader = await getReader(path!, committed.versionId);
-            const expected = Math.max(
-              0,
-              Math.min(requestedSize, committed.size - (request.offset as number)),
-            );
-            const bytes = await reader.read(request.offset as number, requestedSize);
-            if (!(bytes instanceof Uint8Array) || bytes.byteLength !== expected) {
-              const invalid = activeReader;
-              activeReader = undefined;
-              await invalid?.reader.close().catch(() => undefined);
-              throw Object.assign(new Error('The range reader returned an invalid byte count.'), {
-                code: 'EIO',
-              });
-            }
-            const encoded = Buffer.from(bytes);
-            const data = encoded.toString('base64');
-            encoded.fill(0);
-            return { id: request.id, ok: true, data };
-          }
-          const reader = await getReader(path!, request.versionId);
-          const expectedBytes = Math.max(
-            0,
-            Math.min(requestedSize, reader.plaintextBytes - (request.offset as number)),
-          );
-          if (expectedBytes === 0) return { id: request.id, ok: true, data: '' };
-          let bytes: Uint8Array;
-          try {
-            bytes = await reader.read(request.offset as number, requestedSize);
-          } catch (error) {
-            const failed = activeReader;
-            activeReader = undefined;
-            await failed?.reader.close().catch(() => undefined);
-            throw error;
-          }
-          if (!(bytes instanceof Uint8Array) || bytes.byteLength !== expectedBytes) {
-            const invalid = activeReader;
-            activeReader = undefined;
-            await invalid?.reader.close().catch(() => undefined);
-            throw Object.assign(new Error('The range reader returned an invalid byte count.'), {
-              code: 'EIO',
-            });
-          }
-          const encoded = Buffer.from(bytes);
-          const data = encoded.toString('base64');
-          encoded.fill(0);
-          return { id: request.id, ok: true, data };
-        }
-        if (request.op === 'openWrite') {
-          const target = requestPath(request);
-          canWrite(target);
-          if (
-            !(request.baseVersionId === null || validUuid(request.baseVersionId)) ||
-            (request.truncateOnOpen !== undefined && typeof request.truncateOnOpen !== 'boolean') ||
-            (request.incomplete !== undefined && typeof request.incomplete !== 'boolean') ||
-            (request.size !== undefined &&
-              (!Number.isSafeInteger(request.size) ||
-                (request.size as number) < 0 ||
-                (request.size as number) > 5 * 1024 * 1024 * 1024))
-          )
-            throw Object.assign(new Error('Invalid open-write request.'), { code: 'EINVAL' });
-          const opened = await requireWriteback().openWrite(
-            target,
-            request.baseVersionId as string | null,
-            request.size as number | undefined,
-            request.truncateOnOpen === true,
-            request.baseVersionId === null,
-            request.incomplete === true,
-          );
-          stagedHandles.set(opened.handleId, {
-            path: target,
-            size: opened.size,
-            recoveryPath: opened.recoveryPath,
-          });
-          activeWriteHandles.add(opened.handleId);
-          // A clean write handle's pinned version is its base version: it
-          // must resolve for mutations (an unlink before any write) even
-          // though no flush has ever recorded a committed version.
-          if (request.baseVersionId) {
-            stagedTokenVersions.set(opened.handleId, {
-              path: target,
-              versionId: request.baseVersionId,
-              size: opened.size,
-            });
-          }
-          return { id: request.id, ok: true, ...opened } as MountResponse;
-        }
-        if (request.op === 'write') {
-          if (
-            typeof request.handleId !== 'string' ||
-            request.handleId.length < 1 ||
-            request.handleId.length > 128 ||
-            !Number.isSafeInteger(request.offset) ||
-            (request.offset as number) < 0 ||
-            typeof request.data !== 'string' ||
-            Buffer.byteLength(request.data) > Math.ceil(MOUNT_MAX_WRITE_BYTES / 3) * 4
-          )
-            throw Object.assign(new Error('Invalid write request.'), { code: 'EINVAL' });
-          const stage = requireStagedHandle(request.handleId);
-          const decoded = Buffer.from(request.data, 'base64');
-          if (
-            decoded.byteLength > MOUNT_MAX_WRITE_BYTES ||
-            decoded.toString('base64') !== request.data
-          ) {
-            decoded.fill(0);
-            throw Object.assign(new Error('Invalid base64 write data.'), { code: 'EINVAL' });
-          }
-          try {
-            const result = await requireWriteback().write(
-              request.handleId,
-              request.offset as number,
-              decoded,
-            );
-            stage.size = Math.max(stage.size, (request.offset as number) + result.bytesWritten);
-            return { id: request.id, ok: true, ...result } as MountResponse;
-          } finally {
-            decoded.fill(0);
-          }
-        }
-        if (request.op === 'truncate') {
-          if (
-            typeof request.handleId !== 'string' ||
-            !Number.isSafeInteger(request.size) ||
-            (request.size as number) < 0
-          )
-            throw Object.assign(new Error('Invalid truncate request.'), { code: 'EINVAL' });
-          const stage = requireStagedHandle(request.handleId);
-          const result = await requireWriteback().truncate(
-            request.handleId,
-            request.size as number,
-          );
-          stage.size = result.size;
-          return { id: request.id, ok: true, ...result } as MountResponse;
-        }
-        if (request.op === 'completeWrite') {
-          if (typeof request.handleId !== 'string')
-            throw Object.assign(new Error('Invalid complete-write request.'), { code: 'EINVAL' });
-          requireStagedHandle(request.handleId);
-          const writer = requireWriteback();
-          if (!writer.completeWrite)
-            throw Object.assign(new Error('Write completion is unavailable.'), { code: 'EIO' });
-          await writer.completeWrite(request.handleId);
-          return { id: request.id, ok: true } as MountResponse;
-        }
-        if (request.op === 'readStaged') {
-          if (
-            typeof request.handleId !== 'string' ||
-            !Number.isSafeInteger(request.offset) ||
-            (request.offset as number) < 0 ||
-            !Number.isSafeInteger(request.size) ||
-            (request.size as number) < 0 ||
-            (request.size as number) > MOUNT_MAX_READ_BYTES
-          )
-            throw Object.assign(new Error('Invalid staged-read request.'), { code: 'EINVAL' });
-          requireStagedHandle(request.handleId);
-          const result = await requireWriteback().readStaged(
-            request.handleId,
-            request.offset as number,
-            request.size as number,
-          );
-          if (
-            !(result.data instanceof Uint8Array) ||
-            result.data.byteLength > (request.size as number)
-          )
-            throw Object.assign(new Error('The staged reader returned invalid data.'), {
-              code: 'EIO',
-            });
-          const bytes = Buffer.from(result.data);
-          const data = bytes.toString('base64');
-          bytes.fill(0);
-          return { id: request.id, ok: true, data, eof: result.eof } as MountResponse;
-        }
-        if (request.op === 'finalizeWrite') {
-          if (typeof request.handleId !== 'string' || !validUuid(request.operationId))
-            throw Object.assign(new Error('Invalid Finder finalization request.'), {
-              code: 'EINVAL',
-            });
-          const stage = requireStagedHandle(request.handleId);
-          const writer = requireWriteback();
-          if (!writer.finalize)
-            throw Object.assign(new Error('Finder finalization is unavailable.'), { code: 'EIO' });
-          let version: { id: string; path: string };
-          try {
-            version = await writer.finalize(request.handleId);
-          } finally {
-            activeWriteHandles.delete(request.handleId);
-            stagedHandles.delete(request.handleId);
-            retireStagedOverlay(request.handleId);
-          }
-          settleRetiredStage(request.handleId);
-          if (!validUuid(version.id))
-            throw Object.assign(new Error('The committed file version is invalid.'), {
-              code: 'EIO',
-            });
-          stagedTokenVersions.set(request.handleId, {
-            path: stage.path,
-            versionId: version.id,
-            size: stage.size,
-          });
-          return { id: request.id, ok: true, version } as MountResponse;
-        }
-        if (request.op === 'flush') {
-          if (typeof request.handleId !== 'string')
-            throw Object.assign(new Error('Invalid flush request.'), { code: 'EINVAL' });
-          const stage = requireStagedHandle(request.handleId);
-          const version = await requireWriteback().flush(request.handleId);
-          if (!validUuid(version.id))
-            throw Object.assign(new Error('The committed file version is invalid.'), {
-              code: 'EIO',
-            });
-          stagedTokenVersions.set(request.handleId, {
-            path: stage.path,
-            versionId: version.id,
-            size: stage.size,
-          });
-          return { id: request.id, ok: true, version } as MountResponse;
-        }
-        if (request.op === 'release') {
-          if (typeof request.handleId !== 'string')
-            throw Object.assign(new Error('Invalid release request.'), { code: 'EINVAL' });
-          const stage = requireStagedHandle(request.handleId);
-          let failure: unknown;
-          try {
-            const version = await requireWriteback().flush(request.handleId);
-            if (!validUuid(version.id))
-              throw Object.assign(new Error('The committed file version is invalid.'), {
-                code: 'EIO',
-              });
-            stagedTokenVersions.set(request.handleId, {
-              path: stage.path,
-              versionId: version.id,
-              size: stage.size,
-            });
-          } catch (error) {
-            failure = error;
-          }
-          let result: { recoveryPath?: string };
-          try {
-            result = await requireWriteback().release(request.handleId);
-          } finally {
-            activeWriteHandles.delete(request.handleId);
-            retireStagedOverlay(request.handleId);
-          }
-          settleRetiredStage(request.handleId);
-          if (failure) throw failure;
-          if (result.recoveryPath)
-            return { id: request.id, ok: false, errno: 'EIO', recoveryPath: result.recoveryPath };
-          return { id: request.id, ok: true } as MountResponse;
-        }
-        if (request.op === 'ackWrite') {
-          if (typeof request.handleId !== 'string' || request.handleId.length > 128)
-            throw Object.assign(new Error('Invalid write-acknowledgement request.'), {
-              code: 'EINVAL',
-            });
-          // The writeback owns the durable flag; an unknown or already
-          // released handle is a no-op rather than an error the mount
-          // must retry.
-          try {
-            await requireWriteback().ackWrite?.(request.handleId);
-          } catch (error) {
-            if (mountErrno(error) !== 'EBADF') throw error;
-          }
-          return { id: request.id, ok: true } as MountResponse;
-        }
-        if (request.op === 'closeWrite') {
-          if (typeof request.handleId !== 'string')
-            throw Object.assign(new Error('Invalid write-handle close request.'), {
-              code: 'EINVAL',
-            });
-          // The helper has retired this handle whatever the close reports.
-          // A failed close may leave the writeback session listed, so its
-          // retirement stays unsettled.
-          retireStagedOverlay(request.handleId);
-          const stage = stagedHandles.get(request.handleId);
-          if (!stage) {
-            activeWriteHandles.delete(request.handleId);
-            settleRetiredStage(request.handleId);
-            return { id: request.id, ok: true } as MountResponse;
-          }
-          const writer = requireWriteback();
-          if (!writer.closeWithoutFlush) {
-            // Retire the staged handle locally so later operations fail instead
-            // of silently falling back to a flushing release; the residual
-            // writeback session is preserved for non-flushing teardown.
-            stagedHandles.delete(request.handleId);
-            activeWriteHandles.delete(request.handleId);
-            throw Object.assign(new Error('No-flush write-handle close is unavailable.'), {
-              code: 'EIO',
-            });
-          }
-          let result: { recoveryPath?: string };
-          try {
             try {
-              // Only the explicit disposition may leave edits to automatic
-              // recovery; the writeback still requires a durable
-              // acknowledgement before honoring it.
-              result =
-                request.recovery === 'automatic'
-                  ? await writer.closeWithoutFlush(request.handleId, 'automatic')
-                  : await writer.closeWithoutFlush(request.handleId);
+              await requireWriteback().detachIntent?.(stagedHandleId);
             } catch (error) {
+              // A staged version can outlive its session: the handle was
+              // released but `stagedTokenVersions` still resolves the token.
+              // With no live session there are no later writes to protect, so
+              // a missing session must not block the unlink. A live session
+              // whose intent cannot be persisted still fails closed.
               if (mountErrno(error) !== 'EBADF') throw error;
-              stagedHandles.delete(request.handleId);
-              settleRetiredStage(request.handleId);
-              return { id: request.id, ok: true } as MountResponse;
             }
-          } finally {
-            activeWriteHandles.delete(request.handleId);
           }
-          stagedHandles.delete(request.handleId);
-          settleRetiredStage(request.handleId);
-          return {
-            id: request.id,
-            ok: true,
-            ...(result.recoveryPath ? { recoveryPath: result.recoveryPath } : {}),
-          } as MountResponse;
-        }
-        if (request.op === 'trash') {
-          // Finder's Trash: soft-deleted files the key could put back (inside its write paths).
-          canUseTrash();
-          if (
-            request.cursor !== undefined &&
-            (typeof request.cursor !== 'string' || request.cursor.length > 4096)
-          )
-            throw Object.assign(new Error('Invalid trash cursor.'), { code: 'EINVAL' });
-          if (!client.listTrash)
-            throw Object.assign(new Error('Trash is unavailable.'), { code: 'EIO' });
-          let upstreamCursor: string | undefined;
-          if (request.cursor !== undefined) {
-            upstreamCursor = trashCursors.get(request.cursor);
-            if (upstreamCursor === undefined)
-              throw Object.assign(new Error('The trash page expired.'), { code: 'ESTALE' });
-          }
-          const page = await client.listTrash(driveId, undefined, upstreamCursor);
-          const entries: MountEntry[] = [];
-          for (const item of page.items) {
-            if (
-              !validPath(item.path) ||
-              !validUuid(item.id) ||
-              !validUuid(item.versionId) ||
-              !Number.isSafeInteger(item.size) ||
-              !writablePath(item.path)
-            )
-              continue;
-            const deletedAt = Date.parse(item.deletedAt);
-            entries.push({
-              name: item.path.slice(item.path.lastIndexOf('/') + 1),
-              path: item.path,
-              kind: 'file',
-              size: item.size!,
-              mtimeMs: Number.isFinite(deletedAt) ? deletedAt : 0,
-              versionId: item.versionId,
-              fileId: item.id,
-            });
-          }
-          let nextCursor: string | null = null;
-          if (page.nextCursor) {
-            nextCursor = randomUUID();
-            trashCursors.set(nextCursor, page.nextCursor);
-            // ponytail: oldest-first eviction; an evicted token reads as an expired page.
-            while (trashCursors.size > 256) trashCursors.delete(trashCursors.keys().next().value!);
-          }
-          return { id: request.id, ok: true, entries, nextCursor };
-        }
-        if (request.op === 'restore') {
-          // Put Back: undelete the trashed file at its path, pinned to the version Finder showed.
-          const target = requestPath(request);
-          canUseTrash();
-          canWrite(target);
-          if (!validUuid(request.versionId))
-            throw Object.assign(new Error('A pinned file version is required.'), {
-              code: 'EINVAL',
-            });
-          if (!client.restoreFromTrash)
-            throw Object.assign(new Error('Restore is unavailable.'), { code: 'EIO' });
-          ensureRequestActive();
-
           progress.mutationSubmitted = true;
           let entry;
           try {
             entry = await client.unlink(driveId, target, ifVersionId);
           } catch (error) {
-            if (stagedHandleId) {
-              // The name still exists and the pre-unlink edits were flushed
-              // by resolveMutationVersion; clear the intent and keep serving.
+            // Only a definitive refusal (a 4xx that means nothing was applied)
+            // proves the name still exists. On an ambiguous failure the delete
+            // may have landed, so the intent must stay: clearing it would let
+            // recovery republish later writes over a restored copy. A kept
+            // intent is cleared if a later commit proves the file still exists.
+            if (stagedHandleId && definitivelyRefused(error)) {
               await requireWriteback()
                 .cancelDetachIntent?.(stagedHandleId)
                 .catch(() => undefined);

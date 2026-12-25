@@ -1938,4 +1938,25 @@ describe('mount writeback journal protocol', () => {
     await journal.closeWithoutFlush(second.handleId);
     await journal.close();
   });
+  it('clears a kept detach intent when a later commit proves the file exists', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    const handle = await journal.openWrite('/doc.txt', 'base-version');
+    await journal.detachIntent(handle.handleId);
+    await journal.write(handle.handleId, 0, new TextEncoder().encode('ok'));
+    await expect(journal.flush(handle.handleId)).resolves.toMatchObject({ path: '/doc.txt' });
+    const scope = join(await realpath(root), 'a'.repeat(64));
+    const records = (await readdir(scope)).filter((name) => name.endsWith('.json'));
+    expect(records).toHaveLength(1);
+    const record = JSON.parse(await readFile(join(scope, records[0]!), 'utf8')) as {
+      detachIntent?: boolean;
+    };
+    expect(record.detachIntent).toBeUndefined();
+    await journal.close();
+  });
 });

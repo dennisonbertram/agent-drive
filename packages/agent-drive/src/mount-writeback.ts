@@ -1041,6 +1041,10 @@ export async function createMountWriteback(
       delete record.errorCode;
       delete record.allowTrashedCreate;
       delete record.unacknowledged;
+      // A successful conditional commit proves the name still existed, so an
+      // intent left by an ambiguous unlink failure has been resolved. Clearing
+      // it keeps later closes and recoveries from quarantining good bytes.
+      delete record.detachIntent;
       await persistRecord(scopePath, record);
       return { id: version.id, path: version.path };
     } catch (error) {
