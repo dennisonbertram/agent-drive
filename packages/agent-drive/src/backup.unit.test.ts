@@ -633,7 +633,10 @@ describe('backupDirectory', () => {
     await mkdir(bin);
     const dump = join(dir, 'git-env.txt');
     const fake = join(bin, 'git');
-    await writeFile(fake, `#!/bin/sh\n/usr/bin/env > '${dump}'\nexit 0\n`);
+    await writeFile(
+      fake,
+      `#!/bin/sh\n/usr/bin/env | /usr/bin/grep '^AGENT_DRIVE_' > '${dump}'\nexit 0\n`,
+    );
     await chmod(fake, 0o755);
     vi.stubEnv('PATH', bin);
     vi.stubEnv('AGENT_DRIVE_API_KEY', 'tok');
@@ -641,10 +644,7 @@ describe('backupDirectory', () => {
     vi.stubEnv('AGENT_DRIVE_CREDENTIALS', 'bundle');
     const { client } = mock();
     await backupDirectory(client, 'd', root, '/p', { gitignore: true });
-    const environment = await readFile(dump, 'utf8');
-    expect(environment).not.toMatch(/^AGENT_DRIVE_API_KEY=/mu);
-    expect(environment).not.toMatch(/^AGENT_DRIVE_KEY_/mu);
-    expect(environment).not.toMatch(/^AGENT_DRIVE_CREDENTIALS=/mu);
+    expect(await readFile(dump, 'utf8')).toBe('');
   });
 
   it('with gitignore, backs up everything outside a work tree', async () => {
