@@ -243,6 +243,9 @@ describe('upload-only sync safety', () => {
       const stateDirectory = `${configPath()}.state`;
       await mkdir(stateDirectory);
       await chmod(stateDirectory, 0o755);
+      // The parent's mode depends on the machine's umask; the test asserts only
+      // that sync leaves it exactly as it found it.
+      const parentModeBefore = (await stat(configurationDirectory)).mode & 0o777;
       await writeFile(join(root, 'file.txt'), 'safe');
       const { client } = mockClient();
 
@@ -250,7 +253,7 @@ describe('upload-only sync safety', () => {
         'must be a real directory accessible only to the current user',
       );
       expect((await stat(stateDirectory)).mode & 0o777).toBe(0o755);
-      expect((await stat(configurationDirectory)).mode & 0o777).toBe(0o755);
+      expect((await stat(configurationDirectory)).mode & 0o777).toBe(parentModeBefore);
       await expect(readFile(join(stateDirectory, 'unused'))).rejects.toMatchObject({
         code: 'ENOENT',
       });
