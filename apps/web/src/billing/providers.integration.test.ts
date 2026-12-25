@@ -1249,6 +1249,73 @@ describe('subscription events while a replacement checkout is open', () => {
     });
   });
 
+  it('keeps a completed checkout for another subscription until that subscription own event arrives', async () => {
+    const { accountId, customer } = await newAccount();
+    subscriptions.set('sub_original', subObject(customer, 'developer', 'canceled'));
+    await pool.query(
+      `UPDATE billing_accounts
+          SET subscription_status='canceled', stripe_subscription_id='sub_original'
+        WHERE account_id=$1`,
+      [accountId],
+    );
+    await createCheckout(accountId, 'developer');
+    const sessionId = (await checkoutRow(accountId)).checkout_session_id!;
+
+    // The customer paid S1, creating sub_new, but sub_new's webhook has not been handled yet.
+    sessions.set(sessionId, { status: 'complete', subscription: 'sub_new', customer });
+    subscriptions.set('sub_new', subObject(customer, 'developer', 'active'));
+    const base = Math.floor(Date.now() / 1000);
+
+    // A late event for the OLD canceled subscription must not forget the paid checkout.
+    await deliver(
+      'invoice.payment_succeeded',
+      {
+        id: 'in_final_original',
+        customer,
+        parent: {
+          type: 'subscription_details',
+          subscription_details: { subscription: 'sub_original' },
+        },
+      },
+      base,
+    );
+    expect(await checkoutRow(accountId)).toMatchObject({
+      checkout_idempotency_key: expect.stringMatching(/^checkout\//u),
+      checkout_session_id: sessionId,
+    });
+
+    // sub_new's own completion clears the reservation and sets the plan.
+    await deliver(
+      'checkout.session.completed',
+      {
+        id: sessionId,
+        customer,
+        subscription: 'sub_new',
+        mode: 'subscription',
+        client_reference_id: accountId,
+      },
+      base + 1,
+    );
+    const row = await pool.query<{
+      plan: string;
+      subscription_status: string;
+      stripe_subscription_id: string;
+      checkout_idempotency_key: string | null;
+      checkout_session_id: string | null;
+    }>(
+      `SELECT plan,subscription_status,stripe_subscription_id,checkout_idempotency_key,checkout_session_id
+         FROM billing_accounts WHERE account_id=$1`,
+      [accountId],
+    );
+    expect(row.rows[0]).toEqual({
+      plan: 'developer',
+      subscription_status: 'active',
+      stripe_subscription_id: 'sub_new',
+      checkout_idempotency_key: null,
+      checkout_session_id: null,
+    });
+  });
+
   it('clears the checkout when its completed subscription was canceled before other events arrived', async () => {
     const { accountId, customer } = await newAccount();
     const replacement = await createCheckout(accountId, 'developer');

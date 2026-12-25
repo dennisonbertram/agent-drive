@@ -1042,13 +1042,18 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
       }
       const storedCustomer =
         stored && (typeof stored.customer === 'string' ? stored.customer : stored.customer?.id);
-      if (
+      const storedSubscription =
+        stored &&
+        (typeof stored.subscription === 'string' ? stored.subscription : stored.subscription?.id);
+      // A complete session belongs to the subscription it created: only that subscription's
+      // events may clear it, or a late event for an older canceled one would free a paid session.
+      const finished =
         !stored ||
         (storedCustomer === customerId &&
           stored.livemode === stripeLiveMode() &&
-          stored.status !== 'open')
-      )
-        finishedSessionId = storedSessionId;
+          (stored.status === 'expired' ||
+            (stored.status === 'complete' && storedSubscription === subscription.id)));
+      if (finished) finishedSessionId = storedSessionId;
     }
 
     const outcome = await withTransaction(async (db) => {
@@ -1114,20 +1119,11 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
         `UPDATE billing_accounts
             SET plan = $2, subscription_status = $3, stripe_subscription_id = $4,
                 stripe_event_created = $5, stripe_event_id = $6,
-                checkout_idempotency_key = CASE
-                  WHEN $8 THEN NULL
-                  WHEN $9::text IS NOT NULL AND checkout_session_id IS NOT DISTINCT FROM $9::text
-                    THEN NULL
+                checkout_idempotency_key = CASE WHEN $8 OR checkout_session_id = $9 THEN NULL
                   ELSE checkout_idempotency_key END,
-                checkout_session_id = CASE
-                  WHEN $8 THEN NULL
-                  WHEN $9::text IS NOT NULL AND checkout_session_id IS NOT DISTINCT FROM $9::text
-                    THEN NULL
+                checkout_session_id = CASE WHEN $8 OR checkout_session_id = $9 THEN NULL
                   ELSE checkout_session_id END,
-                checkout_created_at = CASE
-                  WHEN $8 THEN NULL
-                  WHEN $9::text IS NOT NULL AND checkout_session_id IS NOT DISTINCT FROM $9::text
-                    THEN NULL
+                checkout_created_at = CASE WHEN $8 OR checkout_session_id = $9 THEN NULL
                   ELSE checkout_created_at END,
                 tier_change_revision = tier_change_revision + 1
           WHERE account_id = $1 AND stripe_event_created <= $5 AND tier_change_revision = $7`,
