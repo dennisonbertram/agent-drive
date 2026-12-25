@@ -642,9 +642,12 @@ export async function createCheckout(accountId: string, plan: 'developer' | 'tea
       throw new ApiError('conflict', 'Checkout completed; subscription status is being updated.');
     await withTransaction(async (db) => {
       await lockBillingAccount(db, accountId);
+      // A webhook that fetched a live snapshot of the dead subscription before this release must
+      // not write that stale plan over the replacement reservation stored right after it. Bumping
+      // the fencing revision makes any such in-flight webhook re-fetch before writing.
       await db.query(
         `UPDATE billing_accounts SET checkout_idempotency_key = NULL, checkout_session_id = NULL,
-                checkout_created_at = NULL
+                checkout_created_at = NULL, tier_change_revision = tier_change_revision + 1
           WHERE account_id = $1 AND checkout_idempotency_key = $2`,
         [accountId, reserved.idempotencyKey],
       );
@@ -1102,6 +1105,13 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
         await db.query(
           'INSERT INTO stripe_events (id, created, type) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
           [event.id, event.created, event.type],
+        );
+        // An earlier webhook for the same subscription may have fetched it while it was live and
+        // be about to write that stale snapshot over this terminal state. Leave the event
+        // watermark and checkout fields alone, but raise the fencing revision so it re-fetches.
+        await db.query(
+          'UPDATE billing_accounts SET tier_change_revision = tier_change_revision + 1 WHERE account_id = $1',
+          [accountId],
         );
         return 'done' as const;
       }

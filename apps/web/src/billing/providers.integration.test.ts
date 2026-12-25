@@ -1252,6 +1252,76 @@ describe('subscription events while a replacement checkout is open', () => {
     });
   });
 
+  it('keeps a replacement checkout when its release races the original activation webhook', async () => {
+    const { accountId: id, customer } = await newAccount();
+    const base = Math.floor(Date.now() / 1000);
+    const first = await startCheckout(id);
+    sessions.set(first.sessionId, {
+      status: 'complete',
+      subscription: 'sub_race',
+      customer,
+    });
+    subscriptions.set('sub_race', subObject(customer, 'developer', 'active'));
+    let replacementSessionId: string | undefined;
+
+    // The activation webhook fetches `active` and pauses; meanwhile the customer cancels, and a
+    // checkout releases the finished session and stores a replacement.
+    afterSubscriptionRetrieve = async () => {
+      subscriptions.set('sub_race', subObject(customer, 'developer', 'canceled'));
+      replacementSessionId = (await startCheckout(id)).sessionId;
+    };
+
+    await deliver(
+      'checkout.session.completed',
+      {
+        id: first.sessionId,
+        customer,
+        subscription: 'sub_race',
+        mode: 'subscription',
+        client_reference_id: id,
+      },
+      base + 10,
+    );
+
+    expect(replacementSessionId).toBeDefined();
+    expect(replacementSessionId).not.toBe(first.sessionId);
+    // The stale activation must not clear the replacement the customer can still pay.
+    expect(await checkoutRow(id)).toEqual({
+      checkout_idempotency_key: expect.stringMatching(/^checkout\//u),
+      checkout_session_id: replacementSessionId,
+    });
+    expect(stripeMocks.checkoutCreate).toHaveBeenCalledTimes(2);
+    expect(await createCheckout(id, 'developer')).toEqual({
+      url: `https://checkout.example.test/${replacementSessionId}`,
+    });
+    // No second payable session was opened.
+    expect(stripeMocks.checkoutCreate).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the plan free when a terminal event lands during the activation webhook fetch', async () => {
+    const { accountId: id, customer } = await newAccount();
+    const base = Math.floor(Date.now() / 1000);
+    subscriptions.set('sub_race', subObject(customer, 'developer', 'active'));
+
+    // The activation webhook fetches `active` while the stored status is still NULL; the deletion
+    // is delivered and processed first.
+    afterSubscriptionRetrieve = async () => {
+      subscriptions.set('sub_race', subObject(customer, 'developer', 'canceled'));
+      await deliver('customer.subscription.deleted', { id: 'sub_race', customer }, base + 20);
+    };
+
+    await deliver('customer.subscription.created', { id: 'sub_race', customer }, base + 10);
+
+    // The stale activation must not resurrect the canceled subscription.
+    expect(await billingRow(id)).toEqual({
+      plan: 'free',
+      subscription_status: null,
+      stripe_subscription_id: null,
+      checkout_idempotency_key: null,
+      checkout_session_id: null,
+    });
+  });
+
   for (const order of [
     ['completed', 'deleted'],
     ['deleted', 'completed'],
@@ -1288,7 +1358,16 @@ describe('subscription events while a replacement checkout is open', () => {
       for (const name of order) await events[name]();
 
       // The dead subscription must not leave the customer stuck on "Checkout completed".
+      // The original reservation is still stored, so the release path retrieves its subscription.
+      expect(await checkoutRow(id)).toEqual({
+        checkout_idempotency_key: expect.stringMatching(/^checkout\//u),
+        checkout_session_id: first.sessionId,
+      });
+      const retrievesBefore = stripeMocks.subscriptionRetrieve.mock.calls.length;
       const fresh = await startCheckout(id);
+      expect(stripeMocks.subscriptionRetrieve.mock.calls.slice(retrievesBefore)).toContainEqual([
+        'sub_canceled',
+      ]);
       expect(fresh.sessionId).not.toBe(first.sessionId);
       expect(fresh.result).toEqual({ url: `https://checkout.example.test/${fresh.sessionId}` });
       expect(stripeMocks.checkoutCreate).toHaveBeenCalledTimes(2);
