@@ -1,4 +1,5 @@
 import {
+  chmod,
   mkdtemp,
   mkdir,
   readFile,
@@ -403,6 +404,56 @@ describe('live workspace embedded helper', () => {
         (opened.recoveryPath as string).lastIndexOf('/'),
       );
       expect(await readFile(join(stageDir, '.gitignore'), 'utf8')).toBe('*\n');
+    } finally {
+      await helper.stop();
+    }
+  });
+
+  it('closes a committed 0644 stage without rejecting or leaking its descriptor', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agent-drive-live-close-'));
+    roots.push(root);
+    await writeFile(join(root, 'x.txt'), 'AAAA', { mode: 0o644 });
+    await chmod(join(root, 'x.txt'), 0o644);
+    const helper = await startHelper(root);
+    try {
+      const statResult = await helper.send({ id: 1, op: 'stat', path: '/x.txt' });
+      const opened = await helper.send({
+        id: 2,
+        op: 'openWrite',
+        path: '/x.txt',
+        baseVersionId: (statResult.entry as { versionId: string }).versionId,
+      });
+      const handleId = opened.handleId as string;
+      await helper.send({
+        id: 3,
+        op: 'write',
+        handleId,
+        offset: 0,
+        data: Buffer.from('BBBB').toString('base64'),
+      });
+      expect(await helper.send({ id: 4, op: 'flush', handleId })).toMatchObject({ ok: true });
+      // A committed stage refuses later writes rather than mutating the
+      // published file through the retained descriptor.
+      expect(
+        await helper.send({
+          id: 5,
+          op: 'write',
+          handleId,
+          offset: 4,
+          data: Buffer.from('CCCC').toString('base64'),
+        }),
+      ).toMatchObject({ ok: false, errno: 'EROFS' });
+      const fdCount = async () => (await readdir(`/proc/${helper.child.pid}/fd`)).length;
+      const before = await fdCount();
+      expect(await helper.send({ id: 6, op: 'closeWrite', handleId })).toMatchObject({ ok: true });
+      expect(await fdCount()).toBe(before - 1);
+      // The handle is gone: a later flush must not resurrect it.
+      expect(await helper.send({ id: 7, op: 'flush', handleId })).toMatchObject({
+        ok: false,
+        errno: 'EBADF',
+      });
+      expect(await readFile(join(root, 'x.txt'), 'utf8')).toBe('BBBB');
+      expect((await stat(join(root, 'x.txt'))).mode & 0o777).toBe(0o644);
     } finally {
       await helper.stop();
     }
