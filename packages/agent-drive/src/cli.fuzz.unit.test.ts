@@ -132,6 +132,15 @@ describe('CLI self-documentation', () => {
       ['credentials', 'status'],
       ['account', 'seal'],
       ['skill', 'install'],
+      ['sandbox', 'create'],
+      ['sandbox', 'ls'],
+      ['sandbox', 'status'],
+      ['sandbox', 'exec'],
+      ['sandbox', 'shell'],
+      ['sandbox', 'wake'],
+      ['sandbox', 'stop'],
+      ['sandbox', 'revoke'],
+      ['sandbox', 'rm'],
     ];
     for (const [cmd, sub] of subcommands) {
       for (const argv of [
@@ -182,6 +191,7 @@ describe('CLI adversarial edge cases & fuzzer', () => {
         ['mounts', key],
         ['jobs', key],
         ['credentials', key],
+        ['sandbox', key],
       ]) {
         const r = await runCli(argv);
         expect(r.exitCode, argv.join(' ')).toBe(1);

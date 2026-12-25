@@ -105,6 +105,15 @@ Drive commands accept an optional `--drive ID`. If you leave it out, the CLI use
 | `mounts forget`       | Forget an offline saved mount.                               | [Live workspace mounts](#live-workspace-mounts)              |
 | `mounts wake`         | Change a saved live workspace's wake policy.                 | [Live workspace mounts](#live-workspace-mounts)              |
 | `mounts service`      | Install, check or remove login startup for a named mount.    | [Live workspace mounts](#live-workspace-mounts)              |
+| `sandbox create`      | Start a cloud sandbox with a drive mounted.                  | [Cloud sandboxes](#cloud-sandboxes)                          |
+| `sandbox ls`          | List cloud sandboxes and hours used.                         | [Cloud sandboxes](#cloud-sandboxes)                          |
+| `sandbox status`      | Show the state of a cloud sandbox.                           | [Cloud sandboxes](#cloud-sandboxes)                          |
+| `sandbox exec`        | Run a command in a cloud sandbox.                            | [Cloud sandboxes](#cloud-sandboxes)                          |
+| `sandbox shell`       | Open a terminal in a cloud sandbox.                          | [Cloud sandboxes](#cloud-sandboxes)                          |
+| `sandbox wake`        | Start a stopped cloud sandbox.                               | [Cloud sandboxes](#cloud-sandboxes)                          |
+| `sandbox stop`        | Save files and stop a cloud sandbox.                         | [Cloud sandboxes](#cloud-sandboxes)                          |
+| `sandbox revoke`      | End a cloud sandbox's drive access.                          | [Cloud sandboxes](#cloud-sandboxes)                          |
+| `sandbox rm`          | Delete a cloud sandbox and keep its drive.                   | [Cloud sandboxes](#cloud-sandboxes)                          |
 | `jobs init`           | Create the jobs guide in a drive.                            | [Mounted jobs](#mounted-jobs)                                |
 | `jobs submit`         | Submit one draft for local processing.                       | [Mounted jobs](#mounted-jobs)                                |
 | `jobs work`           | Run one configured local worker.                             | [Mounted jobs](#mounted-jobs)                                |
@@ -379,6 +388,64 @@ The CLI does not retry an unlink automatically. Refresh the directory before ret
 whether the file is still present. `ESTALE` means the guarded version changed; refresh and review
 the current file before making another change.
 
+## Cloud sandboxes
+
+A cloud sandbox is a Linux machine that Agent Drive runs for you, with your encrypted drive mounted. Git, `gh`, Node 24, Python, Claude Code, Codex and OpenCode are installed. To give a drive to sandboxes from another provider, see [Using Agent Drive in sandboxes](sandboxes.md).
+
+```sh
+agent-drive sandbox create pr-bot
+agent-drive sandbox exec pr-bot -- git clone https://github.com/acme/app
+agent-drive sandbox shell pr-bot
+```
+
+| Folder       | What it is for                                                                                                |
+| ------------ | ------------------------------------------------------------------------------------------------------------- |
+| `/drive`     | Your encrypted drive. Files persist, and appear in the console and on your other machines. Save results here. |
+| `/workspace` | Fast local disk for clones, installs and builds. Commands start here. It is lost when the sandbox stops.      |
+
+Sandboxes need a Developer or Team plan, and an API key with the `delegate` or `manage` scope. A `delegate` key must hold all the access the sandbox gets, must set `--ttl`, and can revoke or delete only sandboxes it created.
+
+### Create a sandbox
+
+```sh
+agent-drive sandbox create NAME [--drive ID | --new-drive] [--write-path PATH | --read-only] [--ttl DURATION] [--idle-timeout SECONDS] [--json]
+```
+
+The command waits until the drive is mounted. This machine seals the drive key to a key pair that exists only in the new sandbox's memory, so the service never sees the drive key. If this machine has no key for the drive, nothing is created.
+
+| Option                   | Meaning                                                                                                           |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| `--drive ID`             | The drive to mount. Optional when one drive key is configured.                                                    |
+| `--new-drive`            | Create a separate drive, `sandbox-NAME`, that only this sandbox uses. Needs `manage` and a verified account key.  |
+| `--write-path PATH`      | The folder the sandbox can write. The default is `/sandboxes/NAME`, or the whole drive with `--new-drive`.        |
+| `--read-only`            | Mount the drive without write access.                                                                             |
+| `--ttl DURATION`         | Delete the sandbox after `30m`, `2h` or a number of seconds, from 60 seconds to 24 hours. Required with `--json`. |
+| `--idle-timeout SECONDS` | Stop after this long without a shell or command, from 300 to 3600. The default is 1800.                           |
+
+`--new-drive` seals the new drive's key to your account key, so your passphrase opens the drive in the console. Verify the account key once with `account seal --fingerprint`, or set `AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT` (see [Account](#account)).
+
+### Run commands
+
+`sandbox exec NAME [--timeout SECONDS] [--json] -- COMMAND [ARGS...]` runs a command as the `agent` user and streams its output, with stdout and stderr together. One argument after `--` is a shell command line, such as `'cd app && npm test'`; several arguments reach the program exactly as given. Standard input is empty. The timeout defaults to 300 seconds and can be up to 900. The exit code is the command's own, `124` after a timeout, or 128 plus the signal number. With `--json` it prints `{ exitCode, signal, timedOut, output, truncated }` at the end, with the last 1 MiB of output.
+
+`sandbox shell NAME` opens an interactive terminal. If the connection drops, run it again to return to the same session with its programs still running.
+
+### Stop, wake and remove
+
+- `sandbox stop NAME` finishes uploading the files in `/drive`, then stops the machine. A stopped sandbox uses no hours.
+- `sandbox wake NAME` starts it again and unlocks the drive from this machine. It also finishes a create that was interrupted.
+- `sandbox revoke NAME` ends the sandbox's API access at once, then stops it. It cannot be woken again. The sandbox held the drive key while it ran, so if someone else controlled it, move the files to a new drive.
+- `sandbox rm NAME` deletes the sandbox and keeps the drive. If files are not saved to the drive yet, it lists them and refuses; `--force` discards them.
+- `sandbox ls` lists sandboxes and the hours used this month. `sandbox status NAME` shows one in detail. `sandbox status NAME --redact` leaves out IDs, drive names, paths, tokens and URLs, so you can paste it into a support ticket.
+
+In CI, use `--json` with `--ttl`, so a sandbox is deleted even if the job stops early:
+
+```sh
+agent-drive sandbox create ci-1234 --ttl 30m --json
+agent-drive sandbox exec ci-1234 -- 'git clone https://github.com/acme/app && cd app && npm ci && npm test'
+agent-drive sandbox rm ci-1234 --json
+```
+
 ## Mounted jobs
 
 Write a draft on the encrypted drive. Click **Submit job** in the dashboard or run
@@ -547,9 +614,9 @@ receipt to retry; create and submit a new job ID for an intentional rerun.
 
 ## Output and exit codes
 
-Most commands print one line of JSON on stdout (`connect --persist` prints two JSON lines: the saved definition and the running service state; `credentials status` also prints JSON). These commands print plain text instead: `login` (device flow), `check`, `get` (without `--output`), `backup`, `grant`, `account seal`, `skill install`, `credentials import`, `credentials export --recovery-file`, and `version`. `credentials export --stdout` and `credentials issue --stdout` write the bundle line to stdout with notes on stderr; `credentials confirm`, `credentials export --to 1password|clipboard|PATH`, and `credentials issue --to PATH` write notes only to stderr. `get --output -` writes raw file bytes to stdout. `mount` on macOS in a terminal prints one `Mounted <N> drives at <path>: <names>. ...` line (and `Tidied up N old Agent Drive locations.` when it removes old per-drive locations) and returns, leaving the mount running in the background; with `--foreground`, without a terminal and on Linux it runs in the foreground (macOS foreground mounts print `Mounted <N> drives at <path>: <names>.`). `mount status` prints one line, or one JSON object with `--json`, and exits 1 when not mounted. `unmount` prints one line. `offline add` and `offline remove` print one line and `offline list` prints one path per line, or one JSON object with `--json`. `jobs work` runs in the foreground with no stdout; `capture` inherits the wrapped command's streams; `mcp` speaks JSON-RPC over stdio. Notes, warnings and errors go to stderr. The CLI never prints the download URL or the wrapped file key.
+Most commands print one line of JSON on stdout (`connect --persist` prints two JSON lines: the saved definition and the running service state; `credentials status` also prints JSON). These commands print plain text instead: `login` (device flow), `check`, `get` (without `--output`), `backup`, `grant`, `account seal`, `skill install`, `credentials import`, `credentials export --recovery-file`, and `version`. `credentials export --stdout` and `credentials issue --stdout` write the bundle line to stdout with notes on stderr; `credentials confirm`, `credentials export --to 1password|clipboard|PATH`, and `credentials issue --to PATH` write notes only to stderr. `get --output -` writes raw file bytes to stdout. `mount` on macOS in a terminal prints one `Mounted <N> drives at <path>: <names>. ...` line (and `Tidied up N old Agent Drive locations.` when it removes old per-drive locations) and returns, leaving the mount running in the background; with `--foreground`, without a terminal and on Linux it runs in the foreground (macOS foreground mounts print `Mounted <N> drives at <path>: <names>.`). `mount status` prints one line, or one JSON object with `--json`, and exits 1 when not mounted. `unmount` prints one line. `offline add` and `offline remove` print one line and `offline list` prints one path per line, or one JSON object with `--json`. `sandbox` commands print text, or one line of JSON with `--json`. `jobs work` runs in the foreground with no stdout; `capture` inherits the wrapped command's streams; `mcp` speaks JSON-RPC over stdio. Notes, warnings and errors go to stderr. The CLI never prints the download URL or the wrapped file key.
 
-Exit code 0 means success. Any error prints a message to stderr and exits with code 1. API errors also print a hint where one applies (for example a conflict or a missing scope). `capture` exits with the wrapped command's exit code. Long-running commands (`mount`, `connect`, `jobs work`, and `sync`) exit with `130` on `SIGINT` and `143` on `SIGTERM`. See [Errors and limits](errors.md) for API error codes.
+Exit code 0 means success. Any error prints a message to stderr and exits with code 1. API errors also print a hint where one applies (for example a conflict or a missing scope). `capture` and `sandbox exec` exit with the wrapped command's exit code. Long-running commands (`mount`, `connect`, `jobs work`, and `sync`) exit with `130` on `SIGINT` and `143` on `SIGTERM`. See [Errors and limits](errors.md) for API error codes.
 
 ## Auth and identity
 

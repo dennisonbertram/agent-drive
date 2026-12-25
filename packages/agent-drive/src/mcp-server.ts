@@ -15,6 +15,18 @@ import { consoleFolderUrl } from './console-link.js';
 import { DriveCryptoError } from './crypto.js';
 import { getFile, putFile } from './node-transfer.js';
 import { recoveryKit } from './recovery-kit.js';
+import {
+  DEFAULT_EXEC_SEC,
+  MAX_EXEC_SEC,
+  MAX_TTL_SEC,
+  MIN_TTL_SEC,
+  outputTail,
+  SANDBOX_NAME,
+  SandboxClient,
+  SandboxError,
+  sandboxErrorHint,
+  sandboxView,
+} from './sandbox.js';
 import { downloadShareToFile, downloadShareToText, parseShareUrl } from './share-download.js';
 
 // Resolves to the package root from both src/ and dist/.
@@ -79,6 +91,7 @@ function errorBody(error: unknown, origin: string, locked?: string, remote = fal
       code: error.code,
       message: locked && error.code === 'missing_drive_key' ? locked : error.message,
     };
+  if (error instanceof SandboxError) return { code: error.code, message: error.message };
   if (error instanceof McpInputError) return { code: 'invalid_input', message: error.message };
   // Local filesystem refusals are caller-fixable input problems, not server faults:
   // an existing download target maps to the same structured code as bad arguments.
@@ -210,6 +223,11 @@ const REMOTE_TEXT_LIMIT = 3 * 1024 * 1024;
 //   the call answers inside /mcp's 60 s maxDuration; the rest come back as notAttempted.
 const PUT_MANY_FILES = 100;
 const PUT_MANY_BUDGET_MS = 40_000;
+// Inside the 60 seconds after which common MCP clients give up on a call.
+const SANDBOX_WAIT_MS = 50_000;
+const SANDBOX_TTL_SEC = 7200;
+const SANDBOX_OUTPUT_LIMIT = 64 * 1024;
+
 // Errors about one file. Anything else (plan, quota, rate limit, scope, key, storage) would
 // repeat for every file, so the batch stops there.
 const FILE_ERRORS = new Set(['conflict', 'validation_error']);
@@ -853,6 +871,149 @@ export function createMcpServer(
     },
     async (args) => safely(() => client.listTrash(drive(args.driveId), args.limit, args.cursor)),
   );
+  // Local only: a sandbox gets the drive key sealed on this machine, which the hosted server must
+  // never do for a caller.
+  if (!remote) {
+    const sandboxes = (signal: AbortSignal) =>
+      new SandboxClient(client, { signal, waitMs: SANDBOX_WAIT_MS });
+    /** Sandbox refusals have fixed, useful messages, so the agent gets them with the next step. */
+    const sandboxSafely = async (action: () => Promise<unknown>) => {
+      try {
+        return response(await action(), true);
+      } catch (error) {
+        if (!(error instanceof AgentDriveApiError)) return failure(error, client.apiOrigin);
+        const hint = sandboxErrorHint(error);
+        const body = {
+          ...errorBody(error, client.apiOrigin),
+          ...(error.code === 'payment_required' ? {} : { message: error.message }),
+          ...(error.detail ? { detail: error.detail } : {}),
+          ...(hint ? { hint } : {}),
+        };
+        return {
+          content: [{ type: 'text' as const, text: JSON.stringify({ error: body }) }],
+          isError: true,
+        };
+      }
+    };
+    const name = z.string().regex(SANDBOX_NAME);
+    server.registerTool(
+      'sandbox_create',
+      {
+        description:
+          "Create a cloud sandbox (a Linux machine with git, node, python, claude and codex) attached to a drive, and wait until it runs. /drive is the encrypted drive and persists; the sandbox can write under writePath (default /sandboxes/<name>). /workspace is fast local disk that is lost when the sandbox stops. The sandbox is deleted after ttlSec (default 2 hours); the drive is kept. Needs this drive's key on this machine and an API key with the delegate or manage scope.",
+        inputSchema: {
+          name,
+          driveId: id.optional(),
+          readOnly: z.boolean().optional(),
+          writePath: path.optional(),
+          ttlSec: z.number().int().min(MIN_TTL_SEC).max(MAX_TTL_SEC).default(SANDBOX_TTL_SEC),
+          idleTimeoutSec: z.number().int().min(300).max(3600).optional(),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+      },
+      async (args, extra) =>
+        sandboxSafely(async () => {
+          if (args.readOnly && args.writePath !== undefined)
+            throw new McpInputError('writePath cannot be set on a read-only sandbox.');
+          const driveId = drive(args.driveId);
+          // Before the create: a sandbox that cannot be unlocked must not start.
+          const driveKey = await client.requireDriveKey(driveId);
+          const api = sandboxes(extra.signal);
+          const created = await api.create({
+            name: args.name,
+            driveId,
+            ttlSec: args.ttlSec,
+            ...(args.readOnly ? { readOnly: true } : {}),
+            ...(args.writePath === undefined ? {} : { writePath: args.writePath }),
+            ...(args.idleTimeoutSec === undefined ? {} : { idleTimeoutSec: args.idleTimeoutSec }),
+          });
+          return sandboxView(await api.unlock(created, driveKey));
+        }),
+    );
+    server.registerTool(
+      'sandbox_list',
+      {
+        description:
+          "List the cloud sandboxes this API key can use, with status, drive and expiry, and the account's sandbox hours this month.",
+        inputSchema: {},
+        annotations: { readOnlyHint: true, openWorldHint: true },
+      },
+      async (_args, extra) =>
+        sandboxSafely(async () => {
+          const { items, usage } = await sandboxes(extra.signal).list();
+          return { items: items.map(sandboxView), usage };
+        }),
+    );
+    server.registerTool(
+      'sandbox_status',
+      {
+        description:
+          "Show one sandbox's status, drive mount health, uploads that are still pending, file conflicts and expiry.",
+        inputSchema: { name },
+        annotations: { readOnlyHint: true, openWorldHint: true },
+      },
+      async (args, extra) =>
+        sandboxSafely(async () => {
+          const api = sandboxes(extra.signal);
+          const { sandbox, usage } = await api.get((await api.byName(args.name)).id);
+          return { sandbox: sandboxView(sandbox), usage };
+        }),
+    );
+    server.registerTool(
+      'sandbox_exec',
+      {
+        description:
+          'Run a shell command in a sandbox as the agent user, starting in /workspace, and return its exit code and the last 64 KiB of its output (stdout and stderr together). A stopped sandbox is woken first. Save results that must last under /drive. The command gets no stdin and ends after timeoutSec (default 300, at most 900) with exit code 124.',
+        inputSchema: {
+          name,
+          command: z.string().min(1).max(100_000),
+          timeoutSec: z.number().int().min(1).max(MAX_EXEC_SEC).default(DEFAULT_EXEC_SEC),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+      },
+      async (args, extra) =>
+        sandboxSafely(async () => {
+          const api = sandboxes(extra.signal);
+          const sandbox = await api.ensureRunning(await api.byName(args.name), (driveId) =>
+            client.requireDriveKey(driveId),
+          );
+          const tail = outputTail(SANDBOX_OUTPUT_LIMIT);
+          const result = await api.exec(sandbox.id, args.command, {
+            timeoutSec: args.timeoutSec,
+            onOutput: tail.write,
+          });
+          return { ...result, ...tail.result() };
+        }),
+    );
+    server.registerTool(
+      'sandbox_stop',
+      {
+        description:
+          'Stop a sandbox. Files in /drive finish uploading first; /workspace and running processes are lost. sandbox_exec wakes it again.',
+        inputSchema: { name },
+        annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+      },
+      async (args, extra) =>
+        sandboxSafely(async () => {
+          const api = sandboxes(extra.signal);
+          return sandboxView(await api.stop((await api.byName(args.name)).id));
+        }),
+    );
+    server.registerTool(
+      'sandbox_delete',
+      {
+        description:
+          'Delete a sandbox. Its drive and the files in it are kept. Refused while files are not saved to the drive yet, unless force is true, which discards them. A running sandbox stops cleanly first, so the result can be deleted: false with a status; it then goes away by itself.',
+        inputSchema: { name, force: z.boolean().optional() },
+        annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+      },
+      async (args, extra) =>
+        sandboxSafely(async () => {
+          const api = sandboxes(extra.signal);
+          return api.delete((await api.byName(args.name)).id, args.force ?? false);
+        }),
+    );
+  }
   return server;
 }
 
