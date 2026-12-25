@@ -16,6 +16,7 @@ import { constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { childEnvironment } from './mount-mac-install.js';
 
 export type WorkspaceServicePlatform = 'darwin' | 'linux';
 export type WorkspaceServiceOptions = {
@@ -50,6 +51,9 @@ const runCommand: WorkspaceServiceRunner = async (command, args, options) => {
   try {
     const result = await execFileAsync(command, args, {
       encoding: 'utf8',
+      // launchctl and systemctl get a minimal environment: the CLI process may
+      // hold API and drive keys, and the service managers must never see them.
+      env: childEnvironment(),
       timeout: options?.timeoutMs ?? 15_000,
     });
     return { code: 0, stdout: result.stdout, stderr: result.stderr };

@@ -432,8 +432,12 @@ def respond(request):
                 return {'version':result}
             if op=='closeWrite':
                 record['retained']=True; HANDLES.pop(handle,None)
-                fd=record.pop('fd',None)
-                if fd is not None: os.close(fd)
+                # The local fd may hold the descriptor this request opened for the
+                # stage; closing the record's own fd must not clobber it, or the
+                # finally below calls os.close(None), the reply is lost to EIO,
+                # and the opened descriptor leaks.
+                held=record.pop('fd',None)
+                if held is not None: os.close(held)
                 return {'recoveryPath':recovery(record)}
         finally:
             if opened_fd: os.close(fd)
