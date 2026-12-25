@@ -1084,6 +1084,13 @@ describe('mount bridge', () => {
     const client = {
       browse: vi.fn(),
       openRangeReader: vi.fn(),
+      getStream: vi.fn(async (_driveId: string, path: string) => ({
+        plaintext: (async function* () {
+          yield new Uint8Array();
+        })(),
+        plaintextBytes: 0,
+        version: { ...mountedVersion(VERSION, 0), path },
+      })),
       writebackScopeId: () => 'a'.repeat(64),
     };
     const writeback = await createMountWriteback({
@@ -3439,6 +3446,1366 @@ process.stdin.on('data', (chunk) => {
       });
     } finally {
       stderr.mockRestore();
+    }
+  });
+
+  it('persists a detach intent before a staged unlink and detaches after it', async () => {
+    const calls: string[] = [];
+    const writeback = {
+      openWrite: vi.fn(async () => ({ handleId: 'h1', recoveryPath: '/private/s', size: 0 })),
+      write: vi.fn(),
+      truncate: vi.fn(),
+      readStaged: vi.fn(),
+      flush: vi.fn(async () => ({ id: VERSION, path: '/docs/f.txt' })),
+      release: vi.fn(),
+      closeWithoutFlush: vi.fn(),
+      listStaged: vi.fn(async () => [
+        {
+          path: '/docs/f.txt',
+          handleId: 'h1',
+          size: 0,
+          recoveryPath: '/private/s',
+          state: 'dirty',
+        },
+      ]),
+      detachIntent: vi.fn(async () => {
+        calls.push('intent');
+      }),
+      cancelDetachIntent: vi.fn(),
+      detach: vi.fn(async () => {
+        calls.push('detach');
+      }),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const client = {
+      browse: vi.fn(),
+      openRangeReader: vi.fn(),
+      unlink: vi.fn(async () => {
+        calls.push('unlink');
+        return { path: '/docs/f.txt' };
+      }),
+    };
+    const capabilities = {
+      readOnly: false,
+      write: true,
+      delete: true,
+      writePaths: ['/docs'],
+      maxReadBytes: 1048576,
+      maxWriteBytes: 1048576,
+      ops: [
+        'capabilities',
+        'stat',
+        'list',
+        'read',
+        'openWrite',
+        'write',
+        'flush',
+        'release',
+        'unlink',
+      ],
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities,
+      writeback: writeback as never,
+    });
+    await expect(
+      bridge.request({ id: 1, op: 'unlink', path: '/docs/f.txt', ifVersionId: 'staged:h1' }),
+    ).resolves.toMatchObject({ id: 1, ok: true });
+    expect(calls).toEqual(['intent', 'unlink', 'detach']);
+    await bridge.close();
+  });
+
+  it('clears a detach intent when the unlink is rejected and keeps the edits', async () => {
+    const writeback = {
+      openWrite: vi.fn(async () => ({ handleId: 'h1', recoveryPath: '/private/s', size: 0 })),
+      write: vi.fn(),
+      truncate: vi.fn(),
+      readStaged: vi.fn(),
+      flush: vi.fn(async () => ({ id: VERSION, path: '/docs/f.txt' })),
+      release: vi.fn(),
+      closeWithoutFlush: vi.fn(),
+      listStaged: vi.fn(async () => [
+        {
+          path: '/docs/f.txt',
+          handleId: 'h1',
+          size: 0,
+          recoveryPath: '/private/s',
+          state: 'dirty',
+        },
+      ]),
+      detachIntent: vi.fn(async () => {}),
+      cancelDetachIntent: vi.fn(async () => {}),
+      detach: vi.fn(async () => {}),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const client = {
+      browse: vi.fn(async () => ({
+        items: [
+          {
+            path: '/docs/f.txt',
+            versionId: VERSION,
+            ciphertextSize: encryptedSize(1),
+            createdAt: '2026-01-02T03:04:05.000Z',
+          },
+        ],
+        nextCursor: null,
+      })),
+      openRangeReader: vi.fn(),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('conflict', 409, 'version changed');
+      }),
+    };
+    const capabilities = {
+      readOnly: false,
+      write: true,
+      delete: true,
+      writePaths: ['/docs'],
+      maxReadBytes: 1048576,
+      maxWriteBytes: 1048576,
+      ops: [
+        'capabilities',
+        'stat',
+        'list',
+        'read',
+        'openWrite',
+        'write',
+        'flush',
+        'release',
+        'unlink',
+      ],
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities,
+      writeback: writeback as never,
+    });
+    await expect(
+      bridge.request({ id: 1, op: 'unlink', path: '/docs/f.txt', ifVersionId: 'staged:h1' }),
+    ).resolves.toMatchObject({ id: 1, ok: false });
+    expect(writeback.cancelDetachIntent).toHaveBeenCalledWith('h1');
+    expect(writeback.detach).not.toHaveBeenCalled();
+    await bridge.close();
+  });
+
+  it('unlinks a file opened for writing before its first write', async () => {
+    const writeback = {
+      openWrite: vi.fn(async () => ({ handleId: 'h1', recoveryPath: '/private/s', size: 3 })),
+      write: vi.fn(),
+      truncate: vi.fn(),
+      readStaged: vi.fn(),
+      flush: vi.fn(),
+      release: vi.fn(),
+      closeWithoutFlush: vi.fn(),
+      listStaged: vi.fn(async () => []),
+      detachIntent: vi.fn(async () => true),
+      cancelDetachIntent: vi.fn(),
+      detach: vi.fn(async () => {}),
+      // The live session resolves its clean state to the base version
+      // without publishing anything.
+      resolveUnlinkVersion: vi.fn(async () => ({ versionId: VERSION })),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const client = {
+      browse: vi.fn(),
+      openRangeReader: vi.fn(),
+      unlink: vi.fn(async () => ({ path: '/docs/f.txt' })),
+    };
+    const capabilities = {
+      readOnly: false,
+      write: true,
+      delete: true,
+      writePaths: ['/docs'],
+      maxReadBytes: 1048576,
+      maxWriteBytes: 1048576,
+      ops: [
+        'capabilities',
+        'stat',
+        'list',
+        'read',
+        'openWrite',
+        'write',
+        'flush',
+        'release',
+        'unlink',
+      ],
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities,
+      writeback: writeback as never,
+    });
+    await expect(
+      bridge.request({ id: 1, op: 'openWrite', path: '/docs/f.txt', baseVersionId: VERSION }),
+    ).resolves.toMatchObject({ id: 1, ok: true, handleId: 'h1' });
+    await expect(
+      bridge.request({ id: 2, op: 'unlink', path: '/docs/f.txt', ifVersionId: 'staged:h1' }),
+    ).resolves.toMatchObject({ id: 2, ok: true });
+    expect(client.unlink).toHaveBeenCalledWith(DRIVE, '/docs/f.txt', VERSION);
+    expect(writeback.flush).not.toHaveBeenCalled();
+    await bridge.close();
+  });
+  it('unlinks a staged token after its session was released', async () => {
+    const root = await scratch();
+    const client = {
+      browse: vi.fn(async () => ({ items: [], nextCursor: null })),
+      openRangeReader: vi.fn(),
+      getStream: vi.fn(async (_driveId: string, path: string) => ({
+        plaintext: (async function* () {
+          yield new Uint8Array();
+        })(),
+        plaintextBytes: 0,
+        version: { ...mountedVersion(VERSION, 0), path },
+      })),
+      writebackScopeId: () => 'a'.repeat(64),
+      putStream: vi.fn(async (_driveId: string, path: string) => ({
+        ...mountedVersion(VERSION, 1),
+        path,
+      })),
+      unlink: vi.fn(async () => ({ path: '/docs/new.txt' })),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: root,
+    });
+    const capabilities = {
+      readOnly: false,
+      write: true,
+      delete: true,
+      writePaths: ['/docs'],
+      maxReadBytes: 1048576,
+      maxWriteBytes: 1048576,
+      ops: [
+        'capabilities',
+        'stat',
+        'list',
+        'read',
+        'openWrite',
+        'write',
+        'flush',
+        'release',
+        'unlink',
+      ],
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities,
+      writeback,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/new.txt',
+        baseVersionId: null,
+      });
+      expect(opened).toMatchObject({ ok: true });
+      const handleId = (opened as { handleId: string }).handleId;
+      await expect(
+        bridge.request({
+          id: 2,
+          op: 'write',
+          handleId,
+          offset: 0,
+          data: Buffer.from('x').toString('base64'),
+        }),
+      ).resolves.toMatchObject({ ok: true });
+      await expect(bridge.request({ id: 3, op: 'release', handleId })).resolves.toMatchObject({
+        ok: true,
+      });
+      await expect(
+        bridge.request({
+          id: 4,
+          op: 'unlink',
+          path: '/docs/new.txt',
+          ifVersionId: `staged:${handleId}`,
+        }),
+      ).resolves.toMatchObject({ id: 4, ok: true });
+      expect(client.putStream).toHaveBeenCalled();
+    } finally {
+      await bridge.close();
+      await writeback.close();
+    }
+  });
+  it('keeps the detach intent when the unlink may have been applied', async () => {
+    const writeback = {
+      openWrite: vi.fn(async () => ({ handleId: 'h1', recoveryPath: '/private/s', size: 0 })),
+      write: vi.fn(),
+      truncate: vi.fn(),
+      readStaged: vi.fn(),
+      flush: vi.fn(async () => ({ id: VERSION, path: '/docs/f.txt' })),
+      release: vi.fn(),
+      closeWithoutFlush: vi.fn(),
+      listStaged: vi.fn(async () => [
+        {
+          path: '/docs/f.txt',
+          handleId: 'h1',
+          size: 0,
+          recoveryPath: '/private/s',
+          state: 'dirty',
+        },
+      ]),
+      detachIntent: vi.fn(async () => {}),
+      cancelDetachIntent: vi.fn(async () => {}),
+      detach: vi.fn(async () => {}),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const client = {
+      browse: vi.fn(),
+      openRangeReader: vi.fn(),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('storage_error', 503, 'unlink failed');
+      }),
+    };
+    const capabilities = {
+      readOnly: false,
+      write: true,
+      delete: true,
+      writePaths: ['/docs'],
+      maxReadBytes: 1048576,
+      maxWriteBytes: 1048576,
+      ops: [
+        'capabilities',
+        'stat',
+        'list',
+        'read',
+        'openWrite',
+        'write',
+        'flush',
+        'release',
+        'unlink',
+      ],
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities,
+      writeback: writeback as never,
+    });
+    await expect(
+      bridge.request({ id: 1, op: 'unlink', path: '/docs/f.txt', ifVersionId: 'staged:h1' }),
+    ).resolves.toMatchObject({ id: 1, ok: false });
+    expect(writeback.detachIntent).toHaveBeenCalledWith('h1');
+    expect(writeback.cancelDetachIntent).not.toHaveBeenCalled();
+    expect(writeback.detach).not.toHaveBeenCalled();
+    await bridge.close();
+  });
+
+  const unlinkCapabilities = {
+    readOnly: false,
+    write: true,
+    delete: true,
+    writePaths: ['/docs'],
+    maxReadBytes: 1048576,
+    maxWriteBytes: 1048576,
+    ops: [
+      'capabilities',
+      'stat',
+      'list',
+      'read',
+      'openWrite',
+      'write',
+      'flush',
+      'release',
+      'closeWrite',
+      'unlink',
+    ],
+  };
+
+  it('treats a lost unlink reply as deleted when a fresh lookup finds nothing', async () => {
+    const root = await scratch();
+    const client = {
+      // The lookup after the failure sees the parent folder without the file.
+      browse: vi.fn(async () => ({ items: [], nextCursor: null })),
+      openRangeReader: vi.fn(),
+      getStream: vi.fn(async (_driveId: string, path: string) => ({
+        plaintext: (async function* () {
+          yield new Uint8Array();
+        })(),
+        plaintextBytes: 0,
+        version: { ...mountedVersion(VERSION, 0), path },
+      })),
+      writebackScopeId: () => 'a'.repeat(64),
+      putStream: vi.fn(async (_driveId: string, path: string) => ({
+        ...mountedVersion(VERSION, 1),
+        path,
+      })),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('storage_error', 503, 'unlink reply lost');
+      }),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: root,
+    });
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/f.txt',
+        baseVersionId: VERSION,
+      });
+      const handleId = (opened as { handleId: string }).handleId;
+      await bridge.request({
+        id: 2,
+        op: 'write',
+        handleId,
+        offset: 0,
+        data: Buffer.from('AB').toString('base64'),
+      });
+      // The reply is lost, but the lookup proves the delete landed.
+      await expect(
+        bridge.request({
+          id: 3,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: `staged:${handleId}`,
+        }),
+      ).resolves.toMatchObject({ id: 3, ok: true });
+      // A restore then lands at the old version; later writes through the
+      // still-open descriptor must never be published over it.
+      const uploads = client.putStream.mock.calls.length;
+      await bridge.request({
+        id: 4,
+        op: 'write',
+        handleId,
+        offset: 2,
+        data: Buffer.from('CD').toString('base64'),
+      });
+      await expect(bridge.request({ id: 5, op: 'flush', handleId })).resolves.toMatchObject({
+        ok: false,
+      });
+      expect(client.putStream.mock.calls.length).toBe(uploads);
+      // A close that cannot prove it is the normal last close keeps the copy.
+      const retired = await bridge.request({ id: 6, op: 'closeWrite', handleId });
+      expect(retired).toMatchObject({ ok: true, recoveryPath: expect.any(String) });
+    } finally {
+      await bridge.close().catch(() => undefined);
+      await writeback.close().catch(() => undefined);
+    }
+  });
+
+  it('clears the intent and serves the file when the lookup still finds it', async () => {
+    const root = await scratch();
+    let deleted = false;
+    const client = {
+      // The file is still present at the version the unlink pinned.
+      browse: vi.fn(async () => ({
+        items: deleted
+          ? []
+          : [
+              {
+                path: '/docs/f.txt',
+                versionId: VERSION,
+                ciphertextSize: encryptedSize(2),
+                createdAt: '2026-01-02T03:04:05.000Z',
+              },
+            ],
+        nextCursor: null,
+      })),
+      openRangeReader: vi.fn(),
+      getStream: vi.fn(async (_driveId: string, path: string) => ({
+        plaintext: (async function* () {
+          yield new Uint8Array();
+        })(),
+        plaintextBytes: 0,
+        version: { ...mountedVersion(VERSION, 0), path },
+      })),
+      writebackScopeId: () => 'a'.repeat(64),
+      putStream: vi.fn(async (_driveId: string, path: string) => ({
+        ...mountedVersion(VERSION, 2),
+        path,
+      })),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('conflict', 409, 'not deleted');
+      }),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: root,
+    });
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/f.txt',
+        baseVersionId: VERSION,
+      });
+      const handleId = (opened as { handleId: string }).handleId;
+      await expect(
+        bridge.request({
+          id: 2,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: `staged:${handleId}`,
+        }),
+      ).resolves.toMatchObject({ ok: false, errno: 'ESTALE' });
+      // The intent was cleared, so edits before the failed unlink still land.
+      await bridge.request({
+        id: 3,
+        op: 'write',
+        handleId,
+        offset: 0,
+        data: Buffer.from('ok').toString('base64'),
+      });
+      await expect(bridge.request({ id: 4, op: 'flush', handleId })).resolves.toMatchObject({
+        ok: true,
+      });
+      expect(client.putStream).toHaveBeenCalledTimes(1);
+      deleted = true;
+    } finally {
+      await bridge.close().catch(() => undefined);
+      await writeback.close().catch(() => undefined);
+    }
+  });
+
+  it('settles an unresolved unlink on a later flush once the lookup answers', async () => {
+    const root = await scratch();
+    let listCalls = 0;
+    const client = {
+      // The first lookup after the failed unlink has no answer; the second
+      // one (during the save) finds the file at the pinned version.
+      browse: vi.fn(async () => {
+        listCalls += 1;
+        if (listCalls === 1) throw new AgentDriveApiError('network', 503, 'offline');
+        return {
+          items: [
+            {
+              path: '/docs/f.txt',
+              versionId: VERSION,
+              ciphertextSize: encryptedSize(2),
+              createdAt: '2026-01-02T03:04:05.000Z',
+            },
+          ],
+          nextCursor: null,
+        };
+      }),
+      openRangeReader: vi.fn(),
+      getStream: vi.fn(async (_driveId: string, path: string) => ({
+        plaintext: (async function* () {
+          yield new Uint8Array();
+        })(),
+        plaintextBytes: 0,
+        version: { ...mountedVersion(VERSION, 0), path },
+      })),
+      writebackScopeId: () => 'a'.repeat(64),
+      putStream: vi.fn(async (_driveId: string, path: string) => ({
+        ...mountedVersion(VERSION, 2),
+        path,
+      })),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('network', 503, 'unlink reply lost');
+      }),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: root,
+    });
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/f.txt',
+        baseVersionId: VERSION,
+      });
+      const handleId = (opened as { handleId: string }).handleId;
+      await expect(
+        bridge.request({
+          id: 2,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: `staged:${handleId}`,
+        }),
+      ).resolves.toMatchObject({ ok: false });
+      await bridge.request({
+        id: 3,
+        op: 'write',
+        handleId,
+        offset: 0,
+        data: Buffer.from('ok').toString('base64'),
+      });
+      // The network is back and the file was never deleted: the save must go
+      // through instead of staying wedged behind the stale intent.
+      await expect(bridge.request({ id: 4, op: 'flush', handleId })).resolves.toMatchObject({
+        ok: true,
+      });
+      expect(client.putStream).toHaveBeenCalledTimes(1);
+    } finally {
+      await bridge.close().catch(() => undefined);
+      await writeback.close().catch(() => undefined);
+    }
+  });
+
+  it('detaches and keeps the bytes local when a later save finds the file gone', async () => {
+    const root = await scratch();
+    let listCalls = 0;
+    const client = {
+      browse: vi.fn(async () => {
+        listCalls += 1;
+        if (listCalls === 1) throw new AgentDriveApiError('network', 503, 'offline');
+        return { items: [], nextCursor: null };
+      }),
+      openRangeReader: vi.fn(),
+      getStream: vi.fn(async (_driveId: string, path: string) => ({
+        plaintext: (async function* () {
+          yield new Uint8Array();
+        })(),
+        plaintextBytes: 0,
+        version: { ...mountedVersion(VERSION, 0), path },
+      })),
+      writebackScopeId: () => 'a'.repeat(64),
+      putStream: vi.fn(async (_driveId: string, path: string) => ({
+        ...mountedVersion(VERSION, 2),
+        path,
+      })),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('network', 503, 'unlink reply lost');
+      }),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: root,
+    });
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/f.txt',
+        baseVersionId: VERSION,
+      });
+      const handleId = (opened as { handleId: string }).handleId;
+      await expect(
+        bridge.request({
+          id: 2,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: `staged:${handleId}`,
+        }),
+      ).resolves.toMatchObject({ ok: false });
+      await bridge.request({
+        id: 3,
+        op: 'write',
+        handleId,
+        offset: 0,
+        data: Buffer.from('ok').toString('base64'),
+      });
+      const saved = await bridge.request({ id: 4, op: 'flush', handleId });
+      expect(saved).toMatchObject({ ok: false, errno: 'EIO' });
+      // Only the pre-unlink flush may have published; the late bytes stay
+      // local and never recreate the deleted name.
+      expect(client.putStream).not.toHaveBeenCalled();
+    } finally {
+      await bridge.close().catch(() => undefined);
+      await writeback.close().catch(() => undefined);
+    }
+  });
+
+  it('keeps the intent when the lookup finds another version', async () => {
+    const root = await scratch();
+    const client = {
+      browse: vi.fn(async () => ({
+        items: [
+          {
+            path: '/docs/f.txt',
+            versionId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+            ciphertextSize: encryptedSize(2),
+            createdAt: '2026-01-02T03:04:05.000Z',
+          },
+        ],
+        nextCursor: null,
+      })),
+      openRangeReader: vi.fn(),
+      getStream: vi.fn(async (_driveId: string, path: string) => ({
+        plaintext: (async function* () {
+          yield new Uint8Array();
+        })(),
+        plaintextBytes: 0,
+        version: { ...mountedVersion(VERSION, 0), path },
+      })),
+      writebackScopeId: () => 'a'.repeat(64),
+      putStream: vi.fn(),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('conflict', 409, 'version changed');
+      }),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: root,
+    });
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/f.txt',
+        baseVersionId: VERSION,
+      });
+      const handleId = (opened as { handleId: string }).handleId;
+      await expect(
+        bridge.request({
+          id: 2,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: `staged:${handleId}`,
+        }),
+      ).resolves.toMatchObject({ ok: false });
+      await expect(bridge.request({ id: 3, op: 'flush', handleId })).resolves.toMatchObject({
+        ok: false,
+      });
+      expect(client.putStream).not.toHaveBeenCalled();
+    } finally {
+      await bridge.close().catch(() => undefined);
+      await writeback.close().catch(() => undefined);
+    }
+  });
+
+  it('retains late bytes when a retried unlink confirms the delete landed', async () => {
+    const root = await scratch();
+    let listCalls = 0;
+    const client = {
+      browse: vi.fn(async () => {
+        listCalls += 1;
+        if (listCalls === 1) throw new AgentDriveApiError('network', 503, 'offline');
+        return { items: [], nextCursor: null };
+      }),
+      openRangeReader: vi.fn(),
+      getStream: vi.fn(async (_driveId: string, path: string) => ({
+        plaintext: (async function* () {
+          yield new Uint8Array();
+        })(),
+        plaintextBytes: 0,
+        version: { ...mountedVersion(VERSION, 0), path },
+      })),
+      writebackScopeId: () => 'a'.repeat(64),
+      putStream: vi.fn(async (_driveId: string, path: string) => ({
+        ...mountedVersion(VERSION, 2),
+        path,
+      })),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('storage_error', 503, 'unlink reply lost');
+      }),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: root,
+    });
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/f.txt',
+        baseVersionId: VERSION,
+      });
+      const handleId = (opened as { handleId: string }).handleId;
+      await expect(
+        bridge.request({
+          id: 2,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: `staged:${handleId}`,
+        }),
+      ).resolves.toMatchObject({ ok: false });
+      await expect(
+        bridge.request({
+          id: 3,
+          op: 'write',
+          handleId,
+          offset: 0,
+          data: Buffer.from('LATE').toString('base64'),
+        }),
+      ).resolves.toMatchObject({ ok: true });
+      // The retry proves the name is gone, but the program was told the
+      // unlink failed and its late bytes exist only locally.
+      await expect(
+        bridge.request({
+          id: 4,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: `staged:${handleId}`,
+        }),
+      ).resolves.toMatchObject({ ok: true });
+      const closed = await bridge.request({
+        id: 5,
+        op: 'closeWrite',
+        handleId,
+        recovery: 'detached',
+      });
+      expect(closed).toMatchObject({ ok: true, recoveryPath: expect.any(String) });
+      expect(client.putStream).not.toHaveBeenCalled();
+    } finally {
+      await bridge.close().catch(() => undefined);
+      await writeback.close().catch(() => undefined);
+    }
+  });
+
+  it('does not remember an unlink for a released staged token', async () => {
+    const writeback = {
+      openWrite: vi.fn(async () => ({ handleId: 'h1', recoveryPath: '/private/s', size: 0 })),
+      write: vi.fn(),
+      truncate: vi.fn(),
+      readStaged: vi.fn(),
+      flush: vi.fn(async () => ({ id: VERSION, path: '/docs/f.txt' })),
+      release: vi.fn(),
+      closeWithoutFlush: vi.fn(),
+      listStaged: vi.fn(async () => []),
+      resolveUnlinkVersion: vi.fn(async () => ({ versionId: VERSION })),
+      detachIntent: vi.fn(async () => {
+        throw Object.assign(new Error('no live session'), { code: 'EBADF' });
+      }),
+      cancelDetachIntent: vi.fn(),
+      detach: vi.fn(),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const client = {
+      browse: vi.fn(async () => ({ items: [], nextCursor: null })),
+      openRangeReader: vi.fn(),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('storage_error', 503, 'unlink failed');
+      }),
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback: writeback as never,
+    });
+    try {
+      await expect(
+        bridge.request({
+          id: 1,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: 'staged:h1',
+        }),
+      ).resolves.toMatchObject({ ok: false });
+      // No live session means there are no later bytes to protect: no
+      // evidence lookup and no remembered intent.
+      expect(client.browse).not.toHaveBeenCalled();
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it('refuses instead of using a cached version when the unlink evidence is other', async () => {
+    const writeback = {
+      openWrite: vi.fn(async () => ({ handleId: 'h1', recoveryPath: '/private/s', size: 0 })),
+      write: vi.fn(),
+      truncate: vi.fn(),
+      readStaged: vi.fn(),
+      flush: vi.fn(async () => ({ id: VERSION, path: '/docs/f.txt' })),
+      release: vi.fn(),
+      closeWithoutFlush: vi.fn(),
+      listStaged: vi.fn(async () => []),
+      resolveUnlinkVersion: vi.fn(async () => ({ versionId: VERSION })),
+      detachIntent: vi.fn(async () => true),
+      cancelDetachIntent: vi.fn(),
+      detach: vi.fn(),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const client = {
+      browse: vi.fn(async () => ({
+        items: [
+          {
+            fileId: 'f',
+            path: '/docs/f.txt',
+            versionId: '44444444-4444-4444-8444-444444444444',
+            ciphertextSize: encryptedSize(2),
+            createdAt: '2026-01-02T03:04:05.000Z',
+          },
+        ],
+        nextCursor: null,
+      })),
+      openRangeReader: vi.fn(),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('storage_error', 503, 'unlink reply lost');
+      }),
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback: writeback as never,
+    });
+    try {
+      await expect(
+        bridge.request({
+          id: 1,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: 'staged:h1',
+        }),
+      ).resolves.toMatchObject({ ok: false });
+      await expect(
+        bridge.request({
+          id: 2,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: 'staged:h1',
+        }),
+      ).resolves.toMatchObject({ ok: false, errno: 'EIO' });
+      expect(client.unlink).toHaveBeenCalledTimes(1);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it.each(['release', 'finalizeWrite'])('retires the handle when %s cannot settle', async (op) => {
+    const writeback = {
+      openWrite: vi.fn(async () => ({ handleId: 'h1', recoveryPath: '/private/s', size: 0 })),
+      write: vi.fn(),
+      truncate: vi.fn(),
+      readStaged: vi.fn(),
+      flush: vi.fn(async () => ({ id: VERSION, path: '/docs/f.txt' })),
+      release: vi.fn(),
+      finalize: vi.fn(async () => {
+        throw Object.assign(new Error('intent still set'), { code: 'EIO' });
+      }),
+      closeWithoutFlush: vi.fn(),
+      listStaged: vi.fn(async () => []),
+      resolveUnlinkVersion: vi.fn(async () => ({ versionId: VERSION })),
+      detachIntent: vi.fn(async () => true),
+      cancelDetachIntent: vi.fn(async () => {
+        throw Object.assign(new Error('cannot clear'), { code: 'EIO' });
+      }),
+      detach: vi.fn(),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const client = {
+      browse: vi.fn(async () => ({
+        items: [
+          {
+            fileId: 'f',
+            path: '/docs/f.txt',
+            versionId: VERSION,
+            ciphertextSize: encryptedSize(2),
+            createdAt: '2026-01-02T03:04:05.000Z',
+          },
+        ],
+        nextCursor: null,
+      })),
+      openRangeReader: vi.fn(),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('storage_error', 503, 'unlink failed');
+      }),
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: {
+        ...unlinkCapabilities,
+        ops: [...unlinkCapabilities.ops, 'finalizeWrite'],
+      },
+      writeback: writeback as never,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/f.txt',
+        baseVersionId: VERSION,
+      });
+      const handleId = (opened as { handleId: string }).handleId;
+      await bridge.request({
+        id: 2,
+        op: 'unlink',
+        path: '/docs/f.txt',
+        ifVersionId: `staged:${handleId}`,
+      });
+      const flushesBeforeRelease = writeback.flush.mock.calls.length;
+      await expect(
+        bridge.request({ id: 3, op, handleId, operationId: VERSION }),
+      ).resolves.toMatchObject({
+        ok: false,
+      });
+      // The failed settle must not leak the session: the closing call still ran and
+      // nothing was published.
+      expect(op === 'release' ? writeback.release : writeback.finalize).toHaveBeenCalledTimes(1);
+      expect(writeback.flush.mock.calls.length).toBe(flushesBeforeRelease);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it('does not send a canceled unlink and undoes only its own intent', async () => {
+    const root = await scratch();
+    const controller = new AbortController();
+    const client = {
+      browse: vi.fn(async () => ({ items: [], nextCursor: null })),
+      openRangeReader: vi.fn(),
+      getStream: vi.fn(async (_driveId: string, path: string) => ({
+        plaintext: (async function* () {
+          yield new Uint8Array();
+        })(),
+        plaintextBytes: 0,
+        version: { ...mountedVersion(VERSION, 0), path },
+      })),
+      writebackScopeId: () => 'a'.repeat(64),
+      putStream: vi.fn(),
+      unlink: vi.fn(),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: root,
+    });
+    // Pause the unlink after its durable intent landed, so aborting really
+    // exercises the cancellation path rather than the pre-dispatch check.
+    let intentDurable!: () => void;
+    const durable = new Promise<void>((resolve) => (intentDurable = resolve));
+    let resumeIntent!: () => void;
+    const resume = new Promise<void>((resolve) => (resumeIntent = resolve));
+    const persistIntent = writeback.detachIntent.bind(writeback);
+    writeback.detachIntent = async (handleId) => {
+      const created = await persistIntent(handleId);
+      intentDurable();
+      await resume;
+      return created;
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/f.txt',
+        baseVersionId: VERSION,
+      });
+      const handleId = (opened as { handleId: string }).handleId;
+      const pending = bridge.request(
+        { id: 2, op: 'unlink', path: '/docs/f.txt', ifVersionId: `staged:${handleId}` },
+        controller.signal,
+      );
+      await durable;
+      controller.abort();
+      resumeIntent();
+      await expect(pending).resolves.toMatchObject({ ok: false, mutationOutcome: 'notSubmitted' });
+      expect(client.unlink).not.toHaveBeenCalled();
+      // The canceled attempt left no durable marker behind: the file still
+      // flushes instead of being refused forever.
+      await expect(bridge.request({ id: 3, op: 'flush', handleId })).resolves.toMatchObject({
+        ok: true,
+      });
+    } finally {
+      await bridge.close().catch(() => undefined);
+      await writeback.close().catch(() => undefined);
+    }
+  });
+
+  it('remembers a canceled unlink whose intent could not be cleared', async () => {
+    const root = await scratch();
+    const controller = new AbortController();
+    const client = {
+      browse: vi.fn(async () => ({
+        items: [
+          {
+            fileId: 'f',
+            path: '/docs/f.txt',
+            versionId: VERSION,
+            ciphertextSize: encryptedSize(2),
+            createdAt: '2026-01-02T03:04:05.000Z',
+          },
+        ],
+        nextCursor: null,
+      })),
+      openRangeReader: vi.fn(),
+      getStream: vi.fn(async (_driveId: string, path: string) => ({
+        plaintext: (async function* () {
+          yield new Uint8Array();
+        })(),
+        plaintextBytes: 0,
+        version: { ...mountedVersion(VERSION, 0), path },
+      })),
+      writebackScopeId: () => 'a'.repeat(64),
+      putStream: vi.fn(async (_driveId: string, path: string) => ({
+        ...mountedVersion(VERSION, 2),
+        path,
+      })),
+      unlink: vi.fn(),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: root,
+    });
+    let intentDurable!: () => void;
+    const durable = new Promise<void>((resolve) => (intentDurable = resolve));
+    let resumeIntent!: () => void;
+    const resume = new Promise<void>((resolve) => (resumeIntent = resolve));
+    const persistIntent = writeback.detachIntent.bind(writeback);
+    writeback.detachIntent = async (handleId) => {
+      const created = await persistIntent(handleId);
+      intentDurable();
+      await resume;
+      return created;
+    };
+    const clearIntent = writeback.cancelDetachIntent.bind(writeback);
+    let clearCalls = 0;
+    writeback.cancelDetachIntent = async (handleId) => {
+      clearCalls += 1;
+      if (clearCalls === 1) throw Object.assign(new Error('cannot clear'), { code: 'EIO' });
+      await clearIntent(handleId);
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/f.txt',
+        baseVersionId: VERSION,
+      });
+      const handleId = (opened as { handleId: string }).handleId;
+      const pending = bridge.request(
+        { id: 2, op: 'unlink', path: '/docs/f.txt', ifVersionId: `staged:${handleId}` },
+        controller.signal,
+      );
+      await durable;
+      controller.abort();
+      resumeIntent();
+      await expect(pending).resolves.toMatchObject({ ok: false });
+      expect(client.unlink).not.toHaveBeenCalled();
+      // The failed clear is remembered, so the next save looks the path up
+      // again, clears the stale intent and publishes instead of refusing.
+      await expect(bridge.request({ id: 3, op: 'flush', handleId })).resolves.toMatchObject({
+        ok: true,
+      });
+      expect(clearCalls).toBe(2);
+    } finally {
+      await bridge.close().catch(() => undefined);
+      await writeback.close().catch(() => undefined);
+    }
+  });
+
+  it('resolves a live handle through its session when its journal is unreadable', async () => {
+    const root = await scratch();
+    const client = {
+      browse: vi.fn(async () => ({ items: [], nextCursor: null })),
+      openRangeReader: vi.fn(),
+      getStream: vi.fn(async (_driveId: string, path: string) => ({
+        plaintext: (async function* () {
+          yield new Uint8Array();
+        })(),
+        plaintextBytes: 0,
+        version: { ...mountedVersion(VERSION, 0), path },
+      })),
+      writebackScopeId: () => 'a'.repeat(64),
+      putStream: vi.fn(async (_driveId: string, path: string) => ({
+        ...mountedVersion(VERSION, 2),
+        path,
+      })),
+      unlink: vi.fn(async () => ({ path: '/docs/f.txt' })),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: root,
+    });
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/f.txt',
+        baseVersionId: VERSION,
+      });
+      const handleId = (opened as { handleId: string }).handleId;
+      await bridge.request({
+        id: 2,
+        op: 'write',
+        handleId,
+        offset: 0,
+        data: Buffer.from('edits').toString('base64'),
+      });
+      // Corrupt the journal so listStaged silently skips it.
+      await writeFile(join(writeback.scopePath, `${handleId}.json`), 'not a journal');
+      await expect(
+        bridge.request({
+          id: 3,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: `staged:${handleId}`,
+        }),
+      ).resolves.toMatchObject({ ok: true });
+      // The session itself resolved the version: the pre-unlink edits were
+      // uploaded before the delete instead of being skipped and discarded.
+      expect(client.putStream).toHaveBeenCalledTimes(1);
+      expect(client.unlink).toHaveBeenCalledWith(DRIVE, '/docs/f.txt', VERSION);
+    } finally {
+      await bridge.close().catch(() => undefined);
+      await writeback.close().catch(() => undefined);
+    }
+  });
+
+  it('never serves old contents for a staged token after a failed save', async () => {
+    const root = await scratch();
+    const client = {
+      browse: vi.fn(async () => ({ items: [], nextCursor: null })),
+      openRangeReader: vi.fn().mockImplementation(async () => ({
+        version: mountedVersion(VERSION, 2),
+        plaintextBytes: 2,
+        read: async () => new TextEncoder().encode('ol'),
+        close: async () => {},
+      })),
+      writebackScopeId: () => 'a'.repeat(64),
+      getStream: vi.fn(async (_driveId: string, path: string) => ({
+        plaintext: (async function* () {
+          yield new TextEncoder().encode('old');
+        })(),
+        plaintextBytes: 3,
+        version: { ...mountedVersion(VERSION, 3), path },
+      })),
+      putStream: vi.fn(async () => {
+        throw Object.assign(new Error('upload failed'), { status: 503 });
+      }),
+      unlink: vi.fn(),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: root,
+    });
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/f.txt',
+        baseVersionId: VERSION,
+      });
+      const handleId = (opened as { handleId: string }).handleId;
+      await bridge.request({
+        id: 2,
+        op: 'write',
+        handleId,
+        offset: 0,
+        data: Buffer.from('new').toString('base64'),
+      });
+      // The save fails and the session is released, but its edits stay local.
+      await expect(bridge.request({ id: 3, op: 'release', handleId })).resolves.toMatchObject({
+        ok: false,
+      });
+      const read = await bridge.request({
+        id: 4,
+        op: 'read',
+        path: '/docs/f.txt',
+        versionId: `staged:${handleId}`,
+        offset: 0,
+        size: 3,
+      });
+      expect(read).toMatchObject({ ok: false });
+      expect(client.openRangeReader).not.toHaveBeenCalled();
+    } finally {
+      await bridge.close().catch(() => undefined);
+      await writeback.close().catch(() => undefined);
+    }
+  });
+
+  it('lets a new file at a detached path be renamed', async () => {
+    const root = await scratch();
+    const client = {
+      browse: vi.fn(async () => ({ items: [], nextCursor: null })),
+      openRangeReader: vi.fn(),
+      getStream: vi.fn(async (_driveId: string, path: string) => ({
+        plaintext: (async function* () {
+          yield new Uint8Array();
+        })(),
+        plaintextBytes: 0,
+        version: { ...mountedVersion(VERSION, 0), path },
+      })),
+      writebackScopeId: () => 'a'.repeat(64),
+      putStream: vi.fn(async (_driveId: string, path: string) => ({
+        ...mountedVersion(VERSION, 1),
+        path,
+      })),
+      unlink: vi.fn(async () => ({ path: '/docs/old.txt' })),
+      rename: vi.fn(async () => ({ path: '/docs/new.txt' })),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: root,
+    });
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: { ...unlinkCapabilities, ops: [...unlinkCapabilities.ops, 'rename'] },
+      writeback,
+    });
+    try {
+      const old = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/old.txt',
+        baseVersionId: VERSION,
+      });
+      const oldHandle = (old as { handleId: string }).handleId;
+      await expect(
+        bridge.request({
+          id: 2,
+          op: 'unlink',
+          path: '/docs/old.txt',
+          ifVersionId: `staged:${oldHandle}`,
+        }),
+      ).resolves.toMatchObject({ ok: true });
+      const fresh = await bridge.request({
+        id: 3,
+        op: 'openWrite',
+        path: '/docs/old.txt',
+        baseVersionId: null,
+      });
+      const freshHandle = (fresh as { handleId: string }).handleId;
+      await expect(
+        bridge.request({ id: 4, op: 'release', handleId: freshHandle }),
+      ).resolves.toMatchObject({
+        ok: true,
+      });
+      await expect(
+        bridge.request({
+          id: 5,
+          op: 'rename',
+          path: '/docs/old.txt',
+          destinationPath: '/docs/new.txt',
+          ifSourceVersionId: VERSION,
+          ifDestinationVersionId: null,
+          operationId: '11111111-1111-4111-8111-111111111111',
+        }),
+      ).resolves.toMatchObject({ ok: true });
+    } finally {
+      await bridge.close().catch(() => undefined);
+      await writeback.close().catch(() => undefined);
     }
   });
 });

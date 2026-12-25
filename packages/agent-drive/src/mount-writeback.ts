@@ -26,7 +26,12 @@ export type MountWritebackRpcRequest =
   | { id: string; op: 'finalizeWrite'; handleId: string; operationId: string }
   | { id: string; op: 'readStaged'; handleId: string; offset: number; size: number }
   | { id: string; op: 'ackWrite'; handleId: string }
-  | { id: string; op: 'closeWrite'; handleId: string; recovery?: 'automatic' }
+  | {
+      id: string;
+      op: 'closeWrite';
+      handleId: string;
+      recovery?: 'manual' | 'automatic' | 'detached';
+    }
   | { id: string; op: 'flush' | 'release'; handleId: string };
 
 export type MountNamespaceMutationRequest =
@@ -142,10 +147,13 @@ export type MountWriteback = {
    * failed: the journal stays eligible for automatic recovery, but only when
    * the durable record proves the acknowledgement and the session is
    * complete — otherwise it falls back to the manual quarantine.
+   * `detached` is the normal last close of a detached stage (the file's
+   * name is confirmed gone): POSIX discards those bytes. A helper that
+   * cannot say the close is normal omits it, and the recovery copy stays.
    */
   closeWithoutFlush(
     handleId: string,
-    recovery?: 'manual' | 'automatic',
+    recovery?: 'manual' | 'automatic' | 'detached',
   ): Promise<{ recoveryPath?: string }>;
   /**
    * Durable acknowledgement that the mount replied to the kernel for the
@@ -153,7 +161,41 @@ export type MountWriteback = {
    * call it, which keeps recovery conservative.
    */
   ackWrite(handleId: string): Promise<void>;
+  /**
+   * The file's name was removed while this handle stayed open (an unlink or
+   * an overwriting rename): the stage's bytes belong to an unlinked file and
+   * must never be published back to the removed path. Persists the marker in
+   * the journal (fail closed: an unpersistable marker quarantines the
+   * record) and frees the path so new files can use it again.
+   */
+  detach(handleId: string): Promise<void>;
+  /**
+   * Persist that an unlink of this handle's path is about to be submitted.
+   * Must succeed before the unlink request is sent: a crash between the
+   * server-side delete and `detach` would otherwise leave a journal that
+   * republishes post-unlink writes over a restored copy. No path lock is
+   * released — the name still exists until the unlink succeeds.
+   */
+  /** Resolves true when this call persisted a new intent. */
+  detachIntent(handleId: string): Promise<boolean>;
+  /** The unlink was rejected: clear the intent and keep serving the file. */
+  cancelDetachIntent(handleId: string): Promise<void>;
+  /**
+   * Resolve the version an unlink of this live session must pin: flush its
+   * uncommitted edits first (or confirm it is clean) and return the
+   * committed version. A flush failure fails the unlink. `undefined` means
+   * no session is live, so the caller may use its cached committed version.
+   */
+  resolveUnlinkVersion(handleId: string): Promise<{ versionId: string } | undefined>;
   listStaged(prefix?: string): Promise<MountWritebackStagedEntry[]>;
+  /**
+   * Keep a confirmed-deleted stage's uncommitted bytes as a manual recovery
+   * copy instead of discarding them at the detached close. Only the bytes
+   * that exist solely locally are at risk; a clean stage stays disposable.
+   * In-memory only: a crash leaves the detached journal, which recover()
+   * already quarantines for manual recovery.
+   */
+  retainDetached(handleId: string): Promise<boolean>;
   recover(): Promise<MountWritebackRecovery[]>;
   close(): Promise<void>;
 };
@@ -189,6 +231,20 @@ type JournalRecord = {
    * on `ackWrite` or when a commit intent becomes durable.
    */
   unacknowledged?: boolean;
+  /**
+   * The file's name was removed while the staged handle stayed open: the
+   * staged bytes belong to an unlinked file. Recovery must never publish
+   * such a record automatically, and the path is free for new files again.
+   * Older journals without the field load unchanged.
+   */
+  detached?: boolean;
+  /**
+   * Persisted before an unlink of the staged path is submitted. The unlink
+   * may have succeeded even if the process dies before `detached` is written,
+   * so recovery and path reuse must treat this exactly like `detached`; it is
+   * cleared if the unlink is rejected. Older journals lack the field.
+   */
+  detachIntent?: boolean;
 };
 
 type LockOwnership = {
@@ -205,6 +261,8 @@ type ActiveSession = {
   lock: LockOwnership;
   queue: Promise<void>;
   closed: boolean;
+  /** A later absence confirmation must retain this stage's local bytes. */
+  retainDetached?: boolean;
   /**
    * Teardown tried to quarantine this session's uncommitted edits but the
    * marker persist may have failed. recover() re-applies the marker to the
@@ -215,7 +273,12 @@ type ActiveSession = {
 };
 
 const JOURNAL_MAX_BYTES = 2 * 1024 * 1024;
-const activePathLocks = new Set<string>();
+// Keyed by lock database path. The value is the lock that currently owns the
+// key, so a released lock can only remove its own entry: after a detach frees
+// a path, a new session may acquire the same key while the old release is
+// still awaiting its database handoff, and deleting blindly would drop the new
+// session's entry and admit a third session on the same path.
+const activePathLocks = new Map<string, LockOwnership | null>();
 
 function recordPath(scopePath: string, id: string) {
   return join(scopePath, `${id}.json`);
@@ -383,6 +446,8 @@ function parseJournal(raw: Buffer, expectedScopeId: string, expectedId?: string)
     'conflictVersionId',
     'errorCode',
     'unacknowledged',
+    'detached',
+    'detachIntent',
   ]);
   if (Object.keys(value).some((key) => !allowedFields.has(key))) {
     throw new MountWritebackError('EIO', 'The writeback journal contains an unsupported field.');
@@ -399,6 +464,8 @@ function parseJournal(raw: Buffer, expectedScopeId: string, expectedId?: string)
     !['hydrating', 'clean', 'dirty', 'uploading', 'uploaded', 'conflict'].includes(record.state) ||
     (record.producerComplete !== undefined && typeof record.producerComplete !== 'boolean') ||
     (record.unacknowledged !== undefined && typeof record.unacknowledged !== 'boolean') ||
+    (record.detached !== undefined && typeof record.detached !== 'boolean') ||
+    (record.detachIntent !== undefined && typeof record.detachIntent !== 'boolean') ||
     !Number.isSafeInteger(record.size) ||
     record.size < 0 ||
     record.size > MOUNT_FILE_MAX_BYTES ||
@@ -491,7 +558,7 @@ async function acquirePathLock(lockDirectory: string, pathHash: string): Promise
   if (activePathLocks.has(databasePath)) {
     throw new MountWritebackError('EBUSY', 'Another local mount has this file open.');
   }
-  activePathLocks.add(databasePath);
+  activePathLocks.set(databasePath, null);
   let releaseWork!: () => void;
   let resolveAcquired!: () => void;
   let rejectAcquired!: (error: unknown) => void;
@@ -518,12 +585,14 @@ async function acquirePathLock(lockDirectory: string, pathHash: string): Promise
   done.catch(() => undefined);
   try {
     await acquired;
-    return {
+    const lock: LockOwnership = {
       key: databasePath,
       releaseWork,
       done,
       released: false,
     };
+    activePathLocks.set(databasePath, lock);
+    return lock;
   } catch (error) {
     activePathLocks.delete(databasePath);
     if (error instanceof MountWritebackError) throw error;
@@ -547,7 +616,7 @@ async function releasePathLock(lock: LockOwnership): Promise<void> {
   try {
     await lock.done;
   } finally {
-    activePathLocks.delete(lock.key);
+    if (activePathLocks.get(lock.key) === lock) activePathLocks.delete(lock.key);
   }
 }
 
@@ -881,6 +950,19 @@ export async function createMountWriteback(
 
   const commitSession = async (session: ActiveSession): Promise<WritebackVersion> => {
     const record = session.record;
+    // A detached stage, or one whose unlink may have landed, belongs to a
+    // file whose name is gone or may be gone: publishing it could recreate
+    // the removed path or overwrite a copy restored from trash. The staged
+    // bytes stay as the recovery copy and every publishing path — flush,
+    // finalize, release, replay, and recovery — refuses here. Only a later
+    // unlink or lookup may resolve the intent.
+    if (record.detached === true || record.detachIntent === true) {
+      throw new MountWritebackError(
+        'EIO',
+        'The file was deleted while this handle stayed open; its bytes are kept locally.',
+        { path: record.path, recoveryPath: session.dataPath },
+      );
+    }
     if (record.errorCode === 'MANUAL_RECOVERY') {
       throw new MountWritebackError(
         'EINPROGRESS',
@@ -1090,6 +1172,11 @@ export async function createMountWriteback(
         );
       }
       if (record.path !== path) continue;
+      // A detached stage's bytes belong to a file whose name was removed;
+      // the path is free, and its recovery copy is resolved by recover(). An
+      // in-flight detach intent is treated the same way: the delete may have
+      // landed before the marker did.
+      if (record.detached === true || record.detachIntent === true) continue;
       const hasPendingData =
         record.pendingMutation !== undefined ||
         record.producerComplete === false ||
@@ -1319,6 +1406,24 @@ export async function createMountWriteback(
     async closeWithoutFlush(handleId, recovery = 'manual') {
       const session = requireSession(handleId);
       return await serialized(session, async () => {
+        // POSIX discards the bytes of an unlinked file at its last close, but
+        // only when the file is confirmed detached and the helper says this
+        // is that normal last close. A handle retired after a failed kernel
+        // reply (no disposition) keeps its recovery copy, as does one an
+        // error already quarantined, and after a crash no close arrives —
+        // recover() quarantines the detached record instead.
+        if (
+          recovery === 'detached' &&
+          session.record.detached === true &&
+          session.retainDetached !== true &&
+          !session.quarantineAttempted &&
+          session.record.errorCode !== 'MANUAL_RECOVERY'
+        ) {
+          await removeJournalFiles(session);
+          sessions.delete(session.record.id);
+          await releasePathLock(session.lock);
+          return {};
+        }
         const automatic = recovery === 'automatic' && (await durablyAcknowledged(session));
         // When the quarantine marker itself cannot be persisted the
         // session must stay live: releasing it would leave a journal that
@@ -1342,6 +1447,76 @@ export async function createMountWriteback(
           }
           throw error;
         }
+      });
+    },
+    async retainDetached(handleId) {
+      const session = requireSession(handleId);
+      return await serialized(session, async () => {
+        // The program was told the unlink failed and then kept writing; a
+        // later lookup confirmed the name is gone. Those bytes exist only
+        // locally, so the detached close must quarantine them rather than
+        // discard them. Nothing new is persisted: a crash leaves the
+        // detached record, which recover() quarantines (see recover()).
+        if (!hasUncommittedEdits(session.record)) return false;
+        session.retainDetached = true;
+        return true;
+      });
+    },
+    async detachIntent(handleId) {
+      const session = requireSession(handleId);
+      return await serialized(session, async () => {
+        if (session.record.detached || session.record.detachIntent) return false;
+        const intent: JournalRecord = { ...session.record, detachIntent: true };
+        // Fail closed: without a durable intent the unlink must not be sent,
+        // because a crash after the server-side delete could republish these
+        // bytes over a restored copy.
+        await persistRecord(scopePath, intent);
+        session.record = intent;
+        return true;
+      });
+    },
+    async cancelDetachIntent(handleId) {
+      const session = requireSession(handleId);
+      await serialized(session, async () => {
+        if (!session.record.detachIntent) return;
+        const cleared: JournalRecord = { ...session.record };
+        delete cleared.detachIntent;
+        // The file still exists and the edits were flushed by the failed
+        // mutation, so keep serving it. If this persist fails the stale
+        // intent merely quarantines the record later; bytes are not lost.
+        await persistRecord(scopePath, cleared);
+        session.record = cleared;
+      });
+    },
+    async detach(handleId) {
+      const session = requireSession(handleId);
+      await serialized(session, async () => {
+        if (session.record.detached) return;
+        const detached: JournalRecord = { ...session.record, detached: true };
+        try {
+          await persistRecord(scopePath, detached);
+        } catch {
+          // The durable intent already protects the stage exactly like a
+          // stored detached mark, so keep the session detached in memory and
+          // keep serving its descriptor. Quarantining it here would fail
+          // every later write through the still-open handle.
+        } finally {
+          session.record = detached;
+          // The name is gone: the path is free for new files while the open
+          // descriptor keeps writing to the stage.
+          await releasePathLock(session.lock);
+        }
+      });
+    },
+    async resolveUnlinkVersion(handleId) {
+      const session = sessions.get(handleId);
+      if (!session || session.closed) return undefined;
+      return await serialized(session, async () => {
+        // An unreadable journal makes listStaged skip this session, so the
+        // bridge must ask the session itself: its edits are flushed (or
+        // proven clean) before the unlink pins their committed version.
+        const version = await commitSession(session);
+        return { versionId: version.id };
       });
     },
     async ackWrite(handleId) {
@@ -1378,14 +1553,20 @@ export async function createMountWriteback(
           // recover() report it instead of blocking every valid entry.
           continue;
         }
+        const active = sessions.get(id);
         if (
           record.state === 'clean' ||
           record.state === 'hydrating' ||
           record.errorCode === 'MANUAL_RECOVERY' ||
+          record.detached === true ||
+          // An intent whose session is gone belongs to an unlink that may have
+          // landed: it must not keep hiding a copy restored from trash. A live
+          // session whose unlink failed is still shown so its edits stay
+          // visible over the existing file.
+          (record.detachIntent === true && !active) ||
           parentRemotePath(record.path) !== folder
         )
           continue;
-        const active = sessions.get(id);
         staged.push({
           path: record.path,
           size: record.size,
@@ -1551,6 +1732,26 @@ export async function createMountWriteback(
             });
             continue;
           }
+        }
+        // A detached record's bytes belong to a file whose name was removed:
+        // they must never be published back to that path. A live session
+        // keeps serving its open descriptor and discards on close; a
+        // recovered one is quarantined for manual recovery.
+        if (session?.record.detached === true || session?.record.detachIntent === true) {
+          if (!active) {
+            session.quarantineAttempted = true;
+            session.record.producerComplete = false;
+            session.record.errorCode = 'MANUAL_RECOVERY';
+            await persistRecord(scopePath, session.record).catch(() => undefined);
+          }
+          results.push({
+            path: session.record.path,
+            state: 'pending',
+            recoveryPath: session.dataPath,
+            errorCode: active ? 'EINPROGRESS' : 'EIO',
+          });
+          if (!active) await releaseSession(session, false);
+          continue;
         }
         if (session?.record.producerComplete === false) {
           results.push({

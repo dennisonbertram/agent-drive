@@ -397,7 +397,11 @@ def respond(request):
             finally: os.close(stagefd)
         try:
             info=os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o077: fail('EACCES')
+            # A committed stage has already been published with the file's
+            # original mode (e.g. 0644), so the private-mode requirement only
+            # applies to an unpublished stage. Checking it here rejected
+            # closeWrite after any commit and leaked the retained descriptor.
+            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or (not record['committed'] and info.st_mode&0o077): fail('EACCES')
             if (not record['committed'] and info.st_nlink!=1) or (record['committed'] and info.st_nlink>1): fail('EACCES')
             if op=='write':
                 off=request.get('offset'); raw=request.get('data')

@@ -668,10 +668,14 @@ impl<R: BufRead, W: Write> Bridge<R, W> {
     /// eligible for automatic recovery instead, which the writeback honors
     /// only when its durable journal proves the acknowledgement. Bridges
     /// that predate the field ignore it and quarantine.
+    /// `detached_close` marks the normal last close of a detached stage,
+    /// whose confirmed-deleted bytes POSIX discards; older bridges ignore
+    /// the value and keep the recovery copy.
     pub fn close_write(
         &mut self,
         handle_id: &str,
         automatic_recovery: bool,
+        detached_close: bool,
     ) -> Result<Option<String>, MountError> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -680,11 +684,16 @@ impl<R: BufRead, W: Write> Bridge<R, W> {
             #[serde(skip_serializing_if = "Option::is_none")]
             recovery: Option<&'static str>,
         }
+        let recovery = if detached_close {
+            Some("detached")
+        } else {
+            automatic_recovery.then_some("automatic")
+        };
         let response = self.request(
             "closeWrite",
             Args {
                 handle_id,
-                recovery: automatic_recovery.then_some("automatic"),
+                recovery,
             },
         )?;
         Ok(response.recovery_path)
@@ -2716,7 +2725,14 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     /// which publish staged data first. The writeback quarantines the
     /// handle's uncommitted edits for manual recovery.
     fn close_handle_without_flush(&self, fh: u64) -> Option<String> {
-        self.close_handle_unpublished(fh, false, true)
+        self.close_handle_unpublished(fh, false, true, false)
+    }
+    /// Close a detached stage on its normal last close: the file's name is
+    /// confirmed gone, so the writeback may discard its bytes. Every other
+    /// no-flush close (a handle retired after a failed kernel reply, a
+    /// cancellation, a lost reply) keeps the recovery copy.
+    fn close_detached_handle(&self, fh: u64) -> Option<String> {
+        self.close_handle_unpublished(fh, false, true, true)
     }
     /// Retire a staged handle whose mutations the kernel saw acknowledged
     /// but whose publish failed, without another publish attempt. The
@@ -2725,7 +2741,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     /// quarantines it like any no-flush close. `publish_refused` says the
     /// failed publish proved nothing went live.
     fn close_handle_for_recovery(&self, fh: u64, publish_refused: bool) -> Option<String> {
-        self.close_handle_unpublished(fh, true, publish_refused)
+        self.close_handle_unpublished(fh, true, publish_refused, false)
     }
     /// Return the cached inode to the handle's last committed attributes
     /// once its unpublished edits leave the mount. Another observation of
@@ -2804,6 +2820,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         fh: u64,
         automatic_recovery: bool,
         publish_refused: bool,
+        detached_close: bool,
     ) -> Option<String> {
         let staged = self
             .state
@@ -2828,7 +2845,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     .bridge
                     .lock()
                     .unwrap()
-                    .close_write(&handle_id, automatic_recovery);
+                    .close_write(&handle_id, automatic_recovery, detached_close);
                 match closed {
                     Ok(path) => {
                         // The writeback's answer is authoritative: it names a
@@ -2842,7 +2859,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         // survives a close whose session was already gone.
                         if let Some(path) = path {
                             recovery_path = Some(path);
-                        } else if !recorded {
+                        } else if detached_close || !recorded {
+                            // A detached close that names no path deleted the
+                            // stage, so an earlier recorded path is stale too.
                             recovery_path = None;
                         }
                     }
@@ -2893,7 +2912,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 // release flushes first). Close without flushing — a clean
                 // stage tears down normally, uncommitted edits are
                 // quarantined for manual recovery — and the name stays gone.
-                self.close_handle_without_flush(fh);
+                self.close_detached_handle(fh);
                 return Ok(());
             }
             let mut flush_failure = None;
@@ -3464,7 +3483,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         if detached {
             // A detached stage must never reach the bridge release: it
             // flushes first and would republish the unlinked file's bytes.
-            self.close_handle_without_flush(fh);
+            // This is the handle's normal last close, so the writeback may
+            // discard the confirmed-deleted stage.
+            self.close_detached_handle(fh);
             return;
         }
         if let Err(error) = self.bridge.lock().unwrap().release(&handle_id) {
@@ -6617,7 +6638,7 @@ mod tests {
         let input = "{\"id\":1,\"ok\":true,\"recoveryPath\":\"/tmp/stage-9\"}\n";
         let mut bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
         assert_eq!(
-            bridge.close_write("stage-9", false).unwrap().as_deref(),
+            bridge.close_write("stage-9", false, false).unwrap().as_deref(),
             Some("/tmp/stage-9")
         );
         let sent = String::from_utf8(bridge.writer).unwrap();
@@ -6633,7 +6654,7 @@ mod tests {
     fn close_write_for_automatic_recovery_names_the_disposition() {
         let input = "{\"id\":1,\"ok\":true}\n";
         let mut bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
-        bridge.close_write("stage-9", true).unwrap();
+        bridge.close_write("stage-9", true, false).unwrap();
         let sent = String::from_utf8(bridge.writer).unwrap();
         let request: serde_json::Value = serde_json::from_str(sent.trim()).unwrap();
         assert_eq!(request["op"], "closeWrite");
@@ -7054,6 +7075,39 @@ mod tests {
             fs.close_handle_without_flush(5).as_deref(),
             Some("/tmp/stage-prior")
         );
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert!(fs.mount_activity().is_idle());
+    }
+
+    #[test]
+    fn a_detached_close_that_keeps_nothing_clears_a_prior_recovery_path() {
+        // closeWrite succeeds without reporting a path, so the writeback
+        // discarded the stage. A path an earlier failed staged mutation
+        // recorded no longer names a recovery file and must be cleared.
+        let input = "{\"id\":1,\"ok\":true}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(MAX_WRITE, &["closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/report.txt");
+        insert_file_node(&fs, &node);
+        fs.state.write().unwrap().handles.insert(
+            5,
+            FileHandleState {
+                node,
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "stage-9".into(),
+                    recovery_path: Some("/tmp/stage-prior".into()),
+                    recovery_path_recorded: true,
+                    current_version_id: None,
+                    dirty: true,
+                    detached: true,
+                }),
+            },
+        );
+
+        assert_eq!(fs.close_detached_handle(5), None);
         assert!(fs.state.read().unwrap().handles.is_empty());
         assert!(fs.mount_activity().is_idle());
     }
@@ -7987,6 +8041,14 @@ mod tests {
         let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
         insert_staged_handle(&fs, 5, "s1");
         fs.detach_staged_stage("s1");
+        {
+            // A real post-detachment write leaves the stage dirty, so only
+            // the detached check — not the cleared dirty flag — can stop
+            // the flush from publishing.
+            let mut state = fs.state.write().unwrap();
+            let stage = state.handles.get_mut(&5).unwrap().staged.as_mut().unwrap();
+            stage.dirty = true;
+        }
         assert_eq!(fs.flush_stage(5), Ok(()));
         assert!(
             fs.bridge.lock().unwrap().writer.is_empty(),
@@ -8001,7 +8063,7 @@ mod tests {
         // release_staged_handle; a detached stage must route to the
         // no-flush close there too, never through the flushing bridge
         // release.
-        let input = "{\"id\":1,\"ok\":true}\n";
+        let input = "{\"id\":1,\"ok\":true,\"size\":2}\n{\"id\":2,\"ok\":true}\n";
         let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
         let capabilities = write_capabilities(
             MAX_WRITE,
@@ -8010,13 +8072,53 @@ mod tests {
         let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
         insert_staged_handle(&fs, 5, "s1");
         fs.detach_staged_stage("s1");
+        // A real post-detachment truncate: without the detached check the
+        // truncate would reach the bridge and be flushed on release.
+        fs.truncate_stage(5, 2).unwrap();
         fs.release_staged_handle(5);
         let ops: Vec<_> = sent_requests(&fs)
             .into_iter()
             .map(|request| request["op"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(ops, ["closeWrite"]);
+        assert_eq!(ops, ["truncate", "closeWrite"]);
+        // The close is the handle's normal last close of a confirmed-deleted
+        // file, so it tells the writeback the bytes may be discarded.
+        assert_eq!(sent_requests(&fs)[1]["recovery"], "detached");
         assert!(fs.state.read().unwrap().handles.is_empty());
+    }
+
+    #[test]
+    fn a_detached_stage_retired_by_a_failed_reply_keeps_its_recovery_copy() {
+        // A failed kernel reply never proved the write was accepted, so the
+        // handle is retired without naming the normal-close disposition and
+        // the writeback keeps the recovery copy.
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(Vec::<u8>::new())),
+            Vec::new(),
+        );
+        let capabilities = write_capabilities(MAX_WRITE, &["write", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        fs.detach_staged_stage("s1");
+        fs.staged_mutation_reply_with_outcome(5, ReplyOutcome::Failed);
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["op"], "closeWrite");
+        assert!(
+            requests[0].get("recovery").is_none(),
+            "a retirement after a failed reply must not discard the stage"
+        );
+    }
+
+    #[test]
+    fn close_write_names_the_detached_disposition() {
+        let input = "{\"id\":1,\"ok\":true}\n";
+        let mut bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        bridge.close_write("stage-9", false, true).unwrap();
+        let sent = String::from_utf8(bridge.writer).unwrap();
+        let request: serde_json::Value = serde_json::from_str(sent.trim()).unwrap();
+        assert_eq!(request["op"], "closeWrite");
+        assert_eq!(request["recovery"], "detached");
     }
 
     #[test]
