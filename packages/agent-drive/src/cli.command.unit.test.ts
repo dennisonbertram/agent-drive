@@ -4,7 +4,7 @@ import { randomUUID, webcrypto } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { encryptFile, generateDriveKey } from './crypto.js';
 import { readConfig, writeConfig, type DriveKeySource } from './config.js';
@@ -980,6 +980,26 @@ describe('mount command validation', () => {
       expect(result.exitCode).toBe(1);
       expect(result.err).toContain('Requested mountpoint must be absolute');
       expect(service.startMountJob).not.toHaveBeenCalled();
+    });
+
+    it('runs the foreground fallback with a relative mountpoint resolved in this terminal', async () => {
+      const startMacMount = mockMacMount();
+      const { service } = mockService();
+      service.temporaryInstallReason.mockImplementation(
+        async () =>
+          'Running in this terminal because the API key or drive key is not saved on this Mac; keep this terminal open.',
+      );
+      const result = await onPlatform('darwin', () =>
+        inTerminal(() => cli(['mount', 'relative/drive'], one, mountIdentity)),
+      );
+      expect(result.exitCode).toBeUndefined();
+      expect(result.err).toContain('keep this terminal open');
+      expect(startMacMount).toHaveBeenCalledOnce();
+      expect(startMacMount.mock.calls[0]![0]).toMatchObject({
+        allDrives: true,
+        requestedMountpoint: resolve('relative/drive'),
+      });
+      expect(result.out).toContain('Mounted 1 drive at');
     });
 
     it('mount status on Linux prints the macOS-only message and never mounts a path called status', async () => {
