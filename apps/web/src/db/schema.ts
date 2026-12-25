@@ -4,6 +4,7 @@ import {
   bigint,
   boolean,
   check,
+  customType,
   foreignKey,
   index,
   integer,
@@ -18,6 +19,9 @@ import {
   uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
+import type { KeyMode, MountHealth, SandboxStatus } from '../sandboxes/provider';
+
+const bytea = customType<{ data: Buffer }>({ dataType: () => 'bytea' });
 
 export const accounts = pgTable(
   'accounts',
@@ -1195,5 +1199,161 @@ export const mcpRecoveryKeys = pgTable(
       columns: [table.driveId, table.accountId],
       foreignColumns: [drives.id, drives.accountId],
     }).onDelete('cascade'),
+  ],
+);
+
+// Cloud sandboxes. The row exists before the provider has created anything, so provider ids are
+// nullable. The agent, machine and key foreign keys have no cascade: nothing may delete a sandbox's
+// identity and leave its machine running untracked. Account deletion still cascades from accounts.
+export const sandboxes = pgTable(
+  'sandboxes',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    accountId: uuid('account_id')
+      .notNull()
+      .references(() => accounts.id, { onDelete: 'cascade' }),
+    agentId: uuid('agent_id').notNull(),
+    machineId: uuid('machine_id').notNull(),
+    apiKeyId: uuid('api_key_id')
+      .notNull()
+      .references(() => apiKeys.id),
+    name: text('name').notNull(),
+    provider: text('provider').notNull().default('fly'),
+    providerAppName: text('provider_app_name'),
+    providerNetwork: text('provider_network'),
+    providerMachineId: text('provider_machine_id'),
+    image: text('image').notNull(),
+    size: text('size').notNull().default('shared-2x-4g'),
+    status: text('status').$type<SandboxStatus>().notNull().default('creating'),
+    errorCode: text('error_code'),
+    errorMessage: text('error_message'),
+    mountHealth: text('mount_health').$type<MountHealth>().notNull().default('unmounted'),
+    mountHealthUpdatedAt: timestamp('mount_health_updated_at', {
+      withTimezone: true,
+      mode: 'date',
+    }),
+    pendingUploads: integer('pending_uploads').notNull().default(0),
+    conflictsJson: jsonb('conflicts_json')
+      .$type<unknown[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    keyMode: text('key_mode').$type<KeyMode>().notNull().default('ephemeral_seal'),
+    // SHA-256 of the one-time boot token. Cleared once the daemon has fetched its seal.
+    bootTokenHash: text('boot_token_hash'),
+    bootPublicKey: text('boot_public_key'),
+    // Drive key sealed to bootPublicKey, held only until the daemon fetches it.
+    pendingSealJson: jsonb('pending_seal_json').$type<{ epk: string; iv: string; ct: string }>(),
+    idempotencyKey: text('idempotency_key'),
+    idleTimeoutSec: integer('idle_timeout_sec').notNull().default(1800),
+    expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }),
+    lastActiveAt: timestamp('last_active_at', { withTimezone: true, mode: 'date' })
+      .notNull()
+      .defaultNow(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (table) => [
+    // Composite keys keep a sandbox's agent and machine inside its own account.
+    foreignKey({
+      name: 'sandboxes_agent_account_fk',
+      columns: [table.agentId, table.accountId],
+      foreignColumns: [agents.id, agents.accountId],
+    }),
+    foreignKey({
+      name: 'sandboxes_machine_account_agent_fk',
+      columns: [table.machineId, table.accountId, table.agentId],
+      foreignColumns: [machines.id, machines.accountId, machines.agentId],
+    }),
+    uniqueIndex('sandboxes_account_name_unique').on(table.accountId, table.name),
+    uniqueIndex('sandboxes_account_idempotency_unique')
+      .on(table.accountId, table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL`),
+    index('sandboxes_account_status_idx').on(table.accountId, table.status),
+    index('sandboxes_expires_idx')
+      .on(table.expiresAt)
+      .where(sql`${table.expiresAt} IS NOT NULL`),
+    // Without this, every api_keys row removed by an account deletion scans the table.
+    index('sandboxes_api_key_idx').on(table.apiKeyId),
+    check('sandboxes_provider_check', sql`${table.provider} = 'fly'`),
+    check(
+      'sandboxes_status_check',
+      sql`${table.status} IN ('creating', 'starting', 'awaiting_seal', 'running', 'stopping', 'stopped', 'error', 'revoked', 'deleting')`,
+    ),
+    check(
+      'sandboxes_mount_health_check',
+      sql`${table.mountHealth} IN ('mounted', 'unmounted', 'degraded')`,
+    ),
+    check(
+      'sandboxes_key_mode_check',
+      sql`${table.keyMode} IN ('ephemeral_seal', 'unattended_bundle')`,
+    ),
+    check('sandboxes_pending_uploads_check', sql`${table.pendingUploads} >= 0`),
+    check('sandboxes_idle_timeout_check', sql`${table.idleTimeoutSec} BETWEEN 300 AND 3600`),
+  ],
+);
+
+// A drive with live sandboxes is guarded in application code (409); the cascade lets a finalized
+// deletion job purge the drive.
+export const sandboxDrives = pgTable(
+  'sandbox_drives',
+  {
+    sandboxId: uuid('sandbox_id')
+      .notNull()
+      .references(() => sandboxes.id, { onDelete: 'cascade' }),
+    driveId: uuid('drive_id')
+      .notNull()
+      .references(() => drives.id, { onDelete: 'cascade' }),
+    mountPath: text('mount_path').notNull().default('/drive'),
+    readOnly: boolean('read_only').notNull().default(false),
+    writePaths: text('write_paths').array().notNull(),
+    dedicatedDrive: boolean('dedicated_drive').notNull().default(false),
+  },
+  (table) => [
+    primaryKey({ columns: [table.sandboxId, table.driveId] }),
+    index('sandbox_drives_drive_idx').on(table.driveId),
+  ],
+);
+
+// Written only when a user opts a sandbox into unattended wake. `ciphertext` is the drive key in an
+// AWS KMS envelope: 0x01 || iv(12) || wrappedDataKeyLen(2) || wrappedDataKey || ciphertext and tag.
+export const sandboxSecrets = pgTable('sandbox_secrets', {
+  sandboxId: uuid('sandbox_id')
+    .primaryKey()
+    .references(() => sandboxes.id, { onDelete: 'cascade' }),
+  kmsKeyId: text('kms_key_id').notNull(),
+  ciphertext: bytea('ciphertext').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+});
+
+// One row per running stretch per UTC month. No foreign key to sandboxes: usage outlives them.
+export const sandboxUsageEvents = pgTable(
+  'sandbox_usage_events',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    accountId: uuid('account_id')
+      .notNull()
+      .references(() => accounts.id, { onDelete: 'cascade' }),
+    sandboxId: uuid('sandbox_id'),
+    periodMonth: text('period_month').notNull(),
+    startedAt: timestamp('started_at', { withTimezone: true, mode: 'date' }).notNull(),
+    checkpointedAt: timestamp('checkpointed_at', { withTimezone: true, mode: 'date' }).notNull(),
+    endedAt: timestamp('ended_at', { withTimezone: true, mode: 'date' }),
+    billableSeconds: integer('billable_seconds').notNull().default(0),
+    billedCents: integer('billed_cents').notNull().default(0),
+    stripeReportedAt: timestamp('stripe_reported_at', { withTimezone: true, mode: 'date' }),
+  },
+  (table) => [
+    index('sandbox_usage_events_account_period_idx').on(
+      table.accountId,
+      table.periodMonth,
+      table.startedAt,
+    ),
+    check(
+      'sandbox_usage_events_period_month_check',
+      sql`${table.periodMonth} ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'`,
+    ),
+    check(
+      'sandbox_usage_events_amounts_check',
+      sql`${table.billableSeconds} >= 0 AND ${table.billedCents} >= 0`,
+    ),
   ],
 );
