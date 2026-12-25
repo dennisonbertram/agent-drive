@@ -763,7 +763,7 @@ describe('mount command validation', () => {
       const service = {
         MOUNT_JOB_ENV: 'AGENT_DRIVE_MOUNT_JOB',
         startMountJob: vi.fn(async () => start),
-        temporaryInstallReason: vi.fn(async () => undefined),
+        temporaryInstallReason: vi.fn(async () => undefined as string | undefined),
         recordMountState: vi.fn(async () => {}),
         stableNodePath: vi.fn(async () => '/opt/homebrew/bin/node'),
         defaultMountJobDeps: vi.fn(() => ({})),
