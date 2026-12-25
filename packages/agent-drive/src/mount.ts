@@ -537,10 +537,6 @@ export async function createMountBridge(
   // can ask the server what really happened. Entries exist only while the
   // outcome is unresolved, so no lookup runs for an ordinary save.
   const unresolvedUnlinkIntents = new Map<string, { path: string; versionId: string }>();
-  // Handles whose unlink a fresh lookup confirmed landed. Their bytes belong
-  // to a deleted file, so the rest of the close must neither publish nor
-  // report the deletion as a save failure.
-  const confirmedGoneHandles = new Set<string>();
 
   /**
    * Settle an unlink whose outcome was unknown. A fresh server lookup is the
@@ -564,7 +560,6 @@ export async function createMountBridge(
     }
     if (!found) {
       unresolvedUnlinkIntents.delete(handleId);
-      confirmedGoneHandles.add(handleId);
       activeWriteHandles.delete(handleId);
       await requireWriteback()
         .detach?.(handleId)
@@ -573,9 +568,13 @@ export async function createMountBridge(
     }
     if (found.versionId !== intent.versionId) return 'other';
     // The delete did not land: clear the durable intent before anything may
-    // publish again. A failed clear keeps refusing (the error propagates)
-    // rather than risking a publish over a copy the server may later restore.
-    await requireWriteback().cancelDetachIntent?.(handleId);
+    // publish again. A failed clear keeps refusing rather than risking a
+    // publish over a copy the server may later restore.
+    try {
+      await requireWriteback().cancelDetachIntent?.(handleId);
+    } catch (error) {
+      throw error;
+    }
     unresolvedUnlinkIntents.delete(handleId);
     return 'same';
   }
@@ -1155,23 +1154,7 @@ export async function createMountBridge(
           const stage = requireStagedHandle(request.handleId);
           // A save after a dropped unlink reply must not stay wedged: settle
           // the intent (absent detaches, same clears) before flushing.
-          const settled = await reconcileUnlinkIntent(request.handleId);
-          if (settled === 'absent' || confirmedGoneHandles.has(request.handleId)) {
-            // A fresh lookup proved the name is gone. POSIX lets a save to an
-            // unlinked file succeed and discards those bytes at the last
-            // close; they must never be published back over the name. The
-            // helper still expects a committed version it can cache, so name
-            // the version the file had when it was deleted.
-            const known = stagedTokenVersions.get(request.handleId);
-            if (known && validUuid(known.versionId)) {
-              return {
-                id: request.id,
-                ok: true,
-                version: { id: known.versionId, path: stage.path },
-              } as MountResponse;
-            }
-            return { id: request.id, ok: true } as MountResponse;
-          }
+          await reconcileUnlinkIntent(request.handleId);
           const version = await requireWriteback().flush(request.handleId);
           if (!validUuid(version.id))
             throw Object.assign(new Error('The committed file version is invalid.'), {
@@ -1191,22 +1174,7 @@ export async function createMountBridge(
           // The last close also settles an unresolved unlink: if the file is
           // still there the save publishes, otherwise the stage detaches and
           // the close publishes nothing.
-          const settled = await reconcileUnlinkIntent(request.handleId);
-          if (settled === 'absent' || confirmedGoneHandles.has(request.handleId)) {
-            // Confirmed deleted: the last close succeeds, discards the stage
-            // like POSIX, and never publishes it.
-            confirmedGoneHandles.delete(request.handleId);
-            try {
-              await requireWriteback().closeWithoutFlush?.(request.handleId, 'detached');
-            } catch {
-              // Keep the recovery copy rather than failing a POSIX close.
-            } finally {
-              activeWriteHandles.delete(request.handleId);
-              retireStagedOverlay(request.handleId);
-            }
-            settleRetiredStage(request.handleId);
-            return { id: request.id, ok: true } as MountResponse;
-          }
+          await reconcileUnlinkIntent(request.handleId);
           let failure: unknown;
           try {
             const version = await requireWriteback().flush(request.handleId);
@@ -1424,15 +1392,6 @@ export async function createMountBridge(
             request.ifVersionId,
             ensureRequestActive,
           );
-          if (stagedHandleId) {
-            // Remember the last committed version: after a confirmed delete
-            // the last close may still need a version for the helper's cache.
-            stagedTokenVersions.set(stagedHandleId, {
-              path: target,
-              versionId: ifVersionId,
-              size: stagedHandles.get(stagedHandleId)?.size ?? 0,
-            });
-          }
           ensureRequestActive();
           // Record the intent before the unlink is submitted. A crash between
           // the server-side delete and the detached marker would otherwise
