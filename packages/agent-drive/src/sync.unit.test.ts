@@ -195,6 +195,24 @@ describe('upload-only sync safety', () => {
     },
   );
 
+  it('shows control characters in a malformed manifest entry name as text', async () => {
+    const { root } = await fixture();
+    await writeFile(join(root, 'a.txt'), 'a');
+    const first = mockClient();
+    await syncDirectory(first.client, 'drive', root);
+    const stateDirectory = `${configPath()}.state`;
+    const manifestPath = await syncManifestFile(stateDirectory);
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+      files: Record<string, unknown>;
+    };
+    manifest.files = { 'bad\u001b[2Jname.txt': { hash: 'not-a-hash', versionId: 'nope' } };
+    await writeFile(manifestPath, JSON.stringify(manifest));
+    // The escape character in the entry name must reach the terminal as visible text.
+    await expect(syncDirectory(mockClient().client, 'drive', root)).rejects.toThrow(
+      'The private sync manifest entry for bad\\u001b[2Jname.txt is malformed.',
+    );
+  });
+
   it('never reads outside bytes when a selected file becomes a symlink', async () => {
     const { directory, root } = await fixture();
     const first = join(root, 'first.txt');
