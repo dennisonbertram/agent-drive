@@ -698,6 +698,37 @@ describe('one-click connect (contract v2)', () => {
     expect(me).toMatchObject({ scopes: ['read'], writePaths: ['/inbox/x'] });
   });
 
+  it('never carries manage from the previous key into a reconnect', async () => {
+    const name = `mgr-${suffix}`;
+    const { token: first } = await login({ client_name: name });
+    const held = first.drive_ids[0];
+    // The console can mint a manage-scoped key for this agent (docs/agent-login.md section 2:
+    // device-issued scopes are a subset of read, write, delete, share — never manage).
+    const manageToken = `adk_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+    await pool.query(
+      `INSERT INTO api_keys (account_id, agent_id, label, token_hash, drive_ids, scopes)
+       VALUES ($1, $2, 'console manage', $3, $4::uuid[], ARRAY['manage', 'read']::text[])`,
+      [account, first.agent_id, createHash('sha256').update(manageToken).digest('hex'), [held]],
+    );
+    const again = await start(
+      { client_name: name, known_drive_ids: [held] },
+      nextIp(),
+      manageToken,
+    );
+    const info = await json(await consoleCall(user, `/device/${again.user_code}`));
+    expect(info.scopes).toEqual(['read']);
+    expect((await approveEmpty(again.user_code)).status).toBe(200);
+    await allowPoll(again.device_code);
+    const token = await json(await poll(again.device_code));
+    expect(token.scope).toBe('read');
+    const stored = await pool.query(
+      'SELECT scopes FROM api_keys WHERE id = (SELECT api_key_id FROM device_authorizations WHERE user_code = $1)',
+      [again.user_code],
+    );
+    expect(stored.rows[0].scopes).toEqual(['read']);
+    expect((await json(await whoami(token.access_token))).scopes).toEqual(['read']);
+  });
+
   it('a restricted key that reconnects with no known drives keeps its scopes and write paths', async () => {
     const name = `lost-${suffix}`;
     const first = await start({ client_name: name }, nextIp());

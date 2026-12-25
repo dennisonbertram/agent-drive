@@ -2320,8 +2320,6 @@ async function run(command: string, raw: string[]) {
             ),
           )
         ).every(Boolean);
-      // A login item must not point at a folder under wherever this terminal happened to be.
-      if (!isAbsolute(mountPoint)) throw new Error('Requested mountpoint must be absolute');
       const reason =
         (await service.temporaryInstallReason(cliPath)) ??
         (process.env.AGENT_DRIVE_FINDER_HELPER
@@ -2332,6 +2330,11 @@ async function run(command: string, raw: string[]) {
           : 'Running in this terminal because the API key or drive key is not saved on this Mac; keep this terminal open.');
       if (reason) process.stderr.write(`${reason}\n`);
       else {
+        // A login item must not point at a folder under wherever this terminal
+        // happened to be. The foreground fallback below may still mount: it runs
+        // in this process, where a relative mountpoint resolves against the
+        // current directory just like on Linux.
+        if (!isAbsolute(mountPoint)) throw new Error('Requested mountpoint must be absolute');
         const { ensureFinderHelper, revealInFinder } = await import('./mount-mac-install.js');
         // Ctrl-C cancels the download quietly; an app swap already under way finishes or rolls back.
         const setupAbort = new AbortController();
@@ -2446,9 +2449,12 @@ async function run(command: string, raw: string[]) {
     const onSigterm = () => onSignal('SIGTERM');
     process.on('SIGINT', onSigint);
     process.on('SIGTERM', onSigterm);
-    const shownMountpoint = mountPoint.startsWith(`${homedir()}/`)
-      ? `~${mountPoint.slice(homedir().length)}`
-      : mountPoint;
+    // The blocking mount runs in this process, so a relative mountpoint is meaningful and
+    // resolves against the current directory (the login-item install above still refuses one).
+    const foregroundMountPoint = resolve(mountPoint);
+    const shownMountpoint = foregroundMountPoint.startsWith(`${homedir()}/`)
+      ? `~${foregroundMountPoint.slice(homedir().length)}`
+      : foregroundMountPoint;
     /** One Finder location with a folder per drive; false when Agent Drive.app is too old for it. */
     const mountAllDrives = async (): Promise<boolean> => {
       const { startMacMount } = await import('./mount-mac.js');
@@ -2570,7 +2576,7 @@ async function run(command: string, raw: string[]) {
             ? undefined
             : await startMacMount({
                 allDrives: true,
-                requestedMountpoint: mountPoint,
+                requestedMountpoint: foregroundMountPoint,
                 dispatch: router.request,
                 signal: controller.signal,
               });
@@ -2659,7 +2665,7 @@ async function run(command: string, raw: string[]) {
               ? undefined
               : await startMacMount({
                   driveId: oneDrive,
-                  requestedMountpoint: mountPoint,
+                  requestedMountpoint: foregroundMountPoint,
                   // A per-drive (pre-0.4.0) domain sees drive paths, so they stay unprefixed.
                   dispatch: withOfflinePaths(bridge.request, () =>
                     readOfflinePaths(connection.apiUrl, oneDrive),

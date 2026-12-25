@@ -627,6 +627,26 @@ describe('backupDirectory', () => {
     expect(puts).toEqual([]);
   });
 
+  it('runs git without the Agent Drive secrets in its environment', async () => {
+    const { dir, root } = await fixture();
+    const bin = join(dir, 'bin');
+    await mkdir(bin);
+    const dump = join(dir, 'git-env.txt');
+    const fake = join(bin, 'git');
+    await writeFile(
+      fake,
+      `#!/bin/sh\n/usr/bin/env | /usr/bin/grep '^AGENT_DRIVE_' > '${dump}'\nexit 0\n`,
+    );
+    await chmod(fake, 0o755);
+    vi.stubEnv('PATH', bin);
+    vi.stubEnv('AGENT_DRIVE_API_KEY', 'tok');
+    vi.stubEnv('AGENT_DRIVE_KEY_' + 'd'.repeat(36), 'drive-key');
+    vi.stubEnv('AGENT_DRIVE_CREDENTIALS', 'bundle');
+    const { client } = mock();
+    await backupDirectory(client, 'd', root, '/p', { gitignore: true });
+    expect(await readFile(dump, 'utf8')).toBe('');
+  });
+
   it('with gitignore, backs up everything outside a work tree', async () => {
     const { root } = await fixture();
     const { client, puts } = mock();

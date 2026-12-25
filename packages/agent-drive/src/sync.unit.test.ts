@@ -173,6 +173,27 @@ describe('upload-only sync safety', () => {
     },
   );
 
+  it.skipIf(process.platform === 'win32')(
+    'names the local file whose name can never be a remote path before uploading anything',
+    async () => {
+      const { root } = await fixture();
+      const bad = join(root, 'bad\\name.txt');
+      await writeFile(join(root, 'a.txt'), 'a');
+      await writeFile(bad, 'b');
+      await writeFile(join(root, 'z.txt'), 'z');
+      // The real API rejects a backslash in a path with an error that names no file.
+      const { client, uploaded } = mockClient(async (path) => {
+        if (path.includes('\\')) throw new Error('path must be a canonical absolute POSIX path.');
+      });
+
+      await expect(syncDirectory(client, 'drive', root)).rejects.toThrow(
+        `Local file ${bad} cannot be synced: its name contains a backslash, which remote paths do not allow.`,
+      );
+      // The check is a preflight, so files sorted before or after it are not uploaded either.
+      expect(uploaded).toHaveLength(0);
+    },
+  );
+
   it('never reads outside bytes when a selected file becomes a symlink', async () => {
     const { directory, root } = await fixture();
     const first = join(root, 'first.txt');
@@ -243,6 +264,9 @@ describe('upload-only sync safety', () => {
       const stateDirectory = `${configPath()}.state`;
       await mkdir(stateDirectory);
       await chmod(stateDirectory, 0o755);
+      // The parent's mode depends on the machine's umask; the test asserts only
+      // that sync leaves it exactly as it found it.
+      const parentModeBefore = (await stat(configurationDirectory)).mode & 0o777;
       await writeFile(join(root, 'file.txt'), 'safe');
       const { client } = mockClient();
 
@@ -250,7 +274,7 @@ describe('upload-only sync safety', () => {
         'must be a real directory accessible only to the current user',
       );
       expect((await stat(stateDirectory)).mode & 0o777).toBe(0o755);
-      expect((await stat(configurationDirectory)).mode & 0o777).toBe(0o755);
+      expect((await stat(configurationDirectory)).mode & 0o777).toBe(parentModeBefore);
       await expect(readFile(join(stateDirectory, 'unused'))).rejects.toMatchObject({
         code: 'ENOENT',
       });

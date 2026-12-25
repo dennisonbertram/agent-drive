@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { helperEnv } from './backup-targets.js';
 import {
   AgentDriveApiError,
   isValidApiToken,
@@ -120,7 +121,11 @@ function openUrl(url: string) {
         ? ['cmd', ['/c', 'start', '', url]]
         : ['xdg-open', [url]];
   try {
-    const child = spawn(command as string, args as string[], { detached: true, stdio: 'ignore' });
+    const child = spawn(command as string, args as string[], {
+      detached: true,
+      stdio: 'ignore',
+      env: helperEnv(process.env) as NodeJS.ProcessEnv,
+    });
     child.on('error', () => undefined);
     child.unref();
   } catch {

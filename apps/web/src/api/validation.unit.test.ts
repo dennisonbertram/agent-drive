@@ -13,6 +13,7 @@ import {
   MAX_BODY_BYTES,
   sealedSlotField,
   secureTransportAllowed,
+  tags,
   withinWritePaths,
   writePaths,
 } from './validation';
@@ -65,6 +66,12 @@ describe('API validation helpers', () => {
     expect(() => decodeCursor(encodeCursor({ value: '1', id: 'nope' }), 'seq')).toThrow(ApiError);
   });
 
+  it('rejects a NUL byte in a cursor value instead of handing one to Postgres', () => {
+    const id = '8fc84b3f-81b5-48b8-b22d-21f14859d0e3';
+    // A NUL in a name cursor used to pass validation and fail the query with a 500.
+    expect(() => decodeCursor(encodeCursor({ value: 'a\u0000b', id }), 'name')).toThrow(ApiError);
+  });
+
   it('escapes SQL LIKE wildcard characters and rejects noncanonical paths', () => {
     expect(escapeLikeLiteral('/a%_b\\c')).toBe('/a\\%\\_b\\\\c');
     expect(() => canonicalPath('/a/../b')).toThrow(ApiError);
@@ -87,6 +94,12 @@ describe('API validation helpers', () => {
     expect(writePaths({ writePaths: sixteen })).toHaveLength(16);
     for (const bad of [['/'], ['inbox'], ['/a/'], '/a', [1], [...sixteen, '/p16']])
       expect(() => writePaths({ writePaths: bad })).toThrow(ApiError);
+  });
+
+  it('rejects a NUL byte in a tag instead of failing the insert with a 500', () => {
+    expect(tags({ tags: ['ok', 'also-ok'] })).toEqual(['ok', 'also-ok']);
+    expect(tags({})).toEqual([]);
+    expect(() => tags({ tags: ['bad\u0000tag'] })).toThrow(ApiError);
   });
 
   it('matches write paths on folder boundaries', () => {

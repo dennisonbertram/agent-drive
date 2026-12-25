@@ -312,7 +312,7 @@ describe('export --drive ID --to clipboard', () => {
 });
 
 describe('helperEnv', () => {
-  it('drops Agent Drive secrets and keeps the rest', () => {
+  it('drops every Agent Drive variable and keeps the rest', () => {
     expect(
       helperEnv({
         PATH: '/bin',
@@ -321,8 +321,9 @@ describe('helperEnv', () => {
         AGENT_DRIVE_API_KEY: 'k',
         AGENT_DRIVE_KEY: 'd',
         AGENT_DRIVE_KEY_1111: 'd1',
-        AGENT_DRIVE_API_URL: 'https://x.test',
+        AGENT_DRIVE_CAPTURE_TOKEN: 't',
+        agent_drive_api_key: 'k2',
       }),
-    ).toEqual({ PATH: '/bin', HOME: '/h', AGENT_DRIVE_API_URL: 'https://x.test' });
+    ).toEqual({ PATH: '/bin', HOME: '/h' });
   });
 });

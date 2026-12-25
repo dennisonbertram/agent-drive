@@ -55,6 +55,30 @@ export function addShareRow(items: ShareRow[], row: ShareRow): ShareRow[] {
 }
 
 /**
+ * Merges a fetched share page into the rows the console already shows. The page is a snapshot
+ * that can be older than what happened while it was in flight: a link created after the load
+ * began — `beganIds` holds what the list already had — is missing from it, and a revoke
+ * confirmed while it was in flight is newer than its answer. Share rows never disappear
+ * server-side (revocation, expiry and Trash only change their status), so a kept row is a real
+ * row, never a ghost; a later page that shows it supersedes this merge.
+ */
+export function mergeSharePage(
+  prior: readonly ShareRow[],
+  beganIds: ReadonlySet<string>,
+  page: readonly ShareRow[],
+): ShareRow[] {
+  const local = new Map(prior.map((row) => [row.id, row]));
+  const listed = new Set<string>();
+  const items = page.map((row) => {
+    listed.add(row.id);
+    const mine = local.get(row.id);
+    return mine && mine.revokedAt && !row.revokedAt ? mine : row;
+  });
+  const kept = prior.filter((row) => !listed.has(row.id) && !beganIds.has(row.id));
+  return [...kept, ...items];
+}
+
+/**
  * After a failure that may have come after the server created the link (a lost response, a 5xx),
  * scan up to ten pages for one eligible link. Ambiguous or incomplete scans stay unresolved;
  * a unique candidate is not proof that this attempt created it. The key stays local.
