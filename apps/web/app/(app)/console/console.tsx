@@ -59,7 +59,7 @@ import { Toast, type Announcement, type ToastItem } from './toast';
 import { ConfirmBody } from './confirm-dialog';
 import { RevokeControl, STATUS_LABEL, ShareDialog, type SharesState } from './share-dialog';
 import { suspendNativeDialog } from '@/src/console/native-dialog-suspension';
-import { addShareRow, type ShareRow } from '@/src/console/share-link';
+import { addShareRow, mergeSharePage, type ShareRow } from '@/src/console/share-link';
 import { versionWhen } from '@/src/console/when';
 import { formatBytes, formatMetered } from '@/src/format/bytes';
 import {
@@ -2500,6 +2500,14 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
   }
   async function loadShares(driveId: string, path?: string) {
     const mine = ++sharesSeq.current;
+    // The ids this list already held when the load began: a row that appears later — a link
+    // created while the page was in flight — is exactly one the answer cannot contain.
+    const began = sharesNow.current;
+    const beganIds = new Set(
+      began && began.driveId === driveId && began.path === path
+        ? began.items.map((row) => row.id)
+        : [],
+    );
     const put = (next: (current: SharesState | null) => SharesState) => {
       if (mine !== sharesSeq.current) return;
       const value = next(sharesNow.current);
@@ -2518,16 +2526,12 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
     }));
     try {
       const result = await fetchSharePage(driveId, null, path);
-      // A link created while this load was running is not in its answer yet (it has no versionId here).
       put((current) => {
-        const known = new Set(result.items.map((row) => row.id));
-        const fresh = (same(current)?.items ?? []).filter(
-          (row) => row.versionId === '' && !known.has(row.id),
-        );
+        const items = mergeSharePage(same(current)?.items ?? [], beganIds, result.items);
         return {
           driveId,
           ...(path ? { path } : {}),
-          items: [...fresh, ...result.items],
+          items,
           capped: false,
           nextCursor: result.nextCursor,
           status: 'ready',

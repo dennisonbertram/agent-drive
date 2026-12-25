@@ -13,6 +13,7 @@ import {
   addShareRow,
   createShareLink,
   expiresAtFor,
+  mergeSharePage,
   recoverShareLink,
   type Request,
   type ShareRow,
@@ -136,6 +137,36 @@ describe('addShareRow', () => {
     const items = [row('b')];
     expect(addShareRow(items, row('a')).map((r) => r.id)).toEqual(['a', 'b']);
     expect(addShareRow(items, row('b'))).toBe(items);
+  });
+});
+
+describe('mergeSharePage', () => {
+  it('keeps a link created while the page was in flight', () => {
+    const created = row('new', { versionId: 'ver-9' });
+    const merged = mergeSharePage([row('old'), created], new Set(['old']), [row('old')]);
+    expect(merged.map((r) => r.id)).toEqual(['new', 'old']);
+  });
+
+  it('replaces rows the load began with by the page answer', () => {
+    const beganIds = new Set(['old', 'gone']);
+    const merged = mergeSharePage([row('old'), row('gone')], beganIds, [
+      row('old', { status: 'unavailable' }),
+    ]);
+    expect(merged.map((r) => r.id)).toEqual(['old']);
+    expect(merged[0]!.status).toBe('unavailable');
+  });
+
+  it('keeps a revoke confirmed while the page was in flight', () => {
+    const revoked = row('old', { revokedAt: '2026-01-02T00:00:00.000Z', status: 'revoked' });
+    const merged = mergeSharePage([revoked], new Set(['old']), [row('old')]);
+    expect(merged).toEqual([revoked]);
+  });
+
+  it('accepts the page once it already shows the revocation', () => {
+    const local = row('old', { revokedAt: '2026-01-02T00:00:00.000Z', status: 'revoked' });
+    const page = row('old', { revokedAt: '2026-01-02T00:00:05.000Z', status: 'revoked' });
+    const merged = mergeSharePage([local], new Set(['old']), [page]);
+    expect(merged).toEqual([page]);
   });
 });
 
