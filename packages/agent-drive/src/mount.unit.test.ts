@@ -2438,6 +2438,32 @@ process.stdin.on('data', (chunk) => {
     await expect(stat(join(root, 'mountpoint'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('gives the helper access flags only when they are set', async () => {
+    const root = await scratch();
+    const helper = join(root, 'argv-helper');
+    const seen = join(root, 'argv.json');
+    await writeFile(
+      helper,
+      `#!/usr/bin/env node
+require('node:fs').writeFileSync(${JSON.stringify(seen)}, JSON.stringify(process.argv.slice(3)));
+`,
+      { mode: 0o700 },
+    );
+    const client = { browse: vi.fn(), openRangeReader: vi.fn() };
+    const argv = async (options: Parameters<typeof runLinuxMount>[3]) => {
+      await runLinuxMount(client, DRIVE, join(root, 'mountpoint'), {
+        helperPath: helper,
+        ...options,
+      });
+      return JSON.parse(await readFile(seen, 'utf8')) as string[];
+    };
+    expect(await argv({})).toEqual([]);
+    const socket = '/run/a/status.sock';
+    expect(await argv({ allowOther: true, uid: 1000, gid: 0, statusSocket: socket })).toEqual([
+      ...['--allow-other', '--uid', '1000', '--gid', '0', '--status-socket', socket],
+    ]);
+  });
+
   it('round-trips maximum read and write payloads over Linux NDJSON pipes', async () => {
     const root = await scratch();
     const helper = join(root, 'large-payload-helper');

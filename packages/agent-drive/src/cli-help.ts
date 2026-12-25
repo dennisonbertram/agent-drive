@@ -874,6 +874,14 @@ Options:
   --api URL         Override the API base URL
   --key-file PATH   Read the drive key from PATH (keeps the mount in the foreground)
 
+Linux only, for a mount made by root for another user (for example in a sandbox image):
+  --allow-other     Let the --uid user open the mount, not only root
+  --uid UID         Owner of every file in the mount (default: the mounting user)
+  --gid GID         Group of every file in the mount (default: the mounting user's group)
+  --status-socket PATH
+                    Private UNIX socket that answers {"cmd":"status"} and {"cmd":"flush"}, one JSON object
+                    per line, with mountHealth, pendingUploads and conflicts
+
 mount status (macOS) prints whether the background mount is running, its drives and mountpoint, and the last
 error from ~/Library/Logs/agent-drive/mount.log when not mounted. Exit code 0 when mounted, 1 when not; --json for
 agents (includes drives: [{id, name, path}]).

@@ -1137,6 +1137,56 @@ describe('mount command validation', () => {
     });
   });
 
+  describe('Linux mount access flags', () => {
+    const mountWith = async (platform: NodeJS.Platform, ...flags: string[]) => {
+      const runLinuxMount = vi.fn(async (...args: unknown[]) => void args);
+      vi.doMock('./mount.js', () => ({
+        MOUNT_MAX_READ_BYTES: 1024 * 1024,
+        MOUNT_MAX_WRITE_BYTES: 1024 * 1024,
+        createMountBridge: vi.fn(),
+        resolveMountHelper: () => '/synthetic/agent-drive-mount',
+        runLinuxMount,
+      }));
+      const result = await onPlatform(platform, () =>
+        cli(['mount', '/drive', '--drive', A, ...flags], one, mountIdentity),
+      );
+      return { result, options: runLinuxMount.mock.calls[0]?.[3] };
+    };
+
+    it('passes them to the mount', async () => {
+      const { options } = await mountWith(
+        'linux',
+        ...['--allow-other', '--uid', '1000', '--gid', '1001'],
+        ...['--status-socket', '/run/agent-drive/status.sock'],
+      );
+      expect(options).toMatchObject({
+        allowOther: true,
+        uid: 1000,
+        gid: 1001,
+        statusSocket: '/run/agent-drive/status.sock',
+      });
+    });
+
+    it('adds nothing when they are absent', async () => {
+      const { options } = await mountWith('linux');
+      expect(options).toBeDefined();
+      for (const name of ['allowOther', 'uid', 'gid', 'statusSocket'])
+        expect(options).not.toHaveProperty(name);
+    });
+
+    it.each([
+      ['linux', ['--uid', 'agent'], '--uid must be a numeric'],
+      ['linux', ['--gid', '4294967295'], '--gid must be a numeric'],
+      ['linux', ['--status-socket', 'status.sock'], 'must be an absolute path'],
+      ['darwin', ['--allow-other'], 'only on Linux'],
+    ] as const)('refuses on %s: %j', async (platform, flags, message) => {
+      const { result, options } = await mountWith(platform, ...flags);
+      expect(result.exitCode).toBe(1);
+      expect(result.err).toContain(message);
+      expect(options).toBeUndefined();
+    });
+  });
+
   it('lists drive IDs with names when several drive keys are saved (Linux mounts one drive)', async () => {
     mockMacMount();
     const result = await onPlatform('linux', () =>

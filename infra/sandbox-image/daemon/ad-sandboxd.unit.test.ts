@@ -1,0 +1,381 @@
+import { spawn } from 'node:child_process';
+import { createECDH, randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { sealDriveKey } from '../../../packages/agent-drive/src/seal';
+import {
+  agentEnvironment,
+  createDaemon,
+  mountEnvironment,
+  readConfig,
+  unsealDriveKey,
+} from './ad-sandboxd.mjs';
+
+const driveId = '33333333-3333-4333-8333-333333333333';
+const driveKey = randomBytes(32).toString('base64url');
+const config = {
+  sandboxId: '11111111-1111-4111-8111-111111111111',
+  bootToken: 'boot-token',
+  apiOrigin: 'https://agentdrive.xyz',
+  idleTimeoutMs: 60_000,
+};
+const healthy = { mountHealth: 'mounted', pendingUploads: 0, conflicts: [] as string[] };
+
+/** Stands in for the `agent-drive mount` process. */
+class FakeMount extends EventEmitter {
+  exitCode: number | null = null;
+  signalCode: string | null = null;
+  kill = vi.fn(() => {
+    this.exit(143);
+    return true;
+  });
+  exit(code: number) {
+    if (this.exitCode !== null) return;
+    this.exitCode = code;
+    this.emit('exit', code);
+  }
+}
+
+type Call = { path: string; token: string; body: Record<string, unknown> | undefined };
+
+const cleanups: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) await cleanup();
+});
+
+/** Runs a daemon against a control plane that seals `driveKey`, unless `seal` changes the reply. */
+function start({
+  seal = (reply: Record<string, unknown>): unknown => reply,
+  heartbeatStatus = 200,
+  idleTimeoutMs = config.idleTimeoutMs,
+  overrides = {},
+}: {
+  seal?: (reply: Record<string, unknown>) => unknown;
+  heartbeatStatus?: number;
+  idleTimeoutMs?: number;
+  overrides?: Record<string, unknown>;
+} = {}) {
+  const calls: Call[] = [];
+  const logs: unknown[] = [];
+  const mount = new FakeMount();
+  const steps: string[] = [];
+  let publicKey = '';
+  let sealPolls = 0;
+  const fetch = vi.fn(async (url: string, init: RequestInit) => {
+    const path = url.split(`/api/internal/sandboxes/${config.sandboxId}/`)[1]!;
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ path, token: new Headers(init.headers).get('authorization')!, body });
+    if (path === 'boot') publicKey = body.bootPublicKey;
+    if (path === 'heartbeat') return new Response(null, { status: heartbeatStatus });
+    if (path !== 'seal') return new Response(null, { status: 204 });
+    sealPolls += 1;
+    if (sealPolls === 1) return new Response(null, { status: 204 });
+    const sealedDriveKey = await sealDriveKey(publicKey, driveId, driveKey);
+    return Response.json(
+      seal({ sealedDriveKey, driveId, apiKey: 'api-key', daemonToken: 'daemon-token' }),
+    );
+  });
+  const spawnMount = vi.fn((secrets: Record<string, string>) => {
+    void secrets;
+    return mount;
+  });
+  const requestStatus = vi.fn(async (cmd: string) => {
+    if (cmd === 'flush') steps.push('flush');
+    return healthy;
+  });
+  const daemon = createDaemon(
+    { ...config, idleTimeoutMs },
+    {
+      fetch,
+      spawnMount,
+      requestStatus,
+      endAgentProcesses: async () => void steps.push('end agent processes'),
+      // The production version also switches to the agent user, which needs root.
+      spawnAgent: ({ command }: { command: string }) =>
+        spawn('/bin/sh', ['-c', command], {
+          env: agentEnvironment(),
+          stdio: ['pipe', 'pipe', 'pipe', 'ignore'],
+          detached: true,
+        }),
+      port: 0,
+      pollMs: 5,
+      heartbeatMs: 10,
+      mountTimeoutMs: 100,
+      log: (event: string, fields: unknown) => logs.push({ event, fields }),
+      ...overrides,
+    },
+  );
+  const exitCode: Promise<number> = daemon.run();
+  cleanups.push(() => {
+    daemon.stop();
+    return exitCode;
+  });
+  const url = (scheme: string) =>
+    `${scheme}://127.0.0.1:${(daemon.server.address() as AddressInfo).port}/ws`;
+  const ready = () =>
+    vi.waitFor(async () => expect((await globalThis.fetch(url('http'))).status).toBe(200));
+  return { daemon, exitCode, calls, logs, mount, spawnMount, steps, ready, url };
+}
+
+/** Opens a WebSocket, sends `messages`, and collects everything until it closes. */
+function converse(url: string, messages: (string | Uint8Array<ArrayBuffer>)[]) {
+  const socket = new WebSocket(url, ['ad-ticket.jwt']);
+  socket.binaryType = 'arraybuffer';
+  let output = '';
+  const control: Record<string, unknown>[] = [];
+  return new Promise<{ opened: boolean; output: string; control: typeof control; code: number }>(
+    (resolve) => {
+      let opened = false;
+      socket.onopen = () => {
+        opened = true;
+        for (const message of messages) socket.send(message);
+      };
+      socket.onmessage = ({ data }) => {
+        if (typeof data === 'string') control.push(JSON.parse(data));
+        else output += Buffer.from(data as ArrayBuffer).toString();
+      };
+      socket.onclose = ({ code }) => resolve({ opened, output, control, code });
+    },
+  );
+}
+
+const exec = (command: string, extra = {}) => JSON.stringify({ type: 'exec', command, ...extra });
+
+describe('Device Seal', () => {
+  const pair = () => {
+    const ecdh = createECDH('prime256v1');
+    return { ecdh, publicKey: ecdh.generateKeys('base64url') };
+  };
+
+  it('opens a key sealed by the client library', async () => {
+    const { ecdh, publicKey } = pair();
+    const sealed = await sealDriveKey(publicKey, driveId, driveKey);
+    expect(unsealDriveKey(ecdh, driveId, sealed)).toBe(driveKey);
+  });
+
+  it('refuses a seal for another drive, another key pair, or with changed bytes', async () => {
+    const { ecdh, publicKey } = pair();
+    const sealed = await sealDriveKey(publicKey, driveId, driveKey);
+    expect(() => unsealDriveKey(ecdh, config.sandboxId, sealed)).toThrow();
+    expect(() => unsealDriveKey(pair().ecdh, driveId, sealed)).toThrow();
+    const ct = Buffer.from(sealed.ct, 'base64url');
+    ct[0]! ^= 1;
+    const changed = { ...sealed, ct: ct.toString('base64url') };
+    expect(() => unsealDriveKey(ecdh, driveId, changed)).toThrow();
+    for (const bad of [undefined, {}, { ...sealed, epk: 'AAAA' }, { ...sealed, iv: '' }])
+      expect(() => unsealDriveKey(ecdh, driveId, bad)).toThrow();
+  });
+
+  it('refuses a payload that is not a 32-byte key', async () => {
+    const { ecdh, publicKey } = pair();
+    const sealed = await sealDriveKey(publicKey, driveId, 'short');
+    expect(() => unsealDriveKey(ecdh, driveId, sealed)).toThrow('Invalid sealed key.');
+  });
+});
+
+describe('environments', () => {
+  it('gives agent processes no secrets, whatever the daemon was started with', () => {
+    vi.stubEnv('AGENT_DRIVE_KEY', 'LEAK');
+    vi.stubEnv('BOOT_TOKEN', 'LEAK');
+    cleanups.push(() => vi.unstubAllEnvs());
+    const env = agentEnvironment();
+    expect(JSON.stringify(env)).not.toContain('LEAK');
+    expect(Object.keys(env).filter((key) => /^AGENT_DRIVE_|TOKEN|KEY/u.test(key))).toEqual([]);
+    expect(env.HOME).toBe('/home/agent');
+  });
+
+  it('gives the mount its keys but not the boot token', () => {
+    vi.stubEnv('BOOT_TOKEN', 'LEAK');
+    cleanups.push(() => vi.unstubAllEnvs());
+    const env = mountEnvironment({ driveKey, apiKey: 'api-key', apiOrigin: config.apiOrigin });
+    expect(env).toMatchObject({ AGENT_DRIVE_KEY: driveKey, AGENT_DRIVE_API_KEY: 'api-key' });
+    expect(JSON.stringify(env)).not.toContain('LEAK');
+  });
+
+  it('refuses to start with a missing or unsafe setting', () => {
+    const env = {
+      SANDBOX_ID: config.sandboxId,
+      BOOT_TOKEN: 'boot-token',
+      API_ORIGIN: 'https://agentdrive.xyz/ignored',
+      IDLE_TIMEOUT_SEC: '300',
+    };
+    expect(readConfig(env)).toEqual({ ...config, idleTimeoutMs: 300_000 });
+    for (const bad of [
+      { SANDBOX_ID: '../x' },
+      { BOOT_TOKEN: '' },
+      { API_ORIGIN: 'http://agentdrive.xyz' },
+      { IDLE_TIMEOUT_SEC: '10' },
+      { IDLE_TIMEOUT_SEC: 'soon' },
+    ])
+      expect(() => readConfig({ ...env, ...bad })).toThrow();
+  });
+});
+
+describe('boot', () => {
+  it('unseals, mounts, and heartbeats with the token that replaced the boot token', async () => {
+    const run = start();
+    await run.ready();
+    expect(run.spawnMount).toHaveBeenCalledExactlyOnceWith({
+      driveId,
+      driveKey,
+      apiKey: 'api-key',
+      apiOrigin: config.apiOrigin,
+    });
+    await vi.waitFor(() =>
+      expect(run.calls).toContainEqual({
+        path: 'heartbeat',
+        token: 'Bearer daemon-token',
+        body: healthy,
+      }),
+    );
+    expect(run.calls[0]).toMatchObject({ path: 'boot', token: 'Bearer boot-token' });
+    // Neither key goes back to the control plane or into the logs.
+    const visible = JSON.stringify([run.calls, run.logs]);
+    expect(visible).not.toContain(driveKey);
+    expect(visible).not.toContain('api-key');
+  });
+
+  it.each([
+    ['another drive', { driveId: config.sandboxId }],
+    ['no drive', { driveId: undefined }],
+    ['no API key', { apiKey: '' }],
+    ['a broken seal', { sealedDriveKey: { epk: 'x', iv: 'x', ct: 'x' } }],
+  ])('reports key_unseal_failed and never mounts: %s', async (_label, change) => {
+    const run = start({ seal: (reply) => ({ ...reply, ...change }) });
+    expect(await run.exitCode).toBe(1);
+    expect(run.spawnMount).not.toHaveBeenCalled();
+    expect(run.calls.at(-1)).toMatchObject({
+      path: 'heartbeat',
+      body: { mountHealth: 'unmounted', errorCode: 'key_unseal_failed' },
+    });
+  });
+
+  it('refuses connections until the drive is mounted, then reports mount_failed', async () => {
+    const run = start({
+      overrides: {
+        mountTimeoutMs: 300,
+        requestStatus: async () => Promise.reject(new Error('no socket')),
+      },
+    });
+    await vi.waitFor(() => expect(run.spawnMount).toHaveBeenCalled());
+    const refused = await converse(run.url('ws'), [exec('echo ran')]);
+    expect(refused).toMatchObject({ opened: false, output: '' });
+    expect(await run.exitCode).toBe(1);
+    expect(run.calls.at(-1)!.body).toMatchObject({ errorCode: 'mount_failed' });
+  });
+
+  it('exits when the control plane refuses the boot token', async () => {
+    const run = start({
+      overrides: { fetch: async () => new Response(null, { status: 401 }) },
+    });
+    expect(await run.exitCode).toBe(1);
+    expect(run.spawnMount).not.toHaveBeenCalled();
+  });
+});
+
+describe('stopping', () => {
+  it('fails closed when the mount dies while running', async () => {
+    const run = start();
+    await run.ready();
+    const session = converse(run.url('ws'), [exec('sleep 30')]);
+    await vi.waitFor(() => expect(run.calls.some((call) => call.path === 'heartbeat')).toBe(true));
+    run.mount.exit(1);
+    expect(await run.exitCode).toBe(1);
+    expect(run.calls.at(-1)!.body).toMatchObject({ errorCode: 'mount_failed' });
+    await session;
+  });
+
+  it('flushes after ending agent processes, unmounts, then reports idle', async () => {
+    const run = start({ idleTimeoutMs: 500 });
+    expect(await run.exitCode).toBe(0);
+    expect(run.steps).toEqual(['end agent processes', 'flush']);
+    expect(run.mount.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM');
+    expect(run.calls.at(-1)).toMatchObject({
+      path: 'idle-stopped',
+      body: { pendingUploads: 0, conflicts: [] },
+    });
+  });
+
+  it('does not count time with an open session as idle', async () => {
+    const run = start({ idleTimeoutMs: 500 });
+    await run.ready();
+    const result = await converse(run.url('ws'), [exec('sleep 1.2; echo survived')]);
+    expect(result.output).toBe('survived\n');
+  });
+
+  it('stops when the control plane no longer accepts the sandbox', async () => {
+    const run = start({ heartbeatStatus: 401 });
+    expect(await run.exitCode).toBe(0);
+    expect(run.mount.kill).toHaveBeenCalled();
+  });
+});
+
+describe('WebSocket sessions', () => {
+  it('streams output and returns the exit code', async () => {
+    const run = start();
+    await run.ready();
+    const result = await converse(run.url('ws'), [exec('echo out; exit 3')]);
+    expect(result.output).toBe('out\n');
+    expect(result.control).toEqual([{ type: 'exit', code: 3, signal: null }]);
+    expect(result.code).toBe(1000);
+  });
+
+  it('carries large input and output, and ends input on an empty frame', async () => {
+    const run = start();
+    await run.ready();
+    const input = new Uint8Array(300_000).fill(97);
+    const result = await converse(run.url('ws'), [exec('cat'), input, new Uint8Array(0)]);
+    expect(result.output.length).toBe(input.length);
+    expect(result.control).toEqual([{ type: 'exit', code: 0, signal: null }]);
+  });
+
+  it('gives a command a clean environment', async () => {
+    const run = start();
+    await run.ready();
+    const { output } = await converse(run.url('ws'), [exec('env')]);
+    expect(output).toContain('HOME=/home/agent');
+    expect(output).not.toMatch(/AGENT_DRIVE_|BOOT_TOKEN|api-key/u);
+    expect(output).not.toContain(driveKey);
+  });
+
+  it('ends a command at its time limit', async () => {
+    const run = start();
+    await run.ready();
+    const result = await converse(run.url('ws'), [exec('sleep 30', { timeoutSec: 1 })]);
+    expect(result.control).toEqual([{ type: 'exit', code: null, signal: 'SIGKILL' }]);
+  });
+
+  it('answers flush and closes on a malformed or repeated request', async () => {
+    const run = start();
+    await run.ready();
+    const flush = JSON.stringify({ type: 'flush' });
+    const flushed = await converse(run.url('ws'), [flush, exec('sleep 0.2')]);
+    expect(flushed.control[0]).toEqual({ type: 'flush', ...healthy });
+    expect((await converse(run.url('ws'), ['not json'])).code).toBe(1007);
+    expect((await converse(run.url('ws'), [exec('sleep 30'), exec('id')])).code).toBe(1008);
+  });
+
+  it('survives a synchronous spawn error (NUL byte) without crashing the daemon', async () => {
+    const run = start();
+    await run.ready();
+    const bad = await converse(run.url('ws'), [exec('echo a\0b')]);
+    expect(bad.code).toBe(1011);
+    expect(bad.control).toContainEqual({ type: 'error', code: 'exec_failed' });
+    const next = await converse(run.url('ws'), [exec('echo still-alive')]);
+    expect(next.output).toBe('still-alive\n');
+    expect(next.code).toBe(1000);
+  });
+
+  it('enforces the exec time limit even when a command leaves a background child', async () => {
+    const run = start();
+    await run.ready();
+    const startedAt = Date.now();
+    const result = await converse(run.url('ws'), [
+      exec('sleep 6 & echo started', { timeoutSec: 1 }),
+    ]);
+    expect(result.output).toContain('started');
+    expect(Date.now() - startedAt).toBeLessThan(4000);
+    expect(result.code).toBe(1000);
+  });
+});

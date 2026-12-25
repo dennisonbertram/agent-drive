@@ -18,13 +18,19 @@ export type CreateSandboxSpec = {
   size: string;
   bootToken: string;
   apiOrigin: string;
+  /** Seconds without a shell or exec session before the sandbox stops itself. Default 1800. */
+  idleTimeoutSec?: number;
 };
 
 export type SandboxRef = { appName: string; network: string; machineId: string };
 
 export interface SandboxProvider {
   create(spec: CreateSandboxSpec): Promise<SandboxRef>;
-  start(ref: SandboxRef): Promise<void>;
+  /**
+   * A boot token works for one boot, so waking a sandbox that has booted before
+   * must pass a new `bootToken`; it replaces the one the machine was given.
+   */
+  start(ref: SandboxRef, opts?: { bootToken?: string }): Promise<void>;
   stop(ref: SandboxRef, timeoutSec?: number): Promise<void>;
   /** Succeeds when the machine is already gone. */
   destroy(ref: SandboxRef): Promise<void>;
@@ -54,9 +60,11 @@ export class InMemorySandboxProvider implements SandboxProvider {
     return { ...ref };
   }
 
-  async start(ref: SandboxRef) {
+  async start(ref: SandboxRef, opts: { bootToken?: string } = {}) {
     this.throwIfFailing('start');
-    this.existing(ref).state = 'started';
+    const machine = this.existing(ref);
+    if (opts.bootToken !== undefined) machine.spec.bootToken = opts.bootToken;
+    machine.state = 'started';
   }
 
   async stop(ref: SandboxRef) {

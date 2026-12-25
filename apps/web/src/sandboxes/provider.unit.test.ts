@@ -27,6 +27,16 @@ describe('InMemorySandboxProvider', () => {
     expect(await provider.inspect(ref)).toEqual({ state: 'destroyed' });
   });
 
+  it('replaces the boot token on wake only when given a new one', async () => {
+    const provider = new InMemorySandboxProvider();
+    const ref = await provider.create(spec);
+    await provider.stop(ref);
+    await provider.start(ref, { bootToken: 'fresh-token' });
+    expect(provider.machines.get(ref.appName)?.spec.bootToken).toBe('fresh-token');
+    await provider.start(ref);
+    expect(provider.machines.get(ref.appName)?.spec.bootToken).toBe('fresh-token');
+  });
+
   it('isolates sandboxes and refuses to provision one twice', async () => {
     const provider = new InMemorySandboxProvider();
     const first = await provider.create(spec);

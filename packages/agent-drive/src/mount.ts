@@ -1582,6 +1582,26 @@ export type LinuxMountBridge = {
   close?(): Promise<void>;
 };
 
+/** Helper flags for a mount made by root for another user, as sandboxes do. */
+export type LinuxMountAccess = {
+  /** Let root and the owner use the mount, not only the mounting user. */
+  allowOther?: boolean;
+  /** Owner reported for every file; the mounting user by default. */
+  uid?: number;
+  gid?: number;
+  /** Absolute path of a private UNIX socket answering `status` and `flush`. */
+  statusSocket?: string;
+};
+
+function linuxAccessArguments({ allowOther, uid, gid, statusSocket }: LinuxMountAccess) {
+  return [
+    ...(allowOther ? ['--allow-other'] : []),
+    ...(uid === undefined ? [] : ['--uid', String(uid)]),
+    ...(gid === undefined ? [] : ['--gid', String(gid)]),
+    ...(statusSocket === undefined ? [] : ['--status-socket', statusSocket]),
+  ];
+}
+
 export async function runLinuxMount(
   client: MountClient,
   driveId: string,
@@ -1592,7 +1612,7 @@ export async function runLinuxMount(
     readWrite?: boolean;
     capabilities?: MountCapabilities;
     writeback?: MountWriteback;
-  } = {},
+  } & LinuxMountAccess = {},
 ): Promise<void> {
   await runLinuxMountBridge(
     mountPoint,
@@ -1620,7 +1640,7 @@ export async function runLinuxMountBridge(
     helperPath?: string;
     signal?: AbortSignal;
     readWrite?: boolean;
-  } = {},
+  } & LinuxMountAccess = {},
 ): Promise<LinuxMountExit | undefined> {
   const helperPath = options.helperPath ?? resolveMountHelper();
   if (!isAbsolute(helperPath)) throw new Error('The mount helper path must be absolute.');
@@ -1679,7 +1699,11 @@ export async function runLinuxMountBridge(
     if (options.signal?.aborted || abortController.signal.aborted) return undefined;
     const runningChild = spawn(
       helperPath,
-      [prepared.path, ...(options.readWrite ? ['--read-write'] : [])],
+      [
+        prepared.path,
+        ...(options.readWrite ? ['--read-write'] : []),
+        ...linuxAccessArguments(options),
+      ],
       {
         stdio: ['pipe', 'pipe', 'pipe'],
         env: childEnvironment(process.env),
