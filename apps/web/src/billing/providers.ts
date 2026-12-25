@@ -135,6 +135,39 @@ function stripeCustomerMissing(error: unknown) {
 }
 
 /**
+ * A completed checkout supersedes any other checkout the account still had open. The completion
+ * transaction clears the stored session id, so without expiring it here the abandoned session
+ * stays completable in Stripe: finishing it creates a second paid subscription, and the resulting
+ * webhook is rejected forever because the account already has a current one. Best-effort: a
+ * session Stripe no longer knows or already closed needs nothing.
+ */
+async function expireSupersededCheckout(client: Stripe, sessionId: string, customerId: string) {
+  let current: Stripe.Checkout.Session;
+  try {
+    current = await client.checkout.sessions.retrieve(sessionId);
+  } catch (error) {
+    if (stripeCustomerMissing(error)) return;
+    throw error;
+  }
+  const sessionCustomer =
+    typeof current.customer === 'string' ? current.customer : current.customer?.id;
+  if (sessionCustomer !== customerId || current.livemode !== stripeLiveMode())
+    throw new ApiError('internal_error', 'The stored checkout session could not be verified.');
+  if (current.status !== 'open') return;
+  try {
+    await client.checkout.sessions.expire(
+      sessionId,
+      {},
+      { idempotencyKey: `checkout-expire/${sessionId}` },
+    );
+  } catch (error) {
+    if (!(error instanceof Stripe.errors.StripeInvalidRequestError)) throw error;
+    const after = await client.checkout.sessions.retrieve(sessionId);
+    if (after.status === 'open') throw error;
+  }
+}
+
+/**
  * Stripe customer state machine (no DB transaction held across Stripe HTTP):
  * 1. Short read tx: lock billing_accounts and read current stripe_customer_id.
  * 2. External Stripe calls outside tx: retrieve stored customer (if any); if missing/deleted,
@@ -940,11 +973,13 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
       stripe_event_created: string;
       stripe_event_id: string | null;
       tier_change_revision: string;
+      checkout_session_id: string | null;
     }>(
       `SELECT a.deleting_at,
               ba.stripe_event_created::text AS stripe_event_created,
               ba.stripe_event_id,
-              ba.tier_change_revision::text AS tier_change_revision
+              ba.tier_change_revision::text AS tier_change_revision,
+              ba.checkout_session_id
          FROM billing_accounts ba
          LEFT JOIN accounts a ON a.id = ba.account_id
         WHERE ba.account_id = $1`,
@@ -1021,6 +1056,14 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
         'The subscription prices do not match billing configuration.',
       );
     const paidPlan = hasTeam ? 'team' : 'developer';
+
+    const completedSessionId = event.type === 'checkout.session.completed' ? object.id : undefined;
+    if (
+      completedSessionId &&
+      preSnapshot.checkout_session_id &&
+      preSnapshot.checkout_session_id !== completedSessionId
+    )
+      await expireSupersededCheckout(client, preSnapshot.checkout_session_id, customerId);
 
     const outcome = await withTransaction(async (db) => {
       const account = await db.query<{ deleting_at: Date | null }>(
