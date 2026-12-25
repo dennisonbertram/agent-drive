@@ -286,7 +286,15 @@ describe('sync target lifecycle', () => {
       };
       expect(Object.keys(manifest.files)).toEqual(['payload.bin']);
       expect((await stat(lockDatabasePath)).isFile()).toBe(true);
-      expect(errors).toBe('');
+      // Node's own version-dependent ExperimentalWarning for node:sqlite (and
+      // its "--trace-warnings" hint line) is environmental noise; anything else
+      // on the child's stderr is a failure.
+      expect(
+        errors
+          .split('\n')
+          .filter((line) => line && !/ExperimentalWarning|trace-warnings/u.test(line))
+          .join('\n'),
+      ).toBe('');
     } finally {
       if (child.exitCode === null) {
         child.kill('SIGKILL');
