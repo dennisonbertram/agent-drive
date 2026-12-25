@@ -1100,6 +1100,110 @@ describe('one-click connect (contract v2)', () => {
     (await pool.query('SELECT count(*)::int AS n FROM drives WHERE account_id = $1', [account]))
       .rows[0].n;
 
+  // A pending reconnect whose page has loaded: the previous key's scopes and write paths are
+  // what the GET (and so the page) showed.
+  async function reconnectWith(scopes: string[], writePaths: string[]) {
+    const name = `cmp-${randomUUID().slice(0, 8)}`;
+    const first = await start({ client_name: name }, nextIp());
+    expect(
+      (
+        await consoleCall(user, `/device/${first.user_code}/approve`, 'POST', {
+          newDriveName: `cmp-drive-${randomUUID().slice(0, 8)}`,
+          scopes,
+          writePaths,
+        })
+      ).status,
+    ).toBe(200);
+    await allowPoll(first.device_code);
+    const original = await json(await poll(first.device_code));
+    const held = original.drive_ids[0];
+    const again = await start(
+      { client_name: name, known_drive_ids: [held] },
+      nextIp(),
+      original.access_token,
+    );
+    const previousId = (
+      await pool.query(
+        'SELECT previous_api_key_id AS id FROM device_authorizations WHERE user_code = $1',
+        [again.user_code],
+      )
+    ).rows[0].id as string;
+    return { again, held, previousId };
+  }
+
+  it('refuses a reconnect whose previous scopes changed after the page loaded', async () => {
+    for (const [before, after, shown] of [
+      [['read'], ['read', 'write'], ['read']],
+      [['read', 'write'], ['read'], ['read', 'write']],
+    ] as const) {
+      const { again, held, previousId } = await reconnectWith([...before], ['/inbox/x']);
+      await pool.query('UPDATE api_keys SET scopes = $2::text[] WHERE id = $1', [
+        previousId,
+        after,
+      ]);
+      // Only the scopes differ from what the page showed. With the drive and write-path
+      // comparisons matching, only the scopes comparison can refuse this.
+      const refused = await consoleCall(user, `/device/${again.user_code}/approve`, 'POST', {
+        offerRevision: 0,
+        shownDrives: [held],
+        shownScopes: [...shown],
+        shownWritePaths: ['/inbox/x'],
+      });
+      expect(refused.status).toBe(409);
+      expect((await json(refused)).error.message).toBe('The request changed; reload the page.');
+    }
+  });
+
+  it('refuses a reconnect whose previous write paths changed after the page loaded', async () => {
+    for (const [before, after, shown] of [
+      [['/inbox/x'], [], ['/inbox/x']],
+      [[], ['/inbox/x'], []],
+    ] as const) {
+      const { again, held, previousId } = await reconnectWith(['read', 'write'], [...before]);
+      await pool.query('UPDATE api_keys SET write_paths = $2::text[] WHERE id = $1', [
+        previousId,
+        after,
+      ]);
+      const refused = await consoleCall(user, `/device/${again.user_code}/approve`, 'POST', {
+        offerRevision: 0,
+        shownDrives: [held],
+        shownScopes: ['read', 'write'],
+        shownWritePaths: [...shown],
+      });
+      expect(refused.status).toBe(409);
+      expect((await json(refused)).error.message).toBe('The request changed; reload the page.');
+    }
+  });
+
+  it('does not offer or accept a held drive when the reconnect key was revoked', async () => {
+    const { again, held } = await staleReconnect();
+    const before = await driveCount();
+    // The page refetches after the 409: the reconnect proof is gone, so it must not list the
+    // drive as one the agent already holds, and must say to start the login again.
+    const info = await json(await consoleCall(user, `/device/${again.user_code}`));
+    expect(info.previous_key_revoked).toBe(true);
+    expect(info.held_drives).toEqual([]);
+    const refused = await consoleCall(user, `/device/${again.user_code}/approve`, 'POST', {
+      driveIds: [held],
+      scopes: ['read', 'write', 'delete', 'share'],
+      writePaths: [],
+      offerRevision: 0,
+    });
+    expect(refused.status).toBe(409);
+    expect((await json(refused)).error).toMatchObject({
+      code: 'conflict',
+      message: 'The previous key was revoked; start the login again from the agent.',
+    });
+    expect(await driveCount()).toBe(before);
+    expect(
+      (
+        await pool.query('SELECT status FROM device_authorizations WHERE user_code = $1', [
+          again.user_code,
+        ])
+      ).rows[0].status,
+    ).toBe('pending');
+  });
+
   it('refuses a defaults approval that would grant more than the page showed', async () => {
     const { again, held } = await staleReconnect();
     const before = await driveCount();
@@ -1512,6 +1616,125 @@ describe('grant by an existing agent (handoff a)', () => {
     expect((await approveWith(a, started.user_code, { offerRevision: 1 })).status).toBe(200);
     await allowPoll(started.device_code);
     expect((await json(await poll(started.device_code))).drive_ids).toEqual([a.drive]);
+  });
+
+  it('refuses an offer approval whose shown values are not the offer it would grant', async () => {
+    const g = await makeGranter();
+    const started = await start({ client_name: 'shown-offer' });
+    await offer(g, started.user_code);
+    const shown = await page(g, started.user_code);
+    expect(shown.offer).toMatchObject({
+      drive: { id: g.drive },
+      scopes: ['read', 'write'],
+      writePaths: ['/inbox/b'],
+    });
+    // The page sends what it displayed for the offer. A different drive (or scopes or
+    // write paths) means the offer it reviewed is not the one this approval would grant.
+    for (const body of [
+      {
+        offerRevision: 1,
+        shownDrives: [otherDriveId],
+        shownScopes: ['read', 'write'],
+        shownWritePaths: ['/inbox/b'],
+      },
+      {
+        offerRevision: 1,
+        shownDrives: [g.drive],
+        shownScopes: ['read'],
+        shownWritePaths: ['/inbox/b'],
+      },
+      {
+        offerRevision: 1,
+        shownDrives: [g.drive],
+        shownScopes: ['read', 'write'],
+        shownWritePaths: ['/inbox/z'],
+      },
+    ]) {
+      const refused = await approveWith(g, started.user_code, body);
+      expect(refused.status).toBe(409);
+      expect((await json(refused)).error.message).toBe('The request changed; reload the page.');
+    }
+    // Exactly what the page showed still approves the offer, including a ticked delegate.
+    const approved = await approveWith(g, started.user_code, {
+      delegate: true,
+      offerRevision: 1,
+      shownDrives: [g.drive],
+      shownScopes: ['read', 'write', 'delegate'],
+      shownWritePaths: ['/inbox/b'],
+    });
+    expect(approved.status).toBe(200);
+    await allowPoll(started.device_code);
+    expect((await json(await poll(started.device_code))).scope).toBe('read write delegate');
+  });
+
+  it('binds an offer approval to the offer the page showed, not another account at the same revision', async () => {
+    const a = await makeGranter();
+    const b = await makeGranter();
+    const started = await start({ client_name: 'cross-account' });
+    // Offers are stored per (request, account): both rows can be revision 1.
+    expect(await json(await offer(a, started.user_code))).toEqual({
+      status: 'offered',
+      revision: 1,
+    });
+    expect(await json(await offer(b, started.user_code))).toEqual({
+      status: 'offered',
+      revision: 1,
+    });
+    const aPage = await page(a, started.user_code);
+    // The browser account changed to B while the page still shows A's offer. B's revision
+    // matches, so only the displayed drive/scopes/paths can tell the two apart.
+    const refused = await consoleCall(b.user, `/device/${started.user_code}/approve`, 'POST', {
+      offerRevision: aPage.offerRevision,
+      shownDrives: [aPage.offer!.drive.id],
+      shownScopes: aPage.offer!.scopes,
+      shownWritePaths: aPage.offer!.writePaths,
+    });
+    expect(refused.status).toBe(409);
+    expect((await json(refused)).error.message).toBe('The request changed; reload the page.');
+    const row = await pool.query('SELECT status FROM device_authorizations WHERE user_code = $1', [
+      started.user_code,
+    ]);
+    expect(row.rows[0].status).toBe('pending');
+    // Approving B's own offer with B's displayed values works.
+    const bPage = await page(b, started.user_code);
+    expect(
+      (
+        await consoleCall(b.user, `/device/${started.user_code}/approve`, 'POST', {
+          offerRevision: bPage.offerRevision,
+          shownDrives: [bPage.offer!.drive.id],
+          shownScopes: bPage.offer!.scopes,
+          shownWritePaths: bPage.offer!.writePaths,
+        })
+      ).status,
+    ).toBe(200);
+  });
+
+  it('treats an offer whose drive is being deleted as absent, as GET does', async () => {
+    const g = await makeGranter();
+    const started = await start({ client_name: 'deleting-offer' });
+    await offer(g, started.user_code);
+    await pool.query('UPDATE drives SET deleting_at = now() WHERE id = $1', [g.drive]);
+    const info = await page(g, started.user_code);
+    expect(info.offer).toBeNull();
+    expect(info.offerRevision).toBe(0);
+    // A page that reviewed the offer (revision 1) before the drive was deleted is refused once.
+    const stale = await approveWith(g, started.user_code, {
+      offerRevision: 1,
+      shownDrives: [g.drive],
+      shownScopes: ['read', 'write'],
+      shownWritePaths: ['/inbox/b'],
+    });
+    expect(stale.status).toBe(409);
+    expect((await json(stale)).error.message).toBe('The request changed; reload the page.');
+    // After the refetch the page shows no offer (revision 0) and approves the defaults.
+    const fresh = await approveWith(g, started.user_code, {
+      offerRevision: 0,
+      shownDrives: [],
+      shownScopes: ['read', 'write', 'delete', 'share'],
+      shownWritePaths: [],
+    });
+    expect(fresh.status).toBe(200);
+    expect((await json(fresh)).created_drive).toBe('deleting-offer');
   });
 
   it('rejects an offer whose key was revoked, at approval and at token exchange', async () => {

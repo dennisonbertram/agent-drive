@@ -25,6 +25,7 @@ type DeviceRequest = {
   expires_at: string;
   drives?: Drive[];
   held_drives?: Drive[];
+  previous_key_revoked?: boolean;
   creates_drive?: boolean;
   existing_agent_name?: boolean;
   account_has_drives?: boolean;
@@ -440,14 +441,26 @@ export default function Connect({
     try {
       // The revision binds this approval to the offer (or lack of one) the page showed.
       const offerRevision = requested.offerRevision ?? 0;
-      // The defaults approval also sends what this page displayed, taken from the GET response,
-      // so the server can refuse when what it is about to grant no longer matches — for example
-      // the previous key was revoked after the page loaded.
-      const shown = {
-        shownDrives: (requested.drives ?? []).map((drive) => drive.id),
-        shownScopes: [...(requested.scopes ?? DEFAULT_SCOPES), ...(delegate ? ['delegate'] : [])],
-        shownWritePaths: requested.write_paths ?? [],
-      };
+      // The approval also sends what this page displayed, taken from the GET response, so the
+      // server can refuse when what it is about to grant no longer matches — for example the
+      // previous key was revoked, or an offer belongs to another account than the one signed in.
+      // Offers are shown from `offer` (its own drive, scopes and write paths), everything else
+      // from the reconnect/held/default values.
+      const offer = requested.offer;
+      const shown = offer
+        ? {
+            shownDrives: [offer.drive.id],
+            shownScopes: [...offer.scopes, ...(delegate ? ['delegate'] : [])],
+            shownWritePaths: offer.writePaths,
+          }
+        : {
+            shownDrives: (requested.drives ?? []).map((drive) => drive.id),
+            shownScopes: [
+              ...(requested.scopes ?? DEFAULT_SCOPES),
+              ...(delegate ? ['delegate'] : []),
+            ],
+            shownWritePaths: requested.write_paths ?? [],
+          };
       let body: unknown = delegate
         ? { delegate: true, offerRevision, deviceVerification, ...shown }
         : { offerRevision, deviceVerification, ...shown };
@@ -719,6 +732,34 @@ export default function Connect({
             {loading ? 'Looking up…' : 'Continue'}
           </button>
         </form>
+      </section>
+    );
+
+  // The agent reconnected with a key that has since been revoked. The token exchange is certain
+  // to refuse any approval of this request except one that creates a new drive, so do not offer
+  // an approval that cannot finish: send the human back to the agent for a new code.
+  if (request.previous_key_revoked)
+    return (
+      <section className="panel connect-card">
+        <span className="connect-tag">
+          <span className="connect-led dim" aria-hidden="true" />
+          Login expired
+        </span>
+        <h1>Start the login again</h1>
+        <p>
+          The key this agent reconnected with was revoked, so this request can no longer be
+          approved. Run {loginCommand} in your agent to get a new code, then open the new link.
+        </p>
+        <div className="connect-actions">
+          <button
+            type="button"
+            className="connect-deny"
+            disabled={busy}
+            onClick={() => void deny()}
+          >
+            {busy ? 'Working…' : 'Deny'}
+          </button>
+        </div>
       </section>
     );
 
