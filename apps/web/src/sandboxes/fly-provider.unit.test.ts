@@ -154,7 +154,7 @@ describe('FlyMachinesProvider', () => {
     expect(fly.calls).toEqual([
       {
         route: `POST /apps/${app}/machines/m1/stop`,
-        body: { signal: 'SIGTERM', timeout: '90s' },
+        body: { signal: 'SIGTERM', timeout: '120s' },
       },
     ]);
   });
