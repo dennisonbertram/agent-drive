@@ -52,6 +52,35 @@ final class ConnectionStoreTests: XCTestCase {
         XCTAssertThrowsError(try store.load(driveId: connection.driveId))
     }
 
+    /// A crash between opening the temporary descriptor and renaming it into place leaves the
+    /// bearer token in a `.tmp` file; the next session must sweep it instead of leaving the
+    /// token on disk after the mount that owned it is gone.
+    func testStartSessionSweepsStaleTemporaryDescriptorsHoldingTheToken() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ad-finder-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try ConnectionStore(directory: directory)
+        let connection = try MountConnection(
+            driveId: "d1ed8a9e-82e0-4f68-900e-50737a5a6b40",
+            port: 43210,
+            token: "per-run-capability"
+        )
+        let staleTemporary = directory.appendingPathComponent(
+            ".connection-d1ed8a9e-82e0-4f68-900e-50737a5a6b40.a5069575-7632-4d15-bcbc-9bc11a5df2d3.tmp"
+        )
+        try Data("Bearer token of a crashed write".utf8).write(to: staleTemporary)
+
+        let descriptor = try MountDescriptor(connection: connection, sessionId: "11111111-1111-4111-8111-111111111111")
+        let session = try store.startSession(descriptor)
+        defer { try? session.close() }
+
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: staleTemporary.path),
+            "the stale temporary descriptor with the token must be removed"
+        )
+        XCTAssertEqual(try store.load(driveId: connection.driveId), descriptor)
+    }
+
     func testIsLockedReportsADriveHeldByARunningMount() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ad-finder-test-\(UUID().uuidString)", isDirectory: true)

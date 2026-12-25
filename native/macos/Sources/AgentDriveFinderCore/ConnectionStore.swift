@@ -63,6 +63,10 @@ public struct ConnectionStore: Sendable {
             throw BridgeClientError.rejected
         }
         do {
+            // This session holds the drive's lock, so no other process is writing this drive's
+            // descriptor: any leftover temporary file is from a write that died before its
+            // rename and still holds the bearer token. Remove it.
+            removeStaleTemporaryDescriptors(driveId: descriptor.driveId)
             try writeDescriptor(descriptor)
             return MountSession(store: self, descriptor: descriptor, lockFD: lockFD)
         } catch {
@@ -103,6 +107,19 @@ public struct ConnectionStore: Sendable {
               descriptor.driveId == uuid.uuidString.lowercased(), descriptor.connection != nil
         else { throw BridgeClientError.unavailable }
         return descriptor
+    }
+
+    /// Removes `.connection-<driveId>.<sessionId>.tmp` files left by writes that died before
+    /// their rename. Only safe while this drive's lock is held, which `startSession` does.
+    private func removeStaleTemporaryDescriptors(driveId: String) {
+        guard let uuid = UUID(uuidString: driveId) else { return }
+        let prefix = ".connection-\(uuid.uuidString.lowercased())."
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
+            return
+        }
+        for name in names where name.hasPrefix(prefix) && name.hasSuffix(".tmp") {
+            _ = unlink(directory.appendingPathComponent(name).path)
+        }
     }
 
     fileprivate func writeDescriptor(_ descriptor: MountDescriptor) throws {
