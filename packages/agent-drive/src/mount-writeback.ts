@@ -142,10 +142,13 @@ export type MountWriteback = {
    * failed: the journal stays eligible for automatic recovery, but only when
    * the durable record proves the acknowledgement and the session is
    * complete — otherwise it falls back to the manual quarantine.
+   * `detached` is the normal last close of a detached stage (the file's
+   * name is confirmed gone): POSIX discards those bytes. A helper that
+   * cannot say the close is normal omits it, and the recovery copy stays.
    */
   closeWithoutFlush(
     handleId: string,
-    recovery?: 'manual' | 'automatic',
+    recovery?: 'manual' | 'automatic' | 'detached',
   ): Promise<{ recoveryPath?: string }>;
   /**
    * Durable acknowledgement that the mount replied to the kernel for the
@@ -168,9 +171,17 @@ export type MountWriteback = {
    * republishes post-unlink writes over a restored copy. No path lock is
    * released — the name still exists until the unlink succeeds.
    */
-  detachIntent(handleId: string): Promise<void>;
+  /** Resolves true when this call persisted a new intent. */
+  detachIntent(handleId: string): Promise<boolean>;
   /** The unlink was rejected: clear the intent and keep serving the file. */
   cancelDetachIntent(handleId: string): Promise<void>;
+  /**
+   * Resolve the version an unlink of this live session must pin: flush its
+   * uncommitted edits first (or confirm it is clean) and return the
+   * committed version. A flush failure fails the unlink. `undefined` means
+   * no session is live, so the caller may use its cached committed version.
+   */
+  resolveUnlinkVersion(handleId: string): Promise<{ versionId: string } | undefined>;
   listStaged(prefix?: string): Promise<MountWritebackStagedEntry[]>;
   recover(): Promise<MountWritebackRecovery[]>;
   close(): Promise<void>;
@@ -924,6 +935,19 @@ export async function createMountWriteback(
 
   const commitSession = async (session: ActiveSession): Promise<WritebackVersion> => {
     const record = session.record;
+    // A detached stage, or one whose unlink may have landed, belongs to a
+    // file whose name is gone or may be gone: publishing it could recreate
+    // the removed path or overwrite a copy restored from trash. The staged
+    // bytes stay as the recovery copy and every publishing path — flush,
+    // finalize, release, replay, and recovery — refuses here. Only a later
+    // unlink or lookup may resolve the intent.
+    if (record.detached === true || record.detachIntent === true) {
+      throw new MountWritebackError(
+        'EIO',
+        'The file was deleted while this handle stayed open; its bytes are kept locally.',
+        { path: record.path, recoveryPath: session.dataPath },
+      );
+    }
     if (record.errorCode === 'MANUAL_RECOVERY') {
       throw new MountWritebackError(
         'EINPROGRESS',
@@ -1041,10 +1065,6 @@ export async function createMountWriteback(
       delete record.errorCode;
       delete record.allowTrashedCreate;
       delete record.unacknowledged;
-      // A successful conditional commit proves the name still existed, so an
-      // intent left by an ambiguous unlink failure has been resolved. Clearing
-      // it keeps later closes and recoveries from quarantining good bytes.
-      delete record.detachIntent;
       await persistRecord(scopePath, record);
       return { id: version.id, path: version.path };
     } catch (error) {
@@ -1371,12 +1391,14 @@ export async function createMountWriteback(
     async closeWithoutFlush(handleId, recovery = 'manual') {
       const session = requireSession(handleId);
       return await serialized(session, async () => {
-        // POSIX discards the bytes of an unlinked file at its last close: a
-        // normal close of a detached stage removes the stage and its journal
-        // record. A session an error already quarantined keeps the present
-        // recovery behaviour, and after a crash no close arrives — recover()
-        // quarantines the detached record instead.
+        // POSIX discards the bytes of an unlinked file at its last close, but
+        // only when the file is confirmed detached and the helper says this
+        // is that normal last close. A handle retired after a failed kernel
+        // reply (no disposition) keeps its recovery copy, as does one an
+        // error already quarantined, and after a crash no close arrives —
+        // recover() quarantines the detached record instead.
         if (
+          recovery === 'detached' &&
           session.record.detached === true &&
           !session.quarantineAttempted &&
           session.record.errorCode !== 'MANUAL_RECOVERY'
@@ -1413,14 +1435,15 @@ export async function createMountWriteback(
     },
     async detachIntent(handleId) {
       const session = requireSession(handleId);
-      await serialized(session, async () => {
-        if (session.record.detached || session.record.detachIntent) return;
+      return await serialized(session, async () => {
+        if (session.record.detached || session.record.detachIntent) return false;
         const intent: JournalRecord = { ...session.record, detachIntent: true };
         // Fail closed: without a durable intent the unlink must not be sent,
         // because a crash after the server-side delete could republish these
         // bytes over a restored copy.
         await persistRecord(scopePath, intent);
         session.record = intent;
+        return true;
       });
     },
     async cancelDetachIntent(handleId) {
@@ -1443,20 +1466,28 @@ export async function createMountWriteback(
         const detached: JournalRecord = { ...session.record, detached: true };
         try {
           await persistRecord(scopePath, detached);
+        } catch {
+          // The durable intent already protects the stage exactly like a
+          // stored detached mark, so keep the session detached in memory and
+          // keep serving its descriptor. Quarantining it here would fail
+          // every later write through the still-open handle.
+        } finally {
           session.record = detached;
-        } catch (error) {
-          // The detach intent is already durable, so recovery still refuses
-          // to publish these bytes. Mark manual recovery and free the path;
-          // the caller keeps the unlink success it already has.
-          session.record.producerComplete = false;
-          session.record.errorCode = 'MANUAL_RECOVERY';
-          await persistRecord(scopePath, session.record).catch(() => undefined);
+          // The name is gone: the path is free for new files while the open
+          // descriptor keeps writing to the stage.
           await releasePathLock(session.lock);
-          throw error;
         }
-        // The name is gone: the path is free for new files while the open
-        // descriptor keeps writing to the stage.
-        await releasePathLock(session.lock);
+      });
+    },
+    async resolveUnlinkVersion(handleId) {
+      const session = sessions.get(handleId);
+      if (!session || session.closed) return undefined;
+      return await serialized(session, async () => {
+        // An unreadable journal makes listStaged skip this session, so the
+        // bridge must ask the session itself: its edits are flushed (or
+        // proven clean) before the unlink pins their committed version.
+        const version = await commitSession(session);
+        return { versionId: version.id };
       });
     },
     async ackWrite(handleId) {

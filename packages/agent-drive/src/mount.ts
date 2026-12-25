@@ -159,8 +159,9 @@ type MountWriteback = {
   }>;
   write(handleId: string, offset: number, data: Uint8Array): Promise<{ bytesWritten: number }>;
   detach?(handleId: string): Promise<void>;
-  detachIntent?(handleId: string): Promise<void>;
+  detachIntent?(handleId: string): Promise<boolean>;
   cancelDetachIntent?(handleId: string): Promise<void>;
+  resolveUnlinkVersion?(handleId: string): Promise<{ versionId: string } | undefined>;
   truncate(handleId: string, size: number): Promise<{ size: number }>;
   completeWrite?(handleId: string): Promise<void>;
   readStaged(
@@ -173,7 +174,7 @@ type MountWriteback = {
   release(handleId: string): Promise<{ recoveryPath?: string }>;
   closeWithoutFlush?(
     handleId: string,
-    recovery?: 'manual' | 'automatic',
+    recovery?: 'manual' | 'automatic' | 'detached',
   ): Promise<{ recoveryPath?: string }>;
   ackWrite?(handleId: string): Promise<void>;
   listStaged(prefix?: string): Promise<MountStagedEntry[]>;
@@ -219,22 +220,6 @@ function mountErrno(error: unknown): string {
     if (error.status === 409) return 'ESTALE';
   }
   return 'EIO';
-}
-
-/**
- * Whether the server definitively rejected a mutation without applying it.
- * Anything else — a dropped connection, an abort, a timeout (408), a rate
- * limit (429), or a 5xx — leaves it unknown whether the delete landed, so the
- * caller must keep its fail-closed intent rather than clear it.
- */
-function definitivelyRefused(error: unknown) {
-  return (
-    error instanceof AgentDriveApiError &&
-    error.status >= 400 &&
-    error.status < 500 &&
-    error.status !== 408 &&
-    error.status !== 429
-  );
 }
 
 function mountErrorDetails(error: unknown) {
@@ -515,6 +500,37 @@ export async function createMountBridge(
     return values.find((entry) => entry.path === path);
   }
 
+  /**
+   * Look a path up on the server with a fresh listing. Unlike stat() this
+   * never answers from the bridge's metadata cache or stage overlay, and it
+   * never populates them: the unlink outcome must come from the server.
+   */
+  async function lookupRemote(path: string): Promise<MountEntry | undefined> {
+    const parent = parentPath(path);
+    let cursor: string | undefined;
+    const seen = new Set<string>();
+    for (let pages = 0; ; ) {
+      if (++pages > MAX_STAT_LIST_PAGES)
+        throw Object.assign(new Error('Directory listing exceeded the page limit.'), {
+          code: 'EIO',
+        });
+      const page = await client.browse(driveId, {
+        folder: parent,
+        ...(cursor ? { cursor } : {}),
+      });
+      const item = page.items.find((candidate) => candidate.path === path);
+      if (item)
+        return 'kind' in item && item.kind === 'folder'
+          ? folderMountEntry(item as FolderEntry, parent)
+          : fileMountEntry(item as FileEntry, parent);
+      if (!page.nextCursor) return undefined;
+      if (seen.has(page.nextCursor))
+        throw Object.assign(new Error('Repeated list cursor.'), { code: 'EIO' });
+      seen.add(page.nextCursor);
+      cursor = page.nextCursor;
+    }
+  }
+
   async function resolveMutationVersion(
     path: string,
     requestedVersion: unknown,
@@ -549,6 +565,21 @@ export async function createMountBridge(
         throw Object.assign(new Error('The pinned file version is invalid.'), { code: 'EINVAL' });
       return requestedVersion;
     }
+    const known = stagedHandles.get(requestedHandleId);
+    if (known && known.path !== path)
+      throw Object.assign(new Error('The staged file path changed.'), { code: 'ESTALE' });
+    // listStaged skips a journal it cannot read, so a live session must
+    // resolve through itself: its edits are flushed (or proven clean) before
+    // the unlink pins a version. A flush failure fails the unlink.
+    const live = await requireWriteback().resolveUnlinkVersion?.(requestedHandleId);
+    if (live) {
+      if (!validUuid(live.versionId))
+        throw Object.assign(new Error('The committed file version is invalid.'), { code: 'EIO' });
+      return live.versionId;
+    }
+    // No session is live. Only a version a commit already published may be
+    // used; the base version cached at open is not a record of published
+    // bytes and must never be deleted over local edits.
     const committed = stagedTokenVersions.get(requestedHandleId);
     if (!committed || committed.path !== path || !validUuid(committed.versionId))
       throw Object.assign(new Error('The staged file path changed.'), { code: 'ESTALE' });
@@ -950,16 +981,6 @@ export async function createMountBridge(
             recoveryPath: opened.recoveryPath,
           });
           activeWriteHandles.add(opened.handleId);
-          // A clean write handle's pinned version is its base version: it
-          // must resolve for mutations (an unlink before any write) even
-          // though no flush has ever recorded a committed version.
-          if (request.baseVersionId) {
-            stagedTokenVersions.set(opened.handleId, {
-              path: target,
-              versionId: request.baseVersionId,
-              size: opened.size,
-            });
-          }
           return { id: request.id, ok: true, ...opened } as MountResponse;
         }
         if (request.op === 'write') {
@@ -1172,8 +1193,8 @@ export async function createMountBridge(
               // recovery; the writeback still requires a durable
               // acknowledgement before honoring it.
               result =
-                request.recovery === 'automatic'
-                  ? await writer.closeWithoutFlush(request.handleId, 'automatic')
+                request.recovery === 'automatic' || request.recovery === 'detached'
+                  ? await writer.closeWithoutFlush(request.handleId, request.recovery)
                   : await writer.closeWithoutFlush(request.handleId);
             } catch (error) {
               if (mountErrno(error) !== 'EBADF') throw error;
@@ -1306,9 +1327,10 @@ export async function createMountBridge(
           // the server-side delete and the detached marker would otherwise
           // leave a journal that republishes post-unlink writes over a copy
           // restored from trash. A failed persist fails the unlink closed.
+          let intentCreated = false;
           if (stagedHandleId) {
             try {
-              await requireWriteback().detachIntent?.(stagedHandleId);
+              intentCreated = (await requireWriteback().detachIntent?.(stagedHandleId)) === true;
             } catch (error) {
               // A staged version can outlive its session: the handle was
               // released but `stagedTokenVersions` still resolves the token.
@@ -1318,20 +1340,55 @@ export async function createMountBridge(
               if (mountErrno(error) !== 'EBADF') throw error;
             }
           }
+          try {
+            // The intent persist awaited: a cancellation may have arrived
+            // after it landed and before anything was sent. Nothing has been
+            // mutated, so undo only an intent this attempt created.
+            ensureRequestActive();
+          } catch (error) {
+            if (intentCreated && stagedHandleId)
+              await requireWriteback()
+                .cancelDetachIntent?.(stagedHandleId)
+                .catch(() => undefined);
+            throw error;
+          }
           progress.mutationSubmitted = true;
           let entry;
           try {
             entry = await client.unlink(driveId, target, ifVersionId);
           } catch (error) {
-            // Only a definitive refusal (a 4xx that means nothing was applied)
-            // proves the name still exists. On an ambiguous failure the delete
-            // may have landed, so the intent must stay: clearing it would let
-            // recovery republish later writes over a restored copy. A kept
-            // intent is cleared if a later commit proves the file still exists.
-            if (stagedHandleId && definitivelyRefused(error)) {
-              await requireWriteback()
-                .cancelDetachIntent?.(stagedHandleId)
-                .catch(() => undefined);
+            // The request was sent, so only evidence about the file decides
+            // whether the delete landed — never a successful upload. A fresh
+            // server lookup (never the metadata cache) says which:
+            // absent -> it landed; present with the version we tried to
+            // delete -> it did not; present with another version or no
+            // answer -> unknown, so the intent stays and publishing keeps
+            // failing closed. This also covers a 404 on a retry after a lost
+            // reply and a 429.
+            let state: 'absent' | 'same' | 'other' | 'unknown' = 'unknown';
+            if (stagedHandleId) {
+              try {
+                const found = await lookupRemote(target);
+                state = !found ? 'absent' : found.versionId === ifVersionId ? 'same' : 'other';
+              } catch {
+                state = 'unknown';
+              }
+              if (state === 'absent') {
+                // The delete happened; finish exactly like a normal unlink.
+                invalidateMetadata(target);
+                activeWriteHandles.delete(stagedHandleId);
+                await requireWriteback()
+                  .detach?.(stagedHandleId)
+                  .catch(() => undefined);
+                return { id: request.id, ok: true } as MountResponse;
+              }
+              if (state === 'same') {
+                // The file was not deleted: clear the intent and report the
+                // original error so the caller can retry.
+                await requireWriteback()
+                  .cancelDetachIntent?.(stagedHandleId)
+                  .catch(() => undefined);
+              }
             }
             throw error;
           }
@@ -1342,7 +1399,10 @@ export async function createMountBridge(
           // swallowed deliberately: the unlink already succeeded, so the
           // helper must learn the stage is detached; the durable intent keeps
           // recovery from publishing, and detach() has freed the path lock.
+          // A detached handle no longer holds the name, so rename must not
+          // treat it as an open writer.
           if (stagedHandleId) {
+            activeWriteHandles.delete(stagedHandleId);
             await requireWriteback()
               .detach?.(stagedHandleId)
               .catch(() => undefined);

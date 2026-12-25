@@ -443,10 +443,15 @@ describe('live workspace embedded helper', () => {
           data: Buffer.from('CCCC').toString('base64'),
         }),
       ).toMatchObject({ ok: false, errno: 'EROFS' });
-      const fdCount = async () => (await readdir(`/proc/${helper.child.pid}/fd`)).length;
-      const before = await fdCount();
+      // Only Linux exposes a process's open descriptors through /proc; the
+      // leak assertion is skipped elsewhere (macOS has no /proc).
+      const fdCount =
+        process.platform === 'linux'
+          ? async () => (await readdir(`/proc/${helper.child.pid}/fd`)).length
+          : undefined;
+      const before = await fdCount?.();
       expect(await helper.send({ id: 6, op: 'closeWrite', handleId })).toMatchObject({ ok: true });
-      expect(await fdCount()).toBe(before - 1);
+      if (fdCount) expect(await fdCount()).toBe(before! - 1);
       // The handle is gone: a later flush must not resurrect it.
       expect(await helper.send({ id: 7, op: 'flush', handleId })).toMatchObject({
         ok: false,
