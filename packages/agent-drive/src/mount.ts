@@ -159,6 +159,8 @@ type MountWriteback = {
   }>;
   write(handleId: string, offset: number, data: Uint8Array): Promise<{ bytesWritten: number }>;
   detach?(handleId: string): Promise<void>;
+  detachIntent?(handleId: string): Promise<void>;
+  cancelDetachIntent?(handleId: string): Promise<void>;
   truncate(handleId: string, size: number): Promise<{ size: number }>;
   completeWrite?(handleId: string): Promise<void>;
   readStaged(
@@ -1281,15 +1283,38 @@ export async function createMountBridge(
             ensureRequestActive,
           );
           ensureRequestActive();
+          const stagedHandleId = request.ifVersionId.startsWith(STAGED_VERSION_PREFIX)
+            ? request.ifVersionId.slice(STAGED_VERSION_PREFIX.length)
+            : undefined;
+          // Record the intent before the unlink is submitted. A crash between
+          // the server-side delete and the detached marker would otherwise
+          // leave a journal that republishes post-unlink writes over a copy
+          // restored from trash. A failed persist fails the unlink closed.
+          if (stagedHandleId) await requireWriteback().detachIntent?.(stagedHandleId);
           progress.mutationSubmitted = true;
-          const entry = await client.unlink(driveId, target, ifVersionId);
+          let entry;
+          try {
+            entry = await client.unlink(driveId, target, ifVersionId);
+          } catch (error) {
+            if (stagedHandleId) {
+              // The name still exists and the pre-unlink edits were flushed
+              // by resolveMutationVersion; clear the intent and keep serving.
+              await requireWriteback()
+                .cancelDetachIntent?.(stagedHandleId)
+                .catch(() => undefined);
+            }
+            throw error;
+          }
           invalidateMetadata(target);
           // The staged session's name was removed: detach it so its journal
           // record never republishes the unlinked file's bytes and the path
-          // is free again while the descriptor stays open.
-          if (request.ifVersionId.startsWith(STAGED_VERSION_PREFIX)) {
+          // is free again while the descriptor stays open. A failure here is
+          // swallowed deliberately: the unlink already succeeded, so the
+          // helper must learn the stage is detached; the durable intent keeps
+          // recovery from publishing, and detach() has freed the path lock.
+          if (stagedHandleId) {
             await requireWriteback()
-              .detach?.(request.ifVersionId.slice(STAGED_VERSION_PREFIX.length))
+              .detach?.(stagedHandleId)
               .catch(() => undefined);
           }
           return { id: request.id, ok: true, entry } as MountResponse;

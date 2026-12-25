@@ -3441,4 +3441,139 @@ process.stdin.on('data', (chunk) => {
       stderr.mockRestore();
     }
   });
+
+  it('persists a detach intent before a staged unlink and detaches after it', async () => {
+    const calls: string[] = [];
+    const writeback = {
+      openWrite: vi.fn(async () => ({ handleId: 'h1', recoveryPath: '/private/s', size: 0 })),
+      write: vi.fn(),
+      truncate: vi.fn(),
+      readStaged: vi.fn(),
+      flush: vi.fn(async () => ({ id: VERSION, path: '/docs/f.txt' })),
+      release: vi.fn(),
+      closeWithoutFlush: vi.fn(),
+      listStaged: vi.fn(async () => [
+        { path: '/docs/f.txt', handleId: 'h1', size: 0, recoveryPath: '/private/s', state: 'dirty' },
+      ]),
+      detachIntent: vi.fn(async () => { calls.push('intent'); }),
+      cancelDetachIntent: vi.fn(),
+      detach: vi.fn(async () => { calls.push('detach'); }),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const client = {
+      browse: vi.fn(),
+      openRangeReader: vi.fn(),
+      unlink: vi.fn(async () => { calls.push('unlink'); return { path: '/docs/f.txt' }; }),
+    };
+    const capabilities = {
+      readOnly: false,
+      write: true,
+      delete: true,
+      writePaths: ['/docs'],
+      maxReadBytes: 1048576,
+      maxWriteBytes: 1048576,
+      ops: ['capabilities', 'stat', 'list', 'read', 'openWrite', 'write', 'flush', 'release', 'unlink'],
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities,
+      writeback: writeback as never,
+    });
+    await expect(
+      bridge.request({ id: 1, op: 'unlink', path: '/docs/f.txt', ifVersionId: 'staged:h1' }),
+    ).resolves.toMatchObject({ id: 1, ok: true });
+    expect(calls).toEqual(['intent', 'unlink', 'detach']);
+    await bridge.close();
+  });
+
+  it('clears a detach intent when the unlink is rejected and keeps the edits', async () => {
+    const writeback = {
+      openWrite: vi.fn(async () => ({ handleId: 'h1', recoveryPath: '/private/s', size: 0 })),
+      write: vi.fn(),
+      truncate: vi.fn(),
+      readStaged: vi.fn(),
+      flush: vi.fn(async () => ({ id: VERSION, path: '/docs/f.txt' })),
+      release: vi.fn(),
+      closeWithoutFlush: vi.fn(),
+      listStaged: vi.fn(async () => [
+        { path: '/docs/f.txt', handleId: 'h1', size: 0, recoveryPath: '/private/s', state: 'dirty' },
+      ]),
+      detachIntent: vi.fn(async () => {}),
+      cancelDetachIntent: vi.fn(async () => {}),
+      detach: vi.fn(async () => {}),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const client = {
+      browse: vi.fn(),
+      openRangeReader: vi.fn(),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('storage_error', 503, 'unlink failed');
+      }),
+    };
+    const capabilities = {
+      readOnly: false,
+      write: true,
+      delete: true,
+      writePaths: ['/docs'],
+      maxReadBytes: 1048576,
+      maxWriteBytes: 1048576,
+      ops: ['capabilities', 'stat', 'list', 'read', 'openWrite', 'write', 'flush', 'release', 'unlink'],
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities,
+      writeback: writeback as never,
+    });
+    await expect(
+      bridge.request({ id: 1, op: 'unlink', path: '/docs/f.txt', ifVersionId: 'staged:h1' }),
+    ).resolves.toMatchObject({ id: 1, ok: false });
+    expect(writeback.cancelDetachIntent).toHaveBeenCalledWith('h1');
+    expect(writeback.detach).not.toHaveBeenCalled();
+    await bridge.close();
+  });
+
+  it('unlinks a file opened for writing before its first write', async () => {
+    const writeback = {
+      openWrite: vi.fn(async () => ({ handleId: 'h1', recoveryPath: '/private/s', size: 3 })),
+      write: vi.fn(),
+      truncate: vi.fn(),
+      readStaged: vi.fn(),
+      flush: vi.fn(),
+      release: vi.fn(),
+      closeWithoutFlush: vi.fn(),
+      listStaged: vi.fn(async () => []),
+      detachIntent: vi.fn(async () => {}),
+      cancelDetachIntent: vi.fn(),
+      detach: vi.fn(async () => {}),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const client = {
+      browse: vi.fn(),
+      openRangeReader: vi.fn(),
+      unlink: vi.fn(async () => ({ path: '/docs/f.txt' })),
+    };
+    const capabilities = {
+      readOnly: false,
+      write: true,
+      delete: true,
+      writePaths: ['/docs'],
+      maxReadBytes: 1048576,
+      maxWriteBytes: 1048576,
+      ops: ['capabilities', 'stat', 'list', 'read', 'openWrite', 'write', 'flush', 'release', 'unlink'],
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities,
+      writeback: writeback as never,
+    });
+    await expect(
+      bridge.request({ id: 1, op: 'openWrite', path: '/docs/f.txt', baseVersionId: VERSION }),
+    ).resolves.toMatchObject({ id: 1, ok: true, handleId: 'h1' });
+    await expect(
+      bridge.request({ id: 2, op: 'unlink', path: '/docs/f.txt', ifVersionId: 'staged:h1' }),
+    ).resolves.toMatchObject({ id: 2, ok: true });
+    expect(client.unlink).toHaveBeenCalledWith(DRIVE, '/docs/f.txt', VERSION);
+    expect(writeback.flush).not.toHaveBeenCalled();
+    await bridge.close();
+  });
 });

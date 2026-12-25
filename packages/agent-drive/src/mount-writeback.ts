@@ -161,6 +161,16 @@ export type MountWriteback = {
    * record) and frees the path so new files can use it again.
    */
   detach(handleId: string): Promise<void>;
+  /**
+   * Persist that an unlink of this handle's path is about to be submitted.
+   * Must succeed before the unlink request is sent: a crash between the
+   * server-side delete and `detach` would otherwise leave a journal that
+   * republishes post-unlink writes over a restored copy. No path lock is
+   * released — the name still exists until the unlink succeeds.
+   */
+  detachIntent(handleId: string): Promise<void>;
+  /** The unlink was rejected: clear the intent and keep serving the file. */
+  cancelDetachIntent(handleId: string): Promise<void>;
   listStaged(prefix?: string): Promise<MountWritebackStagedEntry[]>;
   recover(): Promise<MountWritebackRecovery[]>;
   close(): Promise<void>;
@@ -204,6 +214,13 @@ type JournalRecord = {
    * Older journals without the field load unchanged.
    */
   detached?: boolean;
+  /**
+   * Persisted before an unlink of the staged path is submitted. The unlink
+   * may have succeeded even if the process dies before `detached` is written,
+   * so recovery and path reuse must treat this exactly like `detached`; it is
+   * cleared if the unlink is rejected. Older journals lack the field.
+   */
+  detachIntent?: boolean;
 };
 
 type LockOwnership = {
@@ -230,7 +247,12 @@ type ActiveSession = {
 };
 
 const JOURNAL_MAX_BYTES = 2 * 1024 * 1024;
-const activePathLocks = new Set<string>();
+// Keyed by lock database path. The value is the lock that currently owns the
+// key, so a released lock can only remove its own entry: after a detach frees
+// a path, a new session may acquire the same key while the old release is
+// still awaiting its database handoff, and deleting blindly would drop the new
+// session's entry and admit a third session on the same path.
+const activePathLocks = new Map<string, LockOwnership | null>();
 
 function recordPath(scopePath: string, id: string) {
   return join(scopePath, `${id}.json`);
@@ -398,6 +420,8 @@ function parseJournal(raw: Buffer, expectedScopeId: string, expectedId?: string)
     'conflictVersionId',
     'errorCode',
     'unacknowledged',
+    'detached',
+    'detachIntent',
   ]);
   if (Object.keys(value).some((key) => !allowedFields.has(key))) {
     throw new MountWritebackError('EIO', 'The writeback journal contains an unsupported field.');
@@ -415,6 +439,7 @@ function parseJournal(raw: Buffer, expectedScopeId: string, expectedId?: string)
     (record.producerComplete !== undefined && typeof record.producerComplete !== 'boolean') ||
     (record.unacknowledged !== undefined && typeof record.unacknowledged !== 'boolean') ||
     (record.detached !== undefined && typeof record.detached !== 'boolean') ||
+    (record.detachIntent !== undefined && typeof record.detachIntent !== 'boolean') ||
     !Number.isSafeInteger(record.size) ||
     record.size < 0 ||
     record.size > MOUNT_FILE_MAX_BYTES ||
@@ -507,7 +532,7 @@ async function acquirePathLock(lockDirectory: string, pathHash: string): Promise
   if (activePathLocks.has(databasePath)) {
     throw new MountWritebackError('EBUSY', 'Another local mount has this file open.');
   }
-  activePathLocks.add(databasePath);
+  activePathLocks.set(databasePath, null);
   let releaseWork!: () => void;
   let resolveAcquired!: () => void;
   let rejectAcquired!: (error: unknown) => void;
@@ -534,12 +559,14 @@ async function acquirePathLock(lockDirectory: string, pathHash: string): Promise
   done.catch(() => undefined);
   try {
     await acquired;
-    return {
+    const lock: LockOwnership = {
       key: databasePath,
       releaseWork,
       done,
       released: false,
     };
+    activePathLocks.set(databasePath, lock);
+    return lock;
   } catch (error) {
     activePathLocks.delete(databasePath);
     if (error instanceof MountWritebackError) throw error;
@@ -563,7 +590,7 @@ async function releasePathLock(lock: LockOwnership): Promise<void> {
   try {
     await lock.done;
   } finally {
-    activePathLocks.delete(lock.key);
+    if (activePathLocks.get(lock.key) === lock) activePathLocks.delete(lock.key);
   }
 }
 
@@ -1107,8 +1134,10 @@ export async function createMountWriteback(
       }
       if (record.path !== path) continue;
       // A detached stage's bytes belong to a file whose name was removed;
-      // the path is free, and its recovery copy is resolved by recover().
-      if (record.detached === true) continue;
+      // the path is free, and its recovery copy is resolved by recover(). An
+      // in-flight detach intent is treated the same way: the delete may have
+      // landed before the marker did.
+      if (record.detached === true || record.detachIntent === true) continue;
       const hasPendingData =
         record.pendingMutation !== undefined ||
         record.producerComplete === false ||
@@ -1378,6 +1407,31 @@ export async function createMountWriteback(
         }
       });
     },
+    async detachIntent(handleId) {
+      const session = requireSession(handleId);
+      await serialized(session, async () => {
+        if (session.record.detached || session.record.detachIntent) return;
+        const intent: JournalRecord = { ...session.record, detachIntent: true };
+        // Fail closed: without a durable intent the unlink must not be sent,
+        // because a crash after the server-side delete could republish these
+        // bytes over a restored copy.
+        await persistRecord(scopePath, intent);
+        session.record = intent;
+      });
+    },
+    async cancelDetachIntent(handleId) {
+      const session = requireSession(handleId);
+      await serialized(session, async () => {
+        if (!session.record.detachIntent) return;
+        const cleared: JournalRecord = { ...session.record };
+        delete cleared.detachIntent;
+        // The file still exists and the edits were flushed by the failed
+        // mutation, so keep serving it. If this persist fails the stale
+        // intent merely quarantines the record later; bytes are not lost.
+        await persistRecord(scopePath, cleared);
+        session.record = cleared;
+      });
+    },
     async detach(handleId) {
       const session = requireSession(handleId);
       await serialized(session, async () => {
@@ -1385,16 +1439,17 @@ export async function createMountWriteback(
         const detached: JournalRecord = { ...session.record, detached: true };
         try {
           await persistRecord(scopePath, detached);
+          session.record = detached;
         } catch (error) {
-          // Fail closed: a detach marker that could not be persisted must
-          // still keep the record out of automatic recovery and off its
-          // former path.
+          // The detach intent is already durable, so recovery still refuses
+          // to publish these bytes. Mark manual recovery and free the path;
+          // the caller keeps the unlink success it already has.
           session.record.producerComplete = false;
           session.record.errorCode = 'MANUAL_RECOVERY';
           await persistRecord(scopePath, session.record).catch(() => undefined);
+          await releasePathLock(session.lock);
           throw error;
         }
-        session.record = detached;
         // The name is gone: the path is free for new files while the open
         // descriptor keeps writing to the stage.
         await releasePathLock(session.lock);
@@ -1638,7 +1693,7 @@ export async function createMountWriteback(
         // they must never be published back to that path. A live session
         // keeps serving its open descriptor and discards on close; a
         // recovered one is quarantined for manual recovery.
-        if (session?.record.detached === true) {
+        if (session?.record.detached === true || session?.record.detachIntent === true) {
           if (!active) {
             session.quarantineAttempted = true;
             session.record.producerComplete = false;

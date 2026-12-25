@@ -1873,4 +1873,69 @@ describe('mount writeback journal protocol', () => {
       }
     },
   );
+
+  it('never publishes a durable detach intent on recovery', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const { recoveryPath } = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'base-version',
+        state: 'dirty',
+        size: 9,
+        generation: 1,
+        committedGeneration: 0,
+        detachIntent: true,
+      },
+      'late-data',
+    );
+    const restarted = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    await expect(restarted.recover()).resolves.toMatchObject([
+      { path: '/doc.txt', state: 'pending', recoveryPath },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    expect(new TextDecoder().decode(await readFile(recoveryPath))).toBe('late-data');
+    await restarted.close();
+  });
+
+  it('discards a detached stage on a normal close', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    const handle = await journal.openWrite('/doc.txt', 'base-version');
+    await journal.detachIntent(handle.handleId);
+    await journal.detach(handle.handleId);
+    await expect(journal.closeWithoutFlush(handle.handleId)).resolves.toEqual({});
+    const scope = join(await realpath(root), 'a'.repeat(64));
+    await expect(readdir(scope)).resolves.toEqual(['.locks']);
+    await journal.close();
+  });
+
+  it('frees a detached path without releasing a newer session lock', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    const first = await journal.openWrite('/doc.txt', 'base-version');
+    await journal.detachIntent(first.handleId);
+    await journal.detach(first.handleId);
+    const second = await journal.openWrite('/doc.txt', null);
+    await expect(journal.closeWithoutFlush(first.handleId)).resolves.toEqual({});
+    await expect(journal.openWrite('/doc.txt', null)).rejects.toMatchObject({ code: 'EBUSY' });
+    await journal.closeWithoutFlush(second.handleId);
+    await journal.close();
+  });
 });
