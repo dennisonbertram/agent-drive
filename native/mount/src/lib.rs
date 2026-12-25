@@ -15,6 +15,13 @@ use std::{
 const TTL: Duration = Duration::from_secs(1);
 pub const MAX_READ: usize = 1024 * 1024;
 pub const MAX_WRITE: usize = 1024 * 1024;
+/// The bridge's staged-file size cap (`MOUNT_FILE_MAX_BYTES` in
+/// packages/agent-drive/src/mount-writeback.ts). A write whose end offset
+/// stays inside it passes the bridge's own pre-apply check, so an EFBIG for
+/// such a chunk can only come from the staging filesystem after part of the
+/// chunk was applied; one that crosses it is the bridge's rejection before
+/// anything was staged.
+const MAX_STAGED_FILE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
 const MAX_DATA_LINE_BYTES: usize = 1536 * 1024;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
@@ -2413,6 +2420,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let mut position = offset;
         let mut rest = data;
         let mut bridge_error = None;
+        // End offset of the chunk that failed, for the EFBIG classification:
+        // only a chunk crossing the bridge's cap is rejected before staging.
+        let mut failed_end = position;
         {
             let mut bridge = self.bridge.lock().unwrap();
             while !rest.is_empty() {
@@ -2442,6 +2452,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         }
                     }
                     Err(error) => {
+                        failed_end = position.saturating_add(want as u64);
                         bridge_error = Some(error);
                         break;
                     }
@@ -2464,7 +2475,15 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             let definitive = match &error {
                 MountError::Poisoned => true,
                 MountError::Remote { errno, .. } => {
-                    errno == "EINVAL" || errno == "EBADF" || errno == "EFBIG"
+                    errno == "EINVAL"
+                        || errno == "EBADF"
+                        // EFBIG is only the bridge's pre-apply cap check when
+                        // this chunk crosses MOUNT_FILE_MAX_BYTES. Inside the
+                        // cap the staging filesystem can raise EFBIG after a
+                        // partial write (a file-size limit truncates the
+                        // chunk), leaving ambiguous bytes in the stage; that
+                        // must retire the handle like any other I/O failure.
+                        || (errno == "EFBIG" && failed_end > MAX_STAGED_FILE_BYTES)
                 }
                 _ => false,
             };
@@ -7969,6 +7988,8 @@ mod tests {
         // ambiguous. The handle must stay publishable and only this write
         // fails. Quarantining on a definitive refusal strands every earlier
         // acknowledged edit in manual recovery and kills the descriptor.
+        // This chunk crosses the bridge's staged-file cap, so the EFBIG is
+        // its own pre-apply check rather than a staging-filesystem failure.
         let input = concat!(
             "{\"id\":1,\"ok\":false,\"errno\":\"EFBIG\"}\n",
             "{\"id\":2,\"ok\":true,\"bytesWritten\":4}\n",
@@ -7979,7 +8000,11 @@ mod tests {
         let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
         insert_staged_handle(&fs, 5, "s1");
 
-        assert_eq!(fs.write_data(5, 0, &[7u8; 10]).unwrap_err(), libc::EFBIG);
+        assert_eq!(
+            fs.write_data(5, MAX_STAGED_FILE_BYTES, &[7u8; 10])
+                .unwrap_err(),
+            libc::EFBIG
+        );
         assert!(
             fs.state.read().unwrap().handles.contains_key(&5),
             "a definitively refused write must not retire the handle"
@@ -7991,6 +8016,43 @@ mod tests {
             .map(|request| request["op"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(ops, ["write", "write", "flush"]);
+    }
+
+    #[test]
+    fn write_data_retires_the_handle_when_efbig_may_follow_partial_staging() {
+        // An EFBIG for a chunk that ends inside the bridge's cap is not the
+        // bridge's pre-apply rejection: the local staging filesystem can hit
+        // its own file-size limit after a short write, leaving part of the
+        // failed chunk in the stage. The handle must be retired without
+        // flushing so those ambiguous bytes are quarantined instead of being
+        // published by a later close. Regression: EFBIG was classified
+        // definitively for every offset, so this partial chunk stayed
+        // publishable.
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":2,\"ok\":false,\"errno\":\"EFBIG\"}\n",
+            "{\"id\":3,\"ok\":true}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(4, &["write", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+
+        assert_eq!(fs.write_data(5, 0, &[7u8; 4]).unwrap(), 4);
+        assert_eq!(fs.write_data(5, 4, &[8u8; 8]).unwrap_err(), libc::EFBIG);
+        assert!(
+            !fs.state.read().unwrap().handles.contains_key(&5),
+            "an EFBIG that may follow a partial staging write must retire the handle"
+        );
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            ops,
+            ["write", "write", "closeWrite"],
+            "the ambiguous stage is closed without flushing"
+        );
     }
 
 
