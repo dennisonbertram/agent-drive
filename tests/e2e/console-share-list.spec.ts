@@ -159,6 +159,10 @@ test('console share list: a link created while the list is loading stays visible
     );
     await dialog.getByRole('button', { name: 'Copy link' }).click();
     const row = await (await created).json();
+    // Wait for the dialog's visible success state before releasing the held response: the copy
+    // status is only set once the creation resolved and the new link was added to the list, so
+    // releasing any earlier could race ahead of the page's own update.
+    await expect(dialog.locator('.share-status')).not.toHaveText('');
     // The held response lands now. A plain replace would erase the new link.
     releaseList();
     await expect(dialog.getByTestId('share-link-row')).toHaveCount(1);

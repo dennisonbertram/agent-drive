@@ -177,22 +177,41 @@ describe('upload-only sync safety', () => {
     'names the local file whose name can never be a remote path before uploading anything',
     async () => {
       const { root } = await fixture();
-      const bad = join(root, 'bad\\name.txt');
+      const bad = join(root, 'bad\\\u001b[2Jname.txt');
       await writeFile(join(root, 'a.txt'), 'a');
       await writeFile(bad, 'b');
       await writeFile(join(root, 'z.txt'), 'z');
+      // The escape character in the name must reach the terminal as visible text.
       // The real API rejects a backslash in a path with an error that names no file.
       const { client, uploaded } = mockClient(async (path) => {
         if (path.includes('\\')) throw new Error('path must be a canonical absolute POSIX path.');
       });
 
       await expect(syncDirectory(client, 'drive', root)).rejects.toThrow(
-        `Local file ${bad} cannot be synced: its name contains a backslash, which remote paths do not allow.`,
+        `Local file ${join(root, 'bad\\\\u001b[2Jname.txt')} cannot be synced: its name contains a backslash, which remote paths do not allow.`,
       );
       // The check is a preflight, so files sorted before or after it are not uploaded either.
       expect(uploaded).toHaveLength(0);
     },
   );
+
+  it('shows control characters in a malformed manifest entry name as text', async () => {
+    const { root } = await fixture();
+    await writeFile(join(root, 'a.txt'), 'a');
+    const first = mockClient();
+    await syncDirectory(first.client, 'drive', root);
+    const stateDirectory = `${configPath()}.state`;
+    const manifestPath = await syncManifestFile(stateDirectory);
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+      files: Record<string, unknown>;
+    };
+    manifest.files = { 'bad\u001b[2Jname.txt': { hash: 'not-a-hash', versionId: 'nope' } };
+    await writeFile(manifestPath, JSON.stringify(manifest));
+    // The escape character in the entry name must reach the terminal as visible text.
+    await expect(syncDirectory(mockClient().client, 'drive', root)).rejects.toThrow(
+      'The private sync manifest entry for bad\\u001b[2Jname.txt is malformed.',
+    );
+  });
 
   it('never reads outside bytes when a selected file becomes a symlink', async () => {
     const { directory, root } = await fixture();
