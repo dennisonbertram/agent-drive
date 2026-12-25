@@ -296,14 +296,32 @@ organization that holds nothing else, because the API token can create and delet
    | `FLY_ROUTER_APP_NAME`            | Optional; adds a private address for the router to each network |
    | `SANDBOX_OVERAGE_CENTS_PER_HOUR` | Price of an hour beyond the plan's allowance; default 5         |
 
+5. To offer unattended wake, create a symmetric AWS KMS key and an IAM user allowed only
+   `kms:GenerateDataKey` and `kms:Decrypt` on it. Until the key ID is set, turning unattended wake on
+   returns 503 and everything else works.
+
+   | Variable                                | Value                                                     |
+   | --------------------------------------- | --------------------------------------------------------- |
+   | `SANDBOX_SECRETS_KMS_KEY_ID`            | The key's full ARN, which also sets the region            |
+   | `SANDBOX_SECRETS_KMS_ACCESS_KEY_ID`     | The IAM user's key; unset uses the AWS SDK's own defaults |
+   | `SANDBOX_SECRETS_KMS_SECRET_ACCESS_KEY` | Its secret                                                |
+
+   Each stored drive key names the KMS key that wrapped it. Before disabling an old key, turn
+   unattended wake off and on again for the sandboxes that use it.
+
+The hourly billing job adds sandbox hours beyond the plan to each account's overage and sends them to
+Stripe through `STRIPE_USAGE_PRICE_ID`. A month keeps the hourly price it started with.
+
 The `job=sandboxes` cron runs every minute. It retries machine stops and deletions that Fly refused,
-removes expired sandboxes, ends boots that nobody unlocked, notices machines that died, and records
-usage. A failed run returns 500 and the work is tried again on the next one. A sandbox row stays
+removes expired sandboxes, ends boots that nobody unlocked, notices machines that died, stops machines
+that have not reported for 15 minutes, and records usage. It also stops the sandboxes of an account
+whose plan no longer includes them or whose spend cap is reached; their files are uploaded first. A failed run returns 500 and the work is tried again on the next one. A sandbox row stays
 until its Fly app is gone, so a `deleting` row that does not go away means Fly is refusing the
 deletion. Account erasure waits for the same thing.
 
 Changing the signing secret needs both sides: set it on the router and in Vercel, and redeploy both.
-Open sessions continue; new connections fail until the two match.
+Open sessions continue; new connections fail until the two match. A running sandbox keeps the value it
+was started with, so stop it and wake it before connecting again.
 
 ## Remote MCP
 

@@ -1,6 +1,10 @@
 import type { PoolClient } from 'pg';
+import { ApiError } from '../api/errors';
+import { billingState } from '../billing/ledger';
+import type { PlanName } from '../billing/policy';
 import { getPool, withTransaction } from '../db/client';
 import {
+  attempt,
   beginDelete,
   checkpointUsage,
   finishDelete,
@@ -10,9 +14,11 @@ import {
   maybeProvisioning,
   PROVISION_TIMEOUT_MS,
   recordStopped,
+  sandboxAccount,
   stopRevoked,
   type SandboxRow,
 } from './lifecycle';
+import { assertSandboxAllowed } from './policy';
 import type { SandboxStatus } from './provider';
 
 /** From create or wake until the drive is mounted. Waiting for a seal is not billed, so it is short. */
@@ -21,6 +27,8 @@ const BOOT_TIMEOUT_MS = 15 * 60_000;
 const STOP_TIMEOUT_MS = 3 * 60_000;
 /** The daemon reports every 15 seconds. */
 const HEARTBEAT_TIMEOUT_MS = 5 * 60_000;
+/** A live machine that has been silent this long is stopped, or it would run unbilled for good. */
+const SILENT_TIMEOUT_MS = 15 * 60_000;
 /** Leaves room for one slow provider call within the cron route's 300 seconds. */
 const RUN_BUDGET_MS = 200_000;
 // ponytail: one bounded, sequential pass; Fly allows about one change per second. Add leases and
@@ -67,6 +75,11 @@ function whileStill<T>(
   });
 }
 
+const markStopping = (client: PoolClient, sandboxId: string) =>
+  client.query(`UPDATE sandboxes SET status = 'stopping', last_active_at = now() WHERE id = $1`, [
+    sandboxId,
+  ]);
+
 async function reconcile(row: SandboxRow, step: Step) {
   switch (step) {
     case 'delete':
@@ -82,10 +95,7 @@ async function reconcile(row: SandboxRow, step: Step) {
           await beginDelete(client, current);
           return false;
         }
-        await client.query(
-          `UPDATE sandboxes SET status = 'stopping', last_active_at = now() WHERE id = $1`,
-          [row.id],
-        );
+        await markStopping(client, row.id);
         return true;
       });
       if (stopping === true) await haltMachine(row);
@@ -119,8 +129,18 @@ async function reconcile(row: SandboxRow, step: Step) {
       await finishStop(row);
       return;
     case 'heartbeat': {
-      // A machine that is up but cannot reach us keeps working; only a halted one is recorded.
-      if (!(await machineHalted(row))) return;
+      if (!(await machineHalted(row))) {
+        // It may only be unable to reach us for a while, so it gets some time to come back.
+        const silent = await whileStill(row, ['running'], async (client, current) => {
+          const lastSeen = current.mount_health_updated_at ?? current.last_active_at;
+          if (!older(lastSeen, SILENT_TIMEOUT_MS, Date.now())) return false;
+          await markStopping(client, current.id);
+          return true;
+        });
+        // Billed until the stop is confirmed, by the daemon or by a later `stop` step.
+        if (silent) await haltMachine(row);
+        return;
+      }
       const deleted = await whileStill(row, ['running'], (client, current) =>
         older(current.mount_health_updated_at, HEARTBEAT_TIMEOUT_MS, Date.now())
           ? recordStopped(client, current, {
@@ -157,12 +177,80 @@ async function finishStop(row: SandboxRow) {
   if (deleted) await finishDelete(row.id);
 }
 
+type PaidAccount = {
+  account_id: string;
+  plan: PlanName | null;
+  subscription_status: string | null;
+  spend_cap_cents: string | null;
+};
+
+/** False when the account could not start a sandbox now: its plan ended or its cap is reached. */
+function mayRun(account: Omit<Parameters<typeof assertSandboxAllowed>[0], 'concurrent'>) {
+  try {
+    assertSandboxAllowed({ ...account, concurrent: 0 });
+    return true;
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 'payment_required') return false;
+    throw error;
+  }
+}
+
+/** Stops an account's sandboxes if it may no longer run them. Each one uploads what is left first. */
+async function enforceAccount(account: PaidAccount) {
+  // Most accounts end here, without a lock or a quote.
+  if (
+    account.spend_cap_cents === null &&
+    mayRun({
+      plan: account.plan ?? 'free',
+      subscriptionStatus: account.subscription_status,
+      spendCapCents: null,
+      totalCents: 0n,
+    })
+  )
+    return 0;
+  const stopping = await withTransaction(async (client) => {
+    const state = await billingState(client, account.account_id, undefined, {
+      allowDeleting: true,
+    });
+    if (mayRun(sandboxAccount(state))) return [];
+    // Without a machine ID the create is still running; the next pass finds it.
+    const { rows } = await client.query<SandboxRow>(
+      `UPDATE sandboxes SET status = 'stopping', last_active_at = now()
+        WHERE account_id = $1 AND status IN ('running', 'starting', 'awaiting_seal')
+          AND provider_machine_id IS NOT NULL
+        RETURNING *`,
+      [account.account_id],
+    );
+    return rows;
+  });
+  let failed = 0;
+  // One refusal must not leave the others running. The `stop` step tries a failed one again.
+  for (const row of stopping) if (!(await attempt(() => haltMachine(row)))) failed += 1;
+  return failed;
+}
+
 /**
- * Finishes provider work that failed, enforces expiry and timeouts, and checkpoints usage. Safe to
- * run twice at once. Every sandbox is tried; it throws at the end if any failed.
+ * Finishes provider work that failed, enforces plans, spend caps, expiry and timeouts, and
+ * checkpoints usage. Safe to run twice at once. Every sandbox is tried; it throws at the end if any
+ * failed.
  */
 export async function runSandboxMaintenance() {
   const startedAt = Date.now();
+  let failed = 0;
+  const { rows: accounts } = await getPool().query<PaidAccount>(
+    `SELECT DISTINCT s.account_id, b.plan, b.subscription_status, b.spend_cap_cents
+       FROM sandboxes s LEFT JOIN billing_accounts b ON b.account_id = s.account_id
+      WHERE s.status IN ('running', 'starting', 'awaiting_seal')`,
+  );
+  for (const account of accounts) {
+    // Half, so that a slow provider here cannot hold back the work below.
+    if (Date.now() - startedAt > RUN_BUDGET_MS / 2) break;
+    try {
+      failed += await enforceAccount(account);
+    } catch {
+      failed += 1;
+    }
+  }
   const { rows } = await getPool().query<SandboxRow>(
     `SELECT * FROM sandboxes
       WHERE status IN ('deleting', 'creating', 'starting', 'awaiting_seal', 'stopping')
@@ -178,7 +266,6 @@ export async function runSandboxMaintenance() {
       ORDER BY random() LIMIT $1`, // So sandboxes that keep failing cannot hold back the rest.
     [BATCH],
   );
-  let failed = 0;
   for (const row of rows) {
     if (Date.now() - startedAt > RUN_BUDGET_MS) break;
     const step = sandboxStep(row);
@@ -189,5 +276,5 @@ export async function runSandboxMaintenance() {
       failed += 1;
     }
   }
-  if (failed) throw new Error(`${failed} sandboxes could not be reconciled.`);
+  if (failed) throw new Error(`${failed} sandboxes or accounts could not be reconciled.`);
 }

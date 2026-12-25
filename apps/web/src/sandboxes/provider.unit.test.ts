@@ -10,6 +10,7 @@ const spec = {
   image: 'registry.fly.io/sandbox:1',
   size: 'shared-2x-4g',
   bootToken: 'boot-token',
+  replayState: 'replay-state',
   apiOrigin: 'https://agentdrive.xyz',
 };
 

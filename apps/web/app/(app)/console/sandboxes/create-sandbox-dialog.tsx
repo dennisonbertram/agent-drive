@@ -47,6 +47,7 @@ export function CreateSandboxDialog({
     () => (drives.find((drive) => drive.id === initialDrive) ?? drives[0])?.id ?? '',
   );
   const [readOnly, setReadOnly] = useState(false);
+  const [unattended, setUnattended] = useState(false);
   const [step, setStep] = useState('');
   const [failure, setFailure] = useState<Failure | null>(null);
   const attempt = useRef<Attempt | null>(null);
@@ -72,7 +73,7 @@ export function CreateSandboxDialog({
     let created: string | undefined;
     try {
       setStep('Opening the Drive key in this browser…');
-      const choices = JSON.stringify([name, mode, mode === 'new' || driveId, readOnly]);
+      const choices = JSON.stringify([name, mode, mode === 'new' || driveId, readOnly, unattended]);
       if (attempt.current?.choices !== choices)
         attempt.current = {
           choices,
@@ -109,6 +110,7 @@ export function CreateSandboxDialog({
         if (!key) return setStep('');
         body = { name, driveId: drive.id, readOnly };
       }
+      if (unattended) body = { ...body, keyMode: 'unattended_bundle', unattendedDriveKey: key };
       if (!open.current) return;
       setStep('Creating the sandbox…');
       const { sandbox } = (await vaultRequest('sandboxes', 'POST', body, {
@@ -228,6 +230,22 @@ export function CreateSandboxDialog({
                 Mount read-only
               </label>
             </>
+          )}
+          <label className="check-label">
+            <input
+              type="checkbox"
+              checked={unattended}
+              aria-describedby={unattended ? 'sbx-unattended-note' : undefined}
+              onChange={(event) => setUnattended(event.target.checked)}
+            />
+            Allow unattended wake
+          </label>
+          {unattended && (
+            <p id="sbx-unattended-note" className="sbx-scope is-danger">
+              <strong>Stores this Drive’s key with Agent Drive.</strong> The key is encrypted with
+              AWS KMS and opened by the service at each boot, so the sandbox can wake while you are
+              offline. Turn this off, or revoke or delete the sandbox, to delete the stored key.
+            </p>
           )}
         </fieldset>
         <p className="sbx-scope" data-testid="sandbox-scope">

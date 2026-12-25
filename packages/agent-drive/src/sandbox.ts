@@ -73,6 +73,9 @@ export type CreateSandboxInput = {
   writePath?: string;
   ttlSec?: number;
   idleTimeoutSec?: number;
+  /** Sends the drive key itself, which the service stores encrypted by KMS. */
+  keyMode?: 'unattended_bundle';
+  unattendedDriveKey?: string;
 };
 
 export type DeleteSandboxResult = { id: string; deleted: boolean; status?: string };
@@ -117,6 +120,8 @@ export function commandLine(args: string[]): string {
     .map((arg) => (/^[\w@%+=:,./-]+$/u.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`))
     .join(' ');
 }
+
+const isUnattended = (sandbox: Sandbox) => sandbox.keyMode === 'unattended_bundle';
 
 /** What an agent or user is shown: everything but the key of the current boot. */
 export function sandboxView(sandbox: Sandbox): Omit<Sandbox, 'bootPublicKey'> {
@@ -205,6 +210,7 @@ export function formatSandbox(sandbox: Sandbox, usage?: SandboxUsage): string {
     'pending uploads': sandbox.pendingUploads,
     conflicts: conflicts.length ? conflicts.join(', ') : null,
     'idle timeout': `${sandbox.idleTimeoutSec} seconds`,
+    'unattended wake': isUnattended(sandbox) ? 'on' : 'off',
     'running since': sandbox.runningSince,
     'deleted at': sandbox.expiresAt,
     created: sandbox.createdAt,
@@ -236,10 +242,14 @@ export function sandboxErrorHint(error: AgentDriveApiError): string | undefined 
       : 'The API key needs the delegate scope and all the access the sandbox gets, or the manage scope. Run `agent-drive login --name <name>` again and tick "Let this agent add other agents to its drives" on the approval page.';
   if (error.detail === 'unsaved_uploads') {
     const { pendingUploads = 0, conflicts = [] } = error;
+    if (!pendingUploads && !conflicts.length)
+      return 'The sandbox stopped before it confirmed that every file was uploaded. Wake it to save them, or delete with --force (MCP: force) to discard them.';
     return `Pending uploads: ${pendingUploads}. Conflicts: ${conflicts.length ? conflicts.map(printable).join(', ') : 'none'}. Keep the sandbox running until they are saved, or delete with --force (MCP: force) to discard them.`;
   }
   if (error.detail === 'concurrency_limit_exceeded')
     return 'See what is running with `agent-drive sandbox ls`, then stop one with `agent-drive sandbox stop NAME`.';
+  if (error.detail === 'client_seal_required')
+    return 'Run `agent-drive sandbox wake NAME` on a machine that has the drive key, or turn on unattended wake there with `agent-drive sandbox unattended NAME on`.';
   if (error.code === 'conflict' && /wake it/iu.test(error.message))
     return 'Run `agent-drive sandbox wake NAME`.';
   if (error.code === 'validation_error' && /ttlSec/u.test(error.message))
@@ -447,8 +457,15 @@ export class SandboxClient {
   }
 
   /** Only starts the machine; `ensureRunning` also hands it the drive key. */
-  async wake(id: string) {
-    return this.post(id, 'wake');
+  async wake(id: string, unattended = false) {
+    return this.post(id, 'wake', unattended ? { unattended } : undefined);
+  }
+
+  /** Stores the drive key with the service so the sandbox can wake alone; null deletes it. */
+  async setUnattended(id: string, driveKey: string | null) {
+    if (driveKey !== null) return this.post(id, 'unattended', { driveKey });
+    const path = `sandboxes/${encodeURIComponent(id)}/unattended`;
+    return (await this.request<{ sandbox: Sandbox }>(path, 'DELETE')).sandbox;
   }
 
   async revoke(id: string) {
@@ -464,9 +481,9 @@ export class SandboxClient {
 
   /**
    * Hands the drive key to a booting sandbox, sealed to the key pair of that boot, and waits until
-   * /drive is mounted.
+   * /drive is mounted. Without a key it only waits, for a sandbox that unlocks itself.
    */
-  async unlock(sandbox: Sandbox, driveKey: string): Promise<Sandbox> {
+  async unlock(sandbox: Sandbox, driveKey: string | null): Promise<Sandbox> {
     const { id, name } = sandbox;
     const deadline = Date.now() + this.waitMs;
     let sealedTo: string | undefined;
@@ -482,7 +499,12 @@ export class SandboxClient {
         );
       if (!current.drive)
         throw new SandboxError('sandbox_failed', `The drive of sandbox "${name}" was deleted.`);
-      if (status === 'awaiting_seal' && bootPublicKey && bootPublicKey !== sealedTo) {
+      if (
+        driveKey !== null &&
+        status === 'awaiting_seal' &&
+        bootPublicKey &&
+        bootPublicKey !== sealedTo
+      ) {
         const sealed = await sealDriveKey(bootPublicKey, current.drive.id, driveKey);
         try {
           await this.seal(id, sealed);
@@ -509,7 +531,7 @@ export class SandboxClient {
 
   /**
    * Wakes a stopped sandbox, or finishes a start that was interrupted. The key is looked up first,
-   * so nothing starts that could not be unlocked.
+   * so nothing starts that could not be unlocked. An unattended sandbox needs no key from here.
    */
   async ensureRunning(
     sandbox: Sandbox,
@@ -521,9 +543,11 @@ export class SandboxClient {
         'sandbox_failed',
         `The drive of sandbox "${sandbox.name}" was deleted.`,
       );
-    const driveKey = await driveKeyFor(sandbox.drive.id);
+    // One that already waits for a key may have booted before unattended wake was turned on.
+    const alone = isUnattended(sandbox) && sandbox.status !== 'awaiting_seal';
+    const driveKey = alone ? null : await driveKeyFor(sandbox.drive.id);
     const booting = ['creating', 'starting', 'awaiting_seal'].includes(sandbox.status);
-    return this.unlock(booting ? sandbox : await this.wake(sandbox.id), driveKey);
+    return this.unlock(booting ? sandbox : await this.wake(sandbox.id, alone), driveKey);
   }
 
   /** Runs one command as the `agent` user in /workspace. Its stdin is empty. */

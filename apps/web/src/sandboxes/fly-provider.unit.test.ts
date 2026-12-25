@@ -9,6 +9,7 @@ const spec = {
   image: 'registry.fly.io/sandbox:1',
   size: 'shared-2x-4g',
   bootToken: 'boot-token',
+  replayState: 'replay-state',
   apiOrigin: 'https://agentdrive.xyz',
 };
 const router = { appName: 'ad-router', port: 8443 };
@@ -73,7 +74,7 @@ describe('FlyMachinesProvider', () => {
     expect(fly.calls[2]!.body).toEqual({ type: 'private_v6', network: app, org_slug: 'org' });
   });
 
-  it('gives the machine four boot values and nothing else', async () => {
+  it('gives the machine five boot values and nothing else', async () => {
     const fly = fakeFly(created);
     const smuggled = { ...spec, driveKey: 'LEAK', apiKey: 'LEAK' };
     await fly.provider.create(smuggled);
@@ -81,6 +82,7 @@ describe('FlyMachinesProvider', () => {
     expect(config.env).toEqual({
       SANDBOX_ID: sandboxId,
       BOOT_TOKEN: 'boot-token',
+      REPLAY_STATE: 'replay-state',
       API_ORIGIN: 'https://agentdrive.xyz',
       IDLE_TIMEOUT_SEC: '1800',
     });
@@ -125,7 +127,7 @@ describe('FlyMachinesProvider', () => {
     const machine = `/apps/${app}/machines/m1`;
     const config = { image: 'i', guest: { cpus: 2 }, env: { SANDBOX_ID: 's', BOOT_TOKEN: 'used' } };
     const fly = fakeFly({ [`GET ${machine}`]: { body: { id: 'm1', state: 'stopped', config } } });
-    await fly.provider.start(ref, { bootToken: 'fresh' });
+    await fly.provider.start(ref, { bootToken: 'fresh', replayState: 'state' });
     expect(fly.routes()).toEqual([
       `GET ${machine}`,
       `POST ${machine}`,
@@ -133,7 +135,7 @@ describe('FlyMachinesProvider', () => {
       `POST ${machine}/start`,
     ]);
     expect(fly.calls[1]!.body).toEqual({
-      config: { ...config, env: { SANDBOX_ID: 's', BOOT_TOKEN: 'fresh' } },
+      config: { ...config, env: { SANDBOX_ID: 's', BOOT_TOKEN: 'fresh', REPLAY_STATE: 'state' } },
       skip_launch: true,
     });
   });

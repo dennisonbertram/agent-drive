@@ -1,14 +1,17 @@
 import { spawn } from 'node:child_process';
 import { createECDH, randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sealDriveKey } from '../../../packages/agent-drive/src/seal';
 import {
   agentEnvironment,
+  capConflicts,
   createDaemon,
   mountEnvironment,
   readConfig,
+  replayStateMatches,
   unsealDriveKey,
 } from './ad-sandboxd.mjs';
 
@@ -20,6 +23,7 @@ const config = {
   apiOrigin: 'https://agentdrive.xyz',
   idleTimeoutMs: 60_000,
 };
+const state = 'r'.repeat(43);
 const healthy = { mountHealth: 'mounted', pendingUploads: 0, conflicts: [] as string[] };
 
 /** Stands in for the `agent-drive mount` process. */
@@ -49,11 +53,13 @@ function start({
   seal = (reply: Record<string, unknown>): unknown => reply,
   heartbeatStatus = 200,
   idleTimeoutMs = config.idleTimeoutMs,
+  replayState,
   overrides = {},
 }: {
   seal?: (reply: Record<string, unknown>) => unknown;
   heartbeatStatus?: number;
   idleTimeoutMs?: number;
+  replayState?: string;
   overrides?: Record<string, unknown>;
 } = {}) {
   const calls: Call[] = [];
@@ -85,7 +91,7 @@ function start({
     return healthy;
   });
   const daemon = createDaemon(
-    { ...config, idleTimeoutMs },
+    { ...config, idleTimeoutMs, replayState },
     {
       fetch,
       spawnMount,
@@ -201,9 +207,12 @@ describe('environments', () => {
       IDLE_TIMEOUT_SEC: '300',
     };
     expect(readConfig(env)).toEqual({ ...config, idleTimeoutMs: 300_000 });
+    expect(readConfig({ ...env, REPLAY_STATE: state })).toMatchObject({ replayState: state });
     for (const bad of [
       { SANDBOX_ID: '../x' },
       { BOOT_TOKEN: '' },
+      { REPLAY_STATE: '' },
+      { REPLAY_STATE: 'short' },
       { API_ORIGIN: 'http://agentdrive.xyz' },
       { IDLE_TIMEOUT_SEC: '10' },
       { IDLE_TIMEOUT_SEC: 'soon' },
@@ -311,7 +320,109 @@ describe('stopping', () => {
   });
 });
 
+describe('replay state', () => {
+  /** Asks for an upgrade and returns the status. */
+  const upgrade = (url: string, source?: string) =>
+    new Promise<number>((resolve, reject) => {
+      const req = request(url, {
+        headers: {
+          connection: 'Upgrade',
+          upgrade: 'websocket',
+          'sec-websocket-version': '13',
+          'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+          ...(source === undefined ? {} : { 'fly-replay-src': source }),
+        },
+      });
+      req.on('response', (response) => {
+        response.resume();
+        resolve(response.statusCode!);
+      });
+      req.on('upgrade', (response, socket) => {
+        socket.destroy();
+        resolve(response.statusCode!);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+
+  it('accepts only connections that carry the state from the router', async () => {
+    const run = start({ replayState: state });
+    await run.ready();
+    for (const source of [undefined, '', 'instance=m1;region=iad', `state=${'x'.repeat(43)}`])
+      expect(await upgrade(run.url('http'), source), String(source)).toBe(403);
+    expect(await upgrade(run.url('http'), `instance=m1;region=iad;t=1;state=${state}`)).toBe(101);
+  });
+
+  it('refuses a partial, longer, renamed or repeated state', () => {
+    expect(replayStateMatches(`state=${state}`, state)).toBe(true);
+    for (const bad of [
+      state,
+      `state=${state.slice(1)}`,
+      `state=${state}x`,
+      `xstate=${state}`,
+      `state=guess;state=${state}`,
+      `state=guess, state=${state}`,
+    ])
+      expect(replayStateMatches(bad, state), bad).toBe(false);
+  });
+});
+
+describe('capConflicts', () => {
+  const size = (paths: string[]) => paths.reduce((sum, path) => sum + Buffer.byteLength(path), 0);
+
+  it('keeps short lists and limits the number and the UTF-8 size', () => {
+    expect(capConflicts(['/a', '/b'])).toEqual(['/a', '/b']);
+    expect(capConflicts([])).toEqual([]);
+    expect(capConflicts(Array.from({ length: 5000 }, (_, i) => `/${i}`))).toHaveLength(100);
+    const wide = capConflicts(Array.from({ length: 100 }, () => '\u00e9'.repeat(500)));
+    expect(wide).toHaveLength(16);
+    expect(size(wide)).toBeLessThanOrEqual(16 * 1024);
+  });
+
+  it('still reports a conflict whose path alone is too long', () => {
+    const kept = capConflicts(['\u{1f600}'.repeat(10_000)]);
+    expect(kept).toHaveLength(1);
+    expect(size(kept)).toBeLessThanOrEqual(1024);
+  });
+
+  it('is applied to heartbeats and to the final report', async () => {
+    const conflicts = Array.from({ length: 5000 }, (_, i) => `/drive/conflict-${i}.md`);
+    const run = start({
+      idleTimeoutMs: 300,
+      overrides: { requestStatus: async () => ({ ...healthy, conflicts }) },
+    });
+    expect(await run.exitCode).toBe(0);
+    const reports = run.calls.filter(({ path }) => path === 'heartbeat' || path === 'idle-stopped');
+    expect(reports.at(-1)!.path).toBe('idle-stopped');
+    expect(reports.length).toBeGreaterThan(1);
+    for (const { body } of reports) expect(body!.conflicts).toEqual(conflicts.slice(0, 100));
+  });
+});
+
 describe('WebSocket sessions', () => {
+  it.each([
+    ['without stdio', () => new EventEmitter()],
+    ['with empty streams', () => Object.assign(new EventEmitter(), { stdio: [], stdout: null })],
+  ])('survives EMFILE, when spawn returns a child %s and fails later', async (_label, child) => {
+    const run = start({
+      overrides: {
+        spawnAgent: () => {
+          const failed = child();
+          process.nextTick(() => failed.emit('error', new Error('spawn EMFILE')));
+          return failed;
+        },
+      },
+    });
+    await run.ready();
+    expect(run.daemon.server.maxConnections).toBe(32);
+    for (const message of [exec('id'), JSON.stringify({ type: 'exec' })]) {
+      const result = await converse(run.url('ws'), [message]);
+      expect(result.code).toBe(1011);
+      expect(result.control).toContainEqual({ type: 'error', code: 'exec_failed' });
+    }
+    expect((await globalThis.fetch(run.url('http'))).status).toBe(200);
+  });
+
   it('streams output and returns the exit code', async () => {
     const run = start();
     await run.ready();

@@ -9,7 +9,13 @@ import {
   MISMATCH,
   type Source,
 } from '@/src/console/webhook-setup';
-import { sealWhenReady, writeBlock, type Billing, type Sandbox } from '@/src/console/sandboxes';
+import {
+  isUnattended,
+  sealWhenReady,
+  writeBlock,
+  type Billing,
+  type Sandbox,
+} from '@/src/console/sandboxes';
 import { Dialog } from '../dialog';
 import { UnlockDialog, type UnlockMode } from '../unlock-dialog';
 import { useVault, vaultFailure } from '../use-vault';
@@ -213,7 +219,7 @@ export function useSandboxSession({
   async function seal(
     id: string,
     driveId: string,
-    driveKey: string,
+    driveKey: string | null,
     onUpdate?: (sandbox: Sandbox) => void,
   ) {
     const controller = new AbortController();
@@ -246,20 +252,49 @@ export function useSandboxSession({
     }
   }
 
+  const attachedKey = (attached: Drive) =>
+    driveKeyFor(drives?.find((drive) => drive.id === attached.id) ?? attached);
+
+  /** Stores the drive key with the service so the sandbox can wake alone, or deletes that copy. */
+  const setUnattended = (sandbox: Sandbox, on: boolean) =>
+    report(async () => {
+      if (on && !sandbox.drive) throw new Error('This sandbox has no Drive attached.');
+      const driveKey = on ? await attachedKey(sandbox.drive!) : null;
+      if (on && !driveKey) return;
+      const changed = (await working(sandbox.id, () =>
+        vaultRequest(
+          `sandboxes/${sandbox.id}/unattended`,
+          on ? 'POST' : 'DELETE',
+          on ? { driveKey } : undefined,
+        ),
+      )) as { sandbox: Sandbox };
+      onSandbox(changed.sandbox);
+      onNotice(
+        on
+          ? `${sandbox.name} can now wake while you are offline.`
+          : `The stored Drive key was deleted. You unlock ${sandbox.name} at each boot.`,
+      );
+    });
+
   /** Wakes a stopped sandbox, or unlocks one that is already waiting for its key. */
   const wake = (sandbox: Sandbox) =>
     report(async () => {
       if (!sandbox.drive) throw new Error('This sandbox has no Drive attached.');
-      const { id, name } = sandbox.drive;
-      const key = await driveKeyFor(drives?.find((drive) => drive.id === id) ?? { id, name });
-      if (!key) return;
+      // One that already waits for a key may have booted before unattended wake was turned on.
+      const alone = isUnattended(sandbox) && sandbox.status !== 'awaiting_seal';
+      const key = alone ? null : await attachedKey(sandbox.drive);
+      if (!key && !alone) return;
       if (sandbox.status !== 'awaiting_seal') {
         const woken = (await working(sandbox.id, () =>
-          vaultRequest(`sandboxes/${sandbox.id}/wake`, 'POST'),
+          vaultRequest(
+            `sandboxes/${sandbox.id}/wake`,
+            'POST',
+            alone ? { unattended: true } : undefined,
+          ),
         )) as { sandbox: Sandbox };
         onSandbox(woken.sandbox);
       }
-      const ready = await seal(sandbox.id, id, key);
+      const ready = await seal(sandbox.id, sandbox.drive.id, key);
       if (ready.status === 'running') onNotice(`${sandbox.name} is running with /drive mounted.`);
       else throw new Error(ready.errorMessage ?? `${sandbox.name} is ${ready.status}.`);
     });
@@ -355,6 +390,7 @@ export function useSandboxSession({
     driveKeyFor,
     seal,
     wake,
+    setUnattended,
     stop,
     report,
     dialog,

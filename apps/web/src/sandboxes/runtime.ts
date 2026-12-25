@@ -1,6 +1,8 @@
+import { KMSClient } from '@aws-sdk/client-kms';
 import { ApiError } from '../api/errors';
 import { billingOrigin } from '../billing/policy';
 import { FlyMachinesProvider } from './fly-provider';
+import { AwsKmsSandboxCipher, type SandboxSecretCipher } from './kms';
 import type { SandboxProvider } from './provider';
 
 function required(name: string) {
@@ -17,6 +19,28 @@ export function sandboxProvider(): SandboxProvider {
     ...(router ? { router: { appName: router, port: 443 } } : {}),
     ...(process.env.FLY_SANDBOX_REGION ? { region: process.env.FLY_SANDBOX_REGION } : {}),
   });
+}
+
+/**
+ * Encrypts drive keys for unattended wake. Throws 503 unless a KMS key is configured, so a drive key
+ * is never stored any other way.
+ */
+export function sandboxSecretCipher(): SandboxSecretCipher {
+  const keyId = required('SANDBOX_SECRETS_KMS_KEY_ID');
+  const region = /^arn:[\w-]+:kms:([\w-]+):/u.exec(keyId)?.[1];
+  // Without these the AWS SDK finds credentials itself, for example an instance role.
+  const accessKeyId = process.env.SANDBOX_SECRETS_KMS_ACCESS_KEY_ID;
+  const credentials = accessKeyId
+    ? { accessKeyId, secretAccessKey: required('SANDBOX_SECRETS_KMS_SECRET_ACCESS_KEY') }
+    : undefined;
+  return new AwsKmsSandboxCipher(
+    keyId,
+    new KMSClient({
+      maxAttempts: 2,
+      ...(region ? { region } : {}),
+      ...(credentials ? { credentials } : {}),
+    }),
+  );
 }
 
 /** What a new machine is started with, besides its own ID and token. */

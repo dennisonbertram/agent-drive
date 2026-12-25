@@ -98,7 +98,7 @@ Mounts & Live Workspaces:
                                         Manage login-time background mount service for NAME (JSON)
 
 Cloud Sandboxes:
-  sandbox create NAME [--drive ID | --new-drive] [--write-path PATH | --read-only] [--ttl 30m|2h|SECONDS] [--idle-timeout SECONDS] [--json]
+  sandbox create NAME [--drive ID | --new-drive] [--write-path PATH | --read-only] [--ttl 30m|2h|SECONDS] [--idle-timeout SECONDS] [--unattended] [--json]
                                         Start a cloud Linux machine with your encrypted drive at /drive (--json requires --ttl)
   sandbox ls [--json]                   List sandboxes and this month's hours
   sandbox status NAME [--redact] [--json]
@@ -107,6 +107,8 @@ Cloud Sandboxes:
                                         Run a command and stream its output; exits with its exit code
   sandbox shell NAME                    Open an interactive terminal; reconnecting returns to the same session
   sandbox wake NAME [--json]            Start a stopped sandbox and unlock its drive
+  sandbox unattended NAME on|off [--json]
+                                        Let the sandbox wake with no client online, or delete its stored drive key
   sandbox stop NAME [--json]            Finish uploads and stop; /workspace is not kept
   sandbox revoke NAME [--json]          End the sandbox's drive access at once and stop it
   sandbox rm NAME [--force] [--json]    Delete a sandbox; its drive is kept
@@ -1284,6 +1286,8 @@ Subcommands:
   exec NAME     Run a command and stream its output
   shell NAME    Open an interactive terminal
   wake NAME     Start a stopped sandbox and unlock its drive
+  unattended NAME on|off
+                Let the sandbox wake with no client online
   stop NAME     Finish uploads and stop
   revoke NAME   End the sandbox's drive access at once and stop it
   rm NAME       Delete a sandbox; its drive is kept
@@ -1293,10 +1297,10 @@ Run 'agent-drive sandbox <subcommand> --help' for options.
   ],
   [
     'sandbox create',
-    `Usage: agent-drive sandbox create NAME [--drive ID | --new-drive] [--write-path PATH | --read-only] [--ttl DURATION] [--idle-timeout SECONDS] [--json]
+    `Usage: agent-drive sandbox create NAME [--drive ID | --new-drive] [--write-path PATH | --read-only] [--ttl DURATION] [--idle-timeout SECONDS] [--unattended] [--json]
 
 Start a sandbox and wait until its drive is mounted. The drive key is sealed on this machine to the
-new sandbox, so the service never sees it. NAME has 3 to 48 lowercase letters, digits or hyphens.
+new sandbox, so the service sees it only with --unattended. NAME has 3 to 48 lowercase letters, digits or hyphens.
 
 Options:
   --drive ID              Drive to mount (optional when one drive key is configured)
@@ -1305,6 +1309,7 @@ Options:
   --read-only             Mount the drive without write access
   --ttl DURATION          Delete the sandbox after 30m, 2h or a number of seconds (60 to 86400). Required with --json
   --idle-timeout SECONDS  Stop after this long without a shell or command (300 to 3600, default 1800)
+  --unattended            Store the drive key with the service, encrypted with AWS KMS, so the sandbox can wake with no client online
   --json                  Print { sandbox } as one line of JSON
   --key-file PATH         Read the drive key from PATH
   --api URL               Override the API base URL
@@ -1366,7 +1371,18 @@ to the same session with its programs still running.
     `Usage: agent-drive sandbox wake NAME [--json] [--key-file PATH] [--api URL]
 
 Start a stopped sandbox, unlock its drive from this machine and wait until it runs. Also finishes a
-create or wake that was interrupted.
+create or wake that was interrupted. With unattended wake on, no drive key is needed here.
+`,
+  ],
+  [
+    'sandbox unattended',
+    `Usage: agent-drive sandbox unattended NAME on|off [--json] [--key-file PATH] [--api URL]
+
+on   Send the drive key to the service, which stores it encrypted with AWS KMS and seals it to each
+     new boot, so the sandbox can wake with no client online.
+off  Delete the stored key. A client with the drive key must then unlock every boot.
+
+Revoking or deleting the sandbox also deletes the stored key.
 `,
   ],
   [

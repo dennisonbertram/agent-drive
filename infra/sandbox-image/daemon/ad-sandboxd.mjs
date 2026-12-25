@@ -10,7 +10,8 @@
 //   POST heartbeat     { mountHealth, pendingUploads, conflicts, errorCode? }
 //   POST idle-stopped  { pendingUploads, conflicts }
 //
-// WebSocket, one process per connection on /ws:
+// WebSocket, one process per connection on /ws. With REPLAY_STATE set, only connections that carry it
+// as the `state` of `fly-replay-src` are accepted: the router adds it once it has checked a ticket.
 //   client text    { type: 'exec', command?, tty?, cols?, rows?, timeoutSec? }  No command: a shell
 //                  in tmux, which survives a dropped connection.
 //                  { type: 'resize', cols, rows } | { type: 'flush' } | { type: 'exit' }
@@ -19,7 +20,7 @@
 //                  | { type: 'error', code }
 //   server binary  raw output
 import { spawn } from 'node:child_process';
-import { createDecipheriv, createECDH, createHash, hkdfSync } from 'node:crypto';
+import { createDecipheriv, createECDH, createHash, hkdfSync, timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
@@ -39,6 +40,9 @@ const UNMOUNT_TIMEOUT_MS = 15_000;
 const MAX_EXEC_SEC = 900;
 const MAX_MESSAGE_BYTES = 1024 * 1024;
 const MAX_SESSIONS = 32;
+/** Keep a report far below the API's 256 KiB body limit, even when JSON escapes every byte. */
+const MAX_CONFLICTS = 100;
+const MAX_CONFLICT_BYTES = 16 * 1024;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -46,9 +50,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // ---------------------------------------------------------------- configuration
 
 export function readConfig(env) {
-  const { SANDBOX_ID, BOOT_TOKEN, API_ORIGIN, IDLE_TIMEOUT_SEC = '1800' } = env;
+  const { SANDBOX_ID, BOOT_TOKEN, REPLAY_STATE, API_ORIGIN, IDLE_TIMEOUT_SEC = '1800' } = env;
   if (!UUID.test(SANDBOX_ID ?? '')) throw new Error('SANDBOX_ID must be a UUID.');
   if (!BOOT_TOKEN) throw new Error('BOOT_TOKEN is missing.');
+  // Unset is allowed for local use. A damaged value must not turn the check off.
+  if (REPLAY_STATE !== undefined && !/^[\w-]{43}$/u.test(REPLAY_STATE))
+    throw new Error('REPLAY_STATE is invalid.');
   const origin = new URL(API_ORIGIN ?? '');
   if (origin.protocol !== 'https:') throw new Error('API_ORIGIN must use https.');
   const idle = Number(IDLE_TIMEOUT_SEC);
@@ -57,6 +64,7 @@ export function readConfig(env) {
   return {
     sandboxId: SANDBOX_ID,
     bootToken: BOOT_TOKEN,
+    replayState: REPLAY_STATE,
     apiOrigin: origin.origin,
     idleTimeoutMs: idle * 1000,
   };
@@ -85,6 +93,33 @@ export function mountEnvironment({ driveKey, apiKey, apiOrigin }) {
     AGENT_DRIVE_API_KEY: apiKey,
     AGENT_DRIVE_API_URL: apiOrigin,
   };
+}
+
+/** Whether a `fly-replay-src` header (`instance=…;region=…;t=…;state=…`) carries this state, once. */
+export function replayStateMatches(header, expected) {
+  const states = String(header ?? '')
+    .split(/[;,]/u)
+    .map((part) => part.trim())
+    .filter((part) => part.startsWith('state='));
+  if (states.length !== 1) return false;
+  const given = Buffer.from(states[0].slice('state='.length));
+  const wanted = Buffer.from(expected);
+  return given.length === wanted.length && timingSafeEqual(given, wanted);
+}
+
+/** The conflicts to report, limited in number and size. */
+export function capConflicts(conflicts) {
+  const kept = [];
+  let bytes = 0;
+  for (const path of conflicts.slice(0, MAX_CONFLICTS)) {
+    bytes += Buffer.byteLength(path);
+    if (bytes > MAX_CONFLICT_BYTES) break;
+    kept.push(path);
+  }
+  // Never empty when there are conflicts: an empty list means the sandbox is safe to delete.
+  if (!kept.length && conflicts.length)
+    kept.push(Buffer.from(conflicts[0]).subarray(0, 1024).toString());
+  return kept;
 }
 
 // ---------------------------------------------------------------- Device Seal
@@ -454,7 +489,7 @@ export function createDaemon(config, overrides = {}) {
       if (!running) break;
       lastStatus = status;
       try {
-        await api('POST', 'heartbeat', status, 2);
+        await api('POST', 'heartbeat', { ...status, conflicts: capConflicts(status.conflicts) }, 2);
       } catch (error) {
         // The sandbox was revoked or deleted. Anything else is an outage: keep working.
         if (error instanceof Rejected && [401, 403, 404, 410].includes(error.status))
@@ -496,7 +531,7 @@ export function createDaemon(config, overrides = {}) {
       clearTimeout(force);
     }
     const { pendingUploads, conflicts } = lastStatus;
-    const left = { pendingUploads, conflicts };
+    const left = { pendingUploads, conflicts: capConflicts(conflicts) };
     try {
       if (reason === 'idle') await api('POST', 'idle-stopped', left, 3);
       else
@@ -532,21 +567,27 @@ export function createDaemon(config, overrides = {}) {
       if (child || (command !== undefined && (typeof command !== 'string' || !command)))
         return connection.close(1008);
       tty = command === undefined || message.tty === true;
+      const fail = () => {
+        connection.json({ type: 'error', code: 'exec_failed' });
+        connection.close(1011);
+      };
       try {
-        child = deps.spawnAgent({
+        const spawned = deps.spawnAgent({
           command,
           tty,
           cols: terminalSize(message.cols, 80),
           rows: terminalSize(message.rows, 24),
         });
+        // First, because a failed spawn reports itself on the next tick, and an error that nobody
+        // handles would end the daemon.
+        spawned.on('error', fail);
+        // Out of file descriptors (EMFILE), Node returns a child that has no streams at all.
+        if (!spawned.stdin || !spawned.stdout || !spawned.stderr || (tty && !spawned.stdio?.[3]))
+          throw new Error('The process has no streams.');
+        child = spawned;
       } catch {
-        connection.json({ type: 'error', code: 'exec_failed' });
-        return connection.close(1011);
+        return fail();
       }
-      child.on('error', () => {
-        connection.json({ type: 'error', code: 'exec_failed' });
-        connection.close(1011);
-      });
       // Writing to a program that has ended is not an error worth reporting.
       for (const stream of [child.stdin, child.stdio[3]]) stream?.on('error', () => undefined);
       // ponytail: stdout and stderr share one stream; separating them needs a tagged frame.
@@ -630,9 +671,16 @@ export function createDaemon(config, overrides = {}) {
   const server = createServer((_req, res) => {
     res.writeHead(running ? 200 : 503).end();
   });
+  server.maxConnections = MAX_SESSIONS;
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => socket.destroy());
     const refuse = (status) => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+    // Other machines may reach this port. Only the router knows the state, and it checks tickets.
+    if (
+      config.replayState !== undefined &&
+      !replayStateMatches(req.headers['fly-replay-src'], config.replayState)
+    )
+      return refuse('403 Forbidden');
     // Fail closed: nothing runs before the drive is mounted or after it is lost.
     if (!running || sessions.size >= MAX_SESSIONS) return refuse('503 Service Unavailable');
     if (req.url.split('?')[0] !== '/ws') return refuse('404 Not Found');
@@ -652,6 +700,8 @@ export function createDaemon(config, overrides = {}) {
       server.once('error', reject);
       server.listen(deps.port, resolve);
     });
+    // Accepting a connection can fail too, for example with EMFILE. That must not end the daemon.
+    server.on('error', () => deps.log('server_error'));
     const ecdh = createECDH('prime256v1');
     let seal;
     try {
@@ -702,6 +752,7 @@ export function createDaemon(config, overrides = {}) {
 if (import.meta.main) {
   const config = readConfig(process.env);
   delete process.env.BOOT_TOKEN;
+  delete process.env.REPLAY_STATE;
   const daemon = createDaemon(config);
   process.on('SIGTERM', daemon.stop);
   process.on('SIGINT', daemon.stop);

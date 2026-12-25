@@ -183,6 +183,7 @@ function parse(raw: string[]) {
       'idle-timeout': { type: 'string' },
       timeout: { type: 'string' },
       redact: { type: 'boolean' },
+      unattended: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
     allowPositionals: true,
@@ -607,6 +608,7 @@ const SANDBOX_OPTIONS: Record<string, readonly string[]> = {
     'read-only',
     'ttl',
     'idle-timeout',
+    'unattended',
     'json',
     'key-file',
   ],
@@ -615,11 +617,12 @@ const SANDBOX_OPTIONS: Record<string, readonly string[]> = {
   exec: ['timeout', 'json'],
   shell: [],
   wake: ['json', 'key-file'],
+  unattended: ['json', 'key-file'],
   stop: ['json'],
   revoke: ['json'],
   rm: ['force', 'json'],
 };
-const SANDBOX_USAGE = 'Usage: sandbox create|ls|status|exec|shell|wake|stop|revoke|rm';
+const SANDBOX_USAGE = 'Usage: sandbox create|ls|status|exec|shell|wake|unattended|stop|revoke|rm';
 /** `sandbox exec --json` keeps this much of the end of the output. */
 const SANDBOX_JSON_OUTPUT_BYTES = 1024 * 1024;
 
@@ -634,7 +637,8 @@ function boundedSeconds(flag: string, value: string | undefined, min: number, ma
 function parseSandboxCommand(raw: string[]) {
   const split = raw.indexOf('--');
   const args = parse(split < 0 ? raw : raw.slice(0, split));
-  const [mode = '', name, ...extra] = args.positionals;
+  const [mode = '', name, ...rest] = args.positionals;
+  const [setting, ...extra] = mode === 'unattended' ? rest : [undefined, ...rest];
   const allowed = Object.hasOwn(SANDBOX_OPTIONS, mode) ? SANDBOX_OPTIONS[mode] : undefined;
   if (!allowed) throw new Error(SANDBOX_USAGE);
   const helpTopic = `sandbox ${mode}`;
@@ -648,6 +652,8 @@ function parseSandboxCommand(raw: string[]) {
     throw new Error(
       'A sandbox name has 3 to 48 lowercase letters, digits or hyphens, and starts and ends with a letter or digit.',
     );
+  if (mode === 'unattended' && setting !== 'on' && setting !== 'off')
+    throw new Error('Usage: sandbox unattended NAME on|off [--json]');
   const command = split < 0 ? [] : raw.slice(split + 1);
   if (mode === 'exec' ? !command.join('').trim() : split >= 0)
     throw new Error(
@@ -659,7 +665,7 @@ function parseSandboxCommand(raw: string[]) {
   if (mode === 'create') {
     if (values.json && values.ttl === undefined)
       throw new Error(
-        '--json needs --ttl, for example --ttl 2h, so an unattended sandbox is always deleted.',
+        '--json needs --ttl, for example --ttl 2h, so a sandbox made by a script is always deleted.',
       );
     if (values['new-drive'] && values.drive)
       throw new Error('--new-drive and --drive are mutually exclusive.');
@@ -674,6 +680,7 @@ function parseSandboxCommand(raw: string[]) {
     args,
     mode,
     name: name ?? '',
+    unattended: setting === 'on',
     command: commandLine(command),
     ttlSec: values.ttl === undefined ? undefined : parseTtl(values.ttl),
     idleTimeoutSec: boundedSeconds('--idle-timeout', values['idle-timeout'], 300, 3600),
@@ -698,11 +705,15 @@ async function createSandbox(
     ...(ttlSec === undefined ? {} : { ttlSec }),
     ...(idleTimeoutSec === undefined ? {} : { idleTimeoutSec }),
   };
+  const unattended = (driveKey: string) =>
+    args.values.unattended
+      ? { keyMode: 'unattended_bundle' as const, unattendedDriveKey: driveKey }
+      : {};
   if (!args.values['new-drive']) {
     const driveId = requiredDrive(args);
     // Before the create: a sandbox that cannot be unlocked must not start.
     const driveKey = await driveKeyFor(driveId);
-    const created = await sandboxes.create({ ...common, driveId });
+    const created = await sandboxes.create({ ...common, ...unattended(driveKey), driveId });
     process.stderr.write(`Created sandbox ${name}. Waiting for it to start...\n`);
     return sandboxes.unlock(created, driveKey);
   }
@@ -721,6 +732,7 @@ async function createSandbox(
   });
   const created = await sandboxes.create({
     ...common,
+    ...unattended(driveKey),
     newDrive: { driveId, name: `sandbox-${name}`, accountKeyId, sealedAccountSlot: sealed },
   });
   // Saved before the sandbox gets the key, so nothing is written that this machine cannot open.
@@ -790,6 +802,20 @@ async function runSandbox(raw: string[]) {
       else
         process.stdout.write(
           `${formatSandbox(sandbox)}\n/drive is your encrypted drive and persists. /workspace is fast local disk for clones and builds; it is lost when the sandbox stops.\nOpen a shell: agent-drive sandbox shell ${name}\n`,
+        );
+    } else if (mode === 'unattended') {
+      const found = await find();
+      if (parsed.unattended && !found.drive) throw new Error(`The drive of ${name} was deleted.`);
+      const sandbox = await sandboxes.setUnattended(
+        found.id,
+        parsed.unattended ? await driveKeyFor(found.drive!.id) : null,
+      );
+      if (json) output({ sandbox: sandboxView(sandbox) });
+      else
+        process.stdout.write(
+          parsed.unattended
+            ? `Unattended wake is on for ${name}. The service stores its drive key encrypted with AWS KMS and can wake it with no client online.\n`
+            : `Unattended wake is off for ${name}. The stored drive key was deleted; a client with the drive key must wake it.\n`,
         );
     } else if (mode === 'exec') {
       const tail = outputTail(SANDBOX_JSON_OUTPUT_BYTES);

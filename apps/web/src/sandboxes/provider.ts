@@ -17,6 +17,8 @@ export type CreateSandboxSpec = {
   image: string;
   size: string;
   bootToken: string;
+  /** From `deriveReplayState`: the daemon refuses connections that did not come from the router. */
+  replayState: string;
   apiOrigin: string;
   /** Seconds without a shell or exec session before the sandbox stops itself. Default 1800. */
   idleTimeoutSec?: number;
@@ -28,13 +30,15 @@ export type SandboxRef = { appName: string; network: string; machineId: string }
 /** Fixed by the sandbox ID, so an app can be found even if its creator died before recording it. */
 export const sandboxAppName = (sandboxId: string) => `ad-sbx-${sandboxId}`;
 
+export type StartOptions = { bootToken?: string; replayState?: string };
+
 export interface SandboxProvider {
   create(spec: CreateSandboxSpec): Promise<SandboxRef>;
   /**
    * A boot token works for one boot, so waking a sandbox that has booted before
-   * must pass a new `bootToken`; it replaces the one the machine was given.
+   * must pass a new `bootToken`; it replaces the one the machine was given, as does `replayState`.
    */
-  start(ref: SandboxRef, opts?: { bootToken?: string }): Promise<void>;
+  start(ref: SandboxRef, opts?: StartOptions): Promise<void>;
   stop(ref: SandboxRef, timeoutSec?: number): Promise<void>;
   /** Succeeds when the machine is already gone. Without a machine ID, removes the whole app. */
   destroy(ref: SandboxRef): Promise<void>;
@@ -64,10 +68,11 @@ export class InMemorySandboxProvider implements SandboxProvider {
     return { ...ref };
   }
 
-  async start(ref: SandboxRef, opts: { bootToken?: string } = {}) {
+  async start(ref: SandboxRef, opts: StartOptions = {}) {
     this.throwIfFailing('start');
     const machine = this.existing(ref);
     if (opts.bootToken !== undefined) machine.spec.bootToken = opts.bootToken;
+    if (opts.replayState !== undefined) machine.spec.replayState = opts.replayState;
     machine.state = 'started';
   }
 

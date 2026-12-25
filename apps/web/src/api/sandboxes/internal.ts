@@ -11,6 +11,8 @@ import {
   type SandboxRow,
 } from '../../sandboxes/lifecycle';
 import type { MountHealth } from '../../sandboxes/provider';
+import { sandboxSecretCipher } from '../../sandboxes/runtime';
+import { sealDriveKey, type SealedKey } from '../../device/seal';
 import { ApiError, errorFromDatabase, responseForError } from '../errors';
 import { ecPointField, jsonBody, onlyFields, secureTransportAllowed } from '../validation';
 
@@ -74,16 +76,65 @@ function parseReport(body: Record<string, unknown>, stopped: boolean): Report {
   };
 }
 
-async function boot(client: PoolClient, row: SandboxRow, bootPublicKey: string): Promise<Reply> {
+type UnattendedSeal = { ciphertext: Buffer; sealed: SealedKey };
+
+/**
+ * Seals the stored drive key of an unattended sandbox to this boot, as a client would. The key is
+ * only ever in memory here. Undefined when a client has to do it. Throws 503 when KMS fails, which
+ * the daemon retries.
+ */
+async function unattendedSeal(
+  sandboxId: string,
+  bootPublicKey: string,
+): Promise<UnattendedSeal | undefined> {
+  const { rows } = await getPool().query<{
+    account_id: string;
+    drive_id: string;
+    kms_key_id: string;
+    ciphertext: Buffer;
+  }>(
+    `SELECT s.account_id, sd.drive_id, x.kms_key_id, x.ciphertext
+       FROM sandboxes s
+       JOIN sandbox_drives sd ON sd.sandbox_id = s.id
+       JOIN sandbox_secrets x ON x.sandbox_id = s.id
+      WHERE s.id = $1 AND s.key_mode = 'unattended_bundle' AND s.status IN ('creating', 'starting')`,
+    [sandboxId],
+  );
+  const secret = rows[0];
+  if (!secret) return undefined;
+  const { ciphertext, drive_id: driveId } = secret;
+  const driveKey = await sandboxSecretCipher().decrypt(
+    { kmsKeyId: secret.kms_key_id, ciphertext },
+    { sandboxId, accountId: secret.account_id, driveId },
+  );
+  return { ciphertext, sealed: await sealDriveKey(bootPublicKey, driveId, driveKey) };
+}
+
+async function boot(
+  client: PoolClient,
+  row: SandboxRow,
+  bootPublicKey: string,
+  unattended: UnattendedSeal | undefined,
+): Promise<Reply> {
   // A repeat after a lost reply.
   if (row.status === 'awaiting_seal' && row.boot_public_key === bootPublicKey)
     return { status: 204 };
   if (row.status !== 'creating' && row.status !== 'starting')
     throw new ApiError('conflict', 'The sandbox is not booting.');
+  // Unattended wake may have been turned off since the key was read.
+  const allowed =
+    unattended &&
+    row.key_mode === 'unattended_bundle' &&
+    (
+      await client.query(
+        'SELECT 1 FROM sandbox_secrets WHERE sandbox_id = $1 AND ciphertext = $2',
+        [row.id, unattended.ciphertext],
+      )
+    ).rowCount;
   await client.query(
-    `UPDATE sandboxes SET status = 'awaiting_seal', boot_public_key = $2, pending_seal_json = NULL
+    `UPDATE sandboxes SET status = 'awaiting_seal', boot_public_key = $2, pending_seal_json = $3::jsonb
       WHERE id = $1`,
-    [row.id, bootPublicKey],
+    [row.id, bootPublicKey, allowed ? JSON.stringify(unattended.sealed) : null],
   );
   return { status: 204 };
 }
@@ -183,6 +234,8 @@ export async function handleInternalSandboxRequest(request: Request): Promise<Re
       onlyFields(body, ['bootPublicKey']);
       bootPublicKey = ecPointField(body.bootPublicKey, 'bootPublicKey');
     } else if (operation !== 'seal') report = parseReport(body, operation === 'idle-stopped');
+    // Before the transaction: no lock is held while KMS answers.
+    const unattended = bootPublicKey ? await unattendedSeal(sandboxId, bootPublicKey) : undefined;
 
     const reply = await withTransaction(async (client) => {
       await client.query('SELECT 1 FROM accounts WHERE id = $1 FOR KEY SHARE', [
@@ -194,7 +247,7 @@ export async function handleInternalSandboxRequest(request: Request): Promise<Re
       );
       const row = rows[0];
       if (!row || !sandboxTokenMatches(token, row.boot_token_hash)) throw refused();
-      if (operation === 'boot') return boot(client, row, bootPublicKey);
+      if (operation === 'boot') return boot(client, row, bootPublicKey, unattended);
       if (operation === 'seal') return takeSeal(client, row);
       return heartbeat(client, row, report!);
     });

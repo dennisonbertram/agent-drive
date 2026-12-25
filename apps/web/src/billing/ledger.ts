@@ -15,6 +15,8 @@ import {
   type Usage,
   type Rates,
 } from './policy';
+import { recordSandboxBilled, sandboxMonth, sandboxMonthCents } from '../sandboxes/billing';
+import { sandboxOverageRate } from '../sandboxes/policy';
 
 type BillingAccount = {
   account_id: string;
@@ -46,13 +48,19 @@ type BillingPeriod = {
   baseline_cents: string;
   earned_cents: string;
   base_cents: string;
-  rates: Record<keyof Rates, string> | null;
+  /** `sandboxHour` is missing from periods that began before sandboxes were billed. */
+  rates: (Record<keyof Rates, string> & { sandboxHour?: string }) | null;
 };
 const max = (a: bigint, b: bigint) => (a > b ? a : b);
-const encodeRates = (rates: Rates | null) =>
+/** A month keeps the sandbox price it started with, across plan changes too. */
+const sandboxRate = (rates: BillingPeriod['rates']) =>
+  rates?.sandboxHour === undefined ? sandboxOverageRate() : Number(rates.sandboxHour);
+const encodeRates = (rates: Rates | null, sandboxHour = sandboxOverageRate()) =>
   rates
     ? JSON.stringify(
-        Object.fromEntries(Object.entries(rates).map(([key, value]) => [key, value.toString()])),
+        Object.fromEntries(
+          Object.entries({ ...rates, sandboxHour }).map(([key, value]) => [key, value.toString()]),
+        ),
       )
     : null;
 const decodeRates = (rates: BillingPeriod['rates']): Rates | null =>
@@ -159,7 +167,7 @@ export async function billingState(
         accountId,
         start,
         account.plan,
-        encodeRates(rates),
+        encodeRates(rates, sandboxRate(periodRow.rates)),
         earned.toString(),
         baseline.toString(),
         PLANS[account.plan].baseCents,
@@ -167,11 +175,23 @@ export async function billingState(
     );
     periodRow = changed.rows[0]!;
   }
+  const month = await sandboxMonth(client, accountId, start);
+  const sandboxCents = (seconds: number) =>
+    sandboxMonthCents(
+      { seconds, billedCents: month.billedCents },
+      Number(periodRow.base_cents),
+      sandboxRate(periodRow.rates),
+    );
   return {
     account: { ...account, plan: periodRow.plan },
     period: periodRow,
     current: usage,
     pendingOperations: BigInt(row.pending_operations),
+    /** Sandbox overage: recorded time is billed, live time also gates starting a sandbox. */
+    sandbox: {
+      cents: sandboxCents(month.recordedSeconds),
+      liveCents: sandboxCents(month.liveSeconds),
+    },
     start,
     end,
     rates: decodeRates(periodRow.rates),
@@ -190,11 +210,12 @@ function peakUsage(state: BillingState): Usage {
 
 export function quoteState(state: BillingState, usage = peakUsage(state)) {
   const quote = quoteUsage(state.account.plan, usage, state.rates, state.storageLimitBytes);
-  const overageCents = accruedOverage(
-    quote.overageCents,
-    BigInt(state.period.baseline_cents),
-    BigInt(state.period.earned_cents),
-  );
+  const overageCents =
+    accruedOverage(
+      quote.overageCents,
+      BigInt(state.period.baseline_cents),
+      BigInt(state.period.earned_cents),
+    ) + state.sandbox.cents;
   return { ...quote, overageCents, totalCents: BigInt(state.period.base_cents) + overageCents };
 }
 
@@ -624,6 +645,8 @@ export async function queueBillingDeliveries(
         ],
       );
     }
+    if (state.sandbox.cents > 0n)
+      await recordSandboxBilled(client, state.account.account_id, state.start, state.sandbox.cents);
   }
   if (
     options.notify !== false &&
@@ -754,7 +777,14 @@ export async function readOnlyBillingSnapshot(accountId: string, periodStart?: D
   }
 
   const rawQuote = quoteUsage(effectivePlan, peak, effectiveRates, storageLimitBytes);
-  const overageCents = accruedOverage(rawQuote.overageCents, baselineCents, earnedCents);
+  const month = await sandboxMonth(pool, accountId, start);
+  const overageCents =
+    accruedOverage(rawQuote.overageCents, baselineCents, earnedCents) +
+    sandboxMonthCents(
+      { seconds: month.recordedSeconds, billedCents: month.billedCents },
+      Number(baseCents),
+      sandboxRate(existingPeriod?.rates ?? null),
+    );
   const totalCents = baseCents + overageCents;
 
   return {

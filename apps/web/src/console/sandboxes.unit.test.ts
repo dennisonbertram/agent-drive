@@ -74,6 +74,25 @@ describe('sealWhenReady', () => {
     expect(JSON.stringify(request.mock.calls)).not.toContain(driveKey);
   });
 
+  it('only waits when the sandbox unlocks itself', async () => {
+    const { publicKey } = await generateDeviceKeyPair();
+    const { request, seals } = server([
+      sandbox({ status: 'awaiting_seal', bootPublicKey: publicKey }),
+      sandbox({ status: 'running' }),
+    ]);
+    const { signal } = new AbortController();
+    const ready = await sealWhenReady({
+      id: 'sbx',
+      driveId,
+      driveKey: null,
+      request,
+      signal,
+      pollMs: 1,
+    });
+    expect(ready.status).toBe('running');
+    expect(seals).toEqual([]);
+  });
+
   it('tries the seal again when it got no answer, and accepts that it had arrived', async () => {
     const { publicKey } = await generateDeviceKeyPair();
     const waiting = sandbox({ status: 'awaiting_seal', bootPublicKey: publicKey });

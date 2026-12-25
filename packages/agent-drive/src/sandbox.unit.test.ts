@@ -168,6 +168,21 @@ describe('SandboxClient', () => {
     expect(api.unsealed).toEqual([KEY]);
   });
 
+  it('wakes an unattended sandbox without looking up a key', async () => {
+    const api = await fakeSandboxApi({
+      sandbox: sandboxRecord({ status: 'stopped', keyMode: 'unattended_bundle' }),
+    });
+    const sandboxes = clientFor(api);
+    const running = await sandboxes.ensureRunning(await sandboxes.byName('pr-bot'), async () => {
+      throw new Error('no key');
+    });
+    expect(running.status).toBe('running');
+    expect(api.calls.find((call) => call.path.endsWith('/wake'))?.body).toEqual({
+      unattended: true,
+    });
+    expect(api.unsealed).toEqual([]);
+  });
+
   it('stops waiting when the sandbox fails or takes too long', async () => {
     const failed = sandboxRecord({ status: 'error', errorCode: 'mount_failed' });
     const api = await fakeSandboxApi({ sandbox: failed });
@@ -281,6 +296,9 @@ describe('agent-drive sandbox', () => {
       [['exec', 'pr-bot', '--timeout', '901', '--', 'ls'], /--timeout must be/],
       [['stop', 'pr-bot', '--force'], /Unsupported sandbox stop option: --force/],
       [['rm'], /exactly one sandbox NAME/],
+      [['unattended', 'pr-bot'], /unattended NAME on\|off/],
+      [['unattended', 'pr-bot', 'maybe'], /unattended NAME on\|off/],
+      [['wake', 'pr-bot', '--unattended'], /Unsupported sandbox wake option: --unattended/],
     ];
     for (const [argv, message] of cases) {
       const api = await fakeSandboxApi({});
@@ -343,6 +361,28 @@ describe('agent-drive sandbox', () => {
     expect(slotKey).not.toBe(KEY);
     expect(api.unsealed).toEqual([slotKey]);
     expect((await readConfig()).driveKeys?.[newDrive.driveId]).toBe(slotKey);
+  });
+
+  it('sends the drive key only for --unattended and `unattended NAME on`', async () => {
+    const api = await fakeSandboxApi({});
+    const created = await runCli(['create', 'pr-bot', '--unattended'], api);
+    expect(created.exitCode, created.err).toBe(0);
+    expect(created.out).toMatch(/unattended wake\s+on/);
+    expect(api.calls.find((call) => call.path === 'sandboxes')?.body).toEqual({
+      name: 'pr-bot',
+      driveId: DRIVE_ID,
+      keyMode: 'unattended_bundle',
+      unattendedDriveKey: KEY,
+    });
+
+    const toggle = `sandboxes/${SANDBOX_ID}/unattended`;
+    const off = await runCli(['unattended', 'pr-bot', 'off'], api);
+    expect(off.out).toContain('The stored drive key was deleted');
+    expect(api.calls.at(-1)).toEqual({ method: 'DELETE', path: toggle });
+    const on = await runCli(['unattended', 'pr-bot', 'on', '--json'], api);
+    expect(JSON.parse(on.out)).toMatchObject({ sandbox: { keyMode: 'unattended_bundle' } });
+    expect(on.out + on.err).not.toContain(KEY);
+    expect(api.calls.at(-1)).toEqual({ method: 'POST', path: toggle, body: { driveKey: KEY } });
   });
 
   it('explains 402, 403, 409 and 429 without waiting', async () => {

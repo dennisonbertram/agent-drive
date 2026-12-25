@@ -191,9 +191,10 @@ agent-drive sandbox exec pr-bot -- 'git clone https://github.com/acme/app && cd 
 agent-drive sandbox rm pr-bot --json
 ```
 
-- `sandbox create NAME [--drive ID | --new-drive] [--write-path PATH | --read-only] [--ttl 30m|2h|SECONDS] [--idle-timeout SECONDS] [--json]`; always set `--ttl` (`--json` requires it) so a forgotten sandbox is deleted.
+- `sandbox create NAME [--drive ID | --new-drive] [--write-path PATH | --read-only] [--ttl 30m|2h|SECONDS] [--idle-timeout SECONDS] [--unattended] [--json]`; always set `--ttl` (`--json` requires it) so a forgotten sandbox is deleted.
 - `sandbox exec NAME [--timeout SECONDS] [--json] -- COMMAND` exits with the command's exit code (124 on timeout; default 300 seconds, at most 900). It has no stdin. `sandbox shell NAME` is for a person at a terminal.
 - `sandbox ls`, `sandbox status NAME [--redact]`, `sandbox stop NAME`, `sandbox wake NAME`, `sandbox revoke NAME`, `sandbox rm NAME [--force]`. If `rm` reports unsaved files, let them finish uploading; use `--force` only when the user accepts losing them.
+- `sandbox unattended NAME on|off` lets a sandbox wake with no client that has the drive key. `on` stores the drive key with the service, encrypted with AWS KMS, so use it or `--unattended` only when the user asks.
 - On `402`, `403` or `429`, report the printed next step to the user instead of retrying.
 
 ### Live Instabox workspaces

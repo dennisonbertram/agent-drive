@@ -3,6 +3,7 @@ import {
   type CreateSandboxSpec,
   type SandboxProvider,
   type SandboxRef,
+  type StartOptions,
 } from './provider';
 
 const FLY_API = 'https://api.machines.dev/v1';
@@ -63,6 +64,7 @@ export class FlyMachinesProvider implements SandboxProvider {
     if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(spec.sandboxId))
       throw new Error('The sandbox ID must be a UUID.');
     if (!spec.bootToken) throw new Error('A boot token is required.');
+    if (!spec.replayState) throw new Error('A replay state is required.');
     const name = sandboxAppName(spec.sandboxId);
     await this.request('create app', 'POST', '/apps', {
       name,
@@ -111,6 +113,7 @@ export class FlyMachinesProvider implements SandboxProvider {
             env: {
               SANDBOX_ID: spec.sandboxId,
               BOOT_TOKEN: spec.bootToken,
+              REPLAY_STATE: spec.replayState,
               API_ORIGIN: spec.apiOrigin,
               IDLE_TIMEOUT_SEC: String(spec.idleTimeoutSec ?? DEFAULT_IDLE_TIMEOUT_SEC),
             },
@@ -145,14 +148,22 @@ export class FlyMachinesProvider implements SandboxProvider {
     }
   }
 
-  async start(ref: SandboxRef, opts: { bootToken?: string } = {}) {
+  async start(ref: SandboxRef, opts: StartOptions = {}) {
     const path = machinePath(ref);
-    if (opts.bootToken !== undefined) {
-      if (!opts.bootToken) throw new Error('The boot token is empty.');
+    if (opts.bootToken !== undefined || opts.replayState !== undefined) {
+      if (opts.bootToken === '') throw new Error('The boot token is empty.');
+      if (opts.replayState === '') throw new Error('The replay state is empty.');
       const { config } = await this.request<FlyMachine>('get machine', 'GET', path);
-      // An update replaces the whole config, so send back everything but the old token.
+      // An update replaces the whole config, so send back everything but the old values.
       await this.request('update machine', 'POST', path, {
-        config: { ...config, env: { ...config.env, BOOT_TOKEN: opts.bootToken } },
+        config: {
+          ...config,
+          env: {
+            ...config.env,
+            ...(opts.bootToken === undefined ? {} : { BOOT_TOKEN: opts.bootToken }),
+            ...(opts.replayState === undefined ? {} : { REPLAY_STATE: opts.replayState }),
+          },
+        },
         skip_launch: true,
       });
       // Fly refuses to start a machine whose update has not finished.

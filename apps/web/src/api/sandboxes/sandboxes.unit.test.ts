@@ -84,7 +84,7 @@ describe('sandboxEndpoint', () => {
     ])
       await expect(call(auth, body)).rejects.toMatchObject({ code: 'permission_denied' });
   });
-  it('refuses unknown fields, both drive options, and the unattended mode', async () => {
+  it('refuses unknown fields, both drive options, and unattended mode without a key', async () => {
     const manage = { scopes: ['manage'] };
     for (const change of [{ extra: 1 }, { newDrive: {} }, { keyMode: 'unattended_bundle' }])
       await expect(call(manage, { ...body, ...change })).rejects.toMatchObject({ status: 400 });

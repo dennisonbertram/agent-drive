@@ -111,6 +111,7 @@ Drive commands accept an optional `--drive ID`. If you leave it out, the CLI use
 | `sandbox exec`        | Run a command in a cloud sandbox.                            | [Cloud sandboxes](#cloud-sandboxes)                          |
 | `sandbox shell`       | Open a terminal in a cloud sandbox.                          | [Cloud sandboxes](#cloud-sandboxes)                          |
 | `sandbox wake`        | Start a stopped cloud sandbox.                               | [Cloud sandboxes](#cloud-sandboxes)                          |
+| `sandbox unattended`  | Turn unattended wake on or off for a cloud sandbox.          | [Unattended wake](#unattended-wake)                          |
 | `sandbox stop`        | Save files and stop a cloud sandbox.                         | [Cloud sandboxes](#cloud-sandboxes)                          |
 | `sandbox revoke`      | End a cloud sandbox's drive access.                          | [Cloud sandboxes](#cloud-sandboxes)                          |
 | `sandbox rm`          | Delete a cloud sandbox and keep its drive.                   | [Cloud sandboxes](#cloud-sandboxes)                          |
@@ -408,10 +409,10 @@ Sandboxes need a Developer or Team plan, and an API key with the `delegate` or `
 ### Create a sandbox
 
 ```sh
-agent-drive sandbox create NAME [--drive ID | --new-drive] [--write-path PATH | --read-only] [--ttl DURATION] [--idle-timeout SECONDS] [--json]
+agent-drive sandbox create NAME [--drive ID | --new-drive] [--write-path PATH | --read-only] [--ttl DURATION] [--idle-timeout SECONDS] [--unattended] [--json]
 ```
 
-The command waits until the drive is mounted. This machine seals the drive key to a key pair that exists only in the new sandbox's memory, so the service never sees the drive key. If this machine has no key for the drive, nothing is created.
+The command waits until the drive is mounted. This machine seals the drive key to a key pair that exists only in the new sandbox's memory, so the service sees the drive key only if you pass `--unattended`. If this machine has no key for the drive, nothing is created.
 
 | Option                   | Meaning                                                                                                           |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------- |
@@ -421,6 +422,7 @@ The command waits until the drive is mounted. This machine seals the drive key t
 | `--read-only`            | Mount the drive without write access.                                                                             |
 | `--ttl DURATION`         | Delete the sandbox after `30m`, `2h` or a number of seconds, from 60 seconds to 24 hours. Required with `--json`. |
 | `--idle-timeout SECONDS` | Stop after this long without a shell or command, from 300 to 3600. The default is 1800.                           |
+| `--unattended`           | Let the sandbox wake with no client online. See [Unattended wake](#unattended-wake).                              |
 
 `--new-drive` seals the new drive's key to your account key, so your passphrase opens the drive in the console. Verify the account key once with `account seal --fingerprint`, or set `AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT` (see [Account](#account)).
 
@@ -437,6 +439,13 @@ The command waits until the drive is mounted. This machine seals the drive key t
 - `sandbox revoke NAME` ends the sandbox's API access at once, then stops it. It cannot be woken again. The sandbox held the drive key while it ran, so if someone else controlled it, move the files to a new drive.
 - `sandbox rm NAME` deletes the sandbox and keeps the drive. If files are not saved to the drive yet, it lists them and refuses; `--force` discards them.
 - `sandbox ls` lists sandboxes and the hours used this month. `sandbox status NAME` shows one in detail. `sandbox status NAME --redact` leaves out IDs, drive names, paths, tokens and URLs, so you can paste it into a support ticket.
+
+### Unattended wake
+
+Normally a machine that has the drive key unlocks the sandbox at each boot. With unattended wake on, any client that may use the sandbox can wake it, even without the drive key.
+
+- `sandbox unattended NAME on` sends the drive key to the service, which stores it encrypted with AWS KMS. At each boot the service decrypts it in memory and seals it to the new machine. The key is never stored on the machine or in its settings.
+- `sandbox unattended NAME off` deletes the stored key. Revoking or deleting the sandbox does too.
 
 In CI, use `--json` with `--ttl`, so a sandbox is deleted even if the job stops early:
 

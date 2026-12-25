@@ -90,6 +90,7 @@ export async function fakeSandboxApi(options: {
         drive: newDrive
           ? { id: newDrive.driveId, name: newDrive.name }
           : { id: body!.driveId as string, name: 'Private plans' },
+        ...(body!.keyMode ? { keyMode: body!.keyMode as string } : {}),
       });
       return json({ sandbox: start() }, 201);
     }
@@ -102,6 +103,10 @@ export async function fakeSandboxApi(options: {
       if (sandbox.status === 'starting')
         sandbox = { ...sandbox, status: 'awaiting_seal', bootPublicKey: boot.publicKey };
       return json({ sandbox, usage });
+    }
+    if (method === 'DELETE' && path.endsWith('/unattended')) {
+      sandbox = { ...sandbox, keyMode: 'ephemeral_seal' };
+      return json({ sandbox });
     }
     if (method === 'DELETE') {
       if (sandbox.pendingUploads && !path.endsWith('force=true'))
@@ -124,8 +129,15 @@ export async function fakeSandboxApi(options: {
         sandbox = { ...rest, status: 'running', mountHealth: 'mounted' };
         return reply;
       }
-      case 'wake':
-        return json({ sandbox: start() }, 202);
+      case 'unattended':
+        sandbox = { ...sandbox, keyMode: 'unattended_bundle' };
+        return json({ sandbox });
+      case 'wake': {
+        const reply = json({ sandbox: start() }, 202);
+        // The service seals the stored key itself, so the next poll finds it running.
+        if (body?.unattended) sandbox = { ...sandbox, status: 'running', mountHealth: 'mounted' };
+        return reply;
+      }
       case 'stop':
         sandbox = { ...sandbox, status: 'stopping' };
         return json({ sandbox }, 202);

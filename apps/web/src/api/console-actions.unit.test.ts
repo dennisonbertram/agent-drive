@@ -25,6 +25,7 @@ const thirds = [
   'connect',
   'stop',
   'wake',
+  'unattended',
   'approve',
   'deny',
   'revoke',

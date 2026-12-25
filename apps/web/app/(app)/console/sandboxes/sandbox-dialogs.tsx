@@ -100,17 +100,31 @@ export function DeleteDialog({
     pendingUploads: refused?.pendingUploads ?? sandbox.pendingUploads,
     conflicts: refused?.conflicts ?? sandbox.conflicts,
   };
-  const blocked = hasUnsavedWork(unsaved);
+  const known = hasUnsavedWork(unsaved);
+  // It can also have stopped without a last report, and then there is nothing to count.
+  const blocked = known || refused !== null || sandbox.errorCode === 'unsaved_uploads';
   return (
     <Dialog title={`Delete ${sandbox.name}?`} className="sbx-dialog" onClose={onClose}>
       <div className="sbx-form">
         {blocked ? (
           <div className="sbx-scope is-danger" role="alert">
             <p>
-              <strong>Not deleted: this sandbox has unsaved work.</strong> {unsaved.pendingUploads}{' '}
-              pending {unsaved.pendingUploads === 1 ? 'upload' : 'uploads'} and{' '}
-              {unsaved.conflicts.length} {unsaved.conflicts.length === 1 ? 'conflict' : 'conflicts'}
-              . Deleting now discards those files.
+              {known ? (
+                <>
+                  <strong>Not deleted: this sandbox has unsaved work.</strong>{' '}
+                  {unsaved.pendingUploads} pending{' '}
+                  {unsaved.pendingUploads === 1 ? 'upload' : 'uploads'} and{' '}
+                  {unsaved.conflicts.length}{' '}
+                  {unsaved.conflicts.length === 1 ? 'conflict' : 'conflicts'}. Deleting now discards
+                  those files.
+                </>
+              ) : (
+                <>
+                  <strong>Not deleted: this sandbox may have unsaved work.</strong> It stopped
+                  before it confirmed that every file was uploaded. Wake it to save them, or delete
+                  it now to discard them.
+                </>
+              )}
             </p>
             {unsaved.conflicts.length > 0 && (
               <ul className="sbx-paths">

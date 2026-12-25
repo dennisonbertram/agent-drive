@@ -42,6 +42,7 @@ describe('sandbox plan gate', () => {
         image: 'image',
         size: 'shared-2x-4g',
         bootToken: 'token',
+        replayState: 'replay-state',
         apiOrigin: 'https://agentdrive.xyz',
       });
     };
