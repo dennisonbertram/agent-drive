@@ -6,11 +6,14 @@ use fuser::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::{BufRead, Write},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock, TryLockError},
     time::{Duration, Instant, UNIX_EPOCH},
 };
+
+mod status;
+pub use status::{MountStatus, StatusSocketFile, bind_status_socket, serve_status};
 
 const TTL: Duration = Duration::from_secs(1);
 pub const MAX_READ: usize = 1024 * 1024;
@@ -961,6 +964,12 @@ struct State {
     /// a publish with an unknown outcome. Inode attribute reads refresh
     /// them from a listing (or fail) instead of serving the cache.
     unsettled: HashSet<u64>,
+    /// Paths whose staged edits were retained locally instead of being
+    /// uploaded; the value says whether a remote change caused it (a
+    /// conflict). Retained journals are only recovered by the next mount, so
+    /// an entry outlives its handle and goes away only when a retry on that
+    /// handle publishes the edits or the staged file is replaced or deleted.
+    unsaved: BTreeMap<String, bool>,
     directory_handles: HashMap<u64, DirectoryHandleState>,
     lookup_refs: HashMap<u64, u64>,
     next_handle: u64,
@@ -982,17 +991,35 @@ impl MountActivity {
 pub struct DriveFs<R: BufRead + Send, W: Write + Send> {
     bridge: Arc<Mutex<Bridge<R, W>>>,
     state: Arc<RwLock<State>>,
-    list_lock: Mutex<()>,
+    list_lock: Arc<Mutex<()>>,
     /// Per-file-handle locks serializing every kernel operation on a file
     /// handle, so an `ackWrite` can never overtake the write it confirms
     /// and no flush or release can act between a mutation and its
     /// disposition. Entries are created by `reserve_file_handle` and
     /// dropped with their handle in `remove_handle`.
-    ack_locks: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
-    capabilities: MountCapabilities,
+    ack_locks: Arc<Mutex<HashMap<u64, Arc<Mutex<()>>>>>,
+    capabilities: Arc<MountCapabilities>,
     read_write: bool,
+    allow_other: bool,
     uid: u32,
     gid: u32,
+}
+/// A second handle on the same mount: every field is shared or constant.
+/// Written out because a derive would require `R: Clone` and `W: Clone`.
+impl<R: BufRead + Send, W: Write + Send> Clone for DriveFs<R, W> {
+    fn clone(&self) -> Self {
+        Self {
+            bridge: self.bridge.clone(),
+            state: self.state.clone(),
+            list_lock: self.list_lock.clone(),
+            ack_locks: self.ack_locks.clone(),
+            capabilities: self.capabilities.clone(),
+            read_write: self.read_write,
+            allow_other: self.allow_other,
+            uid: self.uid,
+            gid: self.gid,
+        }
+    }
 }
 impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     pub fn mount_activity(&self) -> MountActivity {
@@ -1044,17 +1071,93 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 handles: HashMap::new(),
                 committed_attrs: HashMap::new(),
                 unsettled: HashSet::new(),
+                unsaved: BTreeMap::new(),
                 directory_handles: HashMap::new(),
                 lookup_refs: HashMap::new(),
                 next_handle: 1,
             })),
-            list_lock: Mutex::new(()),
-            ack_locks: Mutex::new(HashMap::new()),
-            capabilities,
+            list_lock: Arc::new(Mutex::new(())),
+            ack_locks: Arc::new(Mutex::new(HashMap::new())),
+            capabilities: Arc::new(capabilities),
             read_write,
+            allow_other: false,
             uid,
             gid,
         }
+    }
+    /// For a mount made with `allow_other`: the kernel then forwards requests
+    /// from every user, so this filesystem limits them to root and the owner.
+    pub fn with_allow_other(mut self, allow_other: bool) -> Self {
+        self.allow_other = allow_other;
+        self
+    }
+    /// Whether a request from `uid` may proceed. Without `allow_other` the
+    /// kernel and fuser already limit requests to the mounting user. A request
+    /// without a uid is refused. Operations on an already open handle (read,
+    /// write, flush, release) skip this check, as fuser's own does: access was
+    /// decided at open, and the kernel may send them from another process.
+    fn access_allowed(&self, uid: Option<u32>) -> bool {
+        !self.allow_other || uid.is_some_and(|uid| uid == 0 || uid == self.uid)
+    }
+    /// Current upload state. Never waits for a bridge request in progress.
+    pub fn status(&self) -> MountStatus {
+        let degraded = match self.bridge.try_lock() {
+            Ok(bridge) => bridge.poisoned,
+            Err(TryLockError::WouldBlock) => false,
+            Err(TryLockError::Poisoned(_)) => true,
+        };
+        let state = self.state.read().unwrap();
+        let is_conflict = |path: &str| state.unsaved.get(path) == Some(&true);
+        let pending: HashSet<&str> = state
+            .handles
+            .values()
+            .filter(|handle| handle.staged.as_ref().is_some_and(|stage| stage.dirty))
+            .map(|handle| handle.node.path.as_str())
+            .chain(state.unsaved.keys().map(String::as_str))
+            .filter(|path| !is_conflict(path))
+            .collect();
+        MountStatus {
+            mount_health: if degraded { "degraded" } else { "mounted" },
+            pending_uploads: pending.len(),
+            conflicts: state
+                .unsaved
+                .iter()
+                .filter(|(_, conflict)| **conflict)
+                .map(|(path, _)| path.clone())
+                .collect(),
+        }
+    }
+    /// Publish every open staged file, as an fsync of each would, waiting for
+    /// writes in progress. Failures stay visible in the returned status.
+    pub fn flush_all(&self) -> MountStatus {
+        let staged: Vec<u64> = self
+            .state
+            .read()
+            .unwrap()
+            .handles
+            .iter()
+            .filter(|(_, handle)| handle.staged.is_some())
+            .map(|(fh, _)| *fh)
+            .collect();
+        for fh in staged {
+            let _ = self.flush_handle(fh);
+        }
+        self.status()
+    }
+    /// Remember that `fh`'s staged edits stay local for now.
+    fn record_unsaved(&self, fh: u64, conflict: bool) {
+        let mut guard = self.state.write().unwrap();
+        let state = &mut *guard;
+        if let Some(handle) = state.handles.get(&fh) {
+            *state
+                .unsaved
+                .entry(handle.node.path.clone())
+                .or_insert(false) |= conflict;
+        }
+    }
+    /// The bridge reports a changed remote version as ESTALE.
+    fn is_conflict(error: &MountError) -> bool {
+        matches!(error, MountError::Remote { errno, .. } if errno == "ESTALE")
     }
     /// Test seam for handles registered directly in `state.handles`:
     /// production lock entries are created only by `reserve_file_handle`.
@@ -2583,11 +2686,13 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 state.paths.insert(updated.1.path.clone(), updated.1.ino);
                 state.committed_attrs.insert(fh, updated.1.clone());
                 state.unsettled.remove(&updated.1.ino);
+                state.unsaved.remove(&updated.1.path);
                 state.nodes.insert(updated.1.ino, updated.1);
                 Ok(())
             }
             Err(error) => {
                 self.update_recovery_path(fh, &error);
+                self.record_unsaved(fh, Self::is_conflict(&error));
                 let refused = Self::publish_refused(&error);
                 Err(PublishFailure {
                     errno: Self::errno(error),
@@ -2712,11 +2817,14 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             .handles
             .get(&fh)
             .and_then(|handle| handle.staged.as_ref())
-            .map(|stage| (stage.handle_id.clone(), stage.recovery_path.clone()));
+            .map(|stage| (stage.handle_id.clone(), stage.recovery_path.clone(), stage.dirty));
         // A recovery path reported by an earlier failed staged mutation must
         // survive cleanup even when the close itself reports none.
         let mut recovery_path = staged.as_ref().and_then(|stage| stage.1.clone());
-        if let Some((handle_id, _)) = staged {
+        if let Some((handle_id, _, dirty)) = staged {
+            // Only a clean close that reports no recovery file proves that
+            // no edits were left behind.
+            let mut retained = true;
             if self.capabilities.supports("closeWrite") {
                 let closed = self
                     .bridge
@@ -2725,6 +2833,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     .close_write(&handle_id, automatic_recovery);
                 match closed {
                     Ok(path) => {
+                        retained = dirty || path.is_some();
                         if path.is_some() {
                             recovery_path = path;
                         }
@@ -2752,6 +2861,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     "agent-drive-mount: staged write {} cannot be closed without flushing; leaving it for mount recovery",
                     diagnostic_text(&handle_id)
                 );
+            }
+            if retained {
+                self.record_unsaved(fh, false);
             }
         }
         if publish_refused {
@@ -2789,6 +2901,28 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     }
                     _ => self.unsettle_handle_view(fh),
                 }
+            }
+            match &released {
+                // The retry published what the flush could not.
+                Ok(()) if flush_failure.is_some() => {
+                    let mut state = self.state.write().unwrap();
+                    if let Some(handle) = handle.as_ref() {
+                        state.unsaved.remove(&handle.node.path);
+                    }
+                }
+                Err(error)
+                    if flush_failure.is_some()
+                        || matches!(
+                            error,
+                            MountError::Remote {
+                                recovery_path: Some(_),
+                                ..
+                            }
+                        ) =>
+                {
+                    self.record_unsaved(fh, Self::is_conflict(error))
+                }
+                _ => {}
             }
             if let Err(error) = released {
                 self.update_recovery_path(fh, &error);
@@ -3372,7 +3506,11 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         let _ = config.set_max_readahead(self.read_chunk_size() as u32);
         Ok(())
     }
-    fn lookup(&self, _req: &Request, parent: INodeNo, name: &std::ffi::OsStr, reply: ReplyEntry) {
+    fn lookup(&self, req: &Request, parent: INodeNo, name: &std::ffi::OsStr, reply: ReplyEntry) {
+        if !self.access_allowed(req.uid()) {
+            reply.error(Errno::EACCES);
+            return;
+        }
         let Some(parent_node) = self.node(parent.0) else {
             reply.error(Errno::ENOENT);
             return;
@@ -3424,13 +3562,21 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             Err(e) => reply.error(Errno::from_i32(e)),
         }
     }
-    fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+    fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        if !self.access_allowed(req.uid()) {
+            reply.error(Errno::EACCES);
+            return;
+        }
         match self.attributes_for(ino.0, fh.map(|handle| handle.0)) {
             Ok(node) => reply.attr(&TTL, &self.attr(&node)),
             Err(error) => reply.error(Errno::from_i32(error)),
         }
     }
-    fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+    fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        if !self.access_allowed(req.uid()) {
+            reply.error(Errno::EACCES);
+            return;
+        }
         let Some(node) = self.node(ino.0) else {
             reply.error(Errno::ENOENT);
             return;
@@ -3547,12 +3693,16 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
     }
     fn open(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         flags: OpenFlags,
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
+        if !self.access_allowed(req.uid()) {
+            reply.error(Errno::EACCES);
+            return;
+        }
         let Some(node) = self.node(ino.0) else {
             reply.error(Errno::ENOENT);
             return;
@@ -3629,6 +3779,10 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         owner: Owner,
         reply: ReplyCreate,
     ) {
+        if !self.access_allowed(req.uid()) {
+            reply.error(Errno::EACCES);
+            return;
+        }
         if !self.read_write || !self.capabilities.supports("openWrite") {
             reply.error(Errno::EROFS);
             return;
@@ -3663,8 +3817,8 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             read_only: false,
             observed_at: Instant::now(),
             mode: (mode & !umask & 0o777) as u16,
-            uid: owner.uid,
-            gid: owner.gid,
+            uid: self.uid,
+            gid: self.gid,
         };
         let mut reply = Some(reply);
         let result = self.create_file(&parent_node.path, template, flags, |node, fh| {
@@ -3749,7 +3903,7 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
     }
     fn setattr(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         mode: Option<u32>,
         uid: Option<u32>,
@@ -3766,6 +3920,10 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
+        if !self.access_allowed(req.uid()) {
+            reply.error(Errno::EACCES);
+            return;
+        }
         if mode.is_some() || uid.is_some() || gid.is_some() {
             reply.error(Errno::EPERM);
             return;
@@ -3803,6 +3961,10 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         owner: Owner,
         reply: ReplyEntry,
     ) {
+        if !self.access_allowed(req.uid()) {
+            reply.error(Errno::EACCES);
+            return;
+        }
         if !self.read_write || !self.capabilities.write {
             reply.error(Errno::EROFS);
             return;
@@ -3857,14 +4019,18 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             read_only: false,
             observed_at: Instant::now(),
             mode: (mode & !umask & 0o777) as u16,
-            uid: owner.uid,
-            gid: owner.gid,
+            uid: self.uid,
+            gid: self.gid,
         });
         self.refresh_parent(&path);
         self.note_lookup(node.ino);
         reply.entry(&TTL, &self.attr(&node), Generation(0));
     }
-    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &std::ffi::OsStr, reply: ReplyEmpty) {
+    fn rmdir(&self, req: &Request, parent: INodeNo, name: &std::ffi::OsStr, reply: ReplyEmpty) {
+        if !self.access_allowed(req.uid()) {
+            reply.error(Errno::EACCES);
+            return;
+        }
         if !self.read_write {
             reply.error(Errno::EROFS);
             return;
@@ -3912,7 +4078,11 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             Err(error) => reply.error(Errno::from_i32(Self::errno(error))),
         }
     }
-    fn unlink(&self, _req: &Request, parent: INodeNo, name: &std::ffi::OsStr, reply: ReplyEmpty) {
+    fn unlink(&self, req: &Request, parent: INodeNo, name: &std::ffi::OsStr, reply: ReplyEmpty) {
+        if !self.access_allowed(req.uid()) {
+            reply.error(Errno::EACCES);
+            return;
+        }
         if !self.read_write {
             reply.error(Errno::EROFS);
             return;
@@ -3962,7 +4132,9 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         match self.bridge.lock().unwrap().unlink(&path, &version_id) {
             Ok(()) => {
                 if let Some(stage_id) = version_id.strip_prefix("staged:") {
-                    for handle in self.state.write().unwrap().handles.values_mut() {
+                    let mut state = self.state.write().unwrap();
+                    state.unsaved.remove(&path);
+                    for handle in state.handles.values_mut() {
                         if let Some(stage) = handle
                             .staged
                             .as_mut()
@@ -3980,7 +4152,7 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
     }
     fn rename(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &std::ffi::OsStr,
         newparent: INodeNo,
@@ -3989,6 +4161,10 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
+        if !self.access_allowed(req.uid()) {
+            reply.error(Errno::EACCES);
+            return;
+        }
         if !self.read_write || !self.capabilities.supports("rename") {
             reply.error(Errno::EROFS);
             return;
@@ -4117,6 +4293,12 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         {
             let mut state = self.state.write().unwrap();
             state.paths.remove(&source_path);
+            if source_stage_id.is_some() {
+                state.unsaved.remove(&source_path);
+            }
+            if destination_stage_id.is_some() {
+                state.unsaved.remove(&destination_path);
+            }
             if destination_ino.is_some() {
                 state.paths.remove(&destination_path);
             }
@@ -4208,6 +4390,8 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
     }
 }
 
+/// `uid` is the mounting user, not the configured owner: a mountpoint another
+/// user controls could be swapped while root mounts it.
 pub fn check_mountpoint(path: &std::path::Path, uid: u32) -> std::io::Result<std::path::PathBuf> {
     use std::os::unix::fs::MetadataExt;
     if !path.is_absolute() {
@@ -9970,5 +10154,83 @@ mod tests {
             Arc::ptr_eq(&locks[&next], &live_lock),
             "stale calls must not replace the live handle's lock"
         );
+    }
+
+    fn status_fs(responses: &str) -> DriveFs<BufReader<std::io::Cursor<Vec<u8>>>, Vec<u8>> {
+        DriveFs::with_capabilities(
+            Bridge::new(
+                BufReader::new(std::io::Cursor::new(responses.as_bytes().to_vec())),
+                Vec::new(),
+            ),
+            1000,
+            1000,
+            write_capabilities(MAX_WRITE, &["openWrite", "write", "flush", "release", "closeWrite"]),
+            true,
+        )
+    }
+
+    #[test]
+    fn allow_other_admits_only_root_and_the_configured_owner() {
+        let fs = status_fs("").with_allow_other(true);
+        assert!(fs.access_allowed(Some(1000)));
+        assert!(fs.access_allowed(Some(0)));
+        assert!(!fs.access_allowed(Some(1001)));
+        assert!(!fs.access_allowed(Some(65534)));
+        assert!(!fs.access_allowed(None));
+        let root = fs.attr(&fs.node(ROOT_INO).unwrap());
+        assert_eq!((root.uid, root.gid, root.perm), (1000, 1000, 0o700));
+        // Without allow_other the kernel and fuser enforce the mounting user.
+        assert!(status_fs("").access_allowed(Some(0)));
+    }
+
+    #[test]
+    fn flush_all_publishes_staged_files_and_reports_conflicts() {
+        let fs = status_fs(concat!(
+            "{\"id\":1,\"ok\":true,\"version\":{\"id\":\"v2\",\"path\":\"/staged-target\"}}\n",
+            "{\"id\":2,\"ok\":false,\"errno\":\"ESTALE\"}\n",
+            "{\"id\":3,\"ok\":false,\"errno\":\"ESTALE\"}\n",
+            "{\"id\":4,\"ok\":false,\"errno\":\"ESTALE\"}\n",
+        ));
+        insert_staged_handle(&fs, 1, "stage-1");
+        fs.ack_lock(1);
+        assert_eq!(fs.status().pending_uploads, 1);
+        let flushed = fs.flush_all();
+        assert_eq!((flushed.pending_uploads, flushed.conflicts.len()), (0, 0));
+
+        fs.state.write().unwrap().handles.get_mut(&1).unwrap().staged.as_mut().unwrap().dirty = true;
+        let conflicted = fs.flush_all();
+        assert_eq!(conflicted.pending_uploads, 0);
+        assert_eq!(conflicted.conflicts, ["/staged-target"]);
+        // The conflict is still reported after the file is closed.
+        assert!(fs.release_handle(1).is_err());
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert_eq!(fs.status().conflicts, ["/staged-target"]);
+    }
+
+    #[test]
+    fn a_failed_upload_stays_pending_after_close_until_a_retry_publishes_it() {
+        for (release, pending) in [
+            ("{\"id\":2,\"ok\":false,\"errno\":\"EDQUOT\"}\n", 1),
+            ("{\"id\":2,\"ok\":true}\n", 0),
+        ] {
+            let fs = status_fs(&format!(
+                "{{\"id\":1,\"ok\":false,\"errno\":\"EDQUOT\"}}\n{release}"
+            ));
+            insert_staged_handle(&fs, 1, "stage-1");
+            fs.ack_lock(1);
+            assert_eq!(fs.release_handle(1), Err(libc::EDQUOT));
+            let status = fs.status();
+            assert_eq!((status.pending_uploads, status.conflicts.len()), (pending, 0));
+        }
+    }
+
+    #[test]
+    fn status_reports_a_degraded_bridge_and_does_not_wait_for_a_busy_one() {
+        let fs = status_fs("");
+        let busy = fs.bridge.lock().unwrap();
+        assert_eq!(fs.status().mount_health, "mounted");
+        drop(busy);
+        fs.bridge.lock().unwrap().poisoned = true;
+        assert_eq!(fs.status().mount_health, "degraded");
     }
 }

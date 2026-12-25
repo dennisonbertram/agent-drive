@@ -1,6 +1,10 @@
-use agent_drive_mount::{Bridge, DriveFs, check_mountpoint, diagnostic_text};
-use fuser::{Config, MountOption};
+use agent_drive_mount::{
+    Bridge, DriveFs, StatusSocketFile, bind_status_socket, check_mountpoint, diagnostic_text,
+    serve_status,
+};
+use fuser::{Config, MountOption, SessionACL};
 use std::{
+    ffi::OsString,
     io::{BufReader, BufWriter},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -17,6 +21,49 @@ static OWNED_MOUNT_UNMOUNTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn record_shutdown_signal(signal: libc::c_int) {
     SHUTDOWN_SIGNAL.store(signal, Ordering::Relaxed);
+}
+
+const USAGE: &str = "usage: agent-drive-mount <mountpoint> [--read-write] [--allow-other] [--uid <uid>] [--gid <gid>] [--status-socket <path>]";
+
+#[derive(Debug, Default, PartialEq)]
+struct Options {
+    mountpoint: PathBuf,
+    read_write: bool,
+    /// Let root and the owner use the mount, not only the mounting user.
+    allow_other: bool,
+    /// Owner reported on every inode; defaults to the mounting user.
+    uid: Option<u32>,
+    gid: Option<u32>,
+    status_socket: Option<PathBuf>,
+}
+
+fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<Options, &'static str> {
+    // u32::MAX is the kernel's "no id" value, never a real owner.
+    fn id(value: Option<OsString>) -> Result<Option<u32>, &'static str> {
+        value
+            .and_then(|value| value.to_str()?.parse().ok())
+            .filter(|id| *id != u32::MAX)
+            .map(Some)
+            .ok_or(USAGE)
+    }
+    let mut args = args.into_iter();
+    let mut options = Options {
+        mountpoint: args.next().ok_or(USAGE)?.into(),
+        ..Options::default()
+    };
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--read-write") if !options.read_write => options.read_write = true,
+            Some("--allow-other") if !options.allow_other => options.allow_other = true,
+            Some("--uid") if options.uid.is_none() => options.uid = id(args.next())?,
+            Some("--gid") if options.gid.is_none() => options.gid = id(args.next())?,
+            Some("--status-socket") if options.status_socket.is_none() => {
+                options.status_socket = Some(args.next().ok_or(USAGE)?.into());
+            }
+            _ => return Err(USAGE),
+        }
+    }
+    Ok(options)
 }
 
 fn main() {
@@ -39,20 +86,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     #[cfg(not(target_os = "linux"))]
     let parent_pid = 0;
-    let mut args = std::env::args_os().skip(1);
-    let mount_arg = args.next().ok_or("usage: agent-drive-mount <mountpoint>")?;
-    let mut read_write = false;
-    for arg in args {
-        if arg == "--read-write" && !read_write {
-            read_write = true;
-        } else {
-            return Err("usage: agent-drive-mount <mountpoint> [--read-write]".into());
-        }
+    let options = parse_options(std::env::args_os().skip(1))?;
+    let read_write = options.read_write;
+    let mounting_uid = unsafe { libc::geteuid() };
+    let owner_uid = options.uid.unwrap_or(mounting_uid);
+    let owner_gid = options.gid.unwrap_or_else(|| unsafe { libc::getegid() });
+    let mountpoint = check_mountpoint(&options.mountpoint, mounting_uid)?;
+    if options
+        .status_socket
+        .as_ref()
+        .is_some_and(|socket| socket.starts_with(&mountpoint))
+    {
+        return Err("the status socket must be outside the mountpoint".into());
     }
-    let mountpoint = PathBuf::from(mount_arg);
-    let uid = unsafe { libc::geteuid() };
-    let gid = unsafe { libc::getegid() };
-    let mountpoint = check_mountpoint(&mountpoint, uid)?;
     let mut bridge = Bridge::new(
         BufReader::new(std::io::stdin()),
         BufWriter::new(std::io::stdout()),
@@ -74,7 +120,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("the drive key does not allow the required write operations".into());
     }
-    let fs = DriveFs::with_capabilities(bridge, uid, gid, capabilities, read_write);
+    let fs = DriveFs::with_capabilities(bridge, owner_uid, owner_gid, capabilities, read_write)
+        .with_allow_other(options.allow_other);
     let activity = fs.mount_activity();
     let mut config = Config::default();
     config.mount_options = vec![MountOption::FSName("agent-drive".into())];
@@ -87,19 +134,45 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         MountOption::NoExec,
         MountOption::DefaultPermissions,
     ]);
+    if options.allow_other {
+        config.acl = SessionACL::All;
+    }
     install_shutdown_handlers()?;
+    // Bound before mounting so a bad path fails with nothing mounted; clients
+    // are answered once the mount exists.
+    let (status_listener, status_file) = match options.status_socket.as_deref() {
+        Some(path) => {
+            // No other thread runs yet, so the process-wide umask is safe to
+            // change; the socket is never reachable by another user.
+            let umask = unsafe { libc::umask(0o177) };
+            let bound = bind_status_socket(path);
+            unsafe { libc::umask(umask) };
+            let (listener, file) = bound?;
+            (Some(listener), Some(Arc::new(file)))
+        }
+        None => (None, None),
+    };
+    let status_fs = fs.clone();
     let session = fuser::Session::new(fs, &mountpoint, &config)?;
     let mount_id = owned_mount_id(&mountpoint)?;
+    if let Some(listener) = status_listener {
+        serve_status(listener, status_fs)?;
+    }
     let finished = Arc::new(AtomicBool::new(false));
     let watcher_finished = finished.clone();
     let watcher_mountpoint = mountpoint.clone();
     let watcher_parent_pid = parent_pid;
+    let watcher_status_file = status_file.clone();
     let watcher = thread::Builder::new()
         .name("agent-drive-unmount".into())
         .spawn(move || {
             while !watcher_finished.load(Ordering::Acquire) {
                 if bridge_parent_exited(watcher_parent_pid) {
-                    exit_after_parent_exit(&watcher_mountpoint, mount_id);
+                    exit_after_parent_exit(
+                        &watcher_mountpoint,
+                        mount_id,
+                        watcher_status_file.as_deref(),
+                    );
                 }
                 if SHUTDOWN_SIGNAL.load(Ordering::Acquire) != 0 {
                     let (open_files, open_directories) = activity.open_handle_counts();
@@ -110,7 +183,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     while !activity.is_idle() && !watcher_finished.load(Ordering::Acquire) {
                         if bridge_parent_exited(watcher_parent_pid) {
-                            exit_after_parent_exit(&watcher_mountpoint, mount_id);
+                            exit_after_parent_exit(
+                                &watcher_mountpoint,
+                                mount_id,
+                                watcher_status_file.as_deref(),
+                            );
                         }
                         thread::sleep(Duration::from_millis(50));
                     }
@@ -124,7 +201,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             return;
                         }
                         if bridge_parent_exited(watcher_parent_pid) {
-                            exit_after_parent_exit(&watcher_mountpoint, mount_id);
+                            exit_after_parent_exit(
+                                &watcher_mountpoint,
+                                mount_id,
+                                watcher_status_file.as_deref(),
+                            );
                         }
                         if std::time::Instant::now() < next_attempt {
                             thread::sleep(Duration::from_millis(250));
@@ -176,7 +257,15 @@ fn bridge_parent_exited(expected_parent: libc::pid_t) -> bool {
     }
 }
 
-fn exit_after_parent_exit(mountpoint: &Path, owned_mount_id: u64) -> ! {
+fn exit_after_parent_exit(
+    mountpoint: &Path,
+    owned_mount_id: u64,
+    status_file: Option<&StatusSocketFile>,
+) -> ! {
+    // `exit` below skips destructors.
+    if let Some(file) = status_file {
+        file.remove();
+    }
     match unmount_owned_mount(mountpoint, owned_mount_id) {
         Ok(()) => eprintln!(
             "agent-drive-mount: bridge exited; detached this helper's mount with a normal unmount"
@@ -375,5 +464,71 @@ mod tests {
             mount_ids_at(Path::new("/tmp/drive"), mountinfo.as_bytes()),
             vec![51, 52]
         );
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options, &'static str> {
+        parse_options(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn existing_invocations_keep_their_meaning() {
+        let plain = Options {
+            mountpoint: "/drive".into(),
+            ..Options::default()
+        };
+        assert_eq!(parse(&["/drive"]), Ok(plain));
+        let options = parse(&["/drive", "--read-write"]).unwrap();
+        assert!(options.read_write && !options.allow_other);
+        assert_eq!((options.uid, options.gid, options.status_socket), (None, None, None));
+    }
+
+    #[test]
+    fn sandbox_flags_parse_in_any_order() {
+        let options = parse(&[
+            "/drive",
+            "--status-socket",
+            "/run/agent-drive/status.sock",
+            "--gid",
+            "1001",
+            "--allow-other",
+            "--uid",
+            "1000",
+            "--read-write",
+        ]);
+        assert_eq!(
+            options,
+            Ok(Options {
+                mountpoint: "/drive".into(),
+                read_write: true,
+                allow_other: true,
+                uid: Some(1000),
+                gid: Some(1001),
+                status_socket: Some("/run/agent-drive/status.sock".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_flags_are_rejected() {
+        for args in [
+            &[][..],
+            &["/drive", "--unknown"],
+            &["/drive", "--read-write", "--read-write"],
+            &["/drive", "--allow-other", "--allow-other"],
+            &["/drive", "--uid"],
+            &["/drive", "--uid", "agent"],
+            &["/drive", "--uid", "-1"],
+            &["/drive", "--uid", "4294967295"],
+            &["/drive", "--uid", "1", "--uid", "2"],
+            &["/drive", "--gid", "4294967296"],
+            &["/drive", "--status-socket"],
+        ] {
+            assert_eq!(parse(args), Err(USAGE), "{args:?}");
+        }
     }
 }
