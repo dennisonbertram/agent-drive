@@ -172,6 +172,19 @@ Deleting files, removing directories, or replacing an existing file during renam
 `rmdir` removes only an empty directory; Finder's macOS directory deletion walks children and is
 not an atomic subtree operation.
 
+On Linux, root can mount a drive for another user, which suits container and sandbox images:
+
+```sh
+agent-drive mount /drive --drive DRIVE_ID --allow-other --uid 1000 --gid 1000 \
+  --status-socket /run/agent-drive/status.sock
+```
+
+`--allow-other` lets the `--uid` user open the mount as well as root; every other user is refused.
+`--uid` and `--gid` set the owner shown on every file. `--status-socket` creates a UNIX socket only
+the mounting user can open. Send `{"cmd":"status"}` or `{"cmd":"flush"}` followed by a newline; the
+reply is one JSON line with `mountHealth`, `pendingUploads` and `conflicts`. `flush` uploads pending
+edits before it answers. These flags cannot be combined with `--name`.
+
 ## Live workspace mounts
 
 An Instabox workspace is a sandbox machine run by Instabox, a separate service and CLI (`instabox`) that this CLI calls to read its files. `SANDBOX_ID` is that machine's ID as Instabox reports it; this CLI does not create it. Register the exact sandbox ID and absolute folder path under a local name:

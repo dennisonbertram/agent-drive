@@ -157,6 +157,10 @@ function parse(raw: string[]) {
       'if-source-version': { type: 'string' },
       'if-dest-version': { type: 'string' },
       foreground: { type: 'boolean' },
+      'allow-other': { type: 'boolean' },
+      uid: { type: 'string' },
+      gid: { type: 'string' },
+      'status-socket': { type: 'string' },
       'limit-rate': { type: 'string' },
       json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
@@ -191,6 +195,29 @@ function writeStdout(text: string) {
       else resolve();
     });
   });
+}
+
+/** The Linux-only `mount` flags for a mount made by root for another user, such as in a sandbox. */
+function linuxMountAccess(args: ReturnType<typeof parse>) {
+  const { uid, gid, name, 'allow-other': allowOther, 'status-socket': statusSocket } = args.values;
+  if ([uid, gid, allowOther, statusSocket].every((value) => value === undefined)) return {};
+  const flags = '--allow-other, --uid, --gid and --status-socket';
+  if (process.platform !== 'linux') throw new Error(`${flags} are supported only on Linux.`);
+  if (name !== undefined) throw new Error(`${flags} cannot be combined with --name.`);
+  const id = (flag: string, value: string) => {
+    // 4294967295 is the kernel's "no id" value.
+    if (!/^\d{1,10}$/u.test(value) || Number(value) >= 0xffff_ffff)
+      throw new Error(`${flag} must be a numeric user or group ID.`);
+    return Number(value);
+  };
+  if (statusSocket !== undefined && !isAbsolute(statusSocket))
+    throw new Error('--status-socket must be an absolute path.');
+  return {
+    ...(allowOther ? { allowOther } : {}),
+    ...(uid === undefined ? {} : { uid: id('--uid', uid) }),
+    ...(gid === undefined ? {} : { gid: id('--gid', gid) }),
+    ...(statusSocket === undefined ? {} : { statusSocket }),
+  };
 }
 
 async function stdinText() {
@@ -830,6 +857,8 @@ async function run(command: string, raw: string[]) {
   }
   if (command === 'get' && args.values.version !== undefined && !args.values.version.trim())
     throw new Error('--version must not be empty.');
+  // Checked here because a live workspace mount returns before the per-command validation.
+  if (command === 'mount') linuxMountAccess(args);
   // `mount --name NAME` mounts a registry entry: its recorded drive, API context,
   // mountpoint and read-only flag apply; conflicting flags are errors, never overrides.
   let registryMount: import('./mount-registry.js').MountRegistryEntry | undefined;
@@ -1727,7 +1756,20 @@ async function run(command: string, raw: string[]) {
       validateCommandOptions(
         'mount',
         args,
-        ['name', 'drive', 'read-only', 'no-open', 'api', 'key-file', 'foreground', 'limit-rate'],
+        [
+          'name',
+          'drive',
+          'read-only',
+          'no-open',
+          'api',
+          'key-file',
+          'foreground',
+          'limit-rate',
+          'allow-other',
+          'uid',
+          'gid',
+          'status-socket',
+        ],
         {
           // macOS mounts several drives into one Finder location; Linux mounts one.
           singleDrive: process.platform !== 'darwin',
@@ -2714,6 +2756,7 @@ async function run(command: string, raw: string[]) {
           signal: controller.signal,
           readWrite: writeEnabled,
           capabilities: mountCapabilities,
+          ...linuxMountAccess(args),
         });
       }
       if (interruptedBy) process.exitCode = interruptedBy === 'SIGINT' ? 130 : 143;
