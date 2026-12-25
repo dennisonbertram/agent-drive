@@ -575,6 +575,16 @@ export default function Connect({
           setNotice('The request changed; review it again.');
       } else if (
         error instanceof HttpError &&
+        error.status === 409 &&
+        error.message === 'The previous key was revoked; start the login again from the agent.'
+      ) {
+        // The reconnect proof is gone. Reload so GET reports previous_key_revoked and the page
+        // tells the human to start a new login instead of leaving a dead approval on screen.
+        clearKey();
+        busyRef.current = false;
+        await load(requested.user_code);
+      } else if (
+        error instanceof HttpError &&
         error.status === 400 &&
         error.message.startsWith('writePaths')
       )
