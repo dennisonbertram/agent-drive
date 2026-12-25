@@ -1056,6 +1056,135 @@ describe('one-click connect (contract v2)', () => {
     expect(after).toBe(before);
   });
 
+  // The page showed a read-only reconnect; revoking the previous key before the approval must
+  // not turn it into a new drive with the default scopes.
+  async function staleReconnect() {
+    const name = `stale-${suffix}`;
+    const first = await start({ client_name: name }, nextIp());
+    expect(
+      (
+        await consoleCall(user, `/device/${first.user_code}/approve`, 'POST', {
+          newDriveName: `stale-drive-${suffix}`,
+          scopes: ['read'],
+          writePaths: ['/inbox/x'],
+        })
+      ).status,
+    ).toBe(200);
+    await allowPoll(first.device_code);
+    const original = await json(await poll(first.device_code));
+    const held = original.drive_ids[0];
+    const again = await start(
+      { client_name: name, known_drive_ids: [held] },
+      nextIp(),
+      original.access_token,
+    );
+    const info = await json(await consoleCall(user, `/device/${again.user_code}`));
+    expect(info).toMatchObject({
+      drives: [{ id: held, name: `stale-drive-${suffix}` }],
+      creates_drive: false,
+      scopes: ['read'],
+      write_paths: ['/inbox/x'],
+    });
+    await pool.query('UPDATE api_keys SET revoked_at = now() WHERE id = $1', [
+      (
+        await pool.query(
+          'SELECT previous_api_key_id AS id FROM device_authorizations WHERE user_code = $1',
+          [again.user_code],
+        )
+      ).rows[0].id,
+    ]);
+    return { again, held };
+  }
+
+  const driveCount = async () =>
+    (await pool.query('SELECT count(*)::int AS n FROM drives WHERE account_id = $1', [account]))
+      .rows[0].n;
+
+  it('refuses a defaults approval that would grant more than the page showed', async () => {
+    const { again, held } = await staleReconnect();
+    const before = await driveCount();
+    // The page sends what it displayed, taken from the GET response.
+    const refused = await consoleCall(user, `/device/${again.user_code}/approve`, 'POST', {
+      offerRevision: 0,
+      shownDrives: [held],
+      shownScopes: ['read'],
+      shownWritePaths: ['/inbox/x'],
+    });
+    expect(refused.status).toBe(409);
+    expect(await json(refused)).toMatchObject({
+      error: { code: 'conflict', message: 'The request changed; reload the page.' },
+    });
+    expect(await driveCount()).toBe(before);
+    expect(
+      (
+        await pool.query('SELECT status FROM device_authorizations WHERE user_code = $1', [
+          again.user_code,
+        ])
+      ).rows[0].status,
+    ).toBe('pending');
+  });
+
+  it('fails closed when an old page omits the shown values past a revoked previous key', async () => {
+    const { again } = await staleReconnect();
+    const before = await driveCount();
+    const refused = await consoleCall(user, `/device/${again.user_code}/approve`, 'POST', {});
+    expect(refused.status).toBe(409);
+    expect(await json(refused)).toMatchObject({
+      error: { code: 'conflict', message: 'The request changed; reload the page.' },
+    });
+    expect(await driveCount()).toBe(before);
+  });
+
+  it('still reconnects and ticks delegate when the shown values match the grant', async () => {
+    const name = `shown-${suffix}`;
+    const first = await start({ client_name: name }, nextIp());
+    expect(
+      (
+        await consoleCall(user, `/device/${first.user_code}/approve`, 'POST', {
+          newDriveName: `shown-drive-${suffix}`,
+          scopes: ['read'],
+          writePaths: ['/inbox/x'],
+        })
+      ).status,
+    ).toBe(200);
+    await allowPoll(first.device_code);
+    const original = await json(await poll(first.device_code));
+    const held = original.drive_ids[0];
+    const again = await start(
+      { client_name: name, known_drive_ids: [held] },
+      nextIp(),
+      original.access_token,
+    );
+    const approved = await consoleCall(user, `/device/${again.user_code}/approve`, 'POST', {
+      delegate: true,
+      offerRevision: 0,
+      shownDrives: [held],
+      shownScopes: ['read', 'delegate'],
+      shownWritePaths: ['/inbox/x'],
+    });
+    expect(approved.status).toBe(200);
+    expect(await json(approved)).toMatchObject({
+      drives: [{ id: held, name: `shown-drive-${suffix}` }],
+      scopes: ['read', 'delegate'],
+      write_paths: ['/inbox/x'],
+      created_drive: null,
+    });
+  });
+
+  it('still creates a fresh default drive when the shown values match', async () => {
+    const started = await start({ client_name: `freshshown-${suffix}` });
+    const approved = await consoleCall(user, `/device/${started.user_code}/approve`, 'POST', {
+      offerRevision: 0,
+      shownDrives: [],
+      shownScopes: ['read', 'write', 'delete', 'share'],
+      shownWritePaths: [],
+    });
+    expect(approved.status).toBe(200);
+    const receipt = await json(approved);
+    expect(receipt.created_drive).toBe(`freshshown-${suffix}`);
+    expect(receipt.scopes).toEqual(['read', 'write', 'delete', 'share']);
+  });
+
   it('issues only one key when two approved requests cite the same previous key', async () => {
     const name = `twice-${suffix}`;
     await pool.query('DELETE FROM drives WHERE id = $1', [drive]); // free-plan drive quota

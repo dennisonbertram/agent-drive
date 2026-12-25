@@ -440,9 +440,17 @@ export default function Connect({
     try {
       // The revision binds this approval to the offer (or lack of one) the page showed.
       const offerRevision = requested.offerRevision ?? 0;
+      // The defaults approval also sends what this page displayed, taken from the GET response,
+      // so the server can refuse when what it is about to grant no longer matches — for example
+      // the previous key was revoked after the page loaded.
+      const shown = {
+        shownDrives: (requested.drives ?? []).map((drive) => drive.id),
+        shownScopes: [...(requested.scopes ?? DEFAULT_SCOPES), ...(delegate ? ['delegate'] : [])],
+        shownWritePaths: requested.write_paths ?? [],
+      };
       let body: unknown = delegate
-        ? { delegate: true, offerRevision, deviceVerification }
-        : { offerRevision, deviceVerification };
+        ? { delegate: true, offerRevision, deviceVerification, ...shown }
+        : { offerRevision, deviceVerification, ...shown };
       let uncheckedKey = false;
       // The agent already holds these drives' keys: approve them explicitly, sealing nothing.
       const heldIds = (newInstead ? [] : heldOf(requested)).map((d) => d.id);
