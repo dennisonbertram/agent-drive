@@ -173,6 +173,27 @@ describe('upload-only sync safety', () => {
     },
   );
 
+  it.skipIf(process.platform === 'win32')(
+    'names the local file whose name can never be a remote path before uploading anything',
+    async () => {
+      const { root } = await fixture();
+      const bad = join(root, 'bad\\name.txt');
+      await writeFile(join(root, 'a.txt'), 'a');
+      await writeFile(bad, 'b');
+      await writeFile(join(root, 'z.txt'), 'z');
+      // The real API rejects a backslash in a path with an error that names no file.
+      const { client, uploaded } = mockClient(async (path) => {
+        if (path.includes('\\')) throw new Error('path must be a canonical absolute POSIX path.');
+      });
+
+      await expect(syncDirectory(client, 'drive', root)).rejects.toThrow(
+        `Local file ${bad} cannot be synced: its name contains a backslash, which remote paths do not allow.`,
+      );
+      // The check is a preflight, so files sorted before or after it are not uploaded either.
+      expect(uploaded).toHaveLength(0);
+    },
+  );
+
   it('never reads outside bytes when a selected file becomes a symlink', async () => {
     const { directory, root } = await fixture();
     const first = join(root, 'first.txt');

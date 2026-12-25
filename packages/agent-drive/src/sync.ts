@@ -453,6 +453,12 @@ export async function syncDirectory(
         const stats = { uploaded: 0, skipped: 0, conflicts: 0 };
         for (const file of files) {
           const relativePath = relative(root, file.path).split(sep).join('/');
+          // Remote paths are canonical POSIX paths and the API rejects a backslash, so
+          // such a file can never sync. Say which local file it is before uploading any.
+          if (relativePath.includes('\\'))
+            throw new Error(
+              `Local file ${file.path} cannot be synced: its name contains a backslash, which remote paths do not allow.`,
+            );
           const remoteFile = remote.get(relativePath);
           const prior = Object.hasOwn(manifest.files, relativePath)
             ? manifest.files[relativePath]
