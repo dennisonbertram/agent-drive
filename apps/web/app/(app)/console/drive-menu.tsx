@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { CopyButton } from '../copy-button';
 import { MenuButton } from './menu-button';
 
@@ -15,6 +16,7 @@ export function DriveMenu({
   onNewDrive,
   onTraces,
   onCapture,
+  launchHref,
   onOpen,
   hasMore,
   loadingMore,
@@ -28,9 +30,10 @@ export function DriveMenu({
   selected: string;
   onSelect: (id: string) => void;
   onNewDrive: () => void;
-  /** Phone only: the header buttons are hidden there, so the menu offers the same two actions. */
+  /** Phone only: the header buttons are hidden there, so the menu offers the same actions. */
   onTraces?: () => void;
   onCapture?: () => void;
+  launchHref?: string;
   onOpen?: () => void;
   hasMore?: boolean;
   loadingMore?: boolean;
@@ -76,6 +79,11 @@ export function DriveMenu({
           >
             Set up trace capture
           </button>
+        )}
+        {launchHref && (
+          <Link className="drive-option drive-trace-item" href={launchHref}>
+            Launch sandbox
+          </Link>
         )}
         {hasMore && onLoadMore && (
           <div className="drive-option drive-more">

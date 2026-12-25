@@ -72,7 +72,12 @@ export const BROWSER_KEY_DELETE_FAILED =
   'The stored key could not be removed; clear this browser’s site data to finish locking it.';
 
 /** Console API call that hands Clerk's reverification body back unchanged. */
-export async function vaultRequest(path: string, method = 'GET', body?: unknown) {
+export async function vaultRequest(
+  path: string,
+  method = 'GET',
+  body?: unknown,
+  headers?: Record<string, string>,
+) {
   let result: Response;
   try {
     result = await fetch(`/api/console/${path}`, {
@@ -81,7 +86,10 @@ export async function vaultRequest(path: string, method = 'GET', body?: unknown)
       cache: 'no-store',
       ...(body === undefined
         ? {}
-        : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+        : {
+            headers: { 'Content-Type': 'application/json', ...headers },
+            body: JSON.stringify(body),
+          }),
     });
   } catch {
     throw new Error('Could not reach Agent Drive. Check your connection and try again.');
@@ -95,9 +103,10 @@ export async function vaultRequest(path: string, method = 'GET', body?: unknown)
     throw new Error('Your session expired. Sign in again.');
   }
   if (!result.ok) {
-    const message = (data as { error?: { message?: string } } | null)?.error?.message;
-    throw Object.assign(new Error(message ?? 'The request could not be completed.'), {
+    const details = (data as { error?: { message?: string } } | null)?.error;
+    throw Object.assign(new Error(details?.message ?? 'The request could not be completed.'), {
       status: result.status,
+      details,
     });
   }
   return data;
