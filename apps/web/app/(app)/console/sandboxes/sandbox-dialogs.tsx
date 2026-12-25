@@ -1,0 +1,161 @@
+'use client';
+
+import Link from 'next/link';
+import { useState } from 'react';
+import { vaultRequest } from '@/src/console/vault';
+import {
+  conflictPath,
+  hasUnsavedWork,
+  writeScope,
+  type RequestError,
+  type Sandbox,
+} from '@/src/console/sandboxes';
+import { Dialog } from '../dialog';
+
+const filesHref = (sandbox: Sandbox) =>
+  `/console${sandbox.drive ? `?drive=${encodeURIComponent(sandbox.drive.id)}` : ''}`;
+
+/** Runs a dialog's one request and keeps its failure inside the dialog. */
+function useAction() {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<RequestError | null>(null);
+  const run = async (action: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+    } catch (reason) {
+      setError(reason as RequestError);
+      setBusy(false);
+    }
+  };
+  return { busy, error, run };
+}
+
+export function RevokeDialog({
+  sandbox,
+  onRevoked,
+  onClose,
+}: {
+  sandbox: Sandbox;
+  onRevoked: (sandbox: Sandbox) => void;
+  onClose: () => void;
+}) {
+  const { busy, error, run } = useAction();
+  return (
+    <Dialog title={`Revoke ${sandbox.name}?`} className="sbx-dialog" onClose={onClose}>
+      <div className="sbx-form">
+        <p>
+          This ends the sandbox’s access at once: its API key stops working and the machine is
+          forced to stop, which clears its memory. Files it has not uploaded yet are lost.
+        </p>
+        <p className="sbx-scope is-danger">
+          <strong>What revoking cannot undo:</strong> files already copied out of the sandbox, and
+          the key for <code>{sandbox.drive?.name ?? 'its Drive'}</code> that it held, cannot be
+          called back. If you suspect a compromise, move your files to a new Drive afterwards.{' '}
+          <Link href={filesHref(sandbox)}>Open Files to move them</Link>
+        </p>
+        <p className="sbx-form-error" role="alert">
+          {error?.message}
+        </p>
+        <div className="sbx-dialog-actions">
+          <button type="button" className="button secondary" data-autofocus onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="button sbx-danger-fill"
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                const result = (await vaultRequest(`sandboxes/${sandbox.id}/revoke`, 'POST')) as {
+                  sandbox: Sandbox;
+                };
+                onRevoked(result.sandbox);
+              })
+            }
+          >
+            {busy ? 'Revoking…' : 'Revoke & stop'}
+          </button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
+
+export function DeleteDialog({
+  sandbox,
+  onDeleted,
+  onClose,
+}: {
+  sandbox: Sandbox;
+  /** False when the sandbox still has to stop first; it disappears from the list by itself. */
+  onDeleted: (gone: boolean) => void;
+  onClose: () => void;
+}) {
+  const { busy, error, run } = useAction();
+  // The server's answer is newer than the last report this page loaded.
+  const refused = error?.details?.detail === 'unsaved_uploads' ? error.details : null;
+  const unsaved = {
+    pendingUploads: refused?.pendingUploads ?? sandbox.pendingUploads,
+    conflicts: refused?.conflicts ?? sandbox.conflicts,
+  };
+  const blocked = hasUnsavedWork(unsaved);
+  return (
+    <Dialog title={`Delete ${sandbox.name}?`} className="sbx-dialog" onClose={onClose}>
+      <div className="sbx-form">
+        {blocked ? (
+          <div className="sbx-scope is-danger" role="alert">
+            <p>
+              <strong>Not deleted: this sandbox has unsaved work.</strong> {unsaved.pendingUploads}{' '}
+              pending {unsaved.pendingUploads === 1 ? 'upload' : 'uploads'} and{' '}
+              {unsaved.conflicts.length} {unsaved.conflicts.length === 1 ? 'conflict' : 'conflicts'}
+              . Deleting now discards those files.
+            </p>
+            {unsaved.conflicts.length > 0 && (
+              <ul className="sbx-paths">
+                {unsaved.conflicts.map(conflictPath).map((path, index) => (
+                  <li key={index} title={path}>
+                    {path}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : (
+          <p>
+            This removes the machine and its API key. Every saved file stays in{' '}
+            <code>
+              {sandbox.drive?.name}:{writeScope(sandbox)}
+            </code>
+            .
+          </p>
+        )}
+        <p className="sbx-form-error" role="alert">
+          {refused ? '' : error?.message}
+        </p>
+        <div className="sbx-dialog-actions">
+          <button type="button" className="button secondary" data-autofocus onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="button sbx-danger-fill"
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                const result = (await vaultRequest(
+                  `sandboxes/${sandbox.id}${blocked ? '?force=true' : ''}`,
+                  'DELETE',
+                )) as { deleted: boolean };
+                onDeleted(result.deleted);
+              })
+            }
+          >
+            {busy ? 'Deleting…' : blocked ? 'Force delete anyway' : 'Delete sandbox'}
+          </button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}

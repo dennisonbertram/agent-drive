@@ -1,6 +1,6 @@
 'use client';
 
-import { UserButton, useReverification, useUser } from '@clerk/nextjs';
+import { UserButton, useReverification } from '@clerk/nextjs';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import {
@@ -14,8 +14,6 @@ import {
   type FocusEvent,
   type FormEvent,
   type MouseEvent,
-  type RefObject,
-  type ReactNode,
 } from 'react';
 import {
   DriveCryptoError,
@@ -57,6 +55,15 @@ import { FileIcon } from './file-icon';
 import { MenuButton } from './menu-button';
 import { Toast, type Announcement, type ToastItem } from './toast';
 import { ConfirmBody } from './confirm-dialog';
+import { Dialog } from './dialog';
+import {
+  detectPasskey,
+  isClerkReverificationResult,
+  passThrough,
+  useClerkIdentity,
+  useNoIdentity,
+  vaultFailure,
+} from './use-vault';
 import { RevokeControl, STATUS_LABEL, ShareDialog, type SharesState } from './share-dialog';
 import { suspendNativeDialog } from '@/src/console/native-dialog-suspension';
 import { addShareRow, type ShareRow } from '@/src/console/share-link';
@@ -417,62 +424,6 @@ function save(blob: Blob, name: string) {
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
-function Dialog({
-  title,
-  children,
-  onClose,
-  closable = true,
-  className,
-  dialogRef,
-}: {
-  title: string;
-  children: ReactNode;
-  onClose: () => void;
-  closable?: boolean;
-  className?: string | undefined;
-  dialogRef: RefObject<HTMLDialogElement | null>;
-}) {
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    const opener = document.activeElement as HTMLElement | null;
-    dialog?.showModal();
-    // Land on the first field, or the Copy button of a secret receipt, not on Close.
-    (
-      dialog?.querySelector<HTMLElement>('[data-autofocus]') ??
-      dialog?.querySelector<HTMLElement>(
-        'input:not([type=checkbox]):not([type=file]):not([readonly]), select, .copy-button, .version-row button',
-      )
-    )?.focus();
-    return () => {
-      dialog?.close();
-      // Give focus back to whatever opened the dialog, unless it has left the page.
-      if (opener?.isConnected) opener.focus();
-    };
-  }, [dialogRef]);
-  return (
-    <dialog
-      ref={dialogRef}
-      tabIndex={-1}
-      className={className}
-      onCancel={(event) => {
-        event.preventDefault();
-        if (closable) onClose();
-      }}
-      aria-labelledby="dialog-title"
-    >
-      <div className="dialog-heading">
-        <h2 id="dialog-title">{title}</h2>
-        {closable && (
-          <button type="button" className="icon-button" aria-label="Close dialog" onClick={onClose}>
-            ×
-          </button>
-        )}
-      </div>
-      {children}
-    </dialog>
-  );
-}
-
 function SortHeader({
   label,
   sortable,
@@ -505,47 +456,6 @@ const NOT_IN_ACCOUNT =
   'Load this drive’s recovery file to open it. We’ll try to save its key for passphrase unlock.';
 const MISMATCH = 'This drive’s account copy is invalid — load its recovery file to repair it.';
 const AGENT_ONLY = 'Agent-only: open with a recovery file.';
-const passThrough = <A extends unknown[], R>(fn: (...args: A) => Promise<R>) => fn;
-function isClerkReverificationResult(value: unknown): boolean {
-  return typeof value === 'object' && value !== null && 'clerk_error' in value;
-}
-function useClerkIdentity() {
-  const { isLoaded, user } = useUser();
-  return {
-    loaded: isLoaded,
-    userId: user?.id ?? null,
-    email: user?.primaryEmailAddress?.emailAddress ?? '',
-  };
-}
-function useNoIdentity() {
-  return { loaded: true, userId: null as string | null, email: '' };
-}
-// Clerk's reverification cancel, or any other failure, as one line for a form.
-function vaultFailure(reason: unknown, doing: string) {
-  if ((reason as { code?: string } | null)?.code === 'reverification_cancelled')
-    return `Confirm it’s you to ${doing}.`;
-  return reason instanceof Error ? reason.message : 'Something went wrong. Please try again.';
-}
-
-/**
- * Can this browser run a passkey ceremony with the PRF extension? WebAuthn missing or an
- * explicit `extension:prf: false` means no; an unknown answer still gets the option — the
- * ceremony itself reports when this device cannot run it.
- */
-async function detectPasskey() {
-  if (
-    typeof PublicKeyCredential === 'undefined' ||
-    typeof navigator.credentials?.create !== 'function'
-  )
-    return false;
-  try {
-    const capabilities = await PublicKeyCredential.getClientCapabilities?.();
-    return capabilities?.['extension:prf'] !== false;
-  } catch {
-    return true;
-  }
-}
-
 // The Files list reads the address bar itself. After Back, the Next router can leave
 // useSearchParams on the old URL for good when a folder is clicked before its own
 // refetch ends, so it only serves the server render here.
@@ -2903,6 +2813,7 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
       {error}
     </div>
   );
+  const launchHref = `/console/sandboxes?new=1&drive=${encodeURIComponent(selected)}`;
   const unlockStep = unlockMode === 'recovery' ? 'the key loads' : 'you unlock';
   return (
     <div className="console-shell">
@@ -2944,6 +2855,12 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
               {item}
             </button>
           ))}
+          <Link className="nav-item" href="/console/sandboxes">
+            <span className="nav-icon" aria-hidden>
+              ▣
+            </span>
+            Sandboxes
+          </Link>
           <Link className="nav-item" href="/console/billing">
             <span className="nav-icon" aria-hidden>
               $
@@ -3081,6 +2998,11 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
               >
                 Refresh
               </button>
+              {tab === 'Files' && selected && (
+                <Link className="button secondary launch-sandbox" href={launchHref}>
+                  Launch sandbox
+                </Link>
+              )}
               {tab === 'Files' && drives.length > 0 && (
                 <button
                   className="button primary"
@@ -3207,6 +3129,7 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
                               onNewDrive={() => open('drive')}
                               onTraces={showTraces}
                               onCapture={() => openTraces()}
+                              launchHref={launchHref}
                               onOpen={loadUsage}
                               hasMore={Boolean(collectionPages.drives.cursor)}
                               loadingMore={collectionPages.drives.loading}
