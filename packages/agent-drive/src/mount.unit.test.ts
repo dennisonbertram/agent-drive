@@ -3687,7 +3687,12 @@ process.stdin.on('data', (chunk) => {
         ok: true,
       });
       await expect(
-        bridge.request({ id: 4, op: 'unlink', path: '/docs/new.txt', ifVersionId: `staged:${handleId}` }),
+        bridge.request({
+          id: 4,
+          op: 'unlink',
+          path: '/docs/new.txt',
+          ifVersionId: `staged:${handleId}`,
+        }),
       ).resolves.toMatchObject({ id: 4, ok: true });
       expect(client.putStream).toHaveBeenCalled();
     } finally {
@@ -3757,7 +3762,12 @@ process.stdin.on('data', (chunk) => {
         ok: true,
       });
       await expect(
-        bridge.request({ id: 4, op: 'unlink', path: '/docs/new.txt', ifVersionId: `staged:${handleId}` }),
+        bridge.request({
+          id: 4,
+          op: 'unlink',
+          path: '/docs/new.txt',
+          ifVersionId: `staged:${handleId}`,
+        }),
       ).resolves.toMatchObject({ id: 4, ok: true });
       expect(client.putStream).toHaveBeenCalled();
     } finally {
@@ -3775,7 +3785,13 @@ process.stdin.on('data', (chunk) => {
       release: vi.fn(),
       closeWithoutFlush: vi.fn(),
       listStaged: vi.fn(async () => [
-        { path: '/docs/f.txt', handleId: 'h1', size: 0, recoveryPath: '/private/s', state: 'dirty' },
+        {
+          path: '/docs/f.txt',
+          handleId: 'h1',
+          size: 0,
+          recoveryPath: '/private/s',
+          state: 'dirty',
+        },
       ]),
       detachIntent: vi.fn(async () => {}),
       cancelDetachIntent: vi.fn(async () => {}),
@@ -3797,7 +3813,17 @@ process.stdin.on('data', (chunk) => {
       writePaths: ['/docs'],
       maxReadBytes: 1048576,
       maxWriteBytes: 1048576,
-      ops: ['capabilities', 'stat', 'list', 'read', 'openWrite', 'write', 'flush', 'release', 'unlink'],
+      ops: [
+        'capabilities',
+        'stat',
+        'list',
+        'read',
+        'openWrite',
+        'write',
+        'flush',
+        'release',
+        'unlink',
+      ],
     };
     const bridge = await createMountBridge(client as never, DRIVE, {
       capabilities,
