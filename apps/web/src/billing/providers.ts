@@ -940,11 +940,15 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
       stripe_event_created: string;
       stripe_event_id: string | null;
       tier_change_revision: string;
+      checkout_idempotency_key: string | null;
+      checkout_session_id: string | null;
     }>(
       `SELECT a.deleting_at,
               ba.stripe_event_created::text AS stripe_event_created,
               ba.stripe_event_id,
-              ba.tier_change_revision::text AS tier_change_revision
+              ba.tier_change_revision::text AS tier_change_revision,
+              ba.checkout_idempotency_key,
+              ba.checkout_session_id
          FROM billing_accounts ba
          LEFT JOIN accounts a ON a.id = ba.account_id
         WHERE ba.account_id = $1`,
@@ -1022,6 +1026,36 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
       );
     const paidPlan = hasTeam ? 'team' : 'developer';
 
+    // A late cancellation event must not forget a checkout the customer still can pay: keep an
+    // open session, and clear only the exact session verified as finished (a completed one would
+    // otherwise trap createCheckout on "Checkout completed"). Unverifiable sessions are left alone.
+    const terminalStatus =
+      subscription.status === 'canceled' || subscription.status === 'incomplete_expired';
+    let finishedSessionId: string | null = null;
+    if (terminalStatus && preSnapshot.checkout_idempotency_key && preSnapshot.checkout_session_id) {
+      const storedSessionId = preSnapshot.checkout_session_id;
+      let stored: Stripe.Checkout.Session | undefined;
+      try {
+        stored = await client.checkout.sessions.retrieve(storedSessionId);
+      } catch (error) {
+        if (!stripeCustomerMissing(error)) throw error;
+      }
+      const storedCustomer =
+        stored && (typeof stored.customer === 'string' ? stored.customer : stored.customer?.id);
+      const storedSubscription =
+        stored &&
+        (typeof stored.subscription === 'string' ? stored.subscription : stored.subscription?.id);
+      // A complete session belongs to the subscription it created: only that subscription's
+      // events may clear it, or a late event for an older canceled one would free a paid session.
+      const finished =
+        !stored ||
+        (storedCustomer === customerId &&
+          stored.livemode === stripeLiveMode() &&
+          (stored.status === 'expired' ||
+            (stored.status === 'complete' && storedSubscription === subscription.id)));
+      if (finished) finishedSessionId = storedSessionId;
+    }
+
     const outcome = await withTransaction(async (db) => {
       const account = await db.query<{ deleting_at: Date | null }>(
         'SELECT deleting_at FROM accounts WHERE id=$1 FOR UPDATE',
@@ -1085,7 +1119,12 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
         `UPDATE billing_accounts
             SET plan = $2, subscription_status = $3, stripe_subscription_id = $4,
                 stripe_event_created = $5, stripe_event_id = $6,
-                checkout_idempotency_key = NULL, checkout_session_id = NULL, checkout_created_at = NULL,
+                checkout_idempotency_key = CASE WHEN $8 OR checkout_session_id = $9 THEN NULL
+                  ELSE checkout_idempotency_key END,
+                checkout_session_id = CASE WHEN $8 OR checkout_session_id = $9 THEN NULL
+                  ELSE checkout_session_id END,
+                checkout_created_at = CASE WHEN $8 OR checkout_session_id = $9 THEN NULL
+                  ELSE checkout_created_at END,
                 tier_change_revision = tier_change_revision + 1
           WHERE account_id = $1 AND stripe_event_created <= $5 AND tier_change_revision = $7`,
         [
@@ -1096,6 +1135,8 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
           event.created,
           event.id,
           preSnapshot.tier_change_revision,
+          !terminalStatus,
+          finishedSessionId,
         ],
       );
       await billingState(db, accountId);
