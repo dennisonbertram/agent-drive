@@ -945,6 +945,12 @@ struct StagedFile {
     recovery_path: Option<String>,
     current_version_id: Option<String>,
     dirty: bool,
+    /// Set when the file's name was removed while this handle stayed open
+    /// (an `unlink`, or a rename that overwrote the path). POSIX keeps
+    /// such writes invisible: the bytes must never be published back to
+    /// the removed path, so every publish path refuses and the close
+    /// quarantines them for manual recovery instead.
+    detached: bool,
 }
 struct State {
     nodes: HashMap<u64, Node>,
@@ -2229,6 +2235,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     recovery_path: opened.recovery_path,
                     current_version_id: None,
                     dirty: initially_dirty,
+                    detached: false,
                 }),
             },
         );
@@ -2537,6 +2544,13 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let Some(stage) = handle.staged else {
             return Ok(());
         };
+        if stage.detached {
+            // The name was removed while the handle stayed open: POSIX keeps
+            // such writes invisible, so they are never published back to the
+            // removed path. The edits stay staged until the close quarantines
+            // them for manual recovery.
+            return Ok(());
+        }
         if !stage.dirty {
             return Ok(());
         }
@@ -2769,6 +2783,16 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let handle = self.state.read().unwrap().handles.get(&fh).cloned();
         let mut release_error = None;
         if let Some(stage) = handle.as_ref().and_then(|handle| handle.staged.as_ref()) {
+            if stage.detached {
+                // The file's name was removed while this handle stayed open,
+                // so the staged bytes belong to an unlinked file: publishing
+                // them would recreate the removed path (a plain bridge
+                // release flushes first). Close without flushing — a clean
+                // stage tears down normally, uncommitted edits are
+                // quarantined for manual recovery — and the name stays gone.
+                self.close_handle_without_flush(fh);
+                return Ok(());
+            }
             let mut flush_failure = None;
             if stage.dirty {
                 if let Err(failure) = self.flush_stage_outcome(fh) {
@@ -2873,6 +2897,23 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let node = current.node.clone();
         Self::publish_handle_view(&mut state, fh, node.clone());
         Ok(node)
+    }
+    /// Mark the staged session `stage_id` detached: the bridge resolved the
+    /// mutation guard by flushing its staged edits before the file's name was
+    /// removed, so a plain close must not publish again — and writes the app
+    /// still makes through the open descriptor belong to an unlinked file
+    /// that must never be recreated at the removed path.
+    fn detach_staged_stage(&self, stage_id: &str) {
+        for handle in self.state.write().unwrap().handles.values_mut() {
+            if let Some(stage) = handle
+                .staged
+                .as_mut()
+                .filter(|stage| stage.handle_id == stage_id)
+            {
+                stage.dirty = false;
+                stage.detached = true;
+            }
+        }
     }
     fn refresh_parent(&self, path: &str) {
         let Some((parent, _)) = path.rsplit_once('/') else {
@@ -3305,18 +3346,24 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     /// A failed release keeps its recovery reference on the staged state
     /// before the handle is dropped.
     fn release_staged_handle(&self, fh: u64) {
-        let handle_id = self
+        let stage_state = self
             .state
             .read()
             .unwrap()
             .handles
             .get(&fh)
             .and_then(|handle| handle.staged.as_ref())
-            .map(|stage| stage.handle_id.clone());
-        let Some(handle_id) = handle_id else {
+            .map(|stage| (stage.handle_id.clone(), stage.detached));
+        let Some((handle_id, detached)) = stage_state else {
             self.remove_handle(fh);
             return;
         };
+        if detached {
+            // A detached stage must never reach the bridge release: it
+            // flushes first and would republish the unlinked file's bytes.
+            self.close_handle_without_flush(fh);
+            return;
+        }
         if let Err(error) = self.bridge.lock().unwrap().release(&handle_id) {
             self.update_recovery_path(fh, &error);
             // update_recovery_path merges the release error's path into the
@@ -3962,15 +4009,7 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         match self.bridge.lock().unwrap().unlink(&path, &version_id) {
             Ok(()) => {
                 if let Some(stage_id) = version_id.strip_prefix("staged:") {
-                    for handle in self.state.write().unwrap().handles.values_mut() {
-                        if let Some(stage) = handle
-                            .staged
-                            .as_mut()
-                            .filter(|stage| stage.handle_id == stage_id)
-                        {
-                            stage.dirty = false;
-                        }
-                    }
+                    self.detach_staged_stage(stage_id);
                 }
                 self.remove_node_path(&path);
                 reply.ok();
@@ -4153,7 +4192,11 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
                     if let Some(stage) = handle.staged.as_mut().filter(|stage| {
                         destination_stage_id.as_deref() == Some(stage.handle_id.as_str())
                     }) {
+                        // The destination's staged session was overwritten;
+                        // its bytes belong to the replaced file and must never
+                        // be published back to the destination path.
                         stage.dirty = false;
+                        stage.detached = true;
                     }
                 }
             }
@@ -4477,6 +4520,7 @@ mod tests {
                     recovery_path: Some("/tmp/agent-drive-stage-1".into()),
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -6262,6 +6306,7 @@ mod tests {
                     recovery_path: None,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -6854,6 +6899,7 @@ mod tests {
                     recovery_path: None,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -6892,6 +6938,7 @@ mod tests {
                     recovery_path: Some("/tmp/stage-prior".into()),
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -7174,6 +7221,7 @@ mod tests {
                     recovery_path: None,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -7195,6 +7243,7 @@ mod tests {
                     recovery_path: None,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -7278,6 +7327,7 @@ mod tests {
                     recovery_path: None,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -7313,6 +7363,7 @@ mod tests {
                     recovery_path: None,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -7525,6 +7576,7 @@ mod tests {
                     recovery_path: None,
                     current_version_id: None,
                     dirty: false,
+                    detached: false,
                 }),
             },
         );
@@ -7568,6 +7620,7 @@ mod tests {
                     recovery_path: None,
                     current_version_id: None,
                     dirty: false,
+                    detached: false,
                 }),
             },
         );
@@ -7604,6 +7657,7 @@ mod tests {
                     recovery_path: None,
                     current_version_id: None,
                     dirty: false,
+                    detached: false,
                 }),
             },
         );
@@ -7651,6 +7705,7 @@ mod tests {
                     recovery_path: None,
                     current_version_id: None,
                     dirty: false,
+                    detached: false,
                 }),
             },
         );
@@ -7706,6 +7761,7 @@ mod tests {
                     recovery_path: None,
                     current_version_id: None,
                     dirty: false,
+                    detached: false,
                 }),
             },
         );
@@ -7747,6 +7803,7 @@ mod tests {
                     recovery_path: None,
                     current_version_id: None,
                     dirty: false,
+                    detached: false,
                 }),
             },
         );
@@ -7759,6 +7816,89 @@ mod tests {
             .collect();
         assert_eq!(ops, ["write", "closeWrite"]);
         assert_eq!(requests[1]["handleId"], "s1");
+        assert!(fs.state.read().unwrap().handles.is_empty());
+    }
+
+    #[test]
+    fn unlinked_staged_edits_are_never_republished_on_release() {
+        // The file's name was removed while its write handle stayed open
+        // (the bridge flushed the staged edits as part of resolving the
+        // unlink guard), and the app kept writing through the descriptor.
+        // POSIX keeps those writes invisible: the close must never flush or
+        // release-publish them back to the removed path, which would
+        // recreate the deleted file. The bytes stay in manual recovery.
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":2,\"ok\":true}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(MAX_WRITE, &["write", "flush", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        fs.detach_staged_stage("s1");
+        {
+            let state = fs.state.read().unwrap();
+            let stage = state.handles[&5].staged.as_ref().unwrap();
+            assert!(!stage.dirty, "the unlink already published the edits");
+            assert!(stage.detached);
+        }
+        // Writes the app still makes through the open descriptor.
+        assert_eq!(fs.write_data(5, 0, &[7u8; 4]).unwrap(), 4);
+
+        assert_eq!(fs.finish_release(5), Ok(()));
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            ops,
+            ["write", "closeWrite"],
+            "a detached stage is closed without flushing or releasing"
+        );
+        assert!(fs.state.read().unwrap().handles.is_empty());
+    }
+
+    #[test]
+    fn flush_stage_never_publishes_a_detached_stage() {
+        // fsync on a handle whose file was unlinked must succeed without
+        // publishing: the staged bytes belong to an unlinked file.
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(Vec::<u8>::new())),
+            Vec::new(),
+        );
+        let capabilities = write_capabilities(MAX_WRITE, &["write", "flush", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        fs.detach_staged_stage("s1");
+        assert_eq!(fs.flush_stage(5), Ok(()));
+        assert!(
+            fs.bridge.lock().unwrap().writer.is_empty(),
+            "a detached stage must not reach the bridge through flush"
+        );
+        assert!(fs.state.read().unwrap().handles.contains_key(&5));
+    }
+
+    #[test]
+    fn a_detached_stage_is_released_without_publishing_after_a_truncate() {
+        // The temporary-handle truncate path settles through
+        // release_staged_handle; a detached stage must route to the
+        // no-flush close there too, never through the flushing bridge
+        // release.
+        let input = "{\"id\":1,\"ok\":true}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(
+            MAX_WRITE,
+            &["write", "truncate", "flush", "release", "closeWrite"],
+        );
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        fs.detach_staged_stage("s1");
+        fs.release_staged_handle(5);
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["closeWrite"]);
         assert!(fs.state.read().unwrap().handles.is_empty());
     }
 
@@ -7978,6 +8118,7 @@ mod tests {
                     recovery_path: None,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
