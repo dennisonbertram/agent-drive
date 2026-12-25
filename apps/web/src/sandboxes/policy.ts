@@ -100,6 +100,20 @@ export function sandboxWritePaths(options: {
   return [canonicalPath(path.endsWith('/') ? path.slice(0, -1) : path, 'writePath')];
 }
 
+/**
+ * What the sandbox's own API key may do. A dedicated drive's `['/']` becomes an empty list, which is
+ * how api_keys spells "the whole drive"; a read-only key gets no scope that could write.
+ */
+export function sandboxKeyGrant(options: { writePaths: string[]; readOnly: boolean }) {
+  const { writePaths, readOnly } = options;
+  if (readOnly) return { scopes: ['read'], writePaths: [] };
+  if (!writePaths.length) throw new Error('A writable sandbox needs a write path.');
+  return {
+    scopes: ['read', 'write', 'delete'],
+    writePaths: writePaths.includes('/') ? [] : writePaths,
+  };
+}
+
 function secondsBetween(value: unknown, name: string, min: number, max: number): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max)
     throw new ApiError(

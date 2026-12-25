@@ -45,7 +45,15 @@ export class ApiError extends Error {
       limit?: 'drives' | 'storage' | 'operations' | 'downloads';
       retryAfter?: number;
       currentVersionId?: string | null;
-      detail?: 'plan_required' | 'concurrency_limit_exceeded';
+      detail?:
+        | 'plan_required'
+        | 'concurrency_limit_exceeded'
+        | 'unsaved_uploads'
+        | 'sandboxes_attached';
+      pendingUploads?: number;
+      conflicts?: unknown[];
+      /** Names of the sandboxes that keep a drive from being deleted. */
+      sandboxes?: string[];
       state?: 'exists' | 'changed' | 'trashed' | 'absent';
     } = {},
   ) {

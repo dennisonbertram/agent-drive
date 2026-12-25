@@ -1,0 +1,211 @@
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import type { PoolClient } from 'pg';
+import { getPool, withTransaction } from '../../db/client';
+import { emitSandboxEvent } from '../../sandboxes/events';
+import {
+  attempt,
+  eventIds,
+  finishDelete,
+  recordStopped,
+  startUsage,
+  type SandboxRow,
+} from '../../sandboxes/lifecycle';
+import type { MountHealth } from '../../sandboxes/provider';
+import { ApiError, errorFromDatabase, responseForError } from '../errors';
+import { ecPointField, jsonBody, onlyFields, secureTransportAllowed } from '../validation';
+
+// Callbacks from infra/sandbox-image/daemon/ad-sandboxd.mjs. They write no audit events, so they do
+// not count as operations. The daemon stops itself on 401, 403, 404 or 410.
+const PATH =
+  /^\/api\/internal\/sandboxes\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/(boot|seal|heartbeat|idle-stopped)$/u;
+const MAX_CONFLICTS = 500;
+
+type Reply = { status: number; body?: unknown; deleted?: boolean };
+
+const sha256 = (value: string) => createHash('sha256').update(value).digest();
+const refused = () => new ApiError('unauthorized', 'The sandbox token is invalid or has ended.');
+
+/** Boot token until the seal is fetched, daemon token after. No stored hash means no access. */
+export function sandboxTokenMatches(token: string, storedHash: string | null) {
+  const stored = Buffer.from(storedHash ?? '', 'hex');
+  return stored.length === 32 && timingSafeEqual(sha256(token), stored);
+}
+
+type Report = {
+  mountHealth: MountHealth;
+  pendingUploads: number;
+  conflicts: string[];
+  errorCode?: string;
+};
+
+function parseReport(body: Record<string, unknown>, stopped: boolean): Report {
+  onlyFields(
+    body,
+    stopped
+      ? ['pendingUploads', 'conflicts']
+      : ['mountHealth', 'pendingUploads', 'conflicts', 'errorCode'],
+  );
+  const { pendingUploads, conflicts, errorCode } = body;
+  const mountHealth = stopped ? 'unmounted' : body.mountHealth;
+  if (mountHealth !== 'mounted' && mountHealth !== 'unmounted' && mountHealth !== 'degraded')
+    throw new ApiError('validation_error', 'mountHealth is invalid.');
+  if (
+    typeof pendingUploads !== 'number' ||
+    !Number.isInteger(pendingUploads) ||
+    pendingUploads < 0 ||
+    pendingUploads > 0x7fffffff
+  )
+    throw new ApiError('validation_error', 'pendingUploads is invalid.');
+  if (!Array.isArray(conflicts) || conflicts.some((path) => typeof path !== 'string'))
+    throw new ApiError('validation_error', 'conflicts must be a list of paths.');
+  if (
+    errorCode !== undefined &&
+    (typeof errorCode !== 'string' || !/^[a-z_]{1,64}$/u.test(errorCode))
+  )
+    throw new ApiError('validation_error', 'errorCode is invalid.');
+  return {
+    mountHealth,
+    pendingUploads,
+    // Postgres JSON cannot hold a NUL.
+    conflicts: conflicts
+      .slice(0, MAX_CONFLICTS)
+      .map((path: string) => path.replaceAll('\0', '\ufffd')),
+    ...(errorCode === undefined ? {} : { errorCode }),
+  };
+}
+
+async function boot(client: PoolClient, row: SandboxRow, bootPublicKey: string): Promise<Reply> {
+  // A repeat after a lost reply.
+  if (row.status === 'awaiting_seal' && row.boot_public_key === bootPublicKey)
+    return { status: 204 };
+  if (row.status !== 'creating' && row.status !== 'starting')
+    throw new ApiError('conflict', 'The sandbox is not booting.');
+  await client.query(
+    `UPDATE sandboxes SET status = 'awaiting_seal', boot_public_key = $2, pending_seal_json = NULL
+      WHERE id = $1`,
+    [row.id, bootPublicKey],
+  );
+  return { status: 204 };
+}
+
+/** Hands the seal over once, with a new API key and daemon token that are stored only as hashes. */
+async function takeSeal(client: PoolClient, row: SandboxRow): Promise<Reply> {
+  // While stopping, the daemon has a signal on its way and will report the stop itself.
+  if (row.status === 'stopping') return { status: 202 };
+  if (row.status !== 'awaiting_seal')
+    throw new ApiError('conflict', 'The sandbox is not waiting for a drive key.');
+  if (!row.pending_seal_json) return { status: 202 };
+  const apiKey = `adk_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+  const daemonToken = randomBytes(32).toString('base64url');
+  const key = await client.query(
+    'UPDATE api_keys SET token_hash = $2 WHERE id = $1 AND revoked_at IS NULL',
+    [row.api_key_id, sha256(apiKey).toString('hex')],
+  );
+  const drive = await client.query<{ drive_id: string }>(
+    'SELECT drive_id FROM sandbox_drives WHERE sandbox_id = $1',
+    [row.id],
+  );
+  if (!key.rowCount || !drive.rows[0]) throw refused();
+  await client.query(
+    `UPDATE sandboxes SET status = 'starting', boot_token_hash = $2, boot_public_key = NULL,
+        pending_seal_json = NULL
+      WHERE id = $1`,
+    [row.id, sha256(daemonToken).toString('hex')],
+  );
+  return {
+    status: 200,
+    body: {
+      sealedDriveKey: row.pending_seal_json,
+      apiKey,
+      driveId: drive.rows[0].drive_id,
+      daemonToken,
+    },
+  };
+}
+
+async function heartbeat(client: PoolClient, row: SandboxRow, report: Report): Promise<Reply> {
+  const { mountHealth, pendingUploads, conflicts, errorCode } = report;
+  // The daemon reports `unmounted` only on its way out.
+  if (errorCode || mountHealth === 'unmounted') {
+    const deleted = await recordStopped(client, row, {
+      pendingUploads,
+      conflicts,
+      ...(errorCode ? { errorCode } : {}),
+    });
+    return { status: 204, deleted };
+  }
+  const ready = mountHealth === 'mounted' && row.status === 'starting';
+  const now = new Date();
+  await client.query(
+    `UPDATE sandboxes SET mount_health = $2, mount_health_updated_at = $3, pending_uploads = $4,
+        conflicts_json = $5::jsonb, status = $6
+      WHERE id = $1`,
+    [
+      row.id,
+      mountHealth,
+      now,
+      pendingUploads,
+      JSON.stringify(conflicts),
+      ready ? 'running' : row.status,
+    ],
+  );
+  if (ready) {
+    await startUsage(client, row, now);
+    emitSandboxEvent('sandbox.ready', {
+      ...eventIds(row),
+      durationSec: Math.max(0, (now.getTime() - row.last_active_at.getTime()) / 1000),
+    });
+  }
+  return { status: 204 };
+}
+
+export async function handleInternalSandboxRequest(request: Request): Promise<Response> {
+  try {
+    const url = new URL(request.url);
+    if (!secureTransportAllowed(url.protocol, process.env.NODE_ENV))
+      throw new ApiError('permission_denied', 'HTTPS is required for API requests.');
+    const [, sandboxId, operation] = PATH.exec(url.pathname) ?? [];
+    if (!sandboxId || request.method !== (operation === 'seal' ? 'GET' : 'POST'))
+      throw new ApiError('not_found', 'Endpoint not found.');
+    const token = /^Bearer (\S{1,256})$/u.exec(request.headers.get('authorization') ?? '')?.[1];
+    if (!token) throw refused();
+    // Checked before taking locks, so a stranger cannot hold up a sandbox, and again under them.
+    const found = await getPool().query<{ account_id: string; boot_token_hash: string | null }>(
+      'SELECT account_id, boot_token_hash FROM sandboxes WHERE id = $1',
+      [sandboxId],
+    );
+    if (!sandboxTokenMatches(token, found.rows[0]?.boot_token_hash ?? null)) throw refused();
+
+    const body = operation === 'seal' ? {} : await jsonBody(request);
+    let bootPublicKey = '';
+    let report: Report | undefined;
+    if (operation === 'boot') {
+      onlyFields(body, ['bootPublicKey']);
+      bootPublicKey = ecPointField(body.bootPublicKey, 'bootPublicKey');
+    } else if (operation !== 'seal') report = parseReport(body, operation === 'idle-stopped');
+
+    const reply = await withTransaction(async (client) => {
+      await client.query('SELECT 1 FROM accounts WHERE id = $1 FOR KEY SHARE', [
+        found.rows[0]!.account_id,
+      ]);
+      const { rows } = await client.query<SandboxRow>(
+        'SELECT * FROM sandboxes WHERE id = $1 FOR UPDATE',
+        [sandboxId],
+      );
+      const row = rows[0];
+      if (!row || !sandboxTokenMatches(token, row.boot_token_hash)) throw refused();
+      if (operation === 'boot') return boot(client, row, bootPublicKey);
+      if (operation === 'seal') return takeSeal(client, row);
+      return heartbeat(client, row, report!);
+    });
+    if (reply.deleted) await attempt(() => finishDelete(sandboxId));
+    const headers = { 'Cache-Control': 'no-store' };
+    return reply.body === undefined
+      ? new Response(null, { status: reply.status, headers })
+      : Response.json(reply.body, { status: reply.status, headers });
+  } catch (error) {
+    const mapped = error instanceof ApiError ? error : errorFromDatabase(error);
+    if (mapped.status >= 500) console.error('A sandbox callback failed.');
+    return responseForError(mapped);
+  }
+}

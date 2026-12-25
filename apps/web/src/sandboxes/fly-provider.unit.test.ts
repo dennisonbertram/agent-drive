@@ -180,6 +180,16 @@ describe('FlyMachinesProvider', () => {
     ]);
   });
 
+  it('removes the whole app when the machine was never recorded', async () => {
+    const fly = fakeFly({ 'GET /apps/ad-router/ip_assignments': { body: { ips: [] } } });
+    await fly.provider.destroy({ ...ref, machineId: '' });
+    expect(fly.routes()).toEqual([
+      `DELETE /apps/${app}?force=true`,
+      'GET /apps/ad-router/ip_assignments',
+    ]);
+    await expect(fly.provider.destroy({ ...ref, appName: '' })).rejects.toThrow('incomplete');
+  });
+
   it('tolerates 404 when destroying and inspecting, but not other failures', async () => {
     const gone = fakeFly({
       [`DELETE /apps/${app}/machines/m1?force=true`]: { status: 404 },

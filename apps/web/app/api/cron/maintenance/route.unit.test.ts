@@ -6,12 +6,14 @@ const {
   cleanupDeviceAuthorizations,
   cleanupPartnerRateLimits,
   runBillingMaintenance,
+  runSandboxMaintenance,
 } = vi.hoisted(() => ({
   runDeletionMaintenance: vi.fn(),
   cleanupAllExpiredUploads: vi.fn(),
   cleanupDeviceAuthorizations: vi.fn(),
   cleanupPartnerRateLimits: vi.fn(),
   runBillingMaintenance: vi.fn(),
+  runSandboxMaintenance: vi.fn(),
 }));
 
 vi.mock('@/src/api/deletion', () => ({ runDeletionMaintenance }));
@@ -21,6 +23,7 @@ vi.mock('@/src/api/upload-cleanup', () => ({
   cleanupPartnerRateLimits,
 }));
 vi.mock('@/src/billing/maintenance', () => ({ runBillingMaintenance }));
+vi.mock('@/src/sandboxes/reconciler', () => ({ runSandboxMaintenance }));
 
 import { GET } from './route';
 
@@ -96,6 +99,18 @@ describe('maintenance cron route', () => {
     expect(runDeletionMaintenance).not.toHaveBeenCalled();
     expect(cleanupAllExpiredUploads).not.toHaveBeenCalled();
     expect(cleanupPartnerRateLimits).not.toHaveBeenCalled();
+  });
+
+  it('runs the sandbox reconciler alone and reports its failure', async () => {
+    const response = await GET(request('sandboxes', `Bearer ${secret}`));
+    expect(await response.json()).toEqual({ job: 'sandboxes', results: { sandboxes: 'ok' } });
+    expect(runDeletionMaintenance).not.toHaveBeenCalled();
+    expect(runBillingMaintenance).not.toHaveBeenCalled();
+
+    runSandboxMaintenance.mockRejectedValueOnce(new Error('private detail'));
+    const failed = await GET(request('sandboxes', `Bearer ${secret}`));
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toEqual({ job: 'sandboxes', results: { sandboxes: 'failed' } });
   });
 
   it('continues to the later cleanup jobs when the first one fails', async () => {

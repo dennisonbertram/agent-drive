@@ -1,4 +1,9 @@
-import type { CreateSandboxSpec, SandboxProvider, SandboxRef } from './provider';
+import {
+  sandboxAppName,
+  type CreateSandboxSpec,
+  type SandboxProvider,
+  type SandboxRef,
+} from './provider';
 
 const FLY_API = 'https://api.machines.dev/v1';
 const REQUEST_TIMEOUT_MS = 65_000; // Longer than Fly's 60s maximum for `/wait`.
@@ -58,7 +63,7 @@ export class FlyMachinesProvider implements SandboxProvider {
     if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(spec.sandboxId))
       throw new Error('The sandbox ID must be a UUID.');
     if (!spec.bootToken) throw new Error('A boot token is required.');
-    const name = `ad-sbx-${spec.sandboxId}`;
+    const name = sandboxAppName(spec.sandboxId);
     await this.request('create app', 'POST', '/apps', {
       name,
       org_slug: this.options.orgSlug,
@@ -164,9 +169,12 @@ export class FlyMachinesProvider implements SandboxProvider {
   }
 
   async destroy(ref: SandboxRef) {
-    await this.tolerateMissing(
-      this.request('delete machine', 'DELETE', `${machinePath(ref)}?force=true`),
-    );
+    if (!ref.appName) throw new Error('The sandbox reference is incomplete.');
+    // Deleting the app also deletes any machine whose ID was never recorded.
+    if (ref.machineId)
+      await this.tolerateMissing(
+        this.request('delete machine', 'DELETE', `${machinePath(ref)}?force=true`),
+      );
     await this.removeApp(ref.appName, ref.network);
   }
 
