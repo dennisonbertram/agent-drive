@@ -579,6 +579,47 @@ test.describe('agent device login', () => {
     expect(fresh.status, fresh.stderr).toBe(0);
   });
 
+  test('reconnect: a revoked previous key asks for a new login instead of reporting success', async ({
+    page,
+    context,
+    baseURL,
+  }) => {
+    test.setTimeout(180_000);
+    await newUser(context);
+    const machine = `m-${randomBytes(3).toString('hex')}`;
+    const env = cliEnv(baseURL!, root, 'revoked-reconnect', machine);
+
+    const first = await startLogin(env, 'revoked-bot');
+    await approve(page, first.path, 'revoked-bot', first.code, first.verify);
+    expect((await first.login.done).status).toBe(0);
+
+    // A reconnect whose page is open on the review, then the proven key is revoked.
+    const second = await startLogin(env, 'revoked-bot');
+    await page.goto(second.path);
+    await expect(page.getByText('It reconnects to the drive it used before')).toBeVisible();
+    const previous = await database.query<{ id: string }>(
+      'SELECT previous_api_key_id AS id FROM device_authorizations WHERE user_code = $1',
+      [second.code],
+    );
+    expect(previous.rows[0]!.id).toBeTruthy();
+    await database.query('UPDATE api_keys SET revoked_at = now() WHERE id = $1', [
+      previous.rows[0]!.id,
+    ]);
+
+    await page.locator('#connect-verify').fill(second.verify);
+    await page.getByRole('button', { name: 'Approve agent' }).click();
+    // The approval is refused and the refetched request replaces the dead review: no approval
+    // that the token exchange would certainly deny stays on screen.
+    await expect(page.getByRole('heading', { name: 'Start the login again' })).toBeVisible();
+    await expect(page.getByText('agent-drive login')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Approve agent' })).toHaveCount(0);
+
+    await page.getByRole('button', { name: 'Deny' }).click();
+    await expect(page.getByRole('heading', { name: 'Request denied' })).toBeVisible();
+    // Even a stale page cannot approve the request after the deny.
+    expect((await page.request.get(`/api/console/device/${second.code}`)).status()).toBe(404);
+  });
+
   test('read-only agent: onboarding ends with check ok (read-only) without writing', async ({
     page,
     context,

@@ -168,6 +168,26 @@ describe('mergeSharePage', () => {
     const merged = mergeSharePage([local], new Set(['old']), [page]);
     expect(merged).toEqual([page]);
   });
+
+  // The revoke happened in a file's share dialog, whose list is a different scope: the drive-wide
+  // list held nothing when its load began, so it has no local knowledge of the revocation — only
+  // the ids whose revocation succeeded.
+  it('does not resurrect a revocation confirmed before an out-of-scope page arrived', () => {
+    const revokedAt = '2026-01-02T00:00:00.000Z';
+    const merged = mergeSharePage([], new Set(), [row('old')], new Map([['old', revokedAt]]));
+    expect(merged).toEqual([row('old', { revokedAt, status: 'revoked' })]);
+  });
+
+  it('accepts the page answer for a remembered revocation once it shows revoked', () => {
+    const page = row('old', { revokedAt: '2026-01-02T00:00:05.000Z', status: 'revoked' });
+    const merged = mergeSharePage(
+      [],
+      new Set(),
+      [page],
+      new Map([['old', '2026-01-02T00:00:00.000Z']]),
+    );
+    expect(merged).toEqual([page]);
+  });
 });
 
 describe('createShareLink onPrepared', () => {

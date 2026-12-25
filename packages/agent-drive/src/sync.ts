@@ -4,6 +4,7 @@ import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm } from 'nod
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { configPath, withSqliteFileLock } from './config.js';
 import type { AgentDriveClient } from './client.js';
+import { safeTerminalText } from './device.js';
 import { ensurePrivateDirectory, type EnsurePrivateDirectoryOptions } from './private-directory.js';
 
 type ManifestEntry = { hash: string; versionId: string };
@@ -162,7 +163,9 @@ async function* streamSelectedFile(
   onHash?: (hash: string) => void,
 ): AsyncGenerator<Uint8Array> {
   const changed = () =>
-    new Error(`Sync file ${selected.path} changed after enumeration; refusing to read it.`);
+    new Error(
+      `Sync file ${safeTerminalText(selected.path)} changed after enumeration; refusing to read it.`,
+    );
   const hash = createHash('sha256');
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
@@ -278,7 +281,7 @@ async function digestFile(rootRealPath: string, selected: FileSelection) {
     bytesRead += chunk.byteLength;
   }
   if (digest === undefined || bytesRead !== selected.size) {
-    throw new Error(`Sync file ${selected.path} could not be hashed.`);
+    throw new Error(`Sync file ${safeTerminalText(selected.path)} could not be hashed.`);
   }
   return digest;
 }
@@ -329,7 +332,9 @@ async function loadManifest(path: string): Promise<Manifest> {
         (entry as ManifestEntry).versionId,
       )
     ) {
-      throw new Error(`The private sync manifest entry for ${relativePath} is malformed.`);
+      throw new Error(
+        `The private sync manifest entry for ${safeTerminalText(relativePath)} is malformed.`,
+      );
     }
     safeFiles[relativePath] = {
       hash: (entry as ManifestEntry).hash,
@@ -457,7 +462,7 @@ export async function syncDirectory(
           // such a file can never sync. Say which local file it is before uploading any.
           if (relativePath.includes('\\'))
             throw new Error(
-              `Local file ${file.path} cannot be synced: its name contains a backslash, which remote paths do not allow.`,
+              `Local file ${safeTerminalText(file.path)} cannot be synced: its name contains a backslash, which remote paths do not allow.`,
             );
           const remoteFile = remote.get(relativePath);
           const prior = Object.hasOwn(manifest.files, relativePath)
@@ -466,12 +471,14 @@ export async function syncDirectory(
           if (!prior && remoteFile && !options.overwriteExisting) {
             stats.conflicts++;
             throw new Error(
-              `Remote file ${relativePath} has no local sync history; use --overwrite-existing to replace it.`,
+              `Remote file ${safeTerminalText(relativePath)} has no local sync history; use --overwrite-existing to replace it.`,
             );
           }
           if (prior && (!remoteFile || remoteFile.versionId !== prior.versionId)) {
             stats.conflicts++;
-            throw new Error(`Remote conflict for ${relativePath}; refusing to overwrite.`);
+            throw new Error(
+              `Remote conflict for ${safeTerminalText(relativePath)}; refusing to overwrite.`,
+            );
           }
         }
 
@@ -532,7 +539,7 @@ export async function syncDirectory(
           );
           if (uploadedHash === undefined) {
             throw new Error(
-              `Sync upload for ${relativePath} did not consume the local file stream.`,
+              `Sync upload for ${safeTerminalText(relativePath)} did not consume the local file stream.`,
             );
           }
           manifest.files[relativePath] = { hash: uploadedHash, versionId: version.id };
