@@ -26,7 +26,12 @@ export type MountWritebackRpcRequest =
   | { id: string; op: 'finalizeWrite'; handleId: string; operationId: string }
   | { id: string; op: 'readStaged'; handleId: string; offset: number; size: number }
   | { id: string; op: 'ackWrite'; handleId: string }
-  | { id: string; op: 'closeWrite'; handleId: string; recovery?: 'automatic' }
+  | {
+      id: string;
+      op: 'closeWrite';
+      handleId: string;
+      recovery?: 'manual' | 'automatic' | 'detached';
+    }
   | { id: string; op: 'flush' | 'release'; handleId: string };
 
 export type MountNamespaceMutationRequest =
@@ -183,6 +188,14 @@ export type MountWriteback = {
    */
   resolveUnlinkVersion(handleId: string): Promise<{ versionId: string } | undefined>;
   listStaged(prefix?: string): Promise<MountWritebackStagedEntry[]>;
+  /**
+   * Keep a confirmed-deleted stage's uncommitted bytes as a manual recovery
+   * copy instead of discarding them at the detached close. Only the bytes
+   * that exist solely locally are at risk; a clean stage stays disposable.
+   * In-memory only: a crash leaves the detached journal, which recover()
+   * already quarantines for manual recovery.
+   */
+  retainDetached(handleId: string): Promise<boolean>;
   recover(): Promise<MountWritebackRecovery[]>;
   close(): Promise<void>;
 };
@@ -248,6 +261,8 @@ type ActiveSession = {
   lock: LockOwnership;
   queue: Promise<void>;
   closed: boolean;
+  /** A later absence confirmation must retain this stage's local bytes. */
+  retainDetached?: boolean;
   /**
    * Teardown tried to quarantine this session's uncommitted edits but the
    * marker persist may have failed. recover() re-applies the marker to the
@@ -1400,6 +1415,7 @@ export async function createMountWriteback(
         if (
           recovery === 'detached' &&
           session.record.detached === true &&
+          session.retainDetached !== true &&
           !session.quarantineAttempted &&
           session.record.errorCode !== 'MANUAL_RECOVERY'
         ) {
@@ -1431,6 +1447,19 @@ export async function createMountWriteback(
           }
           throw error;
         }
+      });
+    },
+    async retainDetached(handleId) {
+      const session = requireSession(handleId);
+      return await serialized(session, async () => {
+        // The program was told the unlink failed and then kept writing; a
+        // later lookup confirmed the name is gone. Those bytes exist only
+        // locally, so the detached close must quarantine them rather than
+        // discard them. Nothing new is persisted: a crash leaves the
+        // detached record, which recover() quarantines (see recover()).
+        if (!hasUncommittedEdits(session.record)) return false;
+        session.retainDetached = true;
+        return true;
       });
     },
     async detachIntent(handleId) {

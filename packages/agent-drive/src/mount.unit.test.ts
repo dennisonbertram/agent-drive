@@ -4182,6 +4182,267 @@ process.stdin.on('data', (chunk) => {
     }
   });
 
+  it('retains late bytes when a retried unlink confirms the delete landed', async () => {
+    const root = await scratch();
+    let listCalls = 0;
+    const client = {
+      browse: vi.fn(async () => {
+        listCalls += 1;
+        if (listCalls === 1) throw new AgentDriveApiError('network', 503, 'offline');
+        return { items: [], nextCursor: null };
+      }),
+      openRangeReader: vi.fn(),
+      getStream: vi.fn(async (_driveId: string, path: string) => ({
+        plaintext: (async function* () {
+          yield new Uint8Array();
+        })(),
+        plaintextBytes: 0,
+        version: { ...mountedVersion(VERSION, 0), path },
+      })),
+      writebackScopeId: () => 'a'.repeat(64),
+      putStream: vi.fn(async (_driveId: string, path: string) => ({
+        ...mountedVersion(VERSION, 2),
+        path,
+      })),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('storage_error', 503, 'unlink reply lost');
+      }),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: root,
+    });
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/f.txt',
+        baseVersionId: VERSION,
+      });
+      const handleId = (opened as { handleId: string }).handleId;
+      await expect(
+        bridge.request({
+          id: 2,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: `staged:${handleId}`,
+        }),
+      ).resolves.toMatchObject({ ok: false });
+      await expect(
+        bridge.request({
+          id: 3,
+          op: 'write',
+          handleId,
+          offset: 0,
+          data: Buffer.from('LATE').toString('base64'),
+        }),
+      ).resolves.toMatchObject({ ok: true });
+      // The retry proves the name is gone, but the program was told the
+      // unlink failed and its late bytes exist only locally.
+      await expect(
+        bridge.request({
+          id: 4,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: `staged:${handleId}`,
+        }),
+      ).resolves.toMatchObject({ ok: true });
+      const closed = await bridge.request({
+        id: 5,
+        op: 'closeWrite',
+        handleId,
+        recovery: 'detached',
+      });
+      expect(closed).toMatchObject({ ok: true, recoveryPath: expect.any(String) });
+      expect(client.putStream).not.toHaveBeenCalled();
+    } finally {
+      await bridge.close().catch(() => undefined);
+      await writeback.close().catch(() => undefined);
+    }
+  });
+
+  it('does not remember an unlink for a released staged token', async () => {
+    const writeback = {
+      openWrite: vi.fn(async () => ({ handleId: 'h1', recoveryPath: '/private/s', size: 0 })),
+      write: vi.fn(),
+      truncate: vi.fn(),
+      readStaged: vi.fn(),
+      flush: vi.fn(async () => ({ id: VERSION, path: '/docs/f.txt' })),
+      release: vi.fn(),
+      closeWithoutFlush: vi.fn(),
+      listStaged: vi.fn(async () => []),
+      resolveUnlinkVersion: vi.fn(async () => ({ versionId: VERSION })),
+      detachIntent: vi.fn(async () => {
+        throw Object.assign(new Error('no live session'), { code: 'EBADF' });
+      }),
+      cancelDetachIntent: vi.fn(),
+      detach: vi.fn(),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const client = {
+      browse: vi.fn(async () => ({ items: [], nextCursor: null })),
+      openRangeReader: vi.fn(),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('storage_error', 503, 'unlink failed');
+      }),
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback: writeback as never,
+    });
+    try {
+      await expect(
+        bridge.request({
+          id: 1,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: 'staged:h1',
+        }),
+      ).resolves.toMatchObject({ ok: false });
+      // No live session means there are no later bytes to protect: no
+      // evidence lookup and no remembered intent.
+      expect(client.browse).not.toHaveBeenCalled();
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it('refuses instead of using a cached version when the unlink evidence is other', async () => {
+    const writeback = {
+      openWrite: vi.fn(async () => ({ handleId: 'h1', recoveryPath: '/private/s', size: 0 })),
+      write: vi.fn(),
+      truncate: vi.fn(),
+      readStaged: vi.fn(),
+      flush: vi.fn(async () => ({ id: VERSION, path: '/docs/f.txt' })),
+      release: vi.fn(),
+      closeWithoutFlush: vi.fn(),
+      listStaged: vi.fn(async () => []),
+      resolveUnlinkVersion: vi.fn(async () => ({ versionId: VERSION })),
+      detachIntent: vi.fn(async () => true),
+      cancelDetachIntent: vi.fn(),
+      detach: vi.fn(),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const client = {
+      browse: vi.fn(async () => ({
+        items: [
+          {
+            fileId: 'f',
+            path: '/docs/f.txt',
+            versionId: '44444444-4444-4444-8444-444444444444',
+            ciphertextSize: encryptedSize(2),
+            createdAt: '2026-01-02T03:04:05.000Z',
+          },
+        ],
+        nextCursor: null,
+      })),
+      openRangeReader: vi.fn(),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('storage_error', 503, 'unlink reply lost');
+      }),
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback: writeback as never,
+    });
+    try {
+      await expect(
+        bridge.request({
+          id: 1,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: 'staged:h1',
+        }),
+      ).resolves.toMatchObject({ ok: false });
+      await expect(
+        bridge.request({
+          id: 2,
+          op: 'unlink',
+          path: '/docs/f.txt',
+          ifVersionId: 'staged:h1',
+        }),
+      ).resolves.toMatchObject({ ok: false, errno: 'EIO' });
+      expect(client.unlink).toHaveBeenCalledTimes(1);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it('retires the handle when release cannot settle its intent', async () => {
+    const writeback = {
+      openWrite: vi.fn(async () => ({ handleId: 'h1', recoveryPath: '/private/s', size: 0 })),
+      write: vi.fn(),
+      truncate: vi.fn(),
+      readStaged: vi.fn(),
+      flush: vi.fn(async () => ({ id: VERSION, path: '/docs/f.txt' })),
+      release: vi.fn(),
+      closeWithoutFlush: vi.fn(),
+      listStaged: vi.fn(async () => []),
+      resolveUnlinkVersion: vi.fn(async () => ({ versionId: VERSION })),
+      detachIntent: vi.fn(async () => true),
+      cancelDetachIntent: vi.fn(async () => {
+        throw Object.assign(new Error('cannot clear'), { code: 'EIO' });
+      }),
+      detach: vi.fn(),
+      recover: vi.fn(async () => []),
+      close: vi.fn(async () => {}),
+    };
+    const client = {
+      browse: vi.fn(async () => ({
+        items: [
+          {
+            fileId: 'f',
+            path: '/docs/f.txt',
+            versionId: VERSION,
+            ciphertextSize: encryptedSize(2),
+            createdAt: '2026-01-02T03:04:05.000Z',
+          },
+        ],
+        nextCursor: null,
+      })),
+      openRangeReader: vi.fn(),
+      unlink: vi.fn(async () => {
+        throw new AgentDriveApiError('storage_error', 503, 'unlink failed');
+      }),
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback: writeback as never,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/f.txt',
+        baseVersionId: VERSION,
+      });
+      const handleId = (opened as { handleId: string }).handleId;
+      await bridge.request({
+        id: 2,
+        op: 'unlink',
+        path: '/docs/f.txt',
+        ifVersionId: `staged:${handleId}`,
+      });
+      const flushesBeforeRelease = writeback.flush.mock.calls.length;
+      await expect(bridge.request({ id: 3, op: 'release', handleId })).resolves.toMatchObject({
+        ok: false,
+      });
+      // The failed settle must not leak the session: release still ran and
+      // nothing was published.
+      expect(writeback.release).toHaveBeenCalledTimes(1);
+      expect(writeback.flush.mock.calls.length).toBe(flushesBeforeRelease);
+    } finally {
+      await bridge.close();
+    }
+  });
+
   it('does not send a canceled unlink and undoes only its own intent', async () => {
     const root = await scratch();
     const controller = new AbortController();
@@ -4204,6 +4465,19 @@ process.stdin.on('data', (chunk) => {
       driveId: DRIVE,
       journalRoot: root,
     });
+    // Pause the unlink after its durable intent landed, so aborting really
+    // exercises the cancellation path rather than the pre-dispatch check.
+    let intentDurable!: () => void;
+    const durable = new Promise<void>((resolve) => (intentDurable = resolve));
+    let resumeIntent!: () => void;
+    const resume = new Promise<void>((resolve) => (resumeIntent = resolve));
+    const persistIntent = writeback.detachIntent.bind(writeback);
+    writeback.detachIntent = async (handleId) => {
+      const created = await persistIntent(handleId);
+      intentDurable();
+      await resume;
+      return created;
+    };
     const bridge = await createMountBridge(client as never, DRIVE, {
       capabilities: unlinkCapabilities,
       writeback,
@@ -4220,13 +4494,103 @@ process.stdin.on('data', (chunk) => {
         { id: 2, op: 'unlink', path: '/docs/f.txt', ifVersionId: `staged:${handleId}` },
         controller.signal,
       );
+      await durable;
       controller.abort();
+      resumeIntent();
       await expect(pending).resolves.toMatchObject({ ok: false, mutationOutcome: 'notSubmitted' });
       expect(client.unlink).not.toHaveBeenCalled();
-      // The canceled attempt left no intent behind: the file still flushes.
+      // The canceled attempt left no durable marker behind: the file still
+      // flushes instead of being refused forever.
       await expect(bridge.request({ id: 3, op: 'flush', handleId })).resolves.toMatchObject({
         ok: true,
       });
+    } finally {
+      await bridge.close().catch(() => undefined);
+      await writeback.close().catch(() => undefined);
+    }
+  });
+
+  it('remembers a canceled unlink whose intent could not be cleared', async () => {
+    const root = await scratch();
+    const controller = new AbortController();
+    const client = {
+      browse: vi.fn(async () => ({
+        items: [
+          {
+            fileId: 'f',
+            path: '/docs/f.txt',
+            versionId: VERSION,
+            ciphertextSize: encryptedSize(2),
+            createdAt: '2026-01-02T03:04:05.000Z',
+          },
+        ],
+        nextCursor: null,
+      })),
+      openRangeReader: vi.fn(),
+      getStream: vi.fn(async (_driveId: string, path: string) => ({
+        plaintext: (async function* () {
+          yield new Uint8Array();
+        })(),
+        plaintextBytes: 0,
+        version: { ...mountedVersion(VERSION, 0), path },
+      })),
+      writebackScopeId: () => 'a'.repeat(64),
+      putStream: vi.fn(async (_driveId: string, path: string) => ({
+        ...mountedVersion(VERSION, 2),
+        path,
+      })),
+      unlink: vi.fn(),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: root,
+    });
+    let intentDurable!: () => void;
+    const durable = new Promise<void>((resolve) => (intentDurable = resolve));
+    let resumeIntent!: () => void;
+    const resume = new Promise<void>((resolve) => (resumeIntent = resolve));
+    const persistIntent = writeback.detachIntent.bind(writeback);
+    writeback.detachIntent = async (handleId) => {
+      const created = await persistIntent(handleId);
+      intentDurable();
+      await resume;
+      return created;
+    };
+    const clearIntent = writeback.cancelDetachIntent.bind(writeback);
+    let clearCalls = 0;
+    writeback.cancelDetachIntent = async (handleId) => {
+      clearCalls += 1;
+      if (clearCalls === 1) throw Object.assign(new Error('cannot clear'), { code: 'EIO' });
+      await clearIntent(handleId);
+    };
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: unlinkCapabilities,
+      writeback,
+    });
+    try {
+      const opened = await bridge.request({
+        id: 1,
+        op: 'openWrite',
+        path: '/docs/f.txt',
+        baseVersionId: VERSION,
+      });
+      const handleId = (opened as { handleId: string }).handleId;
+      const pending = bridge.request(
+        { id: 2, op: 'unlink', path: '/docs/f.txt', ifVersionId: `staged:${handleId}` },
+        controller.signal,
+      );
+      await durable;
+      controller.abort();
+      resumeIntent();
+      await expect(pending).resolves.toMatchObject({ ok: false });
+      expect(client.unlink).not.toHaveBeenCalled();
+      // The failed clear is remembered, so the next save looks the path up
+      // again, clears the stale intent and publishes instead of refusing.
+      await expect(bridge.request({ id: 3, op: 'flush', handleId })).resolves.toMatchObject({
+        ok: true,
+      });
+      expect(clearCalls).toBe(2);
     } finally {
       await bridge.close().catch(() => undefined);
       await writeback.close().catch(() => undefined);
