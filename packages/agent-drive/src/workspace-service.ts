@@ -47,13 +47,23 @@ export type WorkspaceServiceRunner = (
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const execFileAsync = promisify(execFile);
 
+/** `systemctl --user` finds the user's service manager only through these two session variables. */
+function serviceManagerEnvironment(): NodeJS.ProcessEnv {
+  const env = childEnvironment();
+  for (const key of ['XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return env;
+}
+
 const runCommand: WorkspaceServiceRunner = async (command, args, options) => {
   try {
     const result = await execFileAsync(command, args, {
       encoding: 'utf8',
       // launchctl and systemctl get a minimal environment: the CLI process may
       // hold API and drive keys, and the service managers must never see them.
-      env: childEnvironment(),
+      env: serviceManagerEnvironment(),
       timeout: options?.timeoutMs ?? 15_000,
     });
     return { code: 0, stdout: result.stdout, stderr: result.stderr };

@@ -31,6 +31,7 @@ async function root() {
   return path;
 }
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(roots.splice(0).map((path) => rm(path, { recursive: true, force: true })));
   execFileMock.mockReset();
 });
@@ -641,6 +642,9 @@ describe('persistent workspace service definitions', () => {
       cliPath: join(home, 'cli.js'),
       configPath: join(home, '.config', 'agent-drive', 'config.json'),
     };
+    vi.stubEnv('AGENT_DRIVE_API_KEY', 'tok');
+    vi.stubEnv('XDG_RUNTIME_DIR', '/run/user/1000');
+    vi.stubEnv('DBUS_SESSION_BUS_ADDRESS', 'unix:path=/run/user/1000/bus');
     // Runtime status reaches the default runner through the installed unit.
     await getWorkspaceServiceRuntimeStatus(options);
     expect(environments.length).toBeGreaterThan(0);
@@ -648,9 +652,14 @@ describe('persistent workspace service definitions', () => {
       expect(environment, 'the child environment must be an explicit object').toBeDefined();
       expect(
         Object.keys(environment!).some((key) => key.startsWith('AGENT_DRIVE_')),
-        `Agent Drive secrets must not reach ${'launchctl'}/systemctl`,
+        'Agent Drive secrets must not reach launchctl or systemctl',
       ).toBe(false);
       expect(environment!.PATH).toBeDefined();
+      // Without these, systemctl --user cannot reach the user's service manager.
+      expect(environment).toMatchObject({
+        XDG_RUNTIME_DIR: '/run/user/1000',
+        DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
+      });
     }
   });
 });
