@@ -588,6 +588,14 @@ const pendingRequest = `user_code = $1 AND status = 'pending' AND expires_at > c
 
 const DEFAULTS_KEYS = new Set(['delegate', 'offerRevision', 'deviceVerification']);
 
+// What a reconnect may inherit from the previous key. Device-issued keys never hold manage
+// (docs/agent-login.md section 2) and delegate is only ever added by the human's explicit tick,
+// so both are dropped here; a previous key that held nothing else reconnects with the defaults.
+function inheritedScopes(scopes: string[]) {
+  const kept = scopes.filter((scope) => scope !== 'manage' && scope !== 'delegate');
+  return kept.length ? kept : [...DEFAULT_SCOPES];
+}
+
 function approvalInput(body: Record<string, unknown>) {
   // Defaults body: only these keys, so the one-click page can send them. Anything else is explicit.
   const isDefaults = Object.keys(body).every((key) => DEFAULTS_KEYS.has(key));
@@ -853,10 +861,11 @@ async function approve(
     const known = await reconnectDrives(client, accountId, row);
     drives = known.map((drive) => drive.id);
     const previous = await previousPermissions(client, accountId, row);
-    // delegate is never inherited; only an explicit tick (below) grants it.
+    // delegate is never inherited; only an explicit tick (below) grants it. manage is never
+    // inherited either: the device flow must not issue it, even when the previous key held it.
     if (previous)
       ({ scopes, write_paths: paths } = {
-        scopes: previous.scopes.filter((scope) => scope !== 'delegate'),
+        scopes: inheritedScopes(previous.scopes),
         write_paths: previous.write_paths,
       });
     if (!drives.length) newDriveName = await freeDriveName(client, accountId, row);
@@ -1119,7 +1128,7 @@ async function consoleDeviceAction(
       creates_drive: known.rows.length === 0,
       existing_agent_name: named.rows.length > 0,
       account_has_drives: hasDrives.rows.length > 0,
-      scopes: previous?.scopes.filter((scope) => scope !== 'delegate') ?? null,
+      scopes: previous ? inheritedScopes(previous.scopes) : null,
       write_paths: previous?.write_paths ?? null,
       user_code: row.user_code,
       client_name: row.client_name,
