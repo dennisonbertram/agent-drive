@@ -1493,15 +1493,20 @@ export async function createMountWriteback(
           // recover() report it instead of blocking every valid entry.
           continue;
         }
+        const active = sessions.get(id);
         if (
           record.state === 'clean' ||
           record.state === 'hydrating' ||
           record.errorCode === 'MANUAL_RECOVERY' ||
           record.detached === true ||
+          // An intent whose session is gone belongs to an unlink that may have
+          // landed: it must not keep hiding a copy restored from trash. A live
+          // session whose unlink failed is still shown so its edits stay
+          // visible over the existing file.
+          (record.detachIntent === true && !active) ||
           parentRemotePath(record.path) !== folder
         )
           continue;
-        const active = sessions.get(id);
         staged.push({
           path: record.path,
           size: record.size,
@@ -1668,6 +1673,26 @@ export async function createMountWriteback(
             continue;
           }
         }
+        // A detached record's bytes belong to a file whose name was removed:
+        // they must never be published back to that path. A live session
+        // keeps serving its open descriptor and discards on close; a
+        // recovered one is quarantined for manual recovery.
+        if (session?.record.detached === true || session?.record.detachIntent === true) {
+          if (!active) {
+            session.quarantineAttempted = true;
+            session.record.producerComplete = false;
+            session.record.errorCode = 'MANUAL_RECOVERY';
+            await persistRecord(scopePath, session.record).catch(() => undefined);
+          }
+          results.push({
+            path: session.record.path,
+            state: 'pending',
+            recoveryPath: session.dataPath,
+            errorCode: active ? 'EINPROGRESS' : 'EIO',
+          });
+          if (!active) await releaseSession(session, false);
+          continue;
+        }
         if (session?.record.producerComplete === false) {
           results.push({
             path: session.record.path,
@@ -1689,26 +1714,6 @@ export async function createMountWriteback(
             state: 'pending',
             recoveryPath: session.dataPath,
             errorCode: 'EINPROGRESS',
-          });
-          if (!active) await releaseSession(session, false);
-          continue;
-        }
-        // A detached record's bytes belong to a file whose name was removed:
-        // they must never be published back to that path. A live session
-        // keeps serving its open descriptor and discards on close; a
-        // recovered one is quarantined for manual recovery.
-        if (session?.record.detached === true || session?.record.detachIntent === true) {
-          if (!active) {
-            session.quarantineAttempted = true;
-            session.record.producerComplete = false;
-            session.record.errorCode = 'MANUAL_RECOVERY';
-            await persistRecord(scopePath, session.record).catch(() => undefined);
-          }
-          results.push({
-            path: session.record.path,
-            state: 'pending',
-            recoveryPath: session.dataPath,
-            errorCode: active ? 'EINPROGRESS' : 'EIO',
           });
           if (!active) await releaseSession(session, false);
           continue;

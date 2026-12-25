@@ -1959,4 +1959,60 @@ describe('mount writeback journal protocol', () => {
     expect(record.detachIntent).toBeUndefined();
     await journal.close();
   });
+  it('marks an unacknowledged detach intent for manual recovery and hides it', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const { recoveryPath, scopePath } = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'base-version',
+        state: 'dirty',
+        size: 9,
+        generation: 1,
+        committedGeneration: 0,
+        unacknowledged: true,
+        detachIntent: true,
+      },
+      'late-data',
+    );
+    const restarted = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    await expect(restarted.recover()).resolves.toMatchObject([
+      { path: '/doc.txt', state: 'pending', recoveryPath },
+    ]);
+    expect(fake.uploads).toHaveLength(0);
+    const records = (await readdir(scopePath)).filter((name) => name.endsWith('.json'));
+    const record = JSON.parse(await readFile(join(scopePath, records[0]!), 'utf8')) as {
+      errorCode?: string;
+      producerComplete?: boolean;
+    };
+    expect(record).toMatchObject({ errorCode: 'MANUAL_RECOVERY', producerComplete: false });
+    await expect(restarted.listStaged('/')).resolves.toEqual([]);
+    await restarted.close();
+  });
+  it('keeps a live intent session listed while its unlink has not landed', async () => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    const handle = await journal.openWrite('/doc.txt', 'base-version');
+    await journal.write(handle.handleId, 0, new TextEncoder().encode('x'));
+    await journal.detachIntent(handle.handleId);
+    await expect(journal.listStaged('/')).resolves.toMatchObject([
+      { path: '/doc.txt', handleId: handle.handleId },
+    ]);
+    await journal.cancelDetachIntent(handle.handleId);
+    await expect(journal.listStaged('/')).resolves.toMatchObject([
+      { path: '/doc.txt', handleId: handle.handleId },
+    ]);
+    await journal.close().catch(() => undefined);
+  });
 });
