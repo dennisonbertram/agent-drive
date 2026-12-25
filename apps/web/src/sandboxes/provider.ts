@@ -22,7 +22,11 @@ export type CreateSandboxSpec = {
   idleTimeoutSec?: number;
 };
 
+/** `machineId` is empty when provisioning ended before the machine was known. */
 export type SandboxRef = { appName: string; network: string; machineId: string };
+
+/** Fixed by the sandbox ID, so an app can be found even if its creator died before recording it. */
+export const sandboxAppName = (sandboxId: string) => `ad-sbx-${sandboxId}`;
 
 export interface SandboxProvider {
   create(spec: CreateSandboxSpec): Promise<SandboxRef>;
@@ -32,7 +36,7 @@ export interface SandboxProvider {
    */
   start(ref: SandboxRef, opts?: { bootToken?: string }): Promise<void>;
   stop(ref: SandboxRef, timeoutSec?: number): Promise<void>;
-  /** Succeeds when the machine is already gone. */
+  /** Succeeds when the machine is already gone. Without a machine ID, removes the whole app. */
   destroy(ref: SandboxRef): Promise<void>;
   /** Reports `destroyed` for a machine the provider no longer has. */
   inspect(ref: SandboxRef): Promise<{ state: string }>;
@@ -53,7 +57,7 @@ export class InMemorySandboxProvider implements SandboxProvider {
 
   async create(spec: CreateSandboxSpec): Promise<SandboxRef> {
     this.throwIfFailing('create');
-    const appName = `ad-sbx-${spec.sandboxId}`;
+    const appName = sandboxAppName(spec.sandboxId);
     if (this.machines.has(appName)) throw new Error('The sandbox app already exists.');
     const ref = { appName, network: appName, machineId: crypto.randomUUID() };
     this.machines.set(appName, { ref, spec: { ...spec }, state: 'started' });
@@ -74,7 +78,7 @@ export class InMemorySandboxProvider implements SandboxProvider {
 
   async destroy(ref: SandboxRef) {
     this.throwIfFailing('destroy');
-    if (this.find(ref)) this.machines.delete(ref.appName);
+    if (!ref.machineId || this.find(ref)) this.machines.delete(ref.appName);
   }
 
   async inspect(ref: SandboxRef) {

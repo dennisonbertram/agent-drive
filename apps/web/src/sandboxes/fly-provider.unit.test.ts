@@ -154,7 +154,7 @@ describe('FlyMachinesProvider', () => {
     expect(fly.calls).toEqual([
       {
         route: `POST /apps/${app}/machines/m1/stop`,
-        body: { signal: 'SIGTERM', timeout: '90s' },
+        body: { signal: 'SIGTERM', timeout: '120s' },
       },
     ]);
   });
@@ -178,6 +178,16 @@ describe('FlyMachinesProvider', () => {
       'GET /apps/ad-router/ip_assignments',
       'DELETE /apps/ad-router/ip_assignments/fdaa%3A%3A1',
     ]);
+  });
+
+  it('removes the whole app when the machine was never recorded', async () => {
+    const fly = fakeFly({ 'GET /apps/ad-router/ip_assignments': { body: { ips: [] } } });
+    await fly.provider.destroy({ ...ref, machineId: '' });
+    expect(fly.routes()).toEqual([
+      `DELETE /apps/${app}?force=true`,
+      'GET /apps/ad-router/ip_assignments',
+    ]);
+    await expect(fly.provider.destroy({ ...ref, appName: '' })).rejects.toThrow('incomplete');
   });
 
   it('tolerates 404 when destroying and inspecting, but not other failures', async () => {

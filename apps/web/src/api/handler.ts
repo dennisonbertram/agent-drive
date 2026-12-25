@@ -62,6 +62,8 @@ import { inboxRecordDigest } from './trace-webhook';
 import { sealTraceInboxChallenge } from '../../../../packages/agent-drive/src/trace-inbox.ts';
 import { bearerDeviceEndpoint, consoleDeviceEndpoint } from './device';
 import { consoleOAuthEndpoint } from './oauth';
+import { sandboxEndpoint, stopRevokedSandboxes } from './sandboxes/routes';
+import { beginDeleteAll, revokeSandboxes } from '../sandboxes/lifecycle';
 import {
   authorizeDownload,
   billingState,
@@ -476,6 +478,21 @@ export function actionFor(method: string, parts: string[], bearer = false) {
     if (parts.length === 2 && parts[1] === 'portal' && method === 'POST') return 'billing.portal';
   }
   if (parts.length === 1 && parts[0] === 'whoami' && method === 'GET') return 'whoami.read';
+  if (parts[0] === 'sandboxes') {
+    if (parts.length === 1)
+      return { GET: 'sandboxes.list', POST: 'sandboxes.create' }[method] ?? 'unknown';
+    if (parts.length === 2)
+      return { GET: 'sandbox.read', DELETE: 'sandbox.delete' }[method] ?? 'unknown';
+    const posts: Record<string, string> = {
+      seal: 'sandbox.seal',
+      connect: 'sandbox.connect',
+      stop: 'sandbox.stop',
+      wake: 'sandbox.wake',
+      revoke: 'sandbox.revoke',
+    };
+    if (parts.length === 3 && method === 'POST') return posts[parts[2]!] ?? 'unknown';
+    return 'unknown';
+  }
   if (parts.length === 1 && parts[0] === 'agents' && method === 'GET') return 'agents.list';
   if (parts.length === 1 && parts[0] === 'agents' && method === 'POST') return 'agents.create';
   if (parts.length === 1 && parts[0] === 'drives' && method === 'GET') return 'drives.list';
@@ -529,6 +546,10 @@ export function actionFor(method: string, parts: string[], bearer = false) {
     return actions[`${method}:${parts[2]}`] ?? 'unknown';
   return 'unknown';
 }
+
+// Clients poll these while a sandbox boots or runs. A successful poll writes no audit event, because
+// every successful event counts toward the monthly operations allowance.
+const unauditedPolls = new Set(['sandboxes.list', 'sandbox.read']);
 
 // Safe server log for unauthenticated, unreserved failures: action, status, and
 // error code only — never headers, tokens, or request bodies.
@@ -937,6 +958,7 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
   const method = request.method;
   const url = new URL(request.url);
   if (parts[0] === 'device') return bearerDeviceEndpoint(request, auth, parts);
+  if (parts[0] === 'sandboxes') return sandboxEndpoint(request, auth, parts, url);
   if (parts.length === 1 && parts[0] === 'whoami' && method === 'GET') {
     return response({
       accountId: auth.accountId,
@@ -1233,7 +1255,7 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
   if (parts.length === 2 && parts[0] === 'keys' && method === 'DELETE') {
     manage(auth);
     const keyId = uuid(parts[1], 'key id');
-    const row = await withTransaction(async (client) => {
+    const { row, sandboxes } = await withTransaction(async (client) => {
       // A key's agent and OAuth client never change, so this unlocked read is safe to lock by.
       const key = await client.query<{ agent_id: string; oauth_client_id: string | null }>(
         'SELECT agent_id, oauth_client_id FROM api_keys WHERE id = $1 AND account_id = $2',
@@ -1256,9 +1278,13 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
         'UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1 AND account_id = $2 RETURNING id, revoked_at',
         [keyId, auth.accountId],
       );
-      return result.rows[0];
+      return {
+        row: result.rows[0],
+        sandboxes: owner ? await revokeSandboxes(client, auth.accountId, { apiKeyId: keyId }) : [],
+      };
     });
     if (!row) throw new ApiError('not_found', 'API key not found.');
+    await stopRevokedSandboxes(sandboxes);
     return response(row);
   }
   if (parts.length === 1 && parts[0] === 'usage' && method === 'GET') {
@@ -2044,6 +2070,18 @@ async function consoleEndpoint(
         if (!drive.rows[0]) throw new ApiError('not_found', 'Drive not found.');
         if (confirmation !== drive.rows[0].name)
           throw new ApiError('validation_error', 'The drive name confirmation is incorrect.');
+        const attached = await client.query<{ name: string }>(
+          `SELECT s.name FROM sandboxes s JOIN sandbox_drives sd ON sd.sandbox_id = s.id
+            WHERE sd.drive_id = $1 AND s.status NOT IN ('revoked', 'deleting') ORDER BY s.name`,
+          [driveId],
+        );
+        if (attached.rowCount)
+          throw new ApiError(
+            'conflict',
+            'Sandboxes still use this drive. Delete or revoke them first.',
+            409,
+            { detail: 'sandboxes_attached', sandboxes: attached.rows.map((row) => row.name) },
+          );
         await client.query(
           'UPDATE drives SET deleting_at = COALESCE(deleting_at, now()) WHERE id = $1',
           [driveId],
@@ -2109,6 +2147,9 @@ async function consoleEndpoint(
           'UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) WHERE account_id = $1',
           [auth.accountId],
         );
+        // The deletion job and the sandbox reconciler destroy the machines; without a valid token
+        // each one also stops itself at its next heartbeat.
+        await beginDeleteAll(client, auth.accountId);
         await client.query(
           'UPDATE shares SET revoked_at = COALESCE(revoked_at, now()) WHERE account_id = $1',
           [auth.accountId],
@@ -2281,7 +2322,7 @@ async function consoleEndpoint(
     request.method === 'POST'
   ) {
     const agentId = uuid(parts[1], 'agent id');
-    const result = await withTransaction(async (client) => {
+    const { revokedKeys, sandboxes } = await withTransaction(async (client) => {
       // Canonical lock order: account, agent, request/code rows, then keys (device exchange and
       // drive deletion take the same order).
       await lockBillingAccount(client, auth.accountId, { allowDeleting: true });
@@ -2315,9 +2356,13 @@ async function consoleEndpoint(
         agentId,
         auth.accountId,
       ]);
-      return revoked.rowCount ?? 0;
+      return {
+        revokedKeys: revoked.rowCount ?? 0,
+        sandboxes: await revokeSandboxes(client, auth.accountId, { agentId }),
+      };
     });
-    return response({ id: agentId, revokedKeys: result });
+    await stopRevokedSandboxes(sandboxes);
+    return response({ id: agentId, revokedKeys });
   }
   return undefined;
 }
@@ -3757,6 +3802,15 @@ export function consoleRouteAllowed(method: string, parts: string[]) {
     if (parts.length === 2 && parts[1] === 'slots') return method === 'GET';
     return parts.length === 2 && parts[1] === 'passkey' && method === 'POST';
   }
+  if (parts[0] === 'sandboxes') {
+    if (parts.length === 1) return method === 'GET' || method === 'POST';
+    if (parts.length === 2) return method === 'GET' || method === 'DELETE';
+    return (
+      parts.length === 3 &&
+      method === 'POST' &&
+      ['seal', 'connect', 'stop', 'wake', 'revoke'].includes(parts[2]!)
+    );
+  }
   if (method === 'DELETE' && parts.length === 1 && parts[0] === 'account') return true;
   if (method === 'DELETE' && parts.length === 2 && parts[0] === 'drives') return true;
   if (method === 'GET' && parts.length === 1 && parts[0] === 'billing') return true;
@@ -3952,9 +4006,10 @@ async function handleRequest(request: Request, mode: RequestMode) {
     // Unauthenticated failures that never reserved a metering row must not write
     // one audit_events row per request; they get a safe structured log instead.
     // A reserved pending row (context.auditId) is always finalized, and every
-    // authenticated outcome — including rate-limit rejections — keeps its row.
-    if (context.auth || context.auditId) await audit(context);
-    else logUnaudited(context);
+    // authenticated outcome — including rate-limit rejections — keeps its row, except a
+    // successful sandbox status poll.
+    if (!context.auth && !context.auditId) logUnaudited(context);
+    else if (context.status >= 400 || !unauditedPolls.has(context.action)) await audit(context);
   } catch {
     return responseForError(
       new ApiError('internal_error', 'The audit record could not be written.'),

@@ -10,6 +10,7 @@ import { getPool, withTransaction } from '../db/client';
 import { queueBillingDeliveries, billingState } from '../billing/ledger';
 import { closeStripeBillingForDeletion } from '../billing/providers';
 import { drainOutboxes } from '../billing/maintenance';
+import { destroyAccountSandboxes } from '../sandboxes/lifecycle';
 import { storageBucket, storageClient } from './storage';
 import { consoleIdentityDeletionConfigured, deleteConsoleIdentity } from '../console/identity';
 
@@ -306,6 +307,9 @@ async function purgeAccount(store: S3Client, job: DeletionJob, adapters: Adapter
     return objectsEmpty && stagingEmpty;
   }
   if (!account.rows[0].deleting_at) throw new Error('Deletion target is not marked for deletion.');
+  // Before anything irreversible: removing the account row would lose track of running machines.
+  await destroyAccountSandboxes(targetId);
+  await renewClaim(job);
   const ambiguous = await getPool().query(
     `SELECT 1 FROM billing_accounts
       WHERE account_id=$1 AND checkout_idempotency_key IS NOT NULL

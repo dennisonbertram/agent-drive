@@ -161,7 +161,8 @@ pnpm --filter @agent-drive/web billing:run
 ```
 
 Run deletion/upload cleanup frequently (for example, every five minutes), and billing at least
-hourly. Each pass is bounded; monitor pending/blocked jobs and increase execution frequency when
+hourly. Sandboxes need a pass every minute, which only the `job=sandboxes` cron provides. Each pass
+is bounded; monitor pending/blocked jobs and increase execution frequency when
 there is a backlog. A web deployment without the Vercel Pro cron schedules or an external worker
 does not run the maintenance jobs.
 
@@ -256,6 +257,53 @@ set it with SQL, for example 100 GiB:
 (billing rows are created lazily, so a plain UPDATE can match nothing). Change an override on a
 paid account only at the start of a billing period: past statements are recomputed with the
 current value.
+
+## Sandboxes
+
+Sandboxes run on Fly Machines, each in its own Fly app and private network. Apply migration
+`0037_sandboxes` first. Until the variables below are set, creating a sandbox returns 503. Use a Fly
+organization that holds nothing else, because the API token can create and delete apps in it.
+
+1. Allow the router to replay connections into the sandbox networks. Fly blocks this by default, and
+   without it no shell or command can connect. An organization admin runs it once:
+
+   ```sh
+   fly orgs cross-network-replays enable --org ORG
+   ```
+
+2. Build the sandbox image from the repository root with `infra/sandbox-image/Dockerfile` and push it
+   to a registry that the organization's machines can pull from.
+
+3. Create the router app, give it a signing secret of at least 32 random characters, and deploy it
+   from `infra/sandbox-router`. Keep the secret; the web app needs the same value:
+
+   ```sh
+   fly apps create ROUTER_APP --org ORG
+   fly secrets import --app ROUTER_APP   # then type FLY_ROUTER_SIGNING_SECRET=...
+   fly deploy --app ROUTER_APP --config fly.toml
+   ```
+
+4. Set these in the Vercel Production environment, then deploy the web app:
+
+   | Variable                         | Value                                                           |
+   | -------------------------------- | --------------------------------------------------------------- |
+   | `FLY_API_TOKEN`                  | A token for the sandbox organization                            |
+   | `FLY_ORG_SLUG`                   | That organization                                               |
+   | `FLY_SANDBOX_IMAGE`              | The image from step 2, by digest                                |
+   | `FLY_SANDBOX_REGION`             | Optional region code; unset lets Fly choose                     |
+   | `FLY_ROUTER_BASE_URL`            | The router's host, such as `ROUTER_APP.fly.dev`                 |
+   | `FLY_ROUTER_SIGNING_SECRET`      | The secret from step 3                                          |
+   | `FLY_ROUTER_APP_NAME`            | Optional; adds a private address for the router to each network |
+   | `SANDBOX_OVERAGE_CENTS_PER_HOUR` | Price of an hour beyond the plan's allowance; default 5         |
+
+The `job=sandboxes` cron runs every minute. It retries machine stops and deletions that Fly refused,
+removes expired sandboxes, ends boots that nobody unlocked, notices machines that died, and records
+usage. A failed run returns 500 and the work is tried again on the next one. A sandbox row stays
+until its Fly app is gone, so a `deleting` row that does not go away means Fly is refusing the
+deletion. Account erasure waits for the same thing.
+
+Changing the signing secret needs both sides: set it on the router and in Vercel, and redeploy both.
+Open sessions continue; new connections fail until the two match.
 
 ## Remote MCP
 

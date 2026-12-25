@@ -6,6 +6,7 @@
   "git": { "deploymentEnabled": { "**": false, "prod": true } },
   "crons": [
     { "path": "/api/cron/maintenance?job=cleanup", "schedule": "*/5 * * * *" },
-    { "path": "/api/cron/maintenance?job=billing", "schedule": "0 * * * *" }
+    { "path": "/api/cron/maintenance?job=billing", "schedule": "0 * * * *" },
+    { "path": "/api/cron/maintenance?job=sandboxes", "schedule": "* * * * *" }
   ]
 }
