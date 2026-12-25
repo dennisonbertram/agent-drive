@@ -4,6 +4,7 @@ import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm } from 'nod
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { configPath, withSqliteFileLock } from './config.js';
 import type { AgentDriveClient } from './client.js';
+import { safeTerminalText } from './device.js';
 import { ensurePrivateDirectory, type EnsurePrivateDirectoryOptions } from './private-directory.js';
 
 type ManifestEntry = { hash: string; versionId: string };
@@ -457,7 +458,7 @@ export async function syncDirectory(
           // such a file can never sync. Say which local file it is before uploading any.
           if (relativePath.includes('\\'))
             throw new Error(
-              `Local file ${file.path} cannot be synced: its name contains a backslash, which remote paths do not allow.`,
+              `Local file ${safeTerminalText(file.path)} cannot be synced: its name contains a backslash, which remote paths do not allow.`,
             );
           const remoteFile = remote.get(relativePath);
           const prior = Object.hasOwn(manifest.files, relativePath)
@@ -466,12 +467,14 @@ export async function syncDirectory(
           if (!prior && remoteFile && !options.overwriteExisting) {
             stats.conflicts++;
             throw new Error(
-              `Remote file ${relativePath} has no local sync history; use --overwrite-existing to replace it.`,
+              `Remote file ${safeTerminalText(relativePath)} has no local sync history; use --overwrite-existing to replace it.`,
             );
           }
           if (prior && (!remoteFile || remoteFile.versionId !== prior.versionId)) {
             stats.conflicts++;
-            throw new Error(`Remote conflict for ${relativePath}; refusing to overwrite.`);
+            throw new Error(
+              `Remote conflict for ${safeTerminalText(relativePath)}; refusing to overwrite.`,
+            );
           }
         }
 

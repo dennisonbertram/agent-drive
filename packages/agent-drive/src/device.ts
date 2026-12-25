@@ -101,7 +101,7 @@ function sameOrigin(a: string | undefined, b: string) {
   }
 }
 
-function safeTerminalText(value: unknown) {
+export function safeTerminalText(value: unknown) {
   return String(value).replace(
     /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu,
     (char) => {
