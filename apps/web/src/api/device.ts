@@ -13,6 +13,7 @@ import { exchangeAuthorizationCode, mcpSecret, OAuthError, registerClient } from
 import {
   addressBudget,
   assertDelegation,
+  canonicalPath,
   jsonBody,
   objectBody,
   readBoundedBodyBytes,
@@ -586,7 +587,14 @@ function userCodeFrom(value: string | undefined) {
 // after the lock is granted, not the transaction's start time.
 const pendingRequest = `user_code = $1 AND status = 'pending' AND expires_at > clock_timestamp()`;
 
-const DEFAULTS_KEYS = new Set(['delegate', 'offerRevision', 'deviceVerification']);
+const DEFAULTS_KEYS = new Set([
+  'delegate',
+  'offerRevision',
+  'deviceVerification',
+  'shownDrives',
+  'shownScopes',
+  'shownWritePaths',
+]);
 
 // What a reconnect may inherit from the previous key. Device-issued keys never hold manage
 // (docs/agent-login.md section 2) and delegate is only ever added by the human's explicit tick,
@@ -664,6 +672,45 @@ function approvalInput(body: Record<string, unknown>) {
       sealed[id] = sealedSlotField(value);
     }
   }
+  // What the page displayed, taken from its GET response, sent with a defaults approval so the
+  // server can refuse when what it is about to grant no longer matches. All three together or
+  // none; they only ever narrow (force a refusal), never widen the grant.
+  const shownPresent =
+    body.shownDrives !== undefined ||
+    body.shownScopes !== undefined ||
+    body.shownWritePaths !== undefined;
+  let shown: { drives: string[]; scopes: string[]; writePaths: string[] } | undefined;
+  if (shownPresent) {
+    if (
+      body.shownDrives === undefined ||
+      body.shownScopes === undefined ||
+      body.shownWritePaths === undefined ||
+      !Array.isArray(body.shownDrives) ||
+      body.shownDrives.length > 100 ||
+      !Array.isArray(body.shownScopes) ||
+      body.shownScopes.length === 0 ||
+      body.shownScopes.some((value) => typeof value !== 'string' || !USER_SCOPES.has(value)) ||
+      !Array.isArray(body.shownWritePaths) ||
+      body.shownWritePaths.length > 16
+    )
+      throw new ApiError(
+        'validation_error',
+        'shownDrives, shownScopes and shownWritePaths must be sent together and be valid.',
+      );
+    shown = {
+      drives: [
+        ...new Set(
+          body.shownDrives.map((value) =>
+            uuid(typeof value === 'string' ? value : undefined, 'shownDrives'),
+          ),
+        ),
+      ],
+      scopes: [...new Set(body.shownScopes as string[])],
+      writePaths: [
+        ...new Set(body.shownWritePaths.map((item) => canonicalPath(item, 'shownWritePaths'))),
+      ],
+    };
+  }
   return {
     drives,
     newDriveName,
@@ -673,6 +720,7 @@ function approvalInput(body: Record<string, unknown>) {
     sealed,
     isDefaults,
     delegate,
+    shown,
     offerRevision: body.offerRevision as number | undefined,
     deviceVerification,
   };
@@ -868,8 +916,37 @@ async function approve(
         scopes: inheritedScopes(previous.scopes),
         write_paths: previous.write_paths,
       });
-    if (!drives.length) newDriveName = await freeDriveName(client, accountId, row);
     if (input.delegate && !scopes.includes('delegate')) scopes = [...scopes, 'delegate'];
+    // What this approval is about to grant must still be what the page displayed. A previous key
+    // revoked or narrowed since the page's GET must not turn a reviewed read-only reconnect into
+    // a new drive with the default scopes.
+    const sameSet = (granted: readonly string[], displayed: readonly string[]) => {
+      const left = new Set(granted);
+      const right = new Set(displayed);
+      return left.size === right.size && [...left].every((value) => right.has(value));
+    };
+    if (input.shown) {
+      if (
+        !sameSet(drives, input.shown.drives) ||
+        !sameSet(scopes, input.shown.scopes) ||
+        !sameSet(paths, input.shown.writePaths)
+      )
+        throw new ApiError('conflict', 'The request changed; reload the page.');
+    } else if (row.previous_api_key_id && !previous) {
+      // A page from before this check sends nothing it displayed. When the request named a
+      // previous key of this very agent and that key has since been revoked, the page reviewed a
+      // reconnect that no longer exists, so what would be granted was never reviewed: fail
+      // closed instead of granting the defaults. A key that was never this agent's (a foreign
+      // bearer) showed a fresh first login, and the defaults still apply.
+      const gone = await client.query(
+        `SELECT 1 FROM api_keys k
+           JOIN agents g ON g.id = k.agent_id AND g.account_id = $1 AND g.name = $2
+          WHERE k.id = $3 AND k.account_id = $1 AND k.revoked_at IS NOT NULL`,
+        [accountId, row.client_name, row.previous_api_key_id],
+      );
+      if (gone.rowCount) throw new ApiError('conflict', 'The request changed; reload the page.');
+    }
+    if (!drives.length) newDriveName = await freeDriveName(client, accountId, row);
   }
   let newDriveId: string | null = null;
   if (newDriveName) {

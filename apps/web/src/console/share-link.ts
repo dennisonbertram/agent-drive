@@ -58,21 +58,26 @@ export function addShareRow(items: ShareRow[], row: ShareRow): ShareRow[] {
  * Merges a fetched share page into the rows the console already shows. The page is a snapshot
  * that can be older than what happened while it was in flight: a link created after the load
  * began — `beganIds` holds what the list already had — is missing from it, and a revoke
- * confirmed while it was in flight is newer than its answer. Share rows never disappear
- * server-side (revocation, expiry and Trash only change their status), so a kept row is a real
- * row, never a ghost; a later page that shows it supersedes this merge.
+ * confirmed while it was in flight is newer than its answer. `revoked` carries revocations the
+ * console saw succeed in another scope (a file's dialog while the drive-wide view loads): its
+ * snapshot can predate the DELETE, and without it the link would come back as active. Share
+ * rows never disappear server-side (revocation, expiry and Trash only change their status), so
+ * a kept row is a real row, never a ghost; a later page that shows it supersedes this merge.
  */
 export function mergeSharePage(
   prior: readonly ShareRow[],
   beganIds: ReadonlySet<string>,
   page: readonly ShareRow[],
+  revoked?: ReadonlyMap<string, string>,
 ): ShareRow[] {
   const local = new Map(prior.map((row) => [row.id, row]));
   const listed = new Set<string>();
-  const items = page.map((row) => {
+  const items = page.map((row): ShareRow => {
     listed.add(row.id);
     const mine = local.get(row.id);
-    return mine && mine.revokedAt && !row.revokedAt ? mine : row;
+    if (mine && mine.revokedAt && !row.revokedAt) return mine;
+    const revokedAt = revoked?.get(row.id);
+    return revokedAt && !row.revokedAt ? { ...row, revokedAt, status: 'revoked' } : row;
   });
   const kept = prior.filter((row) => !listed.has(row.id) && !beganIds.has(row.id));
   return [...kept, ...items];
