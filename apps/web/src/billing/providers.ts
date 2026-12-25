@@ -521,6 +521,10 @@ function checkoutKeyMatchesPlan(key: string | null | undefined, accountId: strin
   return !!key?.startsWith('checkout/') && key.includes(`/${accountId}/${plan}/`);
 }
 
+function hasLiveSubscription(status: string | null) {
+  return !!status && !['canceled', 'incomplete_expired'].includes(status);
+}
+
 export async function createCheckout(accountId: string, plan: 'developer' | 'team') {
   if (!checkoutConfigured()) throw new ApiError('conflict', 'Paid checkout is not configured.');
   const client = stripe();
@@ -620,13 +624,30 @@ export async function createCheckout(accountId: string, plan: 'developer' | 'tea
         { idempotencyKey: `checkout-expire/${previous.id}` },
       );
     }
-    if (previous.status !== 'expired')
+    // A completed session paid for a subscription. It only stops blocking a new checkout once
+    // that subscription is dead; while it is active (or its plan is still being applied) opening
+    // another payable session could charge the customer twice.
+    let finished = previous.status === 'expired';
+    if (previous.status === 'complete') {
+      const previousSubscriptionId =
+        typeof previous.subscription === 'string'
+          ? previous.subscription
+          : previous.subscription?.id;
+      if (previousSubscriptionId) {
+        const previousSubscription = await client.subscriptions.retrieve(previousSubscriptionId);
+        finished = ['canceled', 'incomplete_expired'].includes(previousSubscription.status);
+      }
+    }
+    if (!finished)
       throw new ApiError('conflict', 'Checkout completed; subscription status is being updated.');
     await withTransaction(async (db) => {
       await lockBillingAccount(db, accountId);
+      // A webhook that fetched a live snapshot of the dead subscription before this release must
+      // not write that stale plan over the replacement reservation stored right after it. Bumping
+      // the fencing revision makes any such in-flight webhook re-fetch before writing.
       await db.query(
         `UPDATE billing_accounts SET checkout_idempotency_key = NULL, checkout_session_id = NULL,
-                checkout_created_at = NULL
+                checkout_created_at = NULL, tier_change_revision = tier_change_revision + 1
           WHERE account_id = $1 AND checkout_idempotency_key = $2`,
         [accountId, reserved.idempotencyKey],
       );
@@ -1021,6 +1042,8 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
         'The subscription prices do not match billing configuration.',
       );
     const paidPlan = hasTeam ? 'team' : 'developer';
+    const terminalStatus =
+      subscription.status === 'canceled' || subscription.status === 'incomplete_expired';
 
     const outcome = await withTransaction(async (db) => {
       const account = await db.query<{ deleting_at: Date | null }>(
@@ -1074,18 +1097,46 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
       }
       if (otherSubscriptionIsCurrent)
         throw new ApiError('conflict', 'The account already has a different active subscription.');
+      // A terminal event for a subscription the account no longer follows cannot change the plan:
+      // the account already has no live subscription. Record it without touching billing state, so
+      // neither an open replacement checkout nor the event watermark moves; an earlier-created
+      // event for the replacement then still applies when it is delivered.
+      if (terminalStatus && !hasLiveSubscription(billing.subscription_status)) {
+        await db.query(
+          'INSERT INTO stripe_events (id, created, type) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
+          [event.id, event.created, event.type],
+        );
+        // An earlier webhook for the same subscription may have fetched it while it was live and
+        // be about to write that stale snapshot over this terminal state. Leave the event
+        // watermark and checkout fields alone, but raise the fencing revision so it re-fetches.
+        await db.query(
+          'UPDATE billing_accounts SET tier_change_revision = tier_change_revision + 1 WHERE account_id = $1',
+          [accountId],
+        );
+        return 'done' as const;
+      }
       await billingState(db, accountId);
-      const plan =
-        subscription.status === 'canceled' || subscription.status === 'incomplete_expired'
-          ? 'free'
-          : ['active', 'trialing'].includes(subscription.status)
-            ? paidPlan
-            : billing.plan;
+      const plan = terminalStatus
+        ? 'free'
+        : ['active', 'trialing'].includes(subscription.status)
+          ? paidPlan
+          : billing.plan;
+      // Only a paid subscription proves the reservation was used. A late event for an older
+      // canceled subscription, or an incomplete snapshot racing a new checkout, must not clear a
+      // checkout the customer can still pay or has just paid.
+      const checkoutPaid = !['incomplete', 'incomplete_expired', 'canceled'].includes(
+        subscription.status,
+      );
       await db.query(
         `UPDATE billing_accounts
             SET plan = $2, subscription_status = $3, stripe_subscription_id = $4,
                 stripe_event_created = $5, stripe_event_id = $6,
-                checkout_idempotency_key = NULL, checkout_session_id = NULL, checkout_created_at = NULL,
+                checkout_idempotency_key = CASE WHEN $8 THEN NULL
+                  ELSE checkout_idempotency_key END,
+                checkout_session_id = CASE WHEN $8 THEN NULL
+                  ELSE checkout_session_id END,
+                checkout_created_at = CASE WHEN $8 THEN NULL
+                  ELSE checkout_created_at END,
                 tier_change_revision = tier_change_revision + 1
           WHERE account_id = $1 AND stripe_event_created <= $5 AND tier_change_revision = $7`,
         [
@@ -1096,6 +1147,7 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
           event.created,
           event.id,
           preSnapshot.tier_change_revision,
+          checkoutPaid,
         ],
       );
       await billingState(db, accountId);
