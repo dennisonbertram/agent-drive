@@ -1002,6 +1002,7 @@ describe('subscription events while a replacement checkout is open', () => {
   >();
   let subscriptions = new Map<string, Record<string, unknown>>();
   let sessionCounter = 0;
+  let afterRetrieve: (() => Promise<void>) | undefined;
 
   const subObject = (customer: string, plan: 'developer' | 'team', status: string) => ({
     customer,
@@ -1041,6 +1042,7 @@ describe('subscription events while a replacement checkout is open', () => {
       JSON.stringify({ id, created, livemode: false, type, data: { object } }),
       'valid-fixture-signature',
     );
+    return id;
   }
 
   const checkoutRow = async (accountId: string) =>
@@ -1081,9 +1083,10 @@ describe('subscription events while a replacement checkout is open', () => {
       },
     );
     stripeMocks.checkoutRetrieve.mockReset();
+    afterRetrieve = undefined;
     stripeMocks.checkoutRetrieve.mockImplementation(async (id: string) => {
       const session = sessions.get(id);
-      return {
+      const snapshot = {
         id,
         status: session?.status ?? 'expired',
         url: `https://checkout.example.test/${id}`,
@@ -1091,6 +1094,10 @@ describe('subscription events while a replacement checkout is open', () => {
         customer: session?.customer ?? 'unused',
         livemode: false,
       };
+      const hook = afterRetrieve;
+      afterRetrieve = undefined;
+      if (hook) await hook();
+      return snapshot;
     });
     stripeMocks.checkoutExpire.mockReset();
     stripeMocks.subscriptionRetrieve.mockReset();
@@ -1167,6 +1174,79 @@ describe('subscription events while a replacement checkout is open', () => {
     const again = await createCheckout(accountId, 'developer');
     expect(again).toEqual({ url: `https://checkout.example.test/${replacementId}` });
     expect(stripeMocks.checkoutCreate).toHaveBeenCalledTimes(2);
+
+    // A session we cannot verify (different customer) is left alone and the event is still
+    // recorded, so a mismatched row can never stall the account's downgrade on retries.
+    sessions.set(replacementId, {
+      status: 'open',
+      subscription: null,
+      customer: `cus_other_${randomUUID().replaceAll('-', '')}`,
+    });
+    const mismatchEvent = await deliver(
+      'invoice.payment_failed',
+      {
+        id: 'in_final_original_failed',
+        customer,
+        parent: {
+          type: 'subscription_details',
+          subscription_details: { subscription: 'sub_original' },
+        },
+      },
+      base + 4,
+    );
+    expect(await checkoutRow(accountId)).toEqual({
+      checkout_idempotency_key: expect.stringMatching(/^checkout\//u),
+      checkout_session_id: replacementId,
+    });
+    expect(
+      (await pool.query('SELECT 1 FROM stripe_events WHERE id=$1', [mismatchEvent])).rowCount,
+    ).toBe(1);
+  });
+
+  it('does not clear a checkout that replaced the verified session during the retrieve', async () => {
+    const { accountId, customer } = await newAccount();
+    subscriptions.set('sub_original', subObject(customer, 'developer', 'canceled'));
+    await pool.query(
+      `UPDATE billing_accounts
+          SET subscription_status='canceled', stripe_subscription_id='sub_original'
+        WHERE account_id=$1`,
+      [accountId],
+    );
+
+    // The customer has an open replacement checkout, which Stripe has just expired.
+    await createCheckout(accountId, 'developer');
+    const expiredId = (await checkoutRow(accountId)).checkout_session_id!;
+    sessions.set(expiredId, {
+      status: 'expired',
+      subscription: null,
+      customer,
+    });
+
+    // While the webhook is verifying that finished session, createCheckout stores a new one.
+    afterRetrieve = async () => {
+      await createCheckout(accountId, 'developer');
+    };
+    await deliver(
+      'invoice.payment_succeeded',
+      {
+        id: 'in_final_original',
+        customer,
+        parent: {
+          type: 'subscription_details',
+          subscription_details: { subscription: 'sub_original' },
+        },
+      },
+      Math.floor(Date.now() / 1000),
+    );
+
+    const row = await checkoutRow(accountId);
+    expect(sessions.get(expiredId)?.status).toBe('expired');
+    expect(row.checkout_session_id).not.toBe(expiredId);
+    // The session verified as finished was replaced by an open one; it must survive the event.
+    expect(row).toMatchObject({
+      checkout_idempotency_key: expect.stringMatching(/^checkout\//u),
+      checkout_session_id: 'cs_replacement_2',
+    });
   });
 
   it('clears the checkout when its completed subscription was canceled before other events arrived', async () => {
