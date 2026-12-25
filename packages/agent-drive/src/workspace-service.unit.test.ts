@@ -1,7 +1,16 @@
-import { chmod, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+// The default runner is what real installs use; capture the environment it hands
+// to the service managers instead of running launchctl or systemctl in tests.
+const execFileMock = vi.hoisted(() => vi.fn());
+vi.mock('node:child_process', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  execFile: execFileMock,
+}));
+
 import {
   getWorkspaceServiceStatus,
   installWorkspaceService,
@@ -23,6 +32,7 @@ async function root() {
 }
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  execFileMock.mockReset();
 });
 
 describe('persistent workspace service definitions', () => {
@@ -595,5 +605,52 @@ describe('persistent workspace service definitions', () => {
       ['--user', 'enable', '--now', 'agent-drive-mount-work.service'],
       ['--user', 'is-active', 'agent-drive-mount-work.service'],
     ]);
+  });
+
+  it('hands the service managers a minimal environment without Agent Drive secrets', async () => {
+    const home = await root();
+    const name = 'env-probe';
+    const definition = renderWorkspaceService({
+      platform: 'linux',
+      home,
+      name,
+      cliPath: join(home, 'cli.js'),
+      nodePath: '/usr/bin/node',
+      configPath: join(home, '.config', 'agent-drive', 'config.json'),
+    });
+    const { path: unitPath } = workspaceServicePaths({ platform: 'linux', home, name });
+    await mkdir(join(unitPath, '..'), { recursive: true });
+    await writeFile(unitPath, definition, { mode: 0o600 });
+    await chmod(unitPath, 0o600);
+    const environments: Array<NodeJS.ProcessEnv | undefined> = [];
+    execFileMock.mockImplementation(
+      (
+        _file: string,
+        _args: string[],
+        options: { env?: NodeJS.ProcessEnv },
+        callback: (error: unknown, stdout: string, stderr: string) => void,
+      ) => {
+        environments.push(options.env);
+        callback(Object.assign(new Error('inactive'), { code: 3 }), '', '');
+      },
+    );
+    const options = {
+      platform: 'linux' as const,
+      home,
+      name,
+      cliPath: join(home, 'cli.js'),
+      configPath: join(home, '.config', 'agent-drive', 'config.json'),
+    };
+    // Runtime status reaches the default runner through the installed unit.
+    await getWorkspaceServiceRuntimeStatus(options);
+    expect(environments.length).toBeGreaterThan(0);
+    for (const environment of environments) {
+      expect(environment, 'the child environment must be an explicit object').toBeDefined();
+      expect(
+        Object.keys(environment!).some((key) => key.startsWith('AGENT_DRIVE_')),
+        `Agent Drive secrets must not reach ${'launchctl'}/systemctl`,
+      ).toBe(false);
+      expect(environment!.PATH).toBeDefined();
+    }
   });
 });
