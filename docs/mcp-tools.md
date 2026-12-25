@@ -1,8 +1,8 @@
 # MCP server and tools
 
-This page helps you connect an MCP client to Agent Drive and look up every tool the server offers, with its arguments, results and approval settings. The server is the `agent-drive mcp` command from the CLI, and it exposes 21 tools (`whoami`, `account`, `list_drives`, `stat`, `put`, `put_many`, `get`, `download`, `list`, `move`, `copy`, `delete`, `versions`, `restore`, `trash`, `search`, `recent`, `share`, `share_list`, `share_revoke`, `share_get`).
+This page helps you connect an MCP client to Agent Drive and look up every tool the server offers, with its arguments, results and approval settings. The server is the `agent-drive mcp` command from the CLI, and it exposes 27 tools (`whoami`, `account`, `list_drives`, `stat`, `put`, `put_many`, `get`, `download`, `list`, `move`, `copy`, `delete`, `versions`, `restore`, `trash`, `search`, `recent`, `share`, `share_list`, `share_revoke`, `share_get`, `sandbox_create`, `sandbox_list`, `sandbox_status`, `sandbox_exec`, `sandbox_stop`, `sandbox_delete`).
 
-Hosted assistants that cannot run a command (Claude, ChatGPT, OpenAI dots, Grok Bot) connect to `https://agentdrive.xyz/mcp` instead; see [Remote MCP for hosted assistants](remote-mcp.md). That server adds three tools: `recovery_code`, `unlock` and `recovery_kit`.
+Hosted assistants that cannot run a command (Claude, ChatGPT, OpenAI dots, Grok Bot) connect to `https://agentdrive.xyz/mcp` instead; see [Remote MCP for hosted assistants](remote-mcp.md). That server adds three tools: `recovery_code`, `unlock` and `recovery_kit`. The `sandbox_*` tools and `download` are only on the local server.
 
 ## Set up
 
@@ -30,11 +30,11 @@ args = ["mcp"]
 
 Restart the client after you change the saved credentials.
 
-Every tool except `whoami` takes an optional `driveId`. Leave it out when exactly one drive key is saved for the current API origin. With none or several, the tool returns an error that lists the configured drive IDs, and you pass `driveId` (`whoami` lists the IDs).
+The file tools and `sandbox_create` take an optional `driveId`. Leave it out when exactly one drive key is saved for the current API origin. With none or several, the tool returns an error that lists the configured drive IDs, and you pass `driveId` (`whoami` lists the IDs).
 
 ## Codex approval
 
-Codex asks for approval before any MCP tool that is not read-only. Under `codex exec` the approval policy is `never`, so those calls fail with "MCP tool call requires approval, but approval policy is never". The refused tools are `put`, `put_many`, `download`, `move`, `copy`, `delete`, `restore`, `share` and `share_get`. The read-only tools (`whoami`, `get`, `list`, `versions`, `search`, `recent`) need no approval.
+Codex asks for approval before any MCP tool that is not read-only. Under `codex exec` the approval policy is `never`, so those calls fail with "MCP tool call requires approval, but approval policy is never". The refused tools are `put`, `put_many`, `download`, `move`, `copy`, `delete`, `restore`, `share`, `share_get`, `sandbox_create`, `sandbox_exec`, `sandbox_stop` and `sandbox_delete`. The read-only tools (`whoami`, `get`, `list`, `versions`, `search`, `recent`, `sandbox_list`, `sandbox_status`) need no approval.
 
 Approve the tools your agent needs, one by one:
 
@@ -50,25 +50,27 @@ approval_mode = "approve"
 approval_mode = "approve"
 ```
 
-Setting `default_tools_approval_mode = "approve"` under the server approves every tool, including `delete`, `move`, `restore` and `share`. Use it only if you accept that.
+Setting `default_tools_approval_mode = "approve"` under the server approves every tool, including `delete`, `move`, `restore`, `share` and `sandbox_exec`. Use it only if you accept that.
 
 ## CLI and MCP names
 
 Most MCP tools match a CLI command. Four have different names:
 
-| CLI command                                                | MCP tool                                                           |
-| ---------------------------------------------------------- | ------------------------------------------------------------------ |
-| `ls`                                                       | `list`                                                             |
-| `mv`                                                       | `move`                                                             |
-| `cp`                                                       | `copy`                                                             |
-| `rm`                                                       | `delete`                                                           |
-| `get`                                                      | `get` (inline text) and `download` (any file, to a new local path) |
-| `put`, `whoami`, `versions`, `restore`, `search`, `recent` | same name                                                          |
-| `share PATH`                                               | `share`                                                            |
-| `share get URL`                                            | `share_get`                                                        |
-| `share list`, `share revoke`                               | `share_list`, `share_revoke`                                       |
+| CLI command                                                        | MCP tool                                                           |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| `ls`                                                               | `list`                                                             |
+| `mv`                                                               | `move`                                                             |
+| `cp`                                                               | `copy`                                                             |
+| `rm`                                                               | `delete`                                                           |
+| `get`                                                              | `get` (inline text) and `download` (any file, to a new local path) |
+| `put`, `whoami`, `versions`, `restore`, `search`, `recent`         | same name                                                          |
+| `share PATH`                                                       | `share`                                                            |
+| `share get URL`                                                    | `share_get`                                                        |
+| `share list`, `share revoke`                                       | `share_list`, `share_revoke`                                       |
+| `sandbox create`, `sandbox status`, `sandbox exec`, `sandbox stop` | `sandbox_create`, `sandbox_status`, `sandbox_exec`, `sandbox_stop` |
+| `sandbox ls`, `sandbox rm`                                         | `sandbox_list`, `sandbox_delete`                                   |
 
-These CLI commands have no MCP tool: `login`, `check`, `agent create`, `drive create`, `key create`, `key revoke`, `mount`, `mount status`, `unmount`, `doctor`, `offline ...`, `connect`, `mounts ...`, `jobs ...`, `sync`, `backup`, `grant`, `credentials ...`, `account seal`, `skill install`, `capture` and `version`. See the [CLI reference](cli.md).
+These CLI commands have no MCP tool: `login`, `check`, `agent create`, `drive create`, `key create`, `key revoke`, `mount`, `mount status`, `unmount`, `doctor`, `offline ...`, `connect`, `mounts ...`, `jobs ...`, `sandbox shell`, `sandbox wake`, `sandbox revoke`, `sync`, `backup`, `grant`, `credentials ...`, `account seal`, `skill install`, `capture` and `version`. See the [CLI reference](cli.md).
 
 ## Tool reference
 
@@ -373,6 +375,71 @@ Opens an Agent Drive share link and decrypts it on your machine. It needs no API
 
 Without `outputPath`, the result is `{ text }` for printable UTF-8 up to 64 KiB. For a larger or binary file the tool returns an error that asks you to pass `outputPath`. With `outputPath`, any size and type works and the result describes the saved file. The URL is a bearer secret and its fragment is the decryption key, so never log or repeat it. Annotations: `readOnlyHint: false`, `destructiveHint: false`.
 
+### sandbox_create
+
+Creates a cloud sandbox with a drive mounted at `/drive` and waits up to 50 seconds until it runs. `/drive` persists; `/workspace` is fast local disk that is lost when the sandbox stops. See [Cloud sandboxes](cli.md#cloud-sandboxes). Only the local server has the `sandbox_*` tools, because the drive key is sealed to the sandbox on your machine.
+
+| Argument         | Type                          | Notes                                                                   |
+| ---------------- | ----------------------------- | ----------------------------------------------------------------------- |
+| `name`           | string                        | Required. 3 to 48 lowercase letters, digits or hyphens.                 |
+| `driveId`        | string, optional              | This machine must have the drive's key; otherwise nothing is created.   |
+| `readOnly`       | boolean, optional             | Mount the drive without write access.                                   |
+| `writePath`      | string, optional              | The folder the sandbox can write. Default `/sandboxes/<name>`.          |
+| `ttlSec`         | integer 60 to 86400, optional | The sandbox is deleted after this many seconds. Default 7200 (2 hours). |
+| `idleTimeoutSec` | integer 300 to 3600, optional | Stops after this long without a command. Default 1800.                  |
+
+Result: the sandbox. The API key needs the `delegate` or `manage` scope; without it the tool returns `permission_denied` at once. If the sandbox is still starting after 50 seconds, the tool returns `sandbox_not_ready`; call `sandbox_exec` to continue. To give a sandbox its own drive, use `agent-drive sandbox create --new-drive`. Annotations: `readOnlyHint: false`, `destructiveHint: false`.
+
+### sandbox_list
+
+Lists the sandboxes this API key can use, and the account's sandbox hours this month.
+
+- Arguments: none.
+- Annotations: `readOnlyHint: true`.
+
+### sandbox_status
+
+Shows one sandbox: status, drive mount health, pending uploads, file conflicts and expiry.
+
+| Argument | Type   | Notes     |
+| -------- | ------ | --------- |
+| `name`   | string | Required. |
+
+Annotations: `readOnlyHint: true`.
+
+### sandbox_exec
+
+Runs a shell command as the `agent` user, starting in `/workspace`. A stopped sandbox is woken first.
+
+| Argument     | Type                       | Notes                                                    |
+| ------------ | -------------------------- | -------------------------------------------------------- |
+| `name`       | string                     | Required.                                                |
+| `command`    | string                     | Required. A shell command line. It gets no stdin.        |
+| `timeoutSec` | integer 1 to 900, optional | Default 300. Your MCP client may have a shorter timeout. |
+
+Result: `{ exitCode, signal, timedOut, output, truncated }`. `output` is the last 64 KiB of stdout and stderr together. A command that fails is a normal result with a non-zero `exitCode`; a timeout gives `124`. Annotations: `readOnlyHint: false`, `destructiveHint: true`.
+
+### sandbox_stop
+
+Finishes uploading the files in `/drive`, then stops the sandbox. `/workspace` is not kept.
+
+| Argument | Type   | Notes     |
+| -------- | ------ | --------- |
+| `name`   | string | Required. |
+
+Annotations: `readOnlyHint: false`, `destructiveHint: true`.
+
+### sandbox_delete
+
+Deletes a sandbox and keeps its drive.
+
+| Argument | Type              | Notes                                               |
+| -------- | ----------------- | --------------------------------------------------- |
+| `name`   | string            | Required.                                           |
+| `force`  | boolean, optional | Discards files that are not saved to the drive yet. |
+
+A running sandbox stops cleanly first; the result is then `{ deleted: false, status }` and the sandbox goes away by itself. With unsaved files and no `force`, the tool returns `conflict` with `detail: "unsaved_uploads"`. Annotations: `readOnlyHint: false`, `destructiveHint: true`.
+
 ## Traces and large files
 
 Traces that arrive through the OpenRouter webhook are sealed to the drive's trace inbox, not the drive key. `get`, `download` and `share` open them with the same drive key. Traces are often larger than the 64 KiB inline limit of `get`, so use `download`:
@@ -388,6 +455,6 @@ That is the argument object of a `download` call. Choose an `outputPath` that do
 
 ## Errors
 
-On an API error the tool returns `isError: true` with `error.code` and a short message. Known codes: `validation_error`, `unauthorized`, `permission_denied`, `not_found`, `conflict`, `quota_exceeded`, `payment_required`, `rate_limited`, `internal_error`, `storage_error`. A `payment_required` message names the limit that was reached and ends with the billing page URL; a `quota_exceeded` message explains the drive's own quota. Some errors add `upgradeUrl`, `retryAfter`, or for a `conflict` the `state`, `currentVersionId` and a `hint`. Input problems return `invalid_input`. Other failures return `operation_failed`. A drive-key problem returns a crypto error code and message. See [Errors and limits](errors.md).
+On an API error the tool returns `isError: true` with `error.code` and a short message. Known codes: `validation_error`, `unauthorized`, `permission_denied`, `not_found`, `conflict`, `quota_exceeded`, `payment_required`, `rate_limited`, `internal_error`, `storage_error`. A `payment_required` message names the limit that was reached and ends with the billing page URL; a `quota_exceeded` message explains the drive's own quota. Some errors add `upgradeUrl`, `retryAfter`, or for a `conflict` the `state`, `currentVersionId` and a `hint`. Sandbox errors can add `detail` and a `hint`, and use `sandbox_not_ready`, `sandbox_failed`, `sandbox_disconnected` and `sandbox_exec_failed` for problems with the sandbox itself. Input problems return `invalid_input`. Other failures return `operation_failed`. A drive-key problem returns a crypto error code and message. See [Errors and limits](errors.md).
 
 On a conflict, read the current version, merge your change, and retry with `ifVersionId` set to the `currentVersionId`. Do not use `overwrite` to win a race.

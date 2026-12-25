@@ -577,6 +577,43 @@ export async function sealDrivesToAccount(opts: {
 }
 
 /**
+ * Seals the key of a drive that does not exist yet to the owner's account key, for an API that
+ * creates the drive and its account slot together. Same trust rule as sealDrivesToAccount: the
+ * account key must match a fingerprint verified on this machine, or the one supplied now.
+ */
+export async function sealNewDriveToAccount(opts: {
+  client: AgentDriveClient;
+  config: AgentDriveConfig;
+  driveId: string;
+  driveKey: string;
+  expectedFingerprint?: string | undefined;
+}) {
+  const { client, driveId, expectedFingerprint: expected } = opts;
+  const origin = client.apiOrigin;
+  const read = await readSealStateFile();
+  if (read.kind === 'unreadable') throw new AccountSealStateUnreadable();
+  const key = await client.accountKey();
+  if (!key || key.format !== 1)
+    throw new Error(
+      'A new drive needs an account key so you can always open it. Set a passphrase in the console (key menu on Files), then try again.',
+    );
+  const fingerprint = accountKeyFingerprint(key.publicKey);
+  if (expected !== undefined && expected !== fingerprint)
+    throw new AccountKeyFingerprintMismatch(expected, fingerprint);
+  const state = read.kind === 'ok' ? read.state : emptyState();
+  const pinned = state.pins[origin] ?? opts.config.accountKeyPins?.[origin];
+  if (pinned && isFingerprint(pinned) && pinned !== fingerprint)
+    throw new AccountKeyPinMismatch(pinned, fingerprint);
+  if (expected === undefined && state.verifiedPins[origin] !== fingerprint)
+    throw new Error(UNVERIFIED_HINT);
+  const sealed = await sealDriveKey(key.publicKey, driveId, opts.driveKey, {
+    salt: ACCOUNT_SEAL_SALT,
+    label: `${key.keyId}:${driveId}`,
+  });
+  return { accountKeyId: key.keyId, sealed };
+}
+
+/**
  * Resolves the drive keys this machine holds for `origin` (the client's effective origin) the
  * same way commands resolve them: an explicit `keys`/`resolveKey` answer first (the exact key
  * the calling command used), then an `AGENT_DRIVE_KEY_<ID>` environment key, then — for the
