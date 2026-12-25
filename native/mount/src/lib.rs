@@ -950,6 +950,12 @@ struct FileHandleState {
 struct StagedFile {
     handle_id: String,
     recovery_path: Option<String>,
+    /// Whether `recovery_path` was recorded by a failed staged mutation (as
+    /// opposed to the location returned by the open). A no-flush close that
+    /// reports nothing retained discards the stage, but a path a failure
+    /// already recorded names a stage the writeback kept, so it must still
+    /// be reported.
+    recovery_path_recorded: bool,
     current_version_id: Option<String>,
     dirty: bool,
     /// Set when the file's name was removed while this handle stayed open
@@ -2285,6 +2291,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 staged: Some(StagedFile {
                     handle_id: opened.handle_id,
                     recovery_path: opened.recovery_path,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: initially_dirty,
                     detached: false,
@@ -2310,6 +2317,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             {
                 if let Some(path) = recovery_path {
                     stage.recovery_path = Some(path.clone());
+                    stage.recovery_path_recorded = true;
                 }
                 stage.current_version_id = current_version_id.clone();
             }
@@ -2804,11 +2812,17 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             .handles
             .get(&fh)
             .and_then(|handle| handle.staged.as_ref())
-            .map(|stage| (stage.handle_id.clone(), stage.recovery_path.clone()));
+            .map(|stage| {
+                (
+                    stage.handle_id.clone(),
+                    stage.recovery_path.clone(),
+                    stage.recovery_path_recorded,
+                )
+            });
         // A recovery path reported by an earlier failed staged mutation must
         // survive cleanup even when the close itself reports none.
         let mut recovery_path = staged.as_ref().and_then(|stage| stage.1.clone());
-        if let Some((handle_id, _)) = staged {
+        if let Some((handle_id, _, recorded)) = staged {
             if self.capabilities.supports("closeWrite") {
                 let closed = self
                     .bridge
@@ -2817,8 +2831,19 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     .close_write(&handle_id, automatic_recovery);
                 match closed {
                     Ok(path) => {
-                        if path.is_some() {
-                            recovery_path = path;
+                        // The writeback's answer is authoritative: it names a
+                        // recovery file only when it actually retained the
+                        // stage. A close that reports none discarded the
+                        // stage, so the recovery location returned by the
+                        // open must not be reported as retained — that would
+                        // warn about a recovery file for every unlinked temp
+                        // file. A path an earlier failed mutation recorded
+                        // still names a stage the writeback kept, so it
+                        // survives a close whose session was already gone.
+                        if let Some(path) = path {
+                            recovery_path = Some(path);
+                        } else if !recorded {
+                            recovery_path = None;
                         }
                     }
                     Err(error) => {
@@ -4596,6 +4621,7 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "stage-1".into(),
                     recovery_path: Some("/tmp/agent-drive-stage-1".into()),
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
                     detached: false,
@@ -6382,6 +6408,7 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: handle_id.into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
                     detached: false,
@@ -6975,6 +7002,7 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "stage-9".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
                     detached: false,
@@ -7014,6 +7042,7 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "stage-9".into(),
                     recovery_path: Some("/tmp/stage-prior".into()),
+                    recovery_path_recorded: true,
                     current_version_id: None,
                     dirty: true,
                     detached: false,
@@ -7297,6 +7326,7 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "stage-new".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
                     detached: false,
@@ -7319,6 +7349,7 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "stage-edit".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
                     detached: false,
@@ -7403,6 +7434,7 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "stage-9".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
                     detached: false,
@@ -7439,6 +7471,7 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "stage-9".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
                     detached: false,
@@ -7652,6 +7685,7 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "s1".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: false,
                     detached: false,
@@ -7696,6 +7730,7 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "s1".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: false,
                     detached: false,
@@ -7733,6 +7768,7 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "s1".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: false,
                     detached: false,
@@ -7781,6 +7817,7 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "s1".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: false,
                     detached: false,
@@ -7837,6 +7874,7 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "s1".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: false,
                     detached: false,
@@ -7879,6 +7917,7 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "s1".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: false,
                     detached: false,
@@ -7980,6 +8019,57 @@ mod tests {
         assert!(fs.state.read().unwrap().handles.is_empty());
     }
 
+    #[test]
+    fn a_clean_no_flush_close_reports_nothing_retained() {
+        // The handle records its open's recovery location before any
+        // failure. A no-flush close that the writeback answers without a
+        // recovery path discarded the stage, so the helper must not report
+        // that location as retained — every unlinked temp file's close
+        // would otherwise print a false recovery warning.
+        let input = "{\"id\":1,\"ok\":true}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(MAX_WRITE, &["write", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        {
+            let mut state = fs.state.write().unwrap();
+            let stage = state.handles.get_mut(&5).unwrap().staged.as_mut().unwrap();
+            stage.recovery_path = Some("/tmp/agent-drive-stage-1".into());
+            stage.dirty = false;
+            stage.detached = true;
+        }
+
+        assert_eq!(fs.close_handle_without_flush(5), None);
+        assert!(fs.state.read().unwrap().handles.is_empty());
+    }
+
+    #[test]
+    fn a_failed_no_flush_close_still_reports_the_recovery_location() {
+        // When the writeback cannot confirm the close, the recovery
+        // location recorded at open is all that is known; it must still be
+        // reported so a retained stage is not silently lost.
+        let input = "{\"id\":1,\"ok\":false,\"errno\":\"EIO\"}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(MAX_WRITE, &["write", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        fs.state
+            .write()
+            .unwrap()
+            .handles
+            .get_mut(&5)
+            .unwrap()
+            .staged
+            .as_mut()
+            .unwrap()
+            .recovery_path = Some("/tmp/agent-drive-stage-1".into());
+
+        assert_eq!(
+            fs.close_handle_without_flush(5).as_deref(),
+            Some("/tmp/agent-drive-stage-1")
+        );
+        assert!(fs.state.read().unwrap().handles.is_empty());
+    }
 
     #[test]
     fn write_data_keeps_the_handle_when_the_bridge_definitively_rejects() {
@@ -8341,6 +8431,7 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "s1".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
                     detached: false,
