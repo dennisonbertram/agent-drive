@@ -614,18 +614,6 @@ test.describe('agent device login', () => {
     await expect(page.getByText('agent-drive login')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Approve agent' })).toHaveCount(0);
 
-    await mkdir('/data/workspace/shots', { recursive: true });
-    for (const [width, height] of [
-      [1440, 900],
-      [390, 844],
-    ] as const) {
-      await page.setViewportSize({ width, height });
-      await page.screenshot({
-        path: `/data/workspace/shots/revoked-reconnect-${width}.png`,
-        fullPage: true,
-      });
-    }
-
     await page.getByRole('button', { name: 'Deny' }).click();
     await expect(page.getByRole('heading', { name: 'Request denied' })).toBeVisible();
     // Even a stale page cannot approve the request after the deny.
