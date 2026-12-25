@@ -2404,15 +2404,29 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             }
         }
         if let Some(error) = bridge_error {
-            self.update_recovery_path(fh, &error);
-            // The failed chunk's outcome is unknown and the staged file may
-            // hold bytes FUSE never acknowledged, including a preexisting
-            // suffix beyond the write. Whether or not earlier chunks were
-            // accepted, retire the handle without flushing so the stage is
-            // marked for manual recovery and no later flush, release, or
-            // remount can publish uncertain bytes; every local byte,
-            // including the suffix, stays available at the recovery path.
-            self.close_handle_without_flush(fh);
+            // A chunk the bridge refused before applying it (an invalid
+            // request, an unknown handle, or an over-limit write) or that a
+            // poisoned bridge refused before sending leaves the staged file
+            // exactly as the earlier acknowledged mutations left it: nothing
+            // is ambiguous, so the handle stays publishable and only this
+            // write fails — matching truncate_stage's definitive rejections.
+            // Any other failure may have applied the failed chunk, and the
+            // staged file may hold bytes FUSE never acknowledged, including
+            // a preexisting suffix beyond the write: retire the handle
+            // without flushing so no later flush, release, or remount can
+            // publish uncertain bytes; every local byte, including the
+            // suffix, stays available at the recovery path.
+            let definitive = match &error {
+                MountError::Poisoned => true,
+                MountError::Remote { errno, .. } => {
+                    errno == "EINVAL" || errno == "EBADF" || errno == "EFBIG"
+                }
+                _ => false,
+            };
+            if !definitive {
+                self.update_recovery_path(fh, &error);
+                self.close_handle_without_flush(fh);
+            }
             if written == 0 {
                 return Err(Self::errno(error));
             }
@@ -7900,6 +7914,38 @@ mod tests {
             .collect();
         assert_eq!(ops, ["closeWrite"]);
         assert!(fs.state.read().unwrap().handles.is_empty());
+    }
+
+
+    #[test]
+    fn write_data_keeps_the_handle_when_the_bridge_definitively_rejects() {
+        // DEMONSTRATION of the bug: EFBIG is a pre-apply rejection — the
+        // bridge refused the chunk before staging anything, so nothing is
+        // ambiguous. The handle must stay publishable and only this write
+        // fails. Quarantining on a definitive refusal strands every earlier
+        // acknowledged edit in manual recovery and kills the descriptor.
+        let input = concat!(
+            "{\"id\":1,\"ok\":false,\"errno\":\"EFBIG\"}\n",
+            "{\"id\":2,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":3,\"ok\":true,\"version\":{\"id\":\"v2\",\"path\":\"/staged-target\"}}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(4, &["write", "flush"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+
+        assert_eq!(fs.write_data(5, 0, &[7u8; 10]).unwrap_err(), libc::EFBIG);
+        assert!(
+            fs.state.read().unwrap().handles.contains_key(&5),
+            "a definitively refused write must not retire the handle"
+        );
+        assert_eq!(fs.write_data(5, 0, &[7u8; 4]).unwrap(), 4);
+        fs.flush_stage(5).unwrap();
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["write", "write", "flush"]);
     }
 
     #[test]
