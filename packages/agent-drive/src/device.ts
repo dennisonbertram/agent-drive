@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { helperEnv } from './backup-targets.js';
 import {
   AgentDriveApiError,
   isValidApiToken,
@@ -112,61 +113,6 @@ function safeTerminalText(value: unknown) {
   );
 }
 
-// The browser opener is an external program that starts the user's browser, and both inherit
-// whatever environment it is given. Hand it desktop plumbing only: AGENT_DRIVE_* credentials,
-// tokens and every unrelated secret (cloud keys, CI tokens) stay out (AGENTS.md invariant 1).
-// An explicit allowlist, like the other helper spawns, so a newly added secret variable cannot
-// leak by default. Missing desktop variables only cost a best-effort auto-open; the URL is
-// printed regardless.
-const BROWSER_ENV_NAMES = [
-  'PATH',
-  'HOME',
-  'USER',
-  'LOGNAME',
-  'SHELL',
-  'TMPDIR',
-  'LANG',
-  'TZ',
-  'DISPLAY',
-  'WAYLAND_DISPLAY',
-  'XAUTHORITY',
-  'XDG_RUNTIME_DIR',
-  'XDG_DATA_DIRS',
-  'XDG_CONFIG_DIRS',
-  'XDG_CACHE_HOME',
-  'XDG_SESSION_TYPE',
-  'XDG_CURRENT_DESKTOP',
-  'DESKTOP_SESSION',
-  'DBUS_SESSION_BUS_ADDRESS',
-  // Windows, for `cmd /c start`.
-  'SystemRoot',
-  'windir',
-  'SYSTEMDRIVE',
-  'PATHEXT',
-  'COMSPEC',
-  'USERPROFILE',
-  'HOMEDRIVE',
-  'HOMEPATH',
-  'TEMP',
-  'TMP',
-  'OS',
-] as const;
-
-/** The minimal environment a browser opener may inherit. Never includes AGENT_DRIVE_* values. */
-export function browserEnvironment(
-  source: Record<string, string | undefined> = process.env,
-): NodeJS.ProcessEnv {
-  const env: Record<string, string> = {};
-  for (const name of BROWSER_ENV_NAMES) {
-    const value = source[name];
-    if (value !== undefined) env[name] = value;
-  }
-  for (const [name, value] of Object.entries(source)) {
-    if (/^LC_[A-Z0-9_]+$/u.test(name) && value !== undefined) env[name] = value;
-  }
-  return env as NodeJS.ProcessEnv;
-}
-
 function openUrl(url: string) {
   const [command, args] =
     process.platform === 'darwin'
@@ -178,7 +124,7 @@ function openUrl(url: string) {
     const child = spawn(command as string, args as string[], {
       detached: true,
       stdio: 'ignore',
-      env: browserEnvironment(),
+      env: helperEnv(process.env) as NodeJS.ProcessEnv,
     });
     child.on('error', () => undefined);
     child.unref();

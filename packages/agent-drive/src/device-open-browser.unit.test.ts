@@ -11,7 +11,7 @@ vi.mock('node:child_process', async (importOriginal) => {
   return { ...actual, spawn: spawnMock };
 });
 
-import { browserEnvironment, deviceLogin } from './device.js';
+import { deviceLogin } from './device.js';
 
 const dirs: string[] = [];
 
@@ -22,35 +22,6 @@ afterEach(async () => {
 });
 
 describe('browser opener environment', () => {
-  it('keeps desktop plumbing and drops every Agent Drive secret or unrelated credential', () => {
-    const env = browserEnvironment({
-      PATH: '/usr/bin',
-      DISPLAY: ':1',
-      WAYLAND_DISPLAY: 'wayland-0',
-      XDG_RUNTIME_DIR: '/run/user/1000',
-      LANG: 'en_US.UTF-8',
-      LC_ALL: 'C',
-      AGENT_DRIVE_API_KEY: 'secret-api-key',
-      AGENT_DRIVE_KEY: 'secret-drive-key',
-      AGENT_DRIVE_KEY_1111_1111_1111_1111_1111_1111_1111_1111: 'secret-per-drive-key',
-      AGENT_DRIVE_CREDENTIALS: 'secret-bundle',
-      AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT: 'not-a-secret-but-not-plumbing',
-      AWS_SECRET_ACCESS_KEY: 'secret-aws',
-      GITHUB_TOKEN: 'secret-github',
-    });
-    expect(env).toMatchObject({
-      PATH: '/usr/bin',
-      DISPLAY: ':1',
-      WAYLAND_DISPLAY: 'wayland-0',
-      XDG_RUNTIME_DIR: '/run/user/1000',
-      LANG: 'en_US.UTF-8',
-      LC_ALL: 'C',
-    });
-    expect(Object.keys(env).filter((name) => name.startsWith('AGENT_DRIVE'))).toEqual([]);
-    expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
-    expect(env.GITHUB_TOKEN).toBeUndefined();
-  });
-
   it('launches the approval page without handing Agent Drive credentials to the opener', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'agent-drive-open-browser-'));
     dirs.push(dir);
@@ -59,6 +30,7 @@ describe('browser opener environment', () => {
     vi.stubEnv('AGENT_DRIVE_KEY', 'secret-drive-key');
     vi.stubEnv('AGENT_DRIVE_CREDENTIALS', 'secret-bundle');
     vi.stubEnv('DISPLAY', ':1');
+    vi.stubEnv('BROWSER', 'firefox');
 
     const fetchStub = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -98,6 +70,7 @@ describe('browser opener environment', () => {
     expect(['xdg-open', 'open', 'cmd']).toContain(command);
     expect(args.join(' ')).toContain('/connect?code=BCDF-GHJK');
     expect(options.env?.DISPLAY).toBe(':1');
+    expect(options.env?.BROWSER).toBe('firefox');
     expect(options.env?.AGENT_DRIVE_API_KEY).toBeUndefined();
     expect(options.env?.AGENT_DRIVE_KEY).toBeUndefined();
     expect(options.env?.AGENT_DRIVE_CREDENTIALS).toBeUndefined();
