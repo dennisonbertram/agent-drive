@@ -531,6 +531,54 @@ export async function createMountBridge(
     }
   }
 
+  // Unlinks whose request failed without evidence, keyed by staged handle.
+  // The durable intent is in the writeback journal; this map remembers the
+  // exact path/version the caller tried so a later flush, release or retry
+  // can ask the server what really happened. Entries exist only while the
+  // outcome is unresolved, so no lookup runs for an ordinary save.
+  const unresolvedUnlinkIntents = new Map<string, { path: string; versionId: string }>();
+
+  /**
+   * Settle an unlink whose outcome was unknown. A fresh server lookup is the
+   * only evidence allowed: absent means the delete landed, so detach the
+   * stage (its bytes must never be published); present with the version we
+   * tried to delete means the delete did not land, so clear the intent and
+   * let the caller carry on; a different version or no answer keeps the
+   * intent and every publishing path refusing, with the bytes local.
+   * Shared by the unlink error path and every flush/finalize/release.
+   */
+  async function reconcileUnlinkIntent(
+    handleId: string,
+  ): Promise<'absent' | 'same' | 'other' | 'unknown' | 'none'> {
+    const intent = unresolvedUnlinkIntents.get(handleId);
+    if (!intent) return 'none';
+    let found: MountEntry | undefined;
+    try {
+      found = await lookupRemote(intent.path);
+    } catch {
+      return 'unknown';
+    }
+    if (!found) {
+      unresolvedUnlinkIntents.delete(handleId);
+      activeWriteHandles.delete(handleId);
+      await requireWriteback()
+        .detach?.(handleId)
+        .catch(() => undefined);
+      return 'absent';
+    }
+    if (found.versionId !== intent.versionId) return 'other';
+    // The delete did not land: clear the durable intent before anything may
+    // publish again. A failed clear keeps refusing rather than risking a
+    // publish over a copy the server may later restore.
+    try {
+      await requireWriteback().cancelDetachIntent?.(handleId);
+    } catch (error) {
+      throw error;
+    }
+    unresolvedUnlinkIntents.delete(handleId);
+    return 'same';
+  }
+
   async function resolveMutationVersion(
     path: string,
     requestedVersion: unknown,
@@ -541,6 +589,7 @@ export async function createMountBridge(
     const requestedHandleId = requestedVersion.startsWith(STAGED_VERSION_PREFIX)
       ? requestedVersion.slice(STAGED_VERSION_PREFIX.length)
       : undefined;
+    if (requestedHandleId) await reconcileUnlinkIntent(requestedHandleId);
     const staged = await stagedForPath(path);
     if (staged) {
       if (!requestedHandleId || !staged.handleId || staged.handleId !== requestedHandleId)
@@ -1075,6 +1124,8 @@ export async function createMountBridge(
             });
           const stage = requireStagedHandle(request.handleId);
           const writer = requireWriteback();
+          // Settle a pending unlink from fresh evidence before publishing.
+          await reconcileUnlinkIntent(request.handleId);
           if (!writer.finalize)
             throw Object.assign(new Error('Finder finalization is unavailable.'), { code: 'EIO' });
           let version: { id: string; path: string };
@@ -1101,6 +1152,9 @@ export async function createMountBridge(
           if (typeof request.handleId !== 'string')
             throw Object.assign(new Error('Invalid flush request.'), { code: 'EINVAL' });
           const stage = requireStagedHandle(request.handleId);
+          // A save after a dropped unlink reply must not stay wedged: settle
+          // the intent (absent detaches, same clears) before flushing.
+          await reconcileUnlinkIntent(request.handleId);
           const version = await requireWriteback().flush(request.handleId);
           if (!validUuid(version.id))
             throw Object.assign(new Error('The committed file version is invalid.'), {
@@ -1117,6 +1171,10 @@ export async function createMountBridge(
           if (typeof request.handleId !== 'string')
             throw Object.assign(new Error('Invalid release request.'), { code: 'EINVAL' });
           const stage = requireStagedHandle(request.handleId);
+          // The last close also settles an unresolved unlink: if the file is
+          // still there the save publishes, otherwise the stage detaches and
+          // the close publishes nothing.
+          await reconcileUnlinkIntent(request.handleId);
           let failure: unknown;
           try {
             const version = await requireWriteback().flush(request.handleId);
@@ -1314,15 +1372,27 @@ export async function createMountBridge(
             });
           if (!client.unlink)
             throw Object.assign(new Error('File deletion is unavailable.'), { code: 'EIO' });
+          const stagedHandleId = request.ifVersionId.startsWith(STAGED_VERSION_PREFIX)
+            ? request.ifVersionId.slice(STAGED_VERSION_PREFIX.length)
+            : undefined;
+          if (stagedHandleId) {
+            // A previous attempt may have landed without a reply. Settle it
+            // from fresh server evidence before flushing anything: an absent
+            // file makes the retry a success, an unchanged version lets the
+            // save proceed.
+            const settled = await reconcileUnlinkIntent(stagedHandleId);
+            if (settled === 'absent') {
+              invalidateMetadata(target);
+              activeWriteHandles.delete(stagedHandleId);
+              return { id: request.id, ok: true } as MountResponse;
+            }
+          }
           const ifVersionId = await resolveMutationVersion(
             target,
             request.ifVersionId,
             ensureRequestActive,
           );
           ensureRequestActive();
-          const stagedHandleId = request.ifVersionId.startsWith(STAGED_VERSION_PREFIX)
-            ? request.ifVersionId.slice(STAGED_VERSION_PREFIX.length)
-            : undefined;
           // Record the intent before the unlink is submitted. A crash between
           // the server-side delete and the detached marker would otherwise
           // leave a journal that republishes post-unlink writes over a copy
@@ -1365,30 +1435,22 @@ export async function createMountBridge(
             // answer -> unknown, so the intent stays and publishing keeps
             // failing closed. This also covers a 404 on a retry after a lost
             // reply and a 429.
-            let state: 'absent' | 'same' | 'other' | 'unknown' = 'unknown';
+            let state: 'absent' | 'same' | 'other' | 'unknown' | 'none' = 'unknown';
             if (stagedHandleId) {
-              try {
-                const found = await lookupRemote(target);
-                state = !found ? 'absent' : found.versionId === ifVersionId ? 'same' : 'other';
-              } catch {
-                state = 'unknown';
-              }
+              // Remember the exact attempt before asking the server, so a
+              // lookup failure leaves a live session able to settle it later.
+              unresolvedUnlinkIntents.set(stagedHandleId, {
+                path: target,
+                versionId: ifVersionId,
+              });
+              state = await reconcileUnlinkIntent(stagedHandleId);
               if (state === 'absent') {
                 // The delete happened; finish exactly like a normal unlink.
                 invalidateMetadata(target);
-                activeWriteHandles.delete(stagedHandleId);
-                await requireWriteback()
-                  .detach?.(stagedHandleId)
-                  .catch(() => undefined);
                 return { id: request.id, ok: true } as MountResponse;
               }
-              if (state === 'same') {
-                // The file was not deleted: clear the intent and report the
-                // original error so the caller can retry.
-                await requireWriteback()
-                  .cancelDetachIntent?.(stagedHandleId)
-                  .catch(() => undefined);
-              }
+              // 'same' already cleared the intent; report the original error
+              // so the caller can retry. 'other'/'unknown' keep the intent.
             }
             throw error;
           }
