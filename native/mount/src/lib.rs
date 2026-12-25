@@ -1467,6 +1467,11 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             Some(entry) => entry,
             None => return Ok(None),
         };
+        // A detached stage's dirty journal record still answers the bridge
+        // stat; the removed name must not resolve through it.
+        if Self::staged_version_detached(&self.state.read().unwrap().handles, &entry.version_id) {
+            return Ok(None);
+        }
         Ok(self
             .stat_node(full_path, name, entry)
             .map(|node| self.insert_node(node)))
@@ -1514,16 +1519,20 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 .get(full_path)
                 .and_then(|ino| state.nodes.get(ino));
             if let Some(node) = cached {
+                // A detached stage (its name was removed) is not local
+                // namespace state even though its handle is live.
+                let detached = Self::staged_version_detached(&state.handles, &node.version_id);
                 let fresh =
                     node.observed_at.elapsed() < TTL && !state.unsettled.contains(&node.ino);
-                let local = Self::staged_version_live(&state.handles, &node.version_id)
-                    || state.handles.values().any(|handle| {
-                        handle.node.ino == node.ino
-                            && handle
-                                .staged
-                                .as_ref()
-                                .is_some_and(|stage| stage.dirty || node.version_id.is_none())
-                    });
+                let local = !detached
+                    && (Self::staged_version_live(&state.handles, &node.version_id)
+                        || state.handles.values().any(|handle| {
+                            handle.node.ino == node.ino
+                                && handle
+                                    .staged
+                                    .as_ref()
+                                    .is_some_and(|stage| stage.dirty || node.version_id.is_none())
+                        }));
                 if fresh || local {
                     return Ok(Some(node.clone()));
                 }
@@ -1538,6 +1547,12 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             Err(MountError::Remote { ref errno, .. }) if errno == "EINVAL" => return Ok(None),
             Err(error) => return Err(Self::errno(error)),
         };
+        // The writeback still reports a dirty staged record for a detached
+        // stage (writes through the surviving descriptor); the removed name
+        // must not resolve through it.
+        if Self::staged_version_detached(&self.state.read().unwrap().handles, &entry.version_id) {
+            return Ok(None);
+        }
         let Some(node) = self.stat_node(full_path, name, entry) else {
             return Ok(None);
         };
@@ -1601,6 +1616,25 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         .staged
                         .as_ref()
                         .is_some_and(|staged| staged.handle_id == handle_id)
+                })
+            })
+    }
+    /// Whether a `staged:<handleId>` version belongs to a detached stage:
+    /// the writeback still reports the file (post-detachment writes keep
+    /// the journal record dirty), but its name was removed, so the entry
+    /// is not part of the namespace and must never resolve by name.
+    fn staged_version_detached(
+        handles: &HashMap<u64, FileHandleState>,
+        version: &Option<String>,
+    ) -> bool {
+        version
+            .as_deref()
+            .and_then(|id| id.strip_prefix(STAGED_VERSION_PREFIX))
+            .is_some_and(|handle_id| {
+                handles.values().any(|handle| {
+                    handle.staged.as_ref().is_some_and(|staged| {
+                        staged.handle_id == handle_id && staged.detached
+                    })
                 })
             })
     }
@@ -1728,6 +1762,17 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 "directory" => FileType::Directory,
                 _ => continue,
             };
+            // A staged entry whose write handle was detached from its path
+            // (the name was removed while the handle stayed open) is not part
+            // of the namespace: the writeback still reports the dirty journal
+            // record, but publishing it is forbidden and the name must stay
+            // gone. Skip it before the duplicate fold so a same-named
+            // committed entry on the page still interns normally.
+            if kind == FileType::RegularFile
+                && Self::staged_version_detached(&state.handles, &entry.version_id)
+            {
+                continue;
+            }
             // Entries are sorted by name then kind, so duplicates of one legacy
             // flat-path name are adjacent; the first valid entry wins.
             if last_name.as_deref() == Some(entry.name.as_str()) {
@@ -7946,6 +7991,78 @@ mod tests {
             .map(|request| request["op"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(ops, ["write", "write", "flush"]);
+    }
+
+
+    #[test]
+    fn a_detached_staged_entry_no_longer_resolves_by_name() {
+        // After unlink removed the name while the write handle stayed open,
+        // the post-unlink writes keep the writeback's journal record dirty,
+        // so the bridge stat still reports the staged file at the removed
+        // path. The lookup must answer ENOENT anyway: otherwise the deleted
+        // name could be reopened or unlinked again, and the second unlink's
+        // guard flush would publish the post-unlink bytes.
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"entry\":{\"name\":\"gone.txt\",\"kind\":\"file\",",
+            "\"size\":9,\"mtimeMs\":1,\"versionId\":\"staged:s1\"}}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = MountCapabilities {
+            read_only: false,
+            write: true,
+            delete: true,
+            write_paths: vec!["/".into()],
+            max_read_bytes: MAX_READ,
+            max_write_bytes: MAX_WRITE,
+            ops: vec!["stat".into()],
+            lookup_by_stat: true,
+        };
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        fs.detach_staged_stage("s1");
+
+        assert!(matches!(fs.ensure_child("/", "gone.txt"), Ok(None)));
+        let state = fs.state.read().unwrap();
+        assert!(
+            !state.paths.contains_key("/gone.txt"),
+            "a detached staged entry must not claim its removed path"
+        );
+        assert!(
+            state.handles.contains_key(&5),
+            "the surviving descriptor keeps its staged handle"
+        );
+    }
+
+    #[test]
+    fn detached_staged_entries_are_skipped_in_listings() {
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(Vec::<u8>::new())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, 1000, 1000);
+        insert_staged_handle(&fs, 5, "s1");
+        fs.detach_staged_stage("s1");
+
+        let children = fs
+            .intern_entries(
+                "/",
+                vec![
+                    serde_json::from_value(serde_json::json!({
+                        "name": "gone.txt", "kind": "file", "size": 9, "mtimeMs": 1,
+                        "versionId": "staged:s1"
+                    }))
+                    .unwrap(),
+                ],
+                None,
+                true,
+            )
+            .0;
+        assert!(children.is_empty());
+        let state = fs.state.read().unwrap();
+        assert!(
+            !state.paths.contains_key("/gone.txt"),
+            "a detached staged entry must not claim its removed path"
+        );
     }
 
     #[test]
