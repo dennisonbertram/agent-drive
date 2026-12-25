@@ -153,6 +153,14 @@ export type MountWriteback = {
    * call it, which keeps recovery conservative.
    */
   ackWrite(handleId: string): Promise<void>;
+  /**
+   * The file's name was removed while this handle stayed open (an unlink or
+   * an overwriting rename): the stage's bytes belong to an unlinked file and
+   * must never be published back to the removed path. Persists the marker in
+   * the journal (fail closed: an unpersistable marker quarantines the
+   * record) and frees the path so new files can use it again.
+   */
+  detach(handleId: string): Promise<void>;
   listStaged(prefix?: string): Promise<MountWritebackStagedEntry[]>;
   recover(): Promise<MountWritebackRecovery[]>;
   close(): Promise<void>;
@@ -189,6 +197,13 @@ type JournalRecord = {
    * on `ackWrite` or when a commit intent becomes durable.
    */
   unacknowledged?: boolean;
+  /**
+   * The file's name was removed while the staged handle stayed open: the
+   * staged bytes belong to an unlinked file. Recovery must never publish
+   * such a record automatically, and the path is free for new files again.
+   * Older journals without the field load unchanged.
+   */
+  detached?: boolean;
 };
 
 type LockOwnership = {
@@ -399,6 +414,7 @@ function parseJournal(raw: Buffer, expectedScopeId: string, expectedId?: string)
     !['hydrating', 'clean', 'dirty', 'uploading', 'uploaded', 'conflict'].includes(record.state) ||
     (record.producerComplete !== undefined && typeof record.producerComplete !== 'boolean') ||
     (record.unacknowledged !== undefined && typeof record.unacknowledged !== 'boolean') ||
+    (record.detached !== undefined && typeof record.detached !== 'boolean') ||
     !Number.isSafeInteger(record.size) ||
     record.size < 0 ||
     record.size > MOUNT_FILE_MAX_BYTES ||
@@ -1090,6 +1106,9 @@ export async function createMountWriteback(
         );
       }
       if (record.path !== path) continue;
+      // A detached stage's bytes belong to a file whose name was removed;
+      // the path is free, and its recovery copy is resolved by recover().
+      if (record.detached === true) continue;
       const hasPendingData =
         record.pendingMutation !== undefined ||
         record.producerComplete === false ||
@@ -1319,6 +1338,21 @@ export async function createMountWriteback(
     async closeWithoutFlush(handleId, recovery = 'manual') {
       const session = requireSession(handleId);
       return await serialized(session, async () => {
+        // POSIX discards the bytes of an unlinked file at its last close: a
+        // normal close of a detached stage removes the stage and its journal
+        // record. A session an error already quarantined keeps the present
+        // recovery behaviour, and after a crash no close arrives — recover()
+        // quarantines the detached record instead.
+        if (
+          session.record.detached === true &&
+          !session.quarantineAttempted &&
+          session.record.errorCode !== 'MANUAL_RECOVERY'
+        ) {
+          await removeJournalFiles(session);
+          sessions.delete(session.record.id);
+          await releasePathLock(session.lock);
+          return {};
+        }
         const automatic = recovery === 'automatic' && (await durablyAcknowledged(session));
         // When the quarantine marker itself cannot be persisted the
         // session must stay live: releasing it would leave a journal that
@@ -1342,6 +1376,28 @@ export async function createMountWriteback(
           }
           throw error;
         }
+      });
+    },
+    async detach(handleId) {
+      const session = requireSession(handleId);
+      await serialized(session, async () => {
+        if (session.record.detached) return;
+        const detached: JournalRecord = { ...session.record, detached: true };
+        try {
+          await persistRecord(scopePath, detached);
+        } catch (error) {
+          // Fail closed: a detach marker that could not be persisted must
+          // still keep the record out of automatic recovery and off its
+          // former path.
+          session.record.producerComplete = false;
+          session.record.errorCode = 'MANUAL_RECOVERY';
+          await persistRecord(scopePath, session.record).catch(() => undefined);
+          throw error;
+        }
+        session.record = detached;
+        // The name is gone: the path is free for new files while the open
+        // descriptor keeps writing to the stage.
+        await releasePathLock(session.lock);
       });
     },
     async ackWrite(handleId) {
@@ -1382,6 +1438,7 @@ export async function createMountWriteback(
           record.state === 'clean' ||
           record.state === 'hydrating' ||
           record.errorCode === 'MANUAL_RECOVERY' ||
+          record.detached === true ||
           parentRemotePath(record.path) !== folder
         )
           continue;
@@ -1573,6 +1630,26 @@ export async function createMountWriteback(
             state: 'pending',
             recoveryPath: session.dataPath,
             errorCode: 'EINPROGRESS',
+          });
+          if (!active) await releaseSession(session, false);
+          continue;
+        }
+        // A detached record's bytes belong to a file whose name was removed:
+        // they must never be published back to that path. A live session
+        // keeps serving its open descriptor and discards on close; a
+        // recovered one is quarantined for manual recovery.
+        if (session?.record.detached === true) {
+          if (!active) {
+            session.quarantineAttempted = true;
+            session.record.producerComplete = false;
+            session.record.errorCode = 'MANUAL_RECOVERY';
+            await persistRecord(scopePath, session.record).catch(() => undefined);
+          }
+          results.push({
+            path: session.record.path,
+            state: 'pending',
+            recoveryPath: session.dataPath,
+            errorCode: active ? 'EINPROGRESS' : 'EIO',
           });
           if (!active) await releaseSession(session, false);
           continue;

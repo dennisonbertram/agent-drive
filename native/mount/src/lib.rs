@@ -7987,6 +7987,14 @@ mod tests {
         let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
         insert_staged_handle(&fs, 5, "s1");
         fs.detach_staged_stage("s1");
+        {
+            // A real post-detachment write leaves the stage dirty, so only
+            // the detached check — not the cleared dirty flag — can stop
+            // the flush from publishing.
+            let mut state = fs.state.write().unwrap();
+            let stage = state.handles.get_mut(&5).unwrap().staged.as_mut().unwrap();
+            stage.dirty = true;
+        }
         assert_eq!(fs.flush_stage(5), Ok(()));
         assert!(
             fs.bridge.lock().unwrap().writer.is_empty(),
@@ -8001,7 +8009,7 @@ mod tests {
         // release_staged_handle; a detached stage must route to the
         // no-flush close there too, never through the flushing bridge
         // release.
-        let input = "{\"id\":1,\"ok\":true}\n";
+        let input = "{\"id\":1,\"ok\":true,\"size\":2}\n{\"id\":2,\"ok\":true}\n";
         let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
         let capabilities = write_capabilities(
             MAX_WRITE,
@@ -8010,12 +8018,15 @@ mod tests {
         let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
         insert_staged_handle(&fs, 5, "s1");
         fs.detach_staged_stage("s1");
+        // A real post-detachment truncate: without the detached check the
+        // truncate would reach the bridge and be flushed on release.
+        fs.truncate_stage(5, 2).unwrap();
         fs.release_staged_handle(5);
         let ops: Vec<_> = sent_requests(&fs)
             .into_iter()
             .map(|request| request["op"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(ops, ["closeWrite"]);
+        assert_eq!(ops, ["truncate", "closeWrite"]);
         assert!(fs.state.read().unwrap().handles.is_empty());
     }
 

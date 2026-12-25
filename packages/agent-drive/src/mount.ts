@@ -158,6 +158,7 @@ type MountWriteback = {
     size: number;
   }>;
   write(handleId: string, offset: number, data: Uint8Array): Promise<{ bytesWritten: number }>;
+  detach?(handleId: string): Promise<void>;
   truncate(handleId: string, size: number): Promise<{ size: number }>;
   completeWrite?(handleId: string): Promise<void>;
   readStaged(
@@ -931,6 +932,16 @@ export async function createMountBridge(
             recoveryPath: opened.recoveryPath,
           });
           activeWriteHandles.add(opened.handleId);
+          // A clean write handle's pinned version is its base version: it
+          // must resolve for mutations (an unlink before any write) even
+          // though no flush has ever recorded a committed version.
+          if (request.baseVersionId) {
+            stagedTokenVersions.set(opened.handleId, {
+              path: target,
+              versionId: request.baseVersionId,
+              size: opened.size,
+            });
+          }
           return { id: request.id, ok: true, ...opened } as MountResponse;
         }
         if (request.op === 'write') {
@@ -1273,6 +1284,14 @@ export async function createMountBridge(
           progress.mutationSubmitted = true;
           const entry = await client.unlink(driveId, target, ifVersionId);
           invalidateMetadata(target);
+          // The staged session's name was removed: detach it so its journal
+          // record never republishes the unlinked file's bytes and the path
+          // is free again while the descriptor stays open.
+          if (request.ifVersionId.startsWith(STAGED_VERSION_PREFIX)) {
+            await requireWriteback()
+              .detach?.(request.ifVersionId.slice(STAGED_VERSION_PREFIX.length))
+              .catch(() => undefined);
+          }
           return { id: request.id, ok: true, entry } as MountResponse;
         }
         if (request.op === 'rename') {
