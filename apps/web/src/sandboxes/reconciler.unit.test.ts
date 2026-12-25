@@ -203,6 +203,9 @@ describe('runSandboxMaintenance', () => {
         return {
           rows: ['running', 'starting', 'awaiting_seal'].includes(row.status) ? [paid] : [],
         };
+      // A copy, as a database returns. Check before `FROM sandbox_usage_events` because the
+      // maintenance query contains an EXISTS subquery against `sandbox_usage_events`.
+      if (/SELECT \* FROM sandboxes/u.test(sql)) return { rows: [{ ...row }], rowCount: 1 };
       if (/FROM accounts/u.test(sql)) return { rows: [{ id: row.account_id }], rowCount: 1 };
       if (/FROM sandbox_usage_events/u.test(sql))
         return {
@@ -220,8 +223,6 @@ describe('runSandboxMaintenance', () => {
         row.status = params[1] as SandboxRow['status'];
         row.error_code = params[2] as string | null;
       }
-      // A copy, as a database returns.
-      if (/SELECT \* FROM sandboxes/u.test(sql)) return { rows: [{ ...row }], rowCount: 1 };
       return { rows: [], rowCount: 0 };
     });
     return { fly, row, usage, machine: () => fly.machines.get(ref.appName)?.state };
