@@ -66,7 +66,7 @@ final class ConnectionStoreTests: XCTestCase {
             token: "per-run-capability"
         )
         let staleTemporary = directory.appendingPathComponent(
-            ".connection-d1ed8a9e-82e0-4f68-900e-50737a5a6b40.a5069575-7632-4d15-bcbc-9bc11a5df2d3.tmp"
+            ".d1ed8a9e-82e0-4f68-900e-50737a5a6b40.a5069575-7632-4d15-bcbc-9bc11a5df2d3.tmp"
         )
         try Data("Bearer token of a crashed write".utf8).write(to: staleTemporary)
 

@@ -109,11 +109,10 @@ public struct ConnectionStore: Sendable {
         return descriptor
     }
 
-    /// Removes `.connection-<driveId>.<sessionId>.tmp` files left by writes that died before
+    /// Removes `.<driveId>.<sessionId>.tmp` files left by writes that died before
     /// their rename. Only safe while this drive's lock is held, which `startSession` does.
     private func removeStaleTemporaryDescriptors(driveId: String) {
-        guard let uuid = UUID(uuidString: driveId) else { return }
-        let prefix = ".connection-\(uuid.uuidString.lowercased())."
+        let prefix = temporaryPrefix(driveId)
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
             return
         }
@@ -126,7 +125,7 @@ public struct ConnectionStore: Sendable {
         let bytes = try JSONEncoder().encode(descriptor)
         let target = descriptorURL(descriptor.driveId)
         let temporary = directory.appendingPathComponent(
-            ".\(descriptor.driveId).\(descriptor.sessionId).tmp"
+            "\(temporaryPrefix(descriptor.driveId))\(descriptor.sessionId).tmp"
         )
         let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw BridgeClientError.rejected }
@@ -180,6 +179,8 @@ public struct ConnectionStore: Sendable {
     private func descriptorURL(_ driveId: String) -> URL {
         directory.appendingPathComponent("connection-\(driveId).json", isDirectory: false)
     }
+
+    private func temporaryPrefix(_ driveId: String) -> String { ".\(driveId)." }
 
     private func lockURL(_ driveId: String) -> URL {
         directory.appendingPathComponent("lock-\(driveId)", isDirectory: false)
