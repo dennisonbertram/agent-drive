@@ -41,7 +41,8 @@ export function PassphraseForm({
   email: string;
   /** The passphrase, then the "Keep this browser unlocked" checkbox. */
   onUnlock: Submit<[string, boolean]>;
-  onRecovery: () => void;
+  /** Absent when the account itself must be unlocked, which a drive's recovery file cannot do. */
+  onRecovery?: (() => void) | undefined;
   onForgot?: (() => void) | undefined;
   note?: string | undefined;
 }) {
@@ -108,9 +109,11 @@ export function PassphraseForm({
         <button className="button primary" disabled={busy || !value}>
           {busy ? 'Unlocking…' : 'Unlock'}
         </button>
-        <button type="button" className="button secondary" disabled={busy} onClick={onRecovery}>
-          Use a recovery file instead
-        </button>
+        {onRecovery && (
+          <button type="button" className="button secondary" disabled={busy} onClick={onRecovery}>
+            Use a recovery file instead
+          </button>
+        )}
       </div>
       {onForgot && (
         <p className="unlock-help">

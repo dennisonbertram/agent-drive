@@ -15,6 +15,8 @@ export const MOUNT_MAX_WRITE_BYTES = 1024 * 1024;
 const MAX_PROTOCOL_LINE_BYTES = 64 * 1024;
 const MAX_PROTOCOL_WRITE_LINE_BYTES = 1536 * 1024;
 const MAX_PROTOCOL_RESPONSE_BYTES = 2 * 1024 * 1024;
+/** Paths in one `recoverWriteback` reply; the helper refuses a control reply over 64 KiB. */
+const MAX_RECOVERY_REPLY_BYTES = 32 * 1024;
 const MAX_METADATA_CACHE_ENTRIES = 4096;
 const METADATA_CACHE_TTL_MS = 2000;
 const MAX_ACTIVE_LISTING_STATES = 256;
@@ -65,6 +67,7 @@ export type MountResponse =
   | { id: string | number; ok: true; size: number }
   | { id: string | number; ok: true; version: { id: string; path: string } }
   | { id: string | number; ok: true; recoveryPath?: string }
+  | { id: string | number; ok: true; committed: string[]; conflicts: string[]; more: boolean }
   | { id: string | number; ok: true }
   | {
       id: string | number;
@@ -179,7 +182,7 @@ type MountWriteback = {
   ): Promise<{ recoveryPath?: string }>;
   ackWrite?(handleId: string): Promise<void>;
   listStaged(prefix?: string): Promise<MountStagedEntry[]>;
-  recover(): Promise<unknown[]>;
+  recover(options?: { closedOnly?: boolean }): Promise<unknown[]>;
   close(): Promise<void>;
 };
 
@@ -356,7 +359,7 @@ export async function createMountBridge(
   const independentWriteCloses = new Set<Promise<void>>();
   // Flush stays on the mutation tail, while immutable remote reads can bypass its wait.
   let activeFlushes = 0;
-  const capabilities =
+  const requested =
     options.capabilities ??
     ({
       readOnly: true,
@@ -367,6 +370,11 @@ export async function createMountBridge(
       maxWriteBytes: MOUNT_MAX_WRITE_BYTES,
       ops: ['stat', 'list', 'read', 'capabilities'],
     } satisfies MountCapabilities);
+  // Only the Linux helper acknowledges writes, and only it asks for closed files to be retried.
+  const capabilities: MountCapabilities =
+    requested.write && requested.ops.includes('ackWrite')
+      ? { ...requested, ops: [...requested.ops, 'recoverWriteback'] }
+      : requested;
   let writeback = options.writeback;
   if (capabilities.write && !writeback) {
     const module = await import('./mount-writeback.js');
@@ -391,6 +399,45 @@ export async function createMountBridge(
         );
       }
     }
+  }
+  // Results the last `recoverWriteback` reply had no room for.
+  let recoveryResults: { path: string; state: 'committed' | 'conflict' | 'pending' }[] = [];
+  async function recoverClosedWrites() {
+    if (!recoveryResults.length) {
+      const results = (await requireWriteback().recover({ closedOnly: true })) as {
+        path?: string;
+        state: string;
+        recoveryPath?: string;
+      }[];
+      let unknownIndex = 0;
+      recoveryResults = results.flatMap(({ path, state, recoveryPath }) => {
+        if (state !== 'committed' && state !== 'conflict' && state !== 'pending') return [];
+        const normalized =
+          typeof path === 'string' && path
+            ? path
+            : typeof recoveryPath === 'string' && recoveryPath
+              ? `(unreadable-journal:${recoveryPath.split('/').pop() ?? ++unknownIndex})`
+              : `(unreadable-journal:${++unknownIndex})`;
+        return [{ path: normalized, state }];
+      });
+      for (const { path } of recoveryResults) {
+        if (path.startsWith('/')) invalidateMetadata(path);
+      }
+    }
+    let bytes = 0;
+    const end = recoveryResults.findIndex(
+      ({ path }) =>
+        (bytes += Buffer.byteLength(JSON.stringify(path)) + 1) > MAX_RECOVERY_REPLY_BYTES,
+    );
+    const page = recoveryResults.splice(0, end < 0 ? recoveryResults.length : end);
+    const paths = (wanted: string) =>
+      page.filter(({ state }) => state === wanted).map(({ path }) => path);
+    return {
+      committed: paths('committed'),
+      pending: paths('pending'),
+      conflicts: paths('conflict'),
+      more: recoveryResults.length > 0,
+    };
   }
   let recovered = options.deferRecovery !== true;
   if (recovered) await recoverStartup();
@@ -1237,6 +1284,8 @@ export async function createMountBridge(
           }
           return { id: request.id, ok: true } as MountResponse;
         }
+        if (request.op === 'recoverWriteback')
+          return { id: request.id, ok: true, ...(await recoverClosedWrites()) };
         if (request.op === 'closeWrite') {
           if (typeof request.handleId !== 'string')
             throw Object.assign(new Error('Invalid write-handle close request.'), {
@@ -1640,7 +1689,7 @@ export async function createMountBridge(
           : dispatchRequest(input, requestSignal, progress)
         : requestTail.then(async () => {
             if (op === 'read') return await scheduleRead();
-            if (op !== 'flush' && op !== 'finalizeWrite')
+            if (!['flush', 'finalizeWrite', 'recoverWriteback'].includes(op))
               return await dispatchRequest(input, requestSignal, progress);
             activeFlushes += 1;
             try {
@@ -1810,6 +1859,26 @@ export type LinuxMountBridge = {
   close?(): Promise<void>;
 };
 
+/** Helper flags for a mount made by root for another user, as sandboxes do. */
+export type LinuxMountAccess = {
+  /** Let root and the owner use the mount, not only the mounting user. */
+  allowOther?: boolean;
+  /** Owner reported for every file; the mounting user by default. */
+  uid?: number;
+  gid?: number;
+  /** Absolute path of a private UNIX socket answering `status` and `flush`. */
+  statusSocket?: string;
+};
+
+function linuxAccessArguments({ allowOther, uid, gid, statusSocket }: LinuxMountAccess) {
+  return [
+    ...(allowOther ? ['--allow-other'] : []),
+    ...(uid === undefined ? [] : ['--uid', String(uid)]),
+    ...(gid === undefined ? [] : ['--gid', String(gid)]),
+    ...(statusSocket === undefined ? [] : ['--status-socket', statusSocket]),
+  ];
+}
+
 export async function runLinuxMount(
   client: MountClient,
   driveId: string,
@@ -1820,7 +1889,7 @@ export async function runLinuxMount(
     readWrite?: boolean;
     capabilities?: MountCapabilities;
     writeback?: MountWriteback;
-  } = {},
+  } & LinuxMountAccess = {},
 ): Promise<void> {
   await runLinuxMountBridge(
     mountPoint,
@@ -1848,7 +1917,7 @@ export async function runLinuxMountBridge(
     helperPath?: string;
     signal?: AbortSignal;
     readWrite?: boolean;
-  } = {},
+  } & LinuxMountAccess = {},
 ): Promise<LinuxMountExit | undefined> {
   const helperPath = options.helperPath ?? resolveMountHelper();
   if (!isAbsolute(helperPath)) throw new Error('The mount helper path must be absolute.');
@@ -1907,7 +1976,11 @@ export async function runLinuxMountBridge(
     if (options.signal?.aborted || abortController.signal.aborted) return undefined;
     const runningChild = spawn(
       helperPath,
-      [prepared.path, ...(options.readWrite ? ['--read-write'] : [])],
+      [
+        prepared.path,
+        ...(options.readWrite ? ['--read-write'] : []),
+        ...linuxAccessArguments(options),
+      ],
       {
         stdio: ['pipe', 'pipe', 'pipe'],
         env: childEnvironment(process.env),

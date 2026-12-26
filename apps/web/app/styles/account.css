@@ -756,7 +756,13 @@
     padding: 20px;
   }
 }
+.phone-only {
+  display: none;
+}
 @media (max-width: 620px) {
+  .phone-only {
+    display: inline;
+  }
   .billing-heading {
     align-items: flex-start;
     flex-direction: column;
@@ -786,7 +792,7 @@
     flex-direction: column;
   }
   .billing-links {
-    gap: 14px;
+    gap: 12px;
     font-size: 13px;
     white-space: nowrap;
   }

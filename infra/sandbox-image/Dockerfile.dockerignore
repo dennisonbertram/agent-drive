@@ -1,0 +1,15 @@
+**
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!tsconfig.base.json
+!scripts/build-linux-mount.sh
+!native/mount
+!packages/agent-drive
+!skills/agent-drive
+!infra/sandbox-image
+**/node_modules
+**/dist
+**/target
+**/.env*
+packages/agent-drive/native

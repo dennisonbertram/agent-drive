@@ -453,6 +453,165 @@ exports[`MCP tool contract > keeps the sorted tool names, descriptions, schemas,
   },
   {
     "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false,
+    },
+    "description": "Create a cloud sandbox (a Linux machine with git, node, python, claude and codex) attached to a drive, and wait until it runs. /drive is the encrypted drive and persists; the sandbox can write under writePath (default /sandboxes/<name>). /workspace is fast local disk that is never saved to the drive. The sandbox is deleted after ttlSec (default 2 hours); the drive is kept. Needs this drive's key on this machine and an API key with the delegate or manage scope.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "driveId": {
+          "minLength": 1,
+          "type": "string",
+        },
+        "idleTimeoutSec": {
+          "maximum": 3600,
+          "minimum": 300,
+          "type": "integer",
+        },
+        "name": {
+          "pattern": "^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$",
+          "type": "string",
+        },
+        "readOnly": {
+          "type": "boolean",
+        },
+        "ttlSec": {
+          "default": 7200,
+          "maximum": 86400,
+          "minimum": 60,
+          "type": "integer",
+        },
+        "writePath": {
+          "minLength": 1,
+          "type": "string",
+        },
+      },
+      "required": [
+        "name",
+      ],
+      "type": "object",
+    },
+    "name": "sandbox_create",
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false,
+    },
+    "description": "Delete a sandbox. Its drive and the files in it are kept. Refused while files are not saved to the drive yet, unless force is true, which discards them. A running sandbox stops cleanly first, so the result can be deleted: false with a status; it then goes away by itself.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "force": {
+          "type": "boolean",
+        },
+        "name": {
+          "pattern": "^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$",
+          "type": "string",
+        },
+      },
+      "required": [
+        "name",
+      ],
+      "type": "object",
+    },
+    "name": "sandbox_delete",
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false,
+    },
+    "description": "Run a shell command in a sandbox as the agent user, starting in /workspace, and return its exit code and the last 64 KiB of its output (stdout and stderr together). A stopped sandbox is woken first. Save results that must last under /drive. The command gets no stdin and ends after timeoutSec (default 300, at most 900) with exit code 124.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "command": {
+          "maxLength": 100000,
+          "minLength": 1,
+          "type": "string",
+        },
+        "name": {
+          "pattern": "^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$",
+          "type": "string",
+        },
+        "timeoutSec": {
+          "default": 300,
+          "maximum": 900,
+          "minimum": 1,
+          "type": "integer",
+        },
+      },
+      "required": [
+        "name",
+        "command",
+      ],
+      "type": "object",
+    },
+    "name": "sandbox_exec",
+  },
+  {
+    "annotations": {
+      "openWorldHint": true,
+      "readOnlyHint": true,
+    },
+    "description": "List the cloud sandboxes this API key can use, with status, drive and expiry, and the account's sandbox hours this month.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {},
+      "type": "object",
+    },
+    "name": "sandbox_list",
+  },
+  {
+    "annotations": {
+      "openWorldHint": true,
+      "readOnlyHint": true,
+    },
+    "description": "Show one sandbox's status, drive mount health, uploads that are still pending, file conflicts and expiry.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "name": {
+          "pattern": "^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$",
+          "type": "string",
+        },
+      },
+      "required": [
+        "name",
+      ],
+      "type": "object",
+    },
+    "name": "sandbox_status",
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false,
+    },
+    "description": "Stop a sandbox. Files in /drive finish uploading first; running processes are lost, and /workspace is never saved to the drive. sandbox_exec wakes it again.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "name": {
+          "pattern": "^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$",
+          "type": "string",
+        },
+      },
+      "required": [
+        "name",
+      ],
+      "type": "object",
+    },
+    "name": "sandbox_stop",
+  },
+  {
+    "annotations": {
       "openWorldHint": true,
       "readOnlyHint": true,
     },

@@ -1124,6 +1124,7 @@
     order: 1;
   }
   /* On phones Traces and Capture live in the drive menu, so the header is no taller than before */
+  .page-heading .actions .launch-sandbox,
   .toolbar-key .trace-btn {
     display: none;
   }

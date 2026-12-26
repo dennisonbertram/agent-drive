@@ -29,7 +29,7 @@ This is a pnpm monorepo (Node 24 via `.nvmrc`, `pnpm@11.24.0`) with four runtime
 | `native/macos`         | Swift macOS Finder File Provider app & extension (`xcodegen` + SwiftPM).                                                                                        | `swift test --package-path native/macos`                                  |
 | `docs/`                | Public product docs (embedded via `apps/web/src/content/docs.allowlist.json`) + operator runbooks (`docs/deployment.md`).                                       | `pnpm test:unit` (`docs.unit.test.ts`)                                    |
 | `skills/`              | Agent skills (`agent-drive`, `agent-drive-trace-archive`). `packages/agent-drive` build copies `skills/agent-drive/SKILL.md` into `dist/`.                      | `pnpm --filter @dennisonbertram/agent-drive build`                        |
-| `infra/`               | CloudFormation storage template (`infra/storage.cfn.json`).                                                                                                     | —                                                                         |
+| `infra/`               | CloudFormation storage template (`infra/storage.cfn.json`) and the sandbox image with its root supervisor `ad-sandboxd` (`infra/sandbox-image/`).               | `pnpm test:unit`                                                          |
 
 ## Commands (always use repo-local tools)
 

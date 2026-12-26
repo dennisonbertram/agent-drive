@@ -463,19 +463,20 @@ test('console layout: tablet path column, desktop one-screen, phone rows and sec
     expect(mainBottom).toBeGreaterThanOrEqual(812);
     await openFiles();
 
-    // Phone: all seven sections are reachable from the section menu.
+    // Phone: all eight sections are reachable from the section menu.
     const toggle = page.locator('.nav-toggle');
     await expect(toggle).toHaveAttribute('aria-expanded', 'false');
     await toggle.click();
     await expect(toggle).toHaveAttribute('aria-expanded', 'true');
     const items = page.locator('#console-nav .nav-item');
-    await expect(items).toHaveCount(7);
+    await expect(items).toHaveCount(8);
     for (const name of [
       'Files',
       'Agents',
       'API keys',
       'Usage',
       'Trash',
+      'Sandboxes',
       'Billing & limits',
       'Activity & deletion',
     ]) {

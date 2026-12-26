@@ -17,9 +17,15 @@ const firsts = [
   'agents',
   'keys',
   'account-key',
+  'sandboxes',
 ];
 const seconds = [ID, 'statements', 'settings', 'checkout', 'portal', 'slots', 'folders'];
 const thirds = [
+  'seal',
+  'connect',
+  'stop',
+  'wake',
+  'unattended',
   'approve',
   'deny',
   'revoke',

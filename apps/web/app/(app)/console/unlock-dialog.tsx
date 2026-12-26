@@ -56,6 +56,7 @@ export function UnlockDialog({
   vault,
   recoveryNote,
   agentOnly,
+  accountOnly,
   onClose,
 }: {
   driveId: string;
@@ -67,6 +68,8 @@ export function UnlockDialog({
   recoveryNote?: string | undefined;
   /** Agent-only drives have no account copy: the file-or-key path is the only honest one. */
   agentOnly?: boolean | undefined;
+  /** The caller needs the account key itself, so a drive's recovery file is not offered. */
+  accountOnly?: boolean | undefined;
   /** Closes the whole dialog (the passkey step's Cancel button). */
   onClose?: (() => void) | undefined;
 }) {
@@ -133,7 +136,7 @@ export function UnlockDialog({
         <PassphraseForm
           email={vault.email}
           onUnlock={vault.onUnlock}
-          onRecovery={() => onMode('recovery')}
+          onRecovery={accountOnly ? undefined : () => onMode('recovery')}
           onForgot={() => onMode('reset')}
           note={pendingMessage}
         />

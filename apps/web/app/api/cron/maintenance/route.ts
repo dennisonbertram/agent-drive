@@ -6,6 +6,7 @@ import {
   cleanupDeviceAuthorizations,
 } from '@/src/api/upload-cleanup';
 import { runBillingMaintenance } from '@/src/billing/maintenance';
+import { runSandboxMaintenance } from '@/src/sandboxes/reconciler';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -33,7 +34,7 @@ export async function GET(request: Request) {
     return Response.json({ error: 'Unauthorized.' }, { status: 401, headers: noStore });
 
   const job = new URL(request.url).searchParams.get('job');
-  if (job !== 'cleanup' && job !== 'billing')
+  if (job !== 'cleanup' && job !== 'billing' && job !== 'sandboxes')
     return Response.json({ error: 'Unknown maintenance job.' }, { status: 400, headers: noStore });
 
   const results: Record<string, JobResult> = {};
@@ -68,6 +69,14 @@ export async function GET(request: Request) {
     } catch {
       console.error('Partner rate-limit cleanup failed.');
       results.partnerRateLimits = 'failed';
+    }
+  } else if (job === 'sandboxes') {
+    try {
+      await runSandboxMaintenance();
+      results.sandboxes = 'ok';
+    } catch {
+      console.error('Sandbox maintenance failed.');
+      results.sandboxes = 'failed';
     }
   } else {
     try {

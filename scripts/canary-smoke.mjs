@@ -157,6 +157,12 @@ export async function runCanary({
     `status=${unauthApi.status}`,
   );
 
+  // These answer before any sandbox setting is read, so they hold with or without Fly and KMS.
+  for (const path of ['/api/v1/sandboxes', '/api/console/sandboxes']) {
+    const { status } = await fetchWithTimeout(fetchImpl, `${origin}${path}`);
+    record(`GET ${path} (unauthenticated -> 401)`, status === 401, `status=${status}`);
+  }
+
   const unauthMcp = await fetchWithTimeout(fetchImpl, `${origin}/mcp`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },

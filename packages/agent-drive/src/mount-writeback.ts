@@ -196,7 +196,8 @@ export type MountWriteback = {
    * already quarantines for manual recovery.
    */
   retainDetached(handleId: string): Promise<boolean>;
-  recover(): Promise<MountWritebackRecovery[]>;
+  /** `closedOnly` leaves sessions that are still open to their own flush and close. */
+  recover(options?: { closedOnly?: boolean }): Promise<MountWritebackRecovery[]>;
   close(): Promise<void>;
 };
 
@@ -1580,7 +1581,7 @@ export async function createMountWriteback(
       }
       return staged.sort((left, right) => left.path.localeCompare(right.path));
     },
-    async recover() {
+    async recover({ closedOnly = false } = {}) {
       const results: MountWritebackRecovery[] = [];
       const entries = await readdir(scopePath, { withFileTypes: true });
       for (const entry of entries) {
@@ -1596,6 +1597,7 @@ export async function createMountWriteback(
           continue;
         }
         const active = sessions.get(id);
+        if (closedOnly && active) continue;
         let session = active;
         if (!session) {
           const pathHash = createHash('sha256').update(record.path).digest('hex');
