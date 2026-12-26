@@ -489,7 +489,10 @@ export function actionFor(method: string, parts: string[], bearer = false) {
       stop: 'sandbox.stop',
       wake: 'sandbox.wake',
       revoke: 'sandbox.revoke',
+      unattended: 'sandbox.unattended.enable',
     };
+    if (parts.length === 3 && parts[2] === 'unattended' && method === 'DELETE')
+      return 'sandbox.unattended.disable';
     if (parts.length === 3 && method === 'POST') return posts[parts[2]!] ?? 'unknown';
     return 'unknown';
   }
@@ -3805,6 +3808,8 @@ export function consoleRouteAllowed(method: string, parts: string[]) {
   if (parts[0] === 'sandboxes') {
     if (parts.length === 1) return method === 'GET' || method === 'POST';
     if (parts.length === 2) return method === 'GET' || method === 'DELETE';
+    if (parts.length === 3 && parts[2] === 'unattended')
+      return method === 'POST' || method === 'DELETE';
     return (
       parts.length === 3 &&
       method === 'POST' &&

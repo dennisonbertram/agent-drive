@@ -81,6 +81,7 @@ ALTER TABLE "sandboxes" ADD CONSTRAINT "sandboxes_agent_account_fk" FOREIGN KEY 
 ALTER TABLE "sandboxes" ADD CONSTRAINT "sandboxes_machine_account_agent_fk" FOREIGN KEY ("machine_id","account_id","agent_id") REFERENCES "public"."machines"("id","account_id","agent_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "sandbox_drives_drive_idx" ON "sandbox_drives" USING btree ("drive_id");--> statement-breakpoint
 CREATE INDEX "sandbox_usage_events_account_period_idx" ON "sandbox_usage_events" USING btree ("account_id","period_month","started_at");--> statement-breakpoint
+CREATE UNIQUE INDEX "sandbox_usage_events_open_unique" ON "sandbox_usage_events" USING btree ("sandbox_id") WHERE "sandbox_usage_events"."ended_at" IS NULL;--> statement-breakpoint
 CREATE UNIQUE INDEX "sandboxes_account_name_unique" ON "sandboxes" USING btree ("account_id","name");--> statement-breakpoint
 CREATE UNIQUE INDEX "sandboxes_account_idempotency_unique" ON "sandboxes" USING btree ("account_id","idempotency_key") WHERE "sandboxes"."idempotency_key" IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "sandboxes_account_status_idx" ON "sandboxes" USING btree ("account_id","status");--> statement-breakpoint

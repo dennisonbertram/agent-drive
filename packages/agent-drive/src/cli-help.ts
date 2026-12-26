@@ -97,6 +97,22 @@ Mounts & Live Workspaces:
   mounts service install|status|remove NAME
                                         Manage login-time background mount service for NAME (JSON)
 
+Cloud Sandboxes:
+  sandbox create NAME [--drive ID | --new-drive] [--write-path PATH | --read-only] [--ttl 30m|2h|SECONDS] [--idle-timeout SECONDS] [--unattended] [--json]
+                                        Start a cloud Linux machine with your encrypted drive at /drive (--json requires --ttl)
+  sandbox ls [--json]                   List sandboxes and this month's hours
+  sandbox status NAME [--redact] [--json]
+                                        Show state, drive mount, pending uploads and expiry; --redact is safe for support tickets
+  sandbox exec NAME [--timeout SECONDS] [--json] -- COMMAND [ARGS...]
+                                        Run a command and stream its output; exits with its exit code
+  sandbox shell NAME                    Open an interactive terminal; reconnecting returns to the same session
+  sandbox wake NAME [--json]            Start a stopped sandbox and unlock its drive
+  sandbox unattended NAME on|off [--json]
+                                        Let the sandbox wake with no client online, or delete its stored drive key
+  sandbox stop NAME [--json]            Finish uploads and stop; /workspace is not kept
+  sandbox revoke NAME [--json]          End the sandbox's drive access at once and stop it
+  sandbox rm NAME [--force] [--json]    Delete a sandbox; its drive is kept
+
 Jobs, Traces & Agent Tools:
   jobs init [--drive ID]                Create the /jobs/README.md guide in a drive (JSON)
   jobs submit ID [--drive ID]           Explicitly submit one drafted job under /jobs/drafts/ID (JSON)
@@ -104,7 +120,7 @@ Jobs, Traces & Agent Tools:
                                         Run one local worker for submitted jobs
   capture [--drive ID] [--agent NAME] [--api URL] -- COMMAND [ARGS...]
                                         Run a command with its LLM API calls archived as encrypted traces under /traces
-  mcp                                   Start the stdio JSON-RPC MCP server exposing 18 drive tools
+  mcp                                   Start the stdio JSON-RPC MCP server exposing 27 drive and sandbox tools
   skill install [--target claude|codex|DIR]
                                         Install the agent-drive SKILL.md for your agent
 
@@ -133,8 +149,8 @@ Global Options & Drive Resolution:
 
 Output & Exit Codes:
   Most API commands print one line of JSON to stdout and warnings/notes/errors to stderr.
-  Plain-text commands: login (device flow), check, get (to stdout), backup, grant, account seal, skill install, credentials import, version.
-  Exit codes: 0 success, 1 error/failure, 130 SIGINT, 143 SIGTERM.
+  Plain-text commands: login (device flow), check, get (to stdout), backup, grant, sandbox (without --json), account seal, skill install, credentials import, version.
+  Exit codes: 0 success, 1 error/failure, 130 SIGINT, 143 SIGTERM. \`sandbox exec\` exits with the command's code, or 124 on timeout.
 
 Without installing: npx -y @dennisonbertram/agent-drive@latest <command>
 
@@ -1254,6 +1270,148 @@ Example:
 `,
   ],
   [
+    'sandbox',
+    `Usage: agent-drive sandbox <subcommand> [options]
+
+Run cloud Linux machines with your encrypted drive mounted at /drive. Needs a Developer or Team plan
+and an API key with the delegate or manage scope.
+
+  /drive       Your encrypted drive. Files persist and appear in the console and on other machines.
+  /workspace   Fast local disk for clones, installs and builds. It is lost when the sandbox stops.
+
+Subcommands:
+  create NAME   Start a sandbox and unlock its drive
+  ls            List sandboxes and this month's hours
+  status NAME   Show state, drive mount, pending uploads and expiry
+  exec NAME     Run a command and stream its output
+  shell NAME    Open an interactive terminal
+  wake NAME     Start a stopped sandbox and unlock its drive
+  unattended NAME on|off
+                Let the sandbox wake with no client online
+  stop NAME     Finish uploads and stop
+  revoke NAME   End the sandbox's drive access at once and stop it
+  rm NAME       Delete a sandbox; its drive is kept
+
+Run 'agent-drive sandbox <subcommand> --help' for options.
+`,
+  ],
+  [
+    'sandbox create',
+    `Usage: agent-drive sandbox create NAME [--drive ID | --new-drive] [--write-path PATH | --read-only] [--ttl DURATION] [--idle-timeout SECONDS] [--unattended] [--json]
+
+Start a sandbox and wait until its drive is mounted. The drive key is sealed on this machine to the
+new sandbox, so the service sees it only with --unattended. NAME has 3 to 48 lowercase letters, digits or hyphens.
+
+Options:
+  --drive ID              Drive to mount (optional when one drive key is configured)
+  --new-drive             Create a separate drive "sandbox-NAME" for it (needs the manage scope and a verified account key)
+  --write-path PATH       Folder the sandbox may write (default /sandboxes/NAME; the whole drive with --new-drive)
+  --read-only             Mount the drive without write access
+  --ttl DURATION          Delete the sandbox after 30m, 2h or a number of seconds (60 to 86400). Required with --json
+  --idle-timeout SECONDS  Stop after this long without a shell or command (300 to 3600, default 1800)
+  --unattended            Store the drive key with the service, encrypted with AWS KMS, so the sandbox can wake with no client online
+  --json                  Print { sandbox } as one line of JSON
+  --key-file PATH         Read the drive key from PATH
+  --api URL               Override the API base URL
+
+Examples:
+  agent-drive sandbox create pr-bot
+  agent-drive sandbox create ci-1234 --ttl 30m --json
+`,
+  ],
+  [
+    'sandbox ls',
+    `Usage: agent-drive sandbox ls [--json] [--api URL]
+
+List the sandboxes this API key can use and the account's sandbox hours this month.
+
+Output: A table, or { items, usage } as one line of JSON with --json.
+`,
+  ],
+  [
+    'sandbox status',
+    `Usage: agent-drive sandbox status NAME [--redact] [--json] [--api URL]
+
+Show a sandbox's state, drive mount health, pending uploads, conflicts, expiry and usage.
+
+Options:
+  --redact   Leave out IDs, drive names, paths, tokens and URLs, for a support ticket
+  --json     Print one line of JSON
+`,
+  ],
+  [
+    'sandbox exec',
+    `Usage: agent-drive sandbox exec NAME [--timeout SECONDS] [--json] [--api URL] -- COMMAND [ARGS...]
+
+Run a command as the agent user in /workspace and stream its output (stdout and stderr together).
+One argument after -- is a shell command line; several are passed on exactly as given. Standard
+input is empty.
+
+Options:
+  --timeout SECONDS   Stop the command after this long (1 to 900, default 300)
+  --json              Print { exitCode, signal, timedOut, output, truncated } when it ends (last 1 MiB of output)
+
+Exit code: The command's own; 124 on timeout, 128 + N after signal N.
+
+Examples:
+  agent-drive sandbox exec pr-bot -- git clone https://github.com/acme/app
+  agent-drive sandbox exec pr-bot --timeout 900 -- 'cd app && npm ci && npm test'
+`,
+  ],
+  [
+    'sandbox shell',
+    `Usage: agent-drive sandbox shell NAME [--api URL]
+
+Open an interactive terminal in a running sandbox. If the connection drops, run it again to return
+to the same session with its programs still running.
+`,
+  ],
+  [
+    'sandbox wake',
+    `Usage: agent-drive sandbox wake NAME [--json] [--key-file PATH] [--api URL]
+
+Start a stopped sandbox, unlock its drive from this machine and wait until it runs. Also finishes a
+create or wake that was interrupted. With unattended wake on, no drive key is needed here.
+`,
+  ],
+  [
+    'sandbox unattended',
+    `Usage: agent-drive sandbox unattended NAME on|off [--json] [--key-file PATH] [--api URL]
+
+on   Send the drive key to the service, which stores it encrypted with AWS KMS and seals it to each
+     new boot, so the sandbox can wake with no client online.
+off  Delete the stored key. A client with the drive key must then unlock every boot.
+
+Revoking or deleting the sandbox also deletes the stored key.
+`,
+  ],
+  [
+    'sandbox stop',
+    `Usage: agent-drive sandbox stop NAME [--json] [--api URL]
+
+Finish uploading files in /drive and stop the sandbox. /workspace and running programs are not kept.
+`,
+  ],
+  [
+    'sandbox revoke',
+    `Usage: agent-drive sandbox revoke NAME [--json] [--api URL]
+
+End the sandbox's access to the drive at once, then stop it. It cannot be woken again. Uploads that
+had not finished are lost; use \`sandbox stop\` for a normal stop.
+`,
+  ],
+  [
+    'sandbox rm',
+    `Usage: agent-drive sandbox rm NAME [--force] [--json] [--api URL]
+
+Delete a sandbox and keep its drive. A running sandbox saves its files and stops first.
+
+Options:
+  --force   Delete now, even with files that are not saved to the drive yet
+  --json    Print { id, deleted, status } as one line of JSON
+`,
+  ],
+  [
     'mcp',
     `Usage: agent-drive mcp
 
@@ -1261,8 +1419,8 @@ Start the Agent Drive Model Context Protocol (MCP) server over stdio (JSON-RPC 2
 Takes no flags or positional arguments. Uses the same credentials and environment variables as the CLI
 (AGENT_DRIVE_CONFIG, AGENT_DRIVE_CREDENTIALS, AGENT_DRIVE_API_URL, AGENT_DRIVE_API_KEY, AGENT_DRIVE_KEY, AGENT_DRIVE_KEY_<DRIVE_ID>).
 
-Exposed tools (20):
-  whoami, account, list_drives, stat, put, put_many, get, download, list, move, copy, delete, versions, restore, trash, search, recent, share, share_list, share_revoke
+Exposed tools (27):
+  whoami, account, list_drives, stat, put, put_many, get, download, list, move, copy, delete, versions, restore, trash, search, recent, share, share_list, share_revoke, share_get, sandbox_create, sandbox_list, sandbox_status, sandbox_exec, sandbox_stop, sandbox_delete
 
 Output: JSON-RPC messages on stdout; startup errors on stderr.
 `,
@@ -1321,6 +1479,7 @@ export const KNOWN_TOP_LEVEL_COMMANDS = new Set([
   'offline',
   'connect',
   'mounts',
+  'sandbox',
   'jobs',
   'credentials',
   'account',

@@ -28,6 +28,8 @@ export function verifyTicket(token, secret, now = Date.now()) {
   const expected = createHmac('sha256', secret).update(`${header}.${payload}`).digest();
   const given = Buffer.from(signature, 'base64url');
   if (given.length !== expected.length || !timingSafeEqual(given, expected)) return undefined;
+  // Buffer.from() skips characters outside the alphabet; accept only the one canonical spelling.
+  if (given.toString('base64url') !== signature) return undefined;
   let ticket;
   try {
     ticket = JSON.parse(Buffer.from(payload, 'base64url').toString());
@@ -38,6 +40,8 @@ export function verifyTicket(token, secret, now = Date.now()) {
   const seconds = now / 1000;
   if (!Number.isInteger(exp) || exp <= seconds || exp > seconds + MAX_LIFETIME_SEC)
     return undefined;
+  // RegExp.test() would convert anything else to a string first.
+  if ([sandboxId, appName, machineId].some((value) => typeof value !== 'string')) return undefined;
   // These values go into a response header, so their form is checked as well as their signature.
   if (
     !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(sandboxId) ||
@@ -47,6 +51,14 @@ export function verifyTicket(token, secret, now = Date.now()) {
   )
     return undefined;
   return { sandboxId, appName, machineId, mode, exp };
+}
+
+/**
+ * Proves to ad-sandboxd that a connection came through this router. The same as `deriveReplayState`
+ * in apps/web/src/sandboxes/ticket.ts, which gives the value to the sandbox's machine.
+ */
+export function deriveReplayState(sandboxId, secret) {
+  return createHmac('sha256', secret).update(`replay-state:${sandboxId}`).digest('base64url');
 }
 
 export function createRouter({ secret, directTarget }) {
@@ -82,10 +94,12 @@ export function createRouter({ secret, directTarget }) {
     const ticket = verifyTicket(token, secret);
     if (!ticket) return answer('401 Unauthorized');
 
+    const state = deriveReplayState(ticket.sandboxId, secret);
+
     if (!target)
       // Fly Proxy replaces this response. The sandbox completes the upgrade, not this process.
       return answer('409 Conflict', [
-        `fly-replay: app=${ticket.appName};instance=${ticket.machineId}`,
+        `fly-replay: app=${ticket.appName};instance=${ticket.machineId};state=${state}`,
       ]);
 
     const upstream = connect(Number(target.port), target.hostname.replace(/^\[|\]$/gu, ''));
@@ -98,7 +112,10 @@ export function createRouter({ secret, directTarget }) {
       upstream.setNoDelay(true);
       const lines = [`GET ${req.url} HTTP/1.1`];
       for (let index = 0; index < req.rawHeaders.length; index += 2)
-        lines.push(`${req.rawHeaders[index]}: ${req.rawHeaders[index + 1]}`);
+        // Only the router may say this, as Fly Proxy does when it replays.
+        if (req.rawHeaders[index].toLowerCase() !== 'fly-replay-src')
+          lines.push(`${req.rawHeaders[index]}: ${req.rawHeaders[index + 1]}`);
+      lines.push(`fly-replay-src: state=${state}`);
       upstream.write(`${lines.join('\r\n')}\r\n\r\n`);
       if (head.length) upstream.write(head);
       client.pipe(upstream).pipe(client);

@@ -49,7 +49,8 @@ export class ApiError extends Error {
         | 'plan_required'
         | 'concurrency_limit_exceeded'
         | 'unsaved_uploads'
-        | 'sandboxes_attached';
+        | 'sandboxes_attached'
+        | 'client_seal_required';
       pendingUploads?: number;
       conflicts?: unknown[];
       /** Names of the sandboxes that keep a drive from being deleted. */

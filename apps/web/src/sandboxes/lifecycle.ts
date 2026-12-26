@@ -1,6 +1,6 @@
 import type { PoolClient } from 'pg';
 import { ApiError } from '../api/errors';
-import { lockBillingAccount } from '../billing/ledger';
+import { lockBillingAccount, quoteState, type BillingState } from '../billing/ledger';
 import { getPool, withTransaction } from '../db/client';
 import { emitSandboxEvent } from './events';
 import { periodMonth, splitSandboxUsage } from './policy';
@@ -23,7 +23,8 @@ import { sandboxProvider } from './runtime';
 //   deleting                                      destroy the app, then remove the row
 //   revoked  with error_code = 'stop_pending'     stop the machine
 //   stopping                                      stop the machine
-//   stopping with error_code = 'delete_pending'   the same, then delete if nothing was left unsaved
+//   stopping with error_code = 'delete_pending'   the same, then delete if the daemon confirmed that
+//                                                 nothing was left unsaved
 
 export type SandboxRow = {
   id: string;
@@ -87,12 +88,26 @@ export async function lockSandbox(client: PoolClient, accountId: string, sandbox
   return rows[0];
 }
 
+/** What `assertSandboxAllowed` needs to know about an account, apart from its concurrency. */
+export function sandboxAccount(state: BillingState) {
+  const { plan, subscription_status: subscriptionStatus, spend_cap_cents: cap } = state.account;
+  return {
+    plan,
+    subscriptionStatus,
+    // Postgres returns bigint as text.
+    spendCapCents: cap === null ? null : Number(cap),
+    // The quote bills recorded time; a sandbox running now counts here too.
+    totalCents: quoteState(state).totalCents - state.sandbox.cents + state.sandbox.liveCents,
+  };
+}
+
 // ---------------------------------------------------------------- usage
 
 export async function startUsage(client: PoolClient, row: SandboxRow, at: Date) {
   await client.query(
     `INSERT INTO sandbox_usage_events (account_id, sandbox_id, period_month, started_at, checkpointed_at)
-     VALUES ($1, $2, $3, $4, $4)`,
+     VALUES ($1, $2, $3, $4, $4)
+     ON CONFLICT (sandbox_id) WHERE ended_at IS NULL DO NOTHING`,
     [row.account_id, row.id, periodMonth(at), at],
   );
 }
@@ -147,17 +162,6 @@ export async function checkpointUsage(
       ],
     );
   return [first, ...rest].reduce((total, part) => total + (part?.billableSeconds ?? 0), 0);
-}
-
-/** The account's sandbox seconds this UTC month, counting running sandboxes up to now. */
-export async function monthSandboxSeconds(client: Pick<PoolClient, 'query'>, accountId: string) {
-  const { rows } = await client.query<{ seconds: string }>(
-    `SELECT COALESCE(sum(billable_seconds + CASE WHEN ended_at IS NULL
-              THEN GREATEST(0, floor(extract(epoch FROM now() - checkpointed_at))) ELSE 0 END), 0)::text AS seconds
-       FROM sandbox_usage_events WHERE account_id = $1 AND period_month = $2`,
-    [accountId, periodMonth(new Date())],
-  );
-  return Number(rows[0]!.seconds);
 }
 
 // ---------------------------------------------------------------- transitions (inside a transaction)
@@ -219,7 +223,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   key_unseal_failed: 'The drive key could not be opened in the sandbox.',
   boot_timeout: 'The sandbox was not ready in time.',
   machine_lost: 'The sandbox machine stopped unexpectedly.',
-  unsaved_uploads: 'The sandbox stopped before every file was uploaded, so it was not deleted.',
+  unsaved_uploads: 'The sandbox stopped before it confirmed that every file was uploaded.',
 };
 
 /**
@@ -240,14 +244,22 @@ export async function recordStopped(
   const pendingUploads = outcome.pendingUploads ?? row.pending_uploads;
   const conflicts = outcome.conflicts ?? row.conflicts_json;
   const seconds = await checkpointUsage(client, row.id, outcome.at ?? new Date(), true);
-  const unsaved = pendingUploads > 0 || conflicts.length > 0;
+  // Only the daemon's own final report shows that nothing is left. Without one, or when the mount
+  // failed, the last counts can be older than the last write.
+  const confirmed =
+    outcome.pendingUploads !== undefined && outcome.conflicts !== undefined && !outcome.errorCode;
+  const unsaved = !confirmed || pendingUploads > 0 || conflicts.length > 0;
   const deleteAsked = row.error_code === 'delete_pending';
+  // Set when it was mounted, or when an earlier stop left the mark and no mount has cleared it. A
+  // clean report from a boot that never mounted says nothing about those older files.
+  const mayHaveUnsaved =
+    row.error_code === 'unsaved_uploads' || (row.mount_health !== 'unmounted' && !confirmed);
   emitSandboxEvent('sandbox.stopped', { ...eventIds(row), durationSec: seconds });
   if ((row.expires_at && row.expires_at.getTime() <= Date.now()) || (deleteAsked && !unsaved)) {
     await beginDelete(client, row);
     return true;
   }
-  const errorCode = deleteAsked ? 'unsaved_uploads' : (outcome.errorCode ?? null);
+  const errorCode = deleteAsked || mayHaveUnsaved ? 'unsaved_uploads' : (outcome.errorCode ?? null);
   await client.query(
     `UPDATE sandboxes SET status = $2, error_code = $3, error_message = $4,
         mount_health = 'unmounted', mount_health_updated_at = now(), pending_uploads = $5,

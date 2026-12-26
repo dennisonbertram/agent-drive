@@ -173,6 +173,30 @@ All take `--drive ID` (and optional `--api URL` / `--key-file PATH`) unless note
 - `whoami`, `check`, `grant`, `credentials export|issue|confirm|import|status`, `account seal [--drive ID]... [--fingerprint CODE] [--repin]`, `mcp`, `skill install`
 - `skill install` writes into your own skills folder (`~/.claude/skills` or `~/.codex/skills`). In a sandbox, CI or on a shared machine, use `skill install --target DIR` or skip it.
 
+### Cloud sandboxes
+
+`sandbox` runs a cloud Linux machine with the encrypted drive mounted. Use one to run untrusted or
+heavy work away from this machine, or work that must continue after this session. It needs a paid
+plan and a key with the `delegate` or `manage` scope.
+
+- `/workspace` is fast, ephemeral local disk. Clone, install and build there; commands start there.
+  It is lost when the sandbox stops, which also happens after 30 idle minutes.
+- `/drive` is the encrypted drive and persists. Copy every result worth keeping there before you
+  stop. By default the sandbox can write only under `/drive/sandboxes/<name>`. Do not run `git` or
+  `npm install` inside `/drive`; it is slower and cannot rename folders.
+
+```sh
+agent-drive sandbox create pr-bot --ttl 2h --json
+agent-drive sandbox exec pr-bot -- 'git clone https://github.com/acme/app && cd app && npm ci && npm test > test.log 2>&1; mkdir -p /drive/sandboxes/pr-bot && cp test.log /drive/sandboxes/pr-bot/'
+agent-drive sandbox rm pr-bot --json
+```
+
+- `sandbox create NAME [--drive ID | --new-drive] [--write-path PATH | --read-only] [--ttl 30m|2h|SECONDS] [--idle-timeout SECONDS] [--unattended] [--json]`; always set `--ttl` (`--json` requires it) so a forgotten sandbox is deleted.
+- `sandbox exec NAME [--timeout SECONDS] [--json] -- COMMAND` exits with the command's exit code (124 on timeout; default 300 seconds, at most 900). It has no stdin. `sandbox shell NAME` is for a person at a terminal.
+- `sandbox ls`, `sandbox status NAME [--redact]`, `sandbox stop NAME`, `sandbox wake NAME`, `sandbox revoke NAME`, `sandbox rm NAME [--force]`. If `rm` reports unsaved files, let them finish uploading; use `--force` only when the user accepts losing them.
+- `sandbox unattended NAME on|off` lets a sandbox wake with no client that has the drive key. `on` stores the drive key with the service, encrypted with AWS KMS, so use it or `--unattended` only when the user asks.
+- On `402`, `403` or `429`, report the printed next step to the user instead of retrying.
+
 ### Live Instabox workspaces
 
 Connect to the intended sandbox and absolute folder path using values from the current workspace:
@@ -222,7 +246,7 @@ An upstream producer can fail after writing bytes that `put -` commits. `pipefai
 ## MCP tools
 
 `whoami`, `account`, `list_drives`, `put` (text or `localPath`), `put_many` (several files in one call), `get` (small text inline), `download` (new local file at `outputPath`, never overwrites), `stat` (metadata only), `list`, `move`,
-`copy`, `delete`, `trash` (list deleted files), `versions`, `restore`, `search`, `recent`, `share`, `share_list`, `share_revoke`, `share_get` (open a share URL; no API key; `outputPath` saves to a new local file). `driveId` is optional when exactly one drive key is saved for the current API; otherwise pass it (`whoami` lists the IDs).
+`copy`, `delete`, `trash` (list deleted files), `versions`, `restore`, `search`, `recent`, `share`, `share_list`, `share_revoke`, `share_get` (open a share URL; no API key; `outputPath` saves to a new local file). For cloud sandboxes, local server only: `sandbox_create` (deleted after `ttlSec`, default 2 hours), `sandbox_list`, `sandbox_status`, `sandbox_exec` (wakes a stopped sandbox), `sandbox_stop`, `sandbox_delete`. `driveId` is optional when exactly one drive key is saved for the current API; otherwise pass it (`whoami` lists the IDs).
 
 ## Working with other agents on one drive
 

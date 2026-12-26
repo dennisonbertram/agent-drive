@@ -147,6 +147,9 @@ export function useVault({
     if (before === null || before === identity.userId) return;
     // Sign-out or another user: forget the key, then reload so nothing of the old user stays.
     vault.clearBrowser();
+    // clearBrowser() reports no lock, and the reload waits for IndexedDB. Whatever still holds a
+    // key of the old user has to stop now.
+    latest.current.onLocked('manual');
     void persistedAccountKey
       .clear()
       .catch(() => undefined)

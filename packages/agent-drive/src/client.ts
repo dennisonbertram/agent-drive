@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import {
   CHUNK_SIZE,
   DriveCryptoError,
+  decodeDriveKey,
   decryptWithFileKeyStream,
   encryptFile,
   encryptFileStream,
@@ -367,6 +368,11 @@ export class AgentDriveApiError extends Error {
   readonly retryAfter: number | undefined;
   readonly currentVersionId: string | null | undefined;
   readonly state: ConflictState | undefined;
+  /** A finer reason than `code`, for example `unsaved_uploads`. */
+  readonly detail: string | undefined;
+  /** With `unsaved_uploads`: what a sandbox has not saved to its drive yet. */
+  readonly pendingUploads: number | undefined;
+  readonly conflicts: string[] | undefined;
 
   constructor(
     readonly code: string,
@@ -377,6 +383,9 @@ export class AgentDriveApiError extends Error {
       retryAfter?: number | undefined;
       currentVersionId?: string | null | undefined;
       state?: ConflictState | undefined;
+      detail?: string | undefined;
+      pendingUploads?: number | undefined;
+      conflicts?: string[] | undefined;
     } = {},
   ) {
     super(message);
@@ -384,6 +393,9 @@ export class AgentDriveApiError extends Error {
     this.retryAfter = details.retryAfter;
     this.currentVersionId = details.currentVersionId;
     this.state = details.state;
+    this.detail = details.detail;
+    this.pendingUploads = details.pendingUploads;
+    this.conflicts = details.conflicts;
     this.name = 'AgentDriveApiError';
   }
 }
@@ -553,7 +565,8 @@ export class AgentDriveClient {
     return createHash('sha256').update(scopedIdentity).digest('hex');
   }
 
-  private async request<T>(path: string, init: RequestInit = {}) {
+  /** One authenticated /api/v1 call; public for sandbox.ts. */
+  async request<T>(path: string, init: RequestInit = {}) {
     const url = new URL(path.replace(/^\/+/u, ''), this.baseUrl);
     const headers = new Headers(init.headers);
     headers.set('authorization', `Bearer ${this.options.apiKey}`);
@@ -588,6 +601,9 @@ export class AgentDriveClient {
                   retryAfter?: unknown;
                   currentVersionId?: unknown;
                   state?: unknown;
+                  detail?: unknown;
+                  pendingUploads?: unknown;
+                  conflicts?: unknown;
                 };
               }
             ).error
@@ -607,6 +623,16 @@ export class AgentDriveClient {
               : undefined,
           state: conflictStates.includes(error?.state)
             ? (error?.state as ConflictState)
+            : undefined,
+          detail:
+            typeof error?.detail === 'string' && /^[a-z_]{1,64}$/u.test(error.detail)
+              ? error.detail
+              : undefined,
+          pendingUploads: Number.isSafeInteger(error?.pendingUploads)
+            ? (error?.pendingUploads as number)
+            : undefined,
+          conflicts: Array.isArray(error?.conflicts)
+            ? error.conflicts.filter((path) => typeof path === 'string')
             : undefined,
         },
       );
@@ -784,6 +810,46 @@ export class AgentDriveClient {
       signal.removeEventListener('abort', onAbort);
     }
     return key;
+  }
+
+  /**
+   * The key of this drive, for sealing it to another recipient. Throws when this machine has no key
+   * for the drive, or one that does not open what is already stored there. When nothing there can
+   * check the key (an empty drive, or an API key that may not read), it must be the key saved for
+   * this drive, or AGENT_DRIVE_KEY_<ID> when none is saved: a wrong key would be used for good.
+   */
+  async requireDriveKey(driveId: string): Promise<string> {
+    const key = this.keyFor(driveId);
+    decodeDriveKey(key);
+    const verdict = await verifyDriveKey(
+      (path) => this.request<unknown>(path),
+      driveId,
+      key!,
+    ).catch((error: unknown) => {
+      if (error instanceof AgentDriveApiError && error.code === 'permission_denied')
+        return 'unverifiable' as const;
+      throw error;
+    });
+    if (verdict === 'mismatch') throw new DriveKeyMismatchError(driveId);
+    if (verdict !== 'unverifiable') return key!;
+    // Imported here because config.js loads this module, and only this check needs it.
+    const { driveKeyEnvironmentName, driveRecordEntry, keysForOrigin } = await import(
+      './config.js'
+    );
+    const { loadConfig } = await import('./credentials.js');
+    const { apiUrl, apiKey } = this.options;
+    const saved = driveRecordEntry(
+      keysForOrigin(await loadConfig(apiUrl, apiKey), this.apiOrigin),
+      driveId,
+    );
+    const environmentName = driveKeyEnvironmentName(driveId);
+    if (key === (saved ?? process.env[environmentName]?.trim())) return key!;
+    throw new DriveCryptoError(
+      'invalid_drive_key',
+      saved === undefined
+        ? `Nothing in drive ${driveId} can confirm that this key belongs to it. Set ${environmentName}, or save the key for this drive with \`agent-drive login\`; AGENT_DRIVE_KEY and --key-file are not accepted here.`
+        : `The drive key in use differs from the key saved for drive ${driveId}, and nothing in the drive can confirm it. Unset AGENT_DRIVE_KEY and ${environmentName}, and leave out --key-file, to use the saved key.`,
+    );
   }
 
   async whoami() {

@@ -3,6 +3,7 @@ import {
   type CreateSandboxSpec,
   type SandboxProvider,
   type SandboxRef,
+  type StartOptions,
 } from './provider';
 
 const FLY_API = 'https://api.machines.dev/v1';
@@ -34,8 +35,9 @@ export class FlyApiError extends Error {
   constructor(
     readonly operation: string,
     readonly status: number,
+    problem = `failed with HTTP ${status}`,
   ) {
-    super(`Fly ${operation} failed with HTTP ${status}.`);
+    super(`Fly ${operation} ${problem}.`);
     this.name = 'FlyApiError';
   }
 }
@@ -63,6 +65,7 @@ export class FlyMachinesProvider implements SandboxProvider {
     if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(spec.sandboxId))
       throw new Error('The sandbox ID must be a UUID.');
     if (!spec.bootToken) throw new Error('A boot token is required.');
+    if (!spec.replayState) throw new Error('A replay state is required.');
     const name = sandboxAppName(spec.sandboxId);
     await this.request('create app', 'POST', '/apps', {
       name,
@@ -106,11 +109,13 @@ export class FlyMachinesProvider implements SandboxProvider {
           ...(this.options.region ? { region: this.options.region } : {}),
           config: {
             image: spec.image,
-            guest,
+            // Edits that are not uploaded yet are on the root disk. They must survive a stop.
+            guest: { ...guest, persist_rootfs: 'always' },
             // The only values a machine ever gets. Drive keys and API keys reach it sealed, later.
             env: {
               SANDBOX_ID: spec.sandboxId,
               BOOT_TOKEN: spec.bootToken,
+              REPLAY_STATE: spec.replayState,
               API_ORIGIN: spec.apiOrigin,
               IDLE_TIMEOUT_SEC: String(spec.idleTimeoutSec ?? DEFAULT_IDLE_TIMEOUT_SEC),
             },
@@ -145,14 +150,22 @@ export class FlyMachinesProvider implements SandboxProvider {
     }
   }
 
-  async start(ref: SandboxRef, opts: { bootToken?: string } = {}) {
+  async start(ref: SandboxRef, opts: StartOptions = {}) {
     const path = machinePath(ref);
-    if (opts.bootToken !== undefined) {
-      if (!opts.bootToken) throw new Error('The boot token is empty.');
+    if (opts.bootToken !== undefined || opts.replayState !== undefined) {
+      if (opts.bootToken === '') throw new Error('The boot token is empty.');
+      if (opts.replayState === '') throw new Error('The replay state is empty.');
       const { config } = await this.request<FlyMachine>('get machine', 'GET', path);
-      // An update replaces the whole config, so send back everything but the old token.
+      // An update replaces the whole config, so send back everything but the old values.
       await this.request('update machine', 'POST', path, {
-        config: { ...config, env: { ...config.env, BOOT_TOKEN: opts.bootToken } },
+        config: {
+          ...config,
+          env: {
+            ...config.env,
+            ...(opts.bootToken === undefined ? {} : { BOOT_TOKEN: opts.bootToken }),
+            ...(opts.replayState === undefined ? {} : { REPLAY_STATE: opts.replayState }),
+          },
+        },
         skip_launch: true,
       });
       // Fly refuses to start a machine whose update has not finished.
@@ -179,10 +192,18 @@ export class FlyMachinesProvider implements SandboxProvider {
   }
 
   async inspect(ref: SandboxRef) {
-    const machine = await this.tolerateMissing(
-      this.request<FlyMachine>('get machine', 'GET', machinePath(ref)),
-    );
-    return { state: machine?.state ?? 'destroyed' };
+    const operation = 'get machine';
+    let machine: Partial<FlyMachine> | null | undefined;
+    try {
+      machine = await this.request(operation, 'GET', machinePath(ref));
+    } catch (error) {
+      if (error instanceof FlyApiError && error.status === 404) return { state: 'destroyed' };
+      throw error;
+    }
+    // Only a 404 proves that the machine is gone.
+    if (typeof machine?.state !== 'string' || !machine.state)
+      throw new FlyApiError(operation, 200, 'returned no machine state');
+    return { state: machine.state };
   }
 
   /** Deletes the app and the router's address on its network. Safe to repeat. */
@@ -192,10 +213,13 @@ export class FlyMachinesProvider implements SandboxProvider {
     );
     if (!this.options.router) return;
     const addresses = `/apps/${this.options.router.appName}/ip_assignments`;
-    const { ips } = await this.request<{
-      ips?: { ip: string; network?: { name?: string } | null }[];
-    }>('list router addresses', 'GET', addresses);
-    for (const { ip } of (ips ?? []).filter((entry) => entry.network?.name === network))
+    // Without the router app there is no address to release.
+    const listed = await this.tolerateMissing(
+      this.request<{
+        ips?: { ip: string; network?: { name?: string } | null }[];
+      }>('list router addresses', 'GET', addresses),
+    );
+    for (const { ip } of (listed?.ips ?? []).filter((entry) => entry.network?.name === network))
       await this.tolerateMissing(
         this.request('release router address', 'DELETE', `${addresses}/${encodeURIComponent(ip)}`),
       );

@@ -43,6 +43,8 @@ export type SandboxRequest = (path: string, method?: string, body?: unknown) => 
 
 const BOOTING: SandboxStatus[] = ['creating', 'starting', 'awaiting_seal'];
 export const isBooting = (sandbox: Sandbox) => BOOTING.includes(sandbox.status);
+export const isUnattended = (sandbox: Pick<Sandbox, 'keyMode'>) =>
+  sandbox.keyMode === 'unattended_bundle';
 /** States that end by themselves, so the page should look again soon. */
 export const isChanging = (sandbox: Sandbox) =>
   isBooting(sandbox) || sandbox.status === 'stopping' || sandbox.status === 'deleting';
@@ -79,6 +81,26 @@ export function ledTone(sandbox: Sandbox): 'ok' | 'sig' | 'muted' | 'danger' {
 
 export const writeScope = (sandbox: Sandbox) =>
   sandbox.readOnly ? 'Read-only' : (sandbox.writePaths ?? []).join(', ') || 'None';
+
+/** `/` is only ever granted on a dedicated Drive. */
+export const wholeDriveWritable = (sandbox: Pick<Sandbox, 'readOnly' | 'writePaths'>) =>
+  !sandbox.readOnly && (sandbox.writePaths ?? []).includes('/');
+
+/** Who opens the Drive key at boot, over all the sandboxes on the page. */
+export function keyModel(sandboxes: Pick<Sandbox, 'keyMode'>[]): { title: string; text: string } {
+  const unattended = sandboxes.filter(isUnattended).length;
+  if (!unattended)
+    return { title: 'Device Seal', text: 'Your browser seals the Drive key to each boot.' };
+  if (unattended === sandboxes.length)
+    return {
+      title: 'Unattended (KMS)',
+      text: 'Agent Drive stores the Drive key, encrypted with AWS KMS, and opens it at each boot.',
+    };
+  return {
+    title: 'Mixed',
+    text: `${unattended} of ${sandboxes.length} wake unattended with a key stored under AWS KMS. Your browser seals the Drive key to each boot of the others.`,
+  };
+}
 
 export const conflictPath = (conflict: unknown) =>
   typeof conflict === 'string' ? conflict : JSON.stringify(conflict);
@@ -162,7 +184,8 @@ export async function sealWhenReady({
 }: {
   id: string;
   driveId: string;
-  driveKey: string;
+  /** Null for a sandbox that unlocks itself: then this only waits. */
+  driveKey: string | null;
   request: SandboxRequest;
   signal: AbortSignal;
   onUpdate?: (sandbox: Sandbox) => void;
@@ -182,7 +205,7 @@ export async function sealWhenReady({
       const bootKey = sandbox.status === 'awaiting_seal' ? sandbox.bootPublicKey : null;
       if (bootKey && sealedFor && bootKey !== sealedFor)
         throw refusal('The sandbox restarted while it was starting. Try again.');
-      if (bootKey && !delivered) {
+      if (bootKey && !delivered && driveKey !== null) {
         if (sandbox.drive?.id !== driveId)
           throw refusal('This sandbox is attached to a different Drive.');
         const sealed = await sealDriveKey(bootKey, driveId, driveKey).catch(() => {

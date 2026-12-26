@@ -31,7 +31,9 @@ function makeHealthyFetch() {
         200,
         true,
       );
-    if (pathname === '/api/v1/drives' || pathname === '/mcp')
+    if (
+      ['/api/v1/drives', '/api/v1/sandboxes', '/api/console/sandboxes', '/mcp'].includes(pathname)
+    )
       return okResponse('Unauthorized', 401);
     if (pathname.startsWith('/s/')) return okResponse('<html>Share</html>');
     return okResponse('Not found', 404);
@@ -108,6 +110,22 @@ describe('canary-smoke', () => {
       }),
     ).rejects.toThrow(/401/);
   });
+
+  it.each(['/api/v1/sandboxes', '/api/console/sandboxes'])(
+    'fails closed if %s does not return 401 without auth',
+    async (path) => {
+      const base = makeHealthyFetch();
+      for (const status of [200, 503])
+        await expect(
+          runCanary({
+            url: 'https://agentdrive.xyz',
+            credentials: '',
+            fetchImpl: async (url: string) =>
+              new URL(url).pathname === path ? okResponse('{}', status) : base(url),
+          }),
+        ).rejects.toThrow(path);
+    },
+  );
 
   it('runs full authenticated round-trip and cleans up', async () => {
     let stored = '';

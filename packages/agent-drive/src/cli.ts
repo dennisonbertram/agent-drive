@@ -61,9 +61,24 @@ import {
   recordAgentOnlyIntent,
   sealClientWithDeadline,
   sealDrivesToAccount,
+  sealNewDriveToAccount,
   UNKNOWN_TYPE_HINT,
   UNVERIFIED_HINT,
 } from './account-seal.js';
+import {
+  commandLine,
+  formatFields,
+  formatSandbox,
+  formatSandboxList,
+  MAX_EXEC_SEC,
+  outputTail,
+  parseTtl,
+  redactSandbox,
+  SANDBOX_NAME,
+  SandboxClient,
+  sandboxErrorHint,
+  sandboxView,
+} from './sandbox.js';
 import { SyncInterruptedError, syncDirectory } from './sync.js';
 import { backupDirectory } from './backup.js';
 import { CLIPBOARD_CLEAR_SECONDS, parseTarget } from './backup-targets.js';
@@ -163,6 +178,12 @@ function parse(raw: string[]) {
       'status-socket': { type: 'string' },
       'limit-rate': { type: 'string' },
       json: { type: 'boolean' },
+      'new-drive': { type: 'boolean' },
+      ttl: { type: 'string' },
+      'idle-timeout': { type: 'string' },
+      timeout: { type: 'string' },
+      redact: { type: 'boolean' },
+      unattended: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
     allowPositionals: true,
@@ -281,7 +302,12 @@ function uploadRateLimiter(args: ReturnType<typeof parse>) {
 
 async function connect(
   args: ReturnType<typeof parse>,
-  options: { requireDriveKey?: boolean; uploadRateLimiter?: RateLimiter | undefined } = {},
+  options: {
+    requireDriveKey?: boolean;
+    /** False: load and seal no drive key, for a command that finds out its drive later. */
+    loadDriveKey?: boolean;
+    uploadRateLimiter?: RateLimiter | undefined;
+  } = {},
 ) {
   const connection = await resolveConnection(args.values.api);
   reportEnvBackupsInBackground(connection.apiUrl, connection.apiKey);
@@ -293,9 +319,10 @@ async function connect(
   }
   const driveFlag = args.values.drive?.[0];
   const drive = driveFlag ? canonicalDriveId(driveFlag) : defaultDrive;
-  const driveKey = drive
-    ? await resolveDriveKey(drive, connection.apiUrl, args.values['key-file'], connection.config)
-    : undefined;
+  const driveKey =
+    drive && options.loadDriveKey !== false
+      ? await resolveDriveKey(drive, connection.apiUrl, args.values['key-file'], connection.config)
+      : undefined;
   if (options.requireDriveKey && drive) decodeDriveKey(driveKey);
   const client = new AgentDriveClient({
     apiUrl: connection.apiUrl,
@@ -579,7 +606,296 @@ export function parseShareExpiry(value: string | undefined, now = Date.now()) {
   return new Date(now + milliseconds).toISOString();
 }
 
+const SANDBOX_OPTIONS: Record<string, readonly string[]> = {
+  create: [
+    'drive',
+    'new-drive',
+    'write-path',
+    'read-only',
+    'ttl',
+    'idle-timeout',
+    'unattended',
+    'json',
+    'key-file',
+  ],
+  ls: ['json'],
+  status: ['redact', 'json'],
+  exec: ['timeout', 'json'],
+  shell: [],
+  wake: ['json', 'key-file'],
+  unattended: ['json', 'key-file'],
+  stop: ['json'],
+  revoke: ['json'],
+  rm: ['force', 'json'],
+};
+const SANDBOX_USAGE = 'Usage: sandbox create|ls|status|exec|shell|wake|unattended|stop|revoke|rm';
+/** `sandbox exec --json` keeps this much of the end of the output. */
+const SANDBOX_JSON_OUTPUT_BYTES = 1024 * 1024;
+
+function boundedSeconds(flag: string, value: string | undefined, min: number, max: number) {
+  const seconds = parsePositiveInt(flag, value);
+  if (seconds !== undefined && (seconds < min || seconds > max))
+    throw new Error(`${flag} must be from ${min} to ${max} seconds.`);
+  return seconds;
+}
+
+/** Checks everything that needs no network, so a wrong command never reaches the API. */
+function parseSandboxCommand(raw: string[]) {
+  const split = raw.indexOf('--');
+  const args = parse(split < 0 ? raw : raw.slice(0, split));
+  const [mode = '', name, ...rest] = args.positionals;
+  const [setting, ...extra] = mode === 'unattended' ? rest : [undefined, ...rest];
+  const allowed = Object.hasOwn(SANDBOX_OPTIONS, mode) ? SANDBOX_OPTIONS[mode] : undefined;
+  if (!allowed) throw new Error(SANDBOX_USAGE);
+  const helpTopic = `sandbox ${mode}`;
+  validateCommandOptions(helpTopic, args, [...allowed, 'api'], { singleDrive: true, helpTopic });
+  const see = `Run 'agent-drive ${helpTopic} --help' for usage.`;
+  if (extra.length || (mode === 'ls') !== (name === undefined))
+    throw new Error(
+      mode === 'ls' ? 'Usage: sandbox ls [--json]' : `Pass exactly one sandbox NAME. ${see}`,
+    );
+  if (name !== undefined && !SANDBOX_NAME.test(name))
+    throw new Error(
+      'A sandbox name has 3 to 48 lowercase letters, digits or hyphens, and starts and ends with a letter or digit.',
+    );
+  if (mode === 'unattended' && setting !== 'on' && setting !== 'off')
+    throw new Error('Usage: sandbox unattended NAME on|off [--json]');
+  const command = split < 0 ? [] : raw.slice(split + 1);
+  if (mode === 'exec' ? !command.join('').trim() : split >= 0)
+    throw new Error(
+      mode === 'exec'
+        ? 'Usage: sandbox exec NAME [--timeout SECONDS] [--json] -- COMMAND [ARGS...]'
+        : `\`sandbox ${mode}\` takes no command. ${see}`,
+    );
+  const { values } = args;
+  if (mode === 'create') {
+    if (values.json && values.ttl === undefined)
+      throw new Error(
+        '--json needs --ttl, for example --ttl 2h, so a sandbox made by a script is always deleted.',
+      );
+    if (values['new-drive'] && values.drive)
+      throw new Error('--new-drive and --drive are mutually exclusive.');
+    if (values['new-drive'] && values['key-file'])
+      throw new Error('--new-drive makes its own key; --key-file cannot be used with it.');
+    if (values['read-only'] && values['write-path'])
+      throw new Error('--read-only and --write-path are mutually exclusive.');
+    if ((values['write-path']?.length ?? 0) > 1) throw new Error('Pass only one --write-path.');
+    if (values['write-path']) validateRemotePath(values['write-path'][0]!, '--write-path must');
+  }
+  return {
+    args,
+    mode,
+    name: name ?? '',
+    unattended: setting === 'on',
+    command: commandLine(command),
+    ttlSec: values.ttl === undefined ? undefined : parseTtl(values.ttl),
+    idleTimeoutSec: boundedSeconds('--idle-timeout', values['idle-timeout'], 300, 3600),
+    timeoutSec: boundedSeconds('--timeout', values.timeout, 1, MAX_EXEC_SEC),
+  };
+}
+
+type SandboxCommand = ReturnType<typeof parseSandboxCommand>;
+type Connected = Awaited<ReturnType<typeof connect>>;
+
+async function createSandbox(
+  parsed: SandboxCommand,
+  { client, connection }: Connected,
+  sandboxes: SandboxClient,
+  driveKeyFor: (driveId: string) => Promise<string>,
+) {
+  const { args, name, ttlSec, idleTimeoutSec } = parsed;
+  const common = {
+    name,
+    ...(args.values['read-only'] ? { readOnly: true } : {}),
+    ...(args.values['write-path'] ? { writePath: args.values['write-path'][0]! } : {}),
+    ...(ttlSec === undefined ? {} : { ttlSec }),
+    ...(idleTimeoutSec === undefined ? {} : { idleTimeoutSec }),
+  };
+  const unattended = (driveKey: string) =>
+    args.values.unattended
+      ? { keyMode: 'unattended_bundle' as const, unattendedDriveKey: driveKey }
+      : {};
+  if (!args.values['new-drive']) {
+    const driveId = requiredDrive(args);
+    // Before the create: a sandbox that cannot be unlocked must not start.
+    const driveKey = await driveKeyFor(driveId);
+    const created = await sandboxes.create({ ...common, ...unattended(driveKey), driveId });
+    process.stderr.write(`Created sandbox ${name}. Waiting for it to start...\n`);
+    return sandboxes.unlock(created, driveKey);
+  }
+  const rawFingerprint = process.env.AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT;
+  const expectedFingerprint = expectedAccountFingerprint(rawFingerprint);
+  if (rawFingerprint && !expectedFingerprint)
+    throw new Error('AGENT_DRIVE_ACCOUNT_KEY_FINGERPRINT must look like "a1b2 c3d4 e5f6 7890".');
+  const driveId = randomUUID();
+  const driveKey = generateDriveKey();
+  const { accountKeyId, sealed } = await sealNewDriveToAccount({
+    client,
+    config: connection.config,
+    driveId,
+    driveKey,
+    expectedFingerprint,
+  });
+  const created = await sandboxes.create({
+    ...common,
+    ...unattended(driveKey),
+    newDrive: { driveId, name: `sandbox-${name}`, accountKeyId, sealedAccountSlot: sealed },
+  });
+  // Saved before the sandbox gets the key, so nothing is written that this machine cannot open.
+  await writeConfig({
+    driveKeys: { [driveId]: driveKey },
+    driveKeyOrigins: { [driveId]: client.apiOrigin },
+    driveKeySources: { [driveId]: 'generated' },
+  });
+  process.stderr.write(
+    `${createdDriveNote(configPath())}\n${BACKUP_HINT}\nCreated sandbox ${name}. Waiting for it to start...\n`,
+  );
+  return sandboxes.unlock(created, driveKey);
+}
+
+async function runSandbox(raw: string[]) {
+  const parsed = parseSandboxCommand(raw);
+  const { args, mode, name } = parsed;
+  const json = args.values.json === true;
+  // A sandbox's drive is known only once it is found, so its key is resolved then, per drive. The
+  // default drive may be another one, and its key has no part in this command.
+  const connected = await connect(args, { loadDriveKey: false });
+  const { client, connection } = connected;
+  const driveKeyFor = async (driveId: string) => {
+    const driveKey = await resolveDriveKey(
+      driveId,
+      connection.apiUrl,
+      args.values['key-file'],
+      connection.config,
+    );
+    return new AgentDriveClient({
+      apiUrl: connection.apiUrl,
+      apiKey: connection.apiKey,
+      machine: machineName(),
+      ...(driveKey ? { driveKey } : {}),
+    }).requireDriveKey(driveId);
+  };
+  const controller = new AbortController();
+  let interruptedBy: 'SIGINT' | 'SIGTERM' | 'SIGHUP' | undefined;
+  const exitCodes = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
+  const onSignal = (signal: 'SIGINT' | 'SIGTERM' | 'SIGHUP') => {
+    if (interruptedBy) process.exit(exitCodes[signal]);
+    interruptedBy = signal;
+    controller.abort(new Error(`Interrupted by ${signal}.`));
+  };
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+  for (const signal of signals) process.on(signal, onSignal);
+  // The reader of a pipe left (`sandbox exec ... | head`): end the session without an error.
+  let pipeClosed = false;
+  const onStdoutError = (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EPIPE') throw error;
+    pipeClosed = true;
+    process.exitCode = 141;
+    controller.abort(error);
+  };
+  // Never removed: the error of the last write can arrive after the command has finished.
+  if (mode === 'exec') process.stdout.on('error', onStdoutError);
+  const sandboxes = new SandboxClient(client, { signal: controller.signal });
+  const find = () => sandboxes.byName(name);
+  try {
+    if (mode === 'ls') {
+      const { items, usage } = await sandboxes.list();
+      if (json) output({ items: items.map(sandboxView), usage });
+      else process.stdout.write(formatSandboxList(items, usage));
+    } else if (mode === 'status') {
+      const { sandbox, usage } = await sandboxes.get((await find()).id);
+      if (args.values.redact) {
+        const safe = redactSandbox(sandbox, usage);
+        if (json) output(safe);
+        else process.stdout.write(formatFields(safe));
+      } else if (json) output({ sandbox: sandboxView(sandbox), usage });
+      else process.stdout.write(formatSandbox(sandbox, usage));
+    } else if (mode === 'create' || mode === 'wake') {
+      const sandbox =
+        mode === 'create'
+          ? await createSandbox(parsed, connected, sandboxes, driveKeyFor)
+          : await sandboxes.ensureRunning(await find(), driveKeyFor);
+      if (json) output({ sandbox: sandboxView(sandbox) });
+      else
+        process.stdout.write(
+          `${formatSandbox(sandbox)}\n/drive is your encrypted drive and persists. /workspace is fast local disk for clones and builds; it is never saved to the drive.\nOpen a shell: agent-drive sandbox shell ${name}\n`,
+        );
+    } else if (mode === 'unattended') {
+      const found = await find();
+      if (parsed.unattended && !found.drive) throw new Error(`The drive of ${name} was deleted.`);
+      const sandbox = await sandboxes.setUnattended(
+        found.id,
+        parsed.unattended ? await driveKeyFor(found.drive!.id) : null,
+      );
+      if (json) output({ sandbox: sandboxView(sandbox) });
+      else
+        process.stdout.write(
+          parsed.unattended
+            ? `Unattended wake is on for ${name}. The service stores its drive key encrypted with AWS KMS and can wake it with no client online.\n`
+            : `Unattended wake is off for ${name}. The stored drive key was deleted; a client with the drive key must wake it.\n`,
+        );
+    } else if (mode === 'exec') {
+      const tail = outputTail(SANDBOX_JSON_OUTPUT_BYTES);
+      const result = await sandboxes.exec((await find()).id, parsed.command, {
+        ...(parsed.timeoutSec === undefined ? {} : { timeoutSec: parsed.timeoutSec }),
+        onOutput: json ? tail.write : (bytes) => void process.stdout.write(bytes),
+      });
+      if (json) output({ ...result, ...tail.result() });
+      else if (result.timedOut) process.stderr.write('The command reached its --timeout.\n');
+      if (!pipeClosed) process.exitCode = result.exitCode;
+    } else if (mode === 'shell') {
+      process.exitCode = await sandboxes.shell((await find()).id, {
+        stdin: process.stdin,
+        stdout: process.stdout,
+      });
+    } else if (mode === 'stop') {
+      const sandbox = await sandboxes.stop((await find()).id);
+      if (json) output({ sandbox: sandboxView(sandbox) });
+      else
+        process.stdout.write(
+          `${name} is ${sandbox.status}. Files in /drive finish uploading first; /workspace is never saved to the drive.\n`,
+        );
+    } else if (mode === 'revoke') {
+      const sandbox = await sandboxes.revoke((await find()).id);
+      if (json) output({ sandbox: sandboxView(sandbox) });
+      else
+        process.stdout.write(
+          `Revoked ${name}: its API key no longer works and the machine is being stopped.\nThe sandbox held this drive's key while it ran. If someone else controlled it, move the files to a new drive (\`agent-drive drive create\`).\n`,
+        );
+    } else {
+      const result = await sandboxes.delete((await find()).id, args.values.force === true);
+      if (json) output(result);
+      else
+        process.stdout.write(
+          result.deleted
+            ? `Deleted ${name}. Its drive is kept.\n`
+            : `${name} is ${result.status ?? 'stopping'}. It is deleted once it has stopped; its drive is kept.\n`,
+        );
+    }
+  } catch (error) {
+    if (interruptedBy) {
+      process.stderr.write(`Interrupted by ${interruptedBy}.\n`);
+      process.exitCode = exitCodes[interruptedBy];
+      return;
+    }
+    // 128 + SIGPIPE, as a shell reports a local command that lost its reader.
+    if (pipeClosed) return;
+    if (!(error instanceof AgentDriveApiError)) throw error;
+    const lines = [
+      error.message,
+      sandboxErrorHint(error),
+      error.upgradeUrl && `Upgrade: ${error.upgradeUrl}`,
+      error.retryAfter !== undefined && `Retry after: ${error.retryAfter} seconds`,
+    ];
+    throw new Error(lines.filter(Boolean).join('\n'));
+  } finally {
+    for (const signal of signals) process.off(signal, onSignal);
+  }
+}
+
 async function run(command: string, raw: string[]) {
+  // `sandbox exec` has a command of its own after `--`, like capture below.
+  if (command === 'sandbox') return runSandbox(raw);
   if (command === 'capture') {
     // The wrapped command has its own flags, so only the part before `--` is parsed here.
     const split = raw.indexOf('--');

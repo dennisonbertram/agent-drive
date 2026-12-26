@@ -1,13 +1,9 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import {
-  billingState,
-  enforceWriteBudget,
-  lockBillingAccount,
-  quoteState,
-} from '../../billing/ledger';
+import { billingState, enforceWriteBudget, lockBillingAccount } from '../../billing/ledger';
 import type { PlanName } from '../../billing/policy';
 import { getPool, withTransaction } from '../../db/client';
+import { sandboxMonth } from '../../sandboxes/billing';
 import { emitSandboxEvent } from '../../sandboxes/events';
 import {
   attempt,
@@ -16,8 +12,8 @@ import {
   finishDelete,
   haltMachine,
   lockSandbox,
-  monthSandboxSeconds,
   revokeSandboxes,
+  sandboxAccount,
   sandboxRef,
   stopRevoked,
   type SandboxRow,
@@ -30,18 +26,24 @@ import {
   sandboxIdleTimeout,
   sandboxKeyGrant,
   sandboxName,
-  sandboxOverageCents,
   sandboxTtl,
   sandboxWritePaths,
 } from '../../sandboxes/policy';
-import type { SandboxRef } from '../../sandboxes/provider';
-import { sandboxImageConfig, sandboxProvider, sandboxRouter } from '../../sandboxes/runtime';
-import { signSandboxTicket, TICKET_SECONDS } from '../../sandboxes/ticket';
+import type { SandboxSecret } from '../../sandboxes/kms';
+import type { KeyMode, SandboxRef } from '../../sandboxes/provider';
+import {
+  sandboxImageConfig,
+  sandboxProvider,
+  sandboxRouter,
+  sandboxSecretCipher,
+} from '../../sandboxes/runtime';
+import { deriveReplayState, signSandboxTicket, TICKET_SECONDS } from '../../sandboxes/ticket';
 import { ApiError } from '../errors';
 import {
   assertDelegation,
   decodeCursor,
   encodeCursor,
+  fixedBytesField,
   jsonBody,
   objectBody,
   onlyFields,
@@ -151,11 +153,24 @@ function assertHoldsAccess(
   });
 }
 
-const assertCanUse = (auth: Caller, row: ViewRow) =>
+/** Holding the drive is not enough: a shell, seal, stop or wake would take over someone else's. */
+function assertCanUse(auth: Caller, row: ViewRow) {
+  if (!fullAccount(auth) && row.issued_by_agent_id !== auth.agentId)
+    throw new ApiError(
+      'permission_denied',
+      'A delegate key can use only the sandboxes it created.',
+    );
   assertHoldsAccess(auth, row.drive_id ?? '', {
     scopes: row.key_scopes,
     writePaths: row.key_write_paths,
   });
+}
+
+/** A stored drive key outlives any one boot, so only the account decides whether to keep one. */
+function assertManagesUnattended(auth: Caller) {
+  if (!fullAccount(auth))
+    throw new ApiError('permission_denied', 'Changing unattended wake needs the manage scope.');
+}
 
 function assertCanRemove(auth: Caller, row: ViewRow) {
   if (fullAccount(auth) || (row.issued_by_agent_id === auth.agentId && row.expires_at)) return;
@@ -166,7 +181,7 @@ function assertCanRemove(auth: Caller, row: ViewRow) {
 }
 
 async function usage(accountId: string) {
-  const seconds = await monthSandboxSeconds(getPool(), accountId);
+  const { liveSeconds } = await sandboxMonth(getPool(), accountId);
   const { rows } = await getPool().query<{ plan: PlanName | null; concurrent: number }>(
     `SELECT (SELECT plan FROM billing_accounts WHERE account_id = $1) AS plan,
             (SELECT count(*)::int FROM sandboxes
@@ -176,7 +191,7 @@ async function usage(accountId: string) {
   const allowance = SANDBOX_PLANS[rows[0]!.plan ?? 'free'];
   return {
     periodMonth: periodMonth(new Date()),
-    hoursUsed: Math.round((seconds / 3600) * 100) / 100,
+    hoursUsed: Math.round((liveSeconds / 3600) * 100) / 100,
     hoursLimit: (allowance?.includedSeconds ?? 0) / 3600,
     concurrent: rows[0]!.concurrent,
     maxConcurrent: allowance?.maxConcurrent ?? 0,
@@ -186,22 +201,12 @@ async function usage(accountId: string) {
 /** Checks plan, spend cap and concurrency. Locks the account, so two requests cannot both pass. */
 async function assertAllowed(client: PoolClient, accountId: string, exceptId: string | null) {
   const state = await billingState(client, accountId);
-  const { plan, subscription_status: subscriptionStatus, spend_cap_cents: cap } = state.account;
   const { rows } = await client.query<{ n: number }>(
     `SELECT count(*)::int AS n FROM sandboxes
       WHERE account_id = $1 AND status = ANY($2::text[]) AND id IS DISTINCT FROM $3::uuid`,
     [accountId, CONCURRENT_STATUSES, exceptId],
   );
-  const overage =
-    plan === 'free' ? 0 : sandboxOverageCents(plan, await monthSandboxSeconds(client, accountId));
-  assertSandboxAllowed({
-    plan,
-    subscriptionStatus,
-    concurrent: rows[0]!.n,
-    // Postgres returns bigint as text.
-    spendCapCents: cap === null ? null : Number(cap),
-    totalCents: quoteState(state).totalCents + BigInt(overage),
-  });
+  assertSandboxAllowed({ ...sandboxAccount(state), concurrent: rows[0]!.n });
 }
 
 function idempotencyKey(request: Request) {
@@ -222,6 +227,7 @@ function parseCreate(body: Record<string, unknown>, delegated: boolean) {
     'readOnly',
     'writePath',
     'keyMode',
+    'unattendedDriveKey',
     'ttlSec',
     'idleTimeoutSec',
   ]);
@@ -229,8 +235,17 @@ function parseCreate(body: Record<string, unknown>, delegated: boolean) {
   if (body.readOnly !== undefined && typeof body.readOnly !== 'boolean')
     throw new ApiError('validation_error', 'readOnly must be a boolean.');
   const readOnly = body.readOnly === true;
-  if (body.keyMode !== undefined && body.keyMode !== 'ephemeral_seal')
-    throw new ApiError('validation_error', 'keyMode must be "ephemeral_seal".');
+  const keyMode = (body.keyMode ?? 'ephemeral_seal') as KeyMode;
+  if (keyMode !== 'ephemeral_seal' && keyMode !== 'unattended_bundle')
+    throw new ApiError(
+      'validation_error',
+      'keyMode must be "ephemeral_seal" or "unattended_bundle".',
+    );
+  if ((keyMode === 'unattended_bundle') !== (body.unattendedDriveKey !== undefined))
+    throw new ApiError(
+      'validation_error',
+      'Pass unattendedDriveKey together with keyMode "unattended_bundle".',
+    );
   if ((body.driveId === undefined) === (body.newDrive === undefined))
     throw new ApiError('validation_error', 'Pass either driveId or newDrive.');
   let newDrive;
@@ -258,6 +273,11 @@ function parseCreate(body: Record<string, unknown>, delegated: boolean) {
     name,
     readOnly,
     newDrive,
+    keyMode,
+    unattendedDriveKey:
+      body.unattendedDriveKey === undefined
+        ? undefined
+        : fixedBytesField(body.unattendedDriveKey, 'unattendedDriveKey', 32),
     driveId:
       newDrive?.id ??
       uuid(stringField(body, 'driveId', { required: true }), 'driveId').toLowerCase(),
@@ -295,6 +315,41 @@ async function insertDrive(
   );
 }
 
+/**
+ * Creates the folders a sandbox may write, and their parents, on an existing drive. The sandbox's
+ * own key cannot: `/sandboxes` is outside its write path. The caller holds the drive row lock.
+ */
+async function ensureWriteFolders(client: PoolClient, driveId: string, writePaths: string[]) {
+  const folders = [
+    ...new Set(
+      writePaths
+        .filter((path) => path !== '/')
+        .flatMap((path) =>
+          path
+            .split('/')
+            .slice(1)
+            .map((_, index, parts) => `/${parts.slice(0, index + 1).join('/')}`),
+        ),
+    ),
+  ];
+  if (!folders.length) return;
+  const file = await client.query<{ path: string }>(
+    `SELECT path FROM files
+      WHERE drive_id = $1 AND deleted_at IS NULL AND path = ANY($2::text[]) LIMIT 1`,
+    [driveId, folders],
+  );
+  if (file.rows[0])
+    throw new ApiError(
+      'conflict',
+      `The sandbox needs a folder at ${file.rows[0].path}, but a file is there.`,
+    );
+  await client.query(
+    `INSERT INTO drive_directories (drive_id, path) SELECT $1::uuid, unnest($2::text[])
+     ON CONFLICT (drive_id, path) DO NOTHING`,
+    [driveId, folders],
+  );
+}
+
 /** The sandbox an earlier request with this key created, if any. */
 async function findReplay(
   client: PoolClient,
@@ -309,11 +364,27 @@ async function findReplay(
   );
   const row = rows[0];
   if (!row) return undefined;
-  if (row.name !== input.name || row.drive_id !== input.driveId)
+  if (
+    row.name !== input.name ||
+    row.drive_id !== input.driveId ||
+    row.key_mode !== input.keyMode ||
+    row.read_only !== input.readOnly ||
+    row.idle_timeout_sec !== input.idleTimeoutSec ||
+    JSON.stringify(row.write_paths) !== JSON.stringify(input.writePaths)
+  )
     throw new ApiError('conflict', 'This Idempotency-Key was used for a different sandbox.');
   if (row.status === 'deleting')
     throw new ApiError('conflict', 'This sandbox is being removed. Try again shortly.');
   return row.id;
+}
+
+async function storeSecret(client: PoolClient, sandboxId: string, secret: SandboxSecret) {
+  await client.query(
+    `INSERT INTO sandbox_secrets (sandbox_id, kms_key_id, ciphertext) VALUES ($1, $2, $3)
+     ON CONFLICT (sandbox_id) DO UPDATE
+       SET kms_key_id = EXCLUDED.kms_key_id, ciphertext = EXCLUDED.ciphertext, created_at = now()`,
+    [sandboxId, secret.kmsKeyId, secret.ciphertext],
+  );
 }
 
 /** Adds the sandbox with its own agent, machine and API key, after every check has passed. */
@@ -321,9 +392,16 @@ async function insertSandbox(
   client: PoolClient,
   auth: Caller,
   input: CreateInput,
-  options: { image: string; bootToken: string; idempotencyKey: string | null },
-): Promise<string> {
+  options: {
+    sandboxId: string;
+    image: string;
+    bootToken: string;
+    idempotencyKey: string | null;
+    secret: SandboxSecret | undefined;
+  },
+): Promise<void> {
   const { accountId } = auth;
+  const { sandboxId } = options;
   await assertAllowed(client, accountId, null);
   const taken = await client.query('SELECT 1 FROM sandboxes WHERE account_id = $1 AND name = $2', [
     accountId,
@@ -334,10 +412,11 @@ async function insertSandbox(
   if (input.newDrive) await insertDrive(client, accountId, input.newDrive);
   else {
     const drive = await client.query(
-      'SELECT 1 FROM drives WHERE id = $1 AND account_id = $2 AND deleting_at IS NULL',
+      'SELECT 1 FROM drives WHERE id = $1 AND account_id = $2 AND deleting_at IS NULL FOR UPDATE',
       [input.driveId, accountId],
     );
     if (!drive.rowCount) throw new ApiError('not_found', 'Drive not found.');
+    await ensureWriteFolders(client, input.driveId, input.writePaths);
   }
   // The agent outlives the sandbox, because file versions refer to it, so a name can come back.
   const identity = `sandbox:${input.name}`;
@@ -373,48 +452,74 @@ async function insertSandbox(
       ],
     )
   ).rows[0]!.id;
-  const sandboxId = (
-    await client.query<{ id: string }>(
-      `INSERT INTO sandboxes
-         (account_id, agent_id, machine_id, api_key_id, name, image, size, boot_token_hash,
-          idempotency_key, idle_timeout_sec, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
-      [
-        accountId,
-        agentId,
-        machineId,
-        keyId,
-        input.name,
-        options.image,
-        SIZE,
-        sha256(options.bootToken),
-        options.idempotencyKey,
-        input.idleTimeoutSec,
-        input.ttlSec === undefined ? null : new Date(Date.now() + input.ttlSec * 1000),
-      ],
-    )
-  ).rows[0]!.id;
+  await client.query(
+    `INSERT INTO sandboxes
+       (id, account_id, agent_id, machine_id, api_key_id, name, image, size, boot_token_hash,
+        idempotency_key, idle_timeout_sec, expires_at, key_mode)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+    [
+      sandboxId,
+      accountId,
+      agentId,
+      machineId,
+      keyId,
+      input.name,
+      options.image,
+      SIZE,
+      sha256(options.bootToken),
+      options.idempotencyKey,
+      input.idleTimeoutSec,
+      input.ttlSec === undefined ? null : new Date(Date.now() + input.ttlSec * 1000),
+      input.keyMode,
+    ],
+  );
   await client.query(
     `INSERT INTO sandbox_drives (sandbox_id, drive_id, read_only, write_paths, dedicated_drive)
      VALUES ($1, $2, $3, $4::text[], $5)`,
     [sandboxId, input.driveId, input.readOnly, input.writePaths, !!input.newDrive],
   );
-  return sandboxId;
+  if (options.secret) await storeSecret(client, sandboxId, options.secret);
 }
 
 /** Undoes a create the provider refused, so the same request can be sent again. */
 async function abandonCreate(accountId: string, sandboxId: string, newDriveId?: string) {
   await withTransaction(async (client) => {
     await beginDelete(client, await lockSandbox(client, accountId, sandboxId));
+    // The account lock is held, so nothing can start using the drive between check and delete.
     if (newDriveId)
       await client.query(
         `DELETE FROM drives d WHERE d.id = $1 AND d.account_id = $2
             AND NOT EXISTS (SELECT 1 FROM files f WHERE f.drive_id = d.id)
-            AND NOT EXISTS (SELECT 1 FROM upload_intents u WHERE u.drive_id = d.id)`,
-        [newDriveId, accountId],
+            AND NOT EXISTS (SELECT 1 FROM upload_intents u WHERE u.drive_id = d.id)
+            AND NOT EXISTS (SELECT 1 FROM drive_directories f WHERE f.drive_id = d.id)
+            AND NOT EXISTS (SELECT 1 FROM sandbox_drives sd
+                             WHERE sd.drive_id = d.id AND sd.sandbox_id <> $3)`,
+        [newDriveId, accountId, sandboxId],
       );
   });
   await finishDelete(sandboxId, { createEnded: true });
+}
+
+/**
+ * Without the machine ID nothing can stop the machine, so a passing database error is retried.
+ * Returns the status, or undefined when the row is gone.
+ */
+async function recordMachine(sandboxId: string, ref: SandboxRef) {
+  for (let tries = 1; ; tries += 1) {
+    try {
+      // The daemon may already have called back, and the owner may have revoked or deleted it.
+      const { rows } = await getPool().query<{ status: string }>(
+        `UPDATE sandboxes SET provider_app_name = $2, provider_network = $3, provider_machine_id = $4,
+            status = CASE WHEN status = 'creating' THEN 'starting' ELSE status END
+          WHERE id = $1 RETURNING status`,
+        [sandboxId, ref.appName, ref.network, ref.machineId],
+      );
+      return rows[0]?.status;
+    } catch (error) {
+      if (tries === 3) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 200 * tries));
+    }
+  }
 }
 
 async function createSandbox(request: Request, auth: Caller) {
@@ -425,10 +530,20 @@ async function createSandbox(request: Request, auth: Caller) {
   assertHoldsAccess(auth, input.driveId, input.grant);
   const key = idempotencyKey(request);
   const { image, apiOrigin } = sandboxImageConfig();
+  const { secret: routerSecret } = sandboxRouter();
   const provider = sandboxProvider();
   const { accountId } = auth;
   const bootToken = secretToken();
-  const event = { accountId, driveId: input.driveId, keyMode: 'ephemeral_seal' as const };
+  const event = { accountId, driveId: input.driveId, keyMode: input.keyMode };
+  const newId = randomUUID();
+  const secret =
+    input.unattendedDriveKey === undefined
+      ? undefined
+      : await sandboxSecretCipher().encrypt(input.unattendedDriveKey, {
+          sandboxId: newId,
+          accountId,
+          driveId: input.driveId,
+        });
 
   let created: { id: string; replayed: boolean };
   try {
@@ -436,12 +551,14 @@ async function createSandbox(request: Request, auth: Caller) {
       await lockBillingAccount(client, accountId);
       const earlier = await findReplay(client, auth, input, key);
       if (earlier) return { id: earlier, replayed: true };
-      const id = await insertSandbox(client, auth, input, {
+      await insertSandbox(client, auth, input, {
+        sandboxId: newId,
         image,
         bootToken,
         idempotencyKey: key,
+        secret,
       });
-      return { id, replayed: false };
+      return { id: newId, replayed: false };
     });
   } catch (error) {
     emitSandboxEvent('sandbox.create_requested', event);
@@ -458,6 +575,7 @@ async function createSandbox(request: Request, auth: Caller) {
       image,
       size: SIZE,
       bootToken,
+      replayState: deriveReplayState(sandboxId, routerSecret),
       apiOrigin,
       idleTimeoutSec: input.idleTimeoutSec,
     });
@@ -466,14 +584,16 @@ async function createSandbox(request: Request, auth: Caller) {
     await attempt(() => abandonCreate(accountId, sandboxId, input.newDrive?.id));
     throw unavailable('The sandbox could not be started. Try again shortly.');
   }
-  // The daemon may already have called back, and the owner may already have revoked or deleted it.
-  const { rows } = await getPool().query<{ status: string }>(
-    `UPDATE sandboxes SET provider_app_name = $2, provider_network = $3, provider_machine_id = $4,
-        status = CASE WHEN status = 'creating' THEN 'starting' ELSE status END
-      WHERE id = $1 RETURNING status`,
-    [sandboxId, ref.appName, ref.network, ref.machineId],
-  );
-  const status = rows[0]?.status;
+  let status: string | undefined;
+  try {
+    status = await recordMachine(sandboxId, ref);
+  } catch {
+    console.error('The sandbox machine could not be recorded.');
+    // Destroyed first: the database may still be down, and the reconciler removes the row later.
+    await attempt(() => provider.destroy(ref));
+    await attempt(() => abandonCreate(accountId, sandboxId, input.newDrive?.id));
+    throw unavailable('The sandbox could not be started. Try again shortly.');
+  }
   if (status === 'revoked') await attempt(() => stopRevoked(sandboxId));
   if (status === 'deleting') await attempt(() => finishDelete(sandboxId));
   if (!status) await attempt(() => provider.destroy(ref));
@@ -521,16 +641,53 @@ async function sealSandbox(request: Request, auth: Caller, row: ViewRow) {
   return json({ sandbox: output(await visible(auth, row.id)) }, 202);
 }
 
+async function optionalBody(request: Request): Promise<Record<string, unknown>> {
+  const bytes = await readBoundedBodyBytes(request);
+  if (!bytes.length) return {};
+  try {
+    return objectBody(JSON.parse(new TextDecoder().decode(bytes)));
+  } catch {
+    throw new ApiError('validation_error', 'The request body must be valid JSON.');
+  }
+}
+
+/** Stores the drive key, encrypted by KMS, so the sandbox can wake with no client online. */
+async function enableUnattended(request: Request, auth: Caller, view: ViewRow) {
+  assertManagesUnattended(auth);
+  const body = await jsonBody(request);
+  onlyFields(body, ['driveKey']);
+  const driveKey = fixedBytesField(body.driveKey, 'driveKey', 32);
+  if (!view.drive_id) throw new ApiError('conflict', 'The sandbox has no drive.');
+  const secret = await sandboxSecretCipher().encrypt(driveKey, {
+    sandboxId: view.id,
+    accountId: auth.accountId,
+    driveId: view.drive_id,
+  });
+  await withTransaction(async (client) => {
+    const row = await lockSandbox(client, auth.accountId, view.id);
+    if (row.status === 'revoked' || row.status === 'deleting')
+      throw new ApiError('conflict', `A sandbox that is ${row.status} cannot wake.`);
+    await storeSecret(client, row.id, secret);
+    await client.query(`UPDATE sandboxes SET key_mode = 'unattended_bundle' WHERE id = $1`, [
+      row.id,
+    ]);
+  });
+  return json({ sandbox: output(await visible(auth, view.id)) });
+}
+
+async function disableUnattended(auth: Caller, view: ViewRow) {
+  assertManagesUnattended(auth);
+  await withTransaction(async (client) => {
+    const row = await lockSandbox(client, auth.accountId, view.id);
+    await client.query('DELETE FROM sandbox_secrets WHERE sandbox_id = $1', [row.id]);
+    await client.query(`UPDATE sandboxes SET key_mode = 'ephemeral_seal' WHERE id = $1`, [row.id]);
+  });
+  return json({ sandbox: output(await visible(auth, view.id)) });
+}
+
 async function connectSandbox(request: Request, auth: Caller, row: ViewRow) {
   assertCanUse(auth, row);
-  const bytes = await readBoundedBodyBytes(request);
-  let body: Record<string, unknown> = {};
-  if (bytes.length)
-    try {
-      body = objectBody(JSON.parse(new TextDecoder().decode(bytes)));
-    } catch {
-      throw new ApiError('validation_error', 'The request body must be valid JSON.');
-    }
+  const body = await optionalBody(request);
   onlyFields(body, ['mode']);
   const mode = body.mode ?? 'shell';
   if (mode !== 'shell' && mode !== 'exec')
@@ -568,9 +725,16 @@ async function stopSandbox(auth: Caller, view: ViewRow) {
   return json({ sandbox: output(await visible(auth, sandboxId)) }, 202);
 }
 
-async function wakeSandbox(auth: Caller, view: ViewRow) {
+/** `{ "unattended": true }` says no client will seal a key, so the sandbox must hold its own. */
+async function wakeSandbox(request: Request, auth: Caller, view: ViewRow) {
   assertCanUse(auth, view);
+  const body = await optionalBody(request);
+  onlyFields(body, ['unattended']);
+  if (body.unattended !== undefined && typeof body.unattended !== 'boolean')
+    throw new ApiError('validation_error', 'unattended must be a boolean.');
   const provider = sandboxProvider();
+  // Derived again, so a sandbox follows a changed router secret.
+  const replayState = deriveReplayState(view.id, sandboxRouter().secret);
   const bootToken = secretToken();
   const row = await withTransaction(async (client) => {
     const current = await lockSandbox(client, auth.accountId, view.id);
@@ -578,10 +742,25 @@ async function wakeSandbox(auth: Caller, view: ViewRow) {
       throw new ApiError('conflict', `A sandbox that is ${current.status} cannot be woken.`);
     if (current.expires_at && current.expires_at.getTime() <= Date.now())
       throw new ApiError('conflict', 'The sandbox has expired and is being deleted.');
+    if (body.unattended) {
+      const secret = await client.query('SELECT 1 FROM sandbox_secrets WHERE sandbox_id = $1', [
+        current.id,
+      ]);
+      if (current.key_mode !== 'unattended_bundle' || !secret.rowCount)
+        throw new ApiError(
+          'conflict',
+          'Unattended wake is off for this sandbox, so a client with the drive key must wake it.',
+          409,
+          { detail: 'client_seal_required' },
+        );
+    }
     await assertAllowed(client, auth.accountId, current.id);
+    // `unsaved_uploads` stays until the drive is mounted again: a failed wake saves nothing.
     await client.query(
       `UPDATE sandboxes SET status = 'starting', boot_token_hash = $2, boot_public_key = NULL,
-          pending_seal_json = NULL, error_code = NULL, error_message = NULL,
+          pending_seal_json = NULL,
+          error_code = CASE WHEN error_code = 'unsaved_uploads' THEN error_code END,
+          error_message = CASE WHEN error_code = 'unsaved_uploads' THEN error_message END,
           mount_health = 'unmounted', last_active_at = now()
         WHERE id = $1`,
       [current.id, sha256(bootToken)],
@@ -589,7 +768,7 @@ async function wakeSandbox(auth: Caller, view: ViewRow) {
     return current;
   });
   try {
-    await provider.start(sandboxRef(row), { bootToken });
+    await provider.start(sandboxRef(row), { bootToken, replayState });
   } catch {
     // A start whose reply was lost may still boot. Once it has called back, leave it running.
     const undone = await getPool().query(
@@ -632,11 +811,16 @@ async function deleteSandbox(auth: Caller, view: ViewRow, url: URL) {
   const next = await withTransaction(async (client) => {
     const row = await lockSandbox(client, auth.accountId, view.id);
     if (row.status === 'deleting') return 'destroy';
-    if (!force && (row.pending_uploads > 0 || row.conflicts_json.length > 0)) {
+    // `unsaved_uploads` with zero counts: it stopped without a last report, so nobody knows.
+    const unsaved =
+      row.pending_uploads > 0 ||
+      row.conflicts_json.length > 0 ||
+      row.error_code === 'unsaved_uploads';
+    if (!force && unsaved) {
       emitSandboxEvent('sandbox.delete_blocked_pending', eventIds(row));
       throw new ApiError(
         'conflict',
-        'The sandbox has files that are not saved to the drive yet.',
+        'The sandbox has files that are not saved to the drive yet, or that may not be.',
         409,
         {
           detail: 'unsaved_uploads',
@@ -688,6 +872,7 @@ export async function sandboxEndpoint(
     if (method === 'DELETE') return deleteSandbox(auth, row, url);
     return undefined;
   }
+  if (parts[2] === 'unattended' && method === 'DELETE') return disableUnattended(auth, row);
   if (method !== 'POST') return undefined;
   switch (parts[2]) {
     case 'seal':
@@ -697,9 +882,11 @@ export async function sandboxEndpoint(
     case 'stop':
       return stopSandbox(auth, row);
     case 'wake':
-      return wakeSandbox(auth, row);
+      return wakeSandbox(request, auth, row);
     case 'revoke':
       return revokeSandbox(auth, row);
+    case 'unattended':
+      return enableUnattended(request, auth, row);
     default:
       return undefined;
   }

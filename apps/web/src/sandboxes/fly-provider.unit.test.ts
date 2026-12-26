@@ -9,6 +9,7 @@ const spec = {
   image: 'registry.fly.io/sandbox:1',
   size: 'shared-2x-4g',
   bootToken: 'boot-token',
+  replayState: 'replay-state',
   apiOrigin: 'https://agentdrive.xyz',
 };
 const router = { appName: 'ad-router', port: 8443 };
@@ -73,7 +74,7 @@ describe('FlyMachinesProvider', () => {
     expect(fly.calls[2]!.body).toEqual({ type: 'private_v6', network: app, org_slug: 'org' });
   });
 
-  it('gives the machine four boot values and nothing else', async () => {
+  it('gives the machine five boot values and nothing else', async () => {
     const fly = fakeFly(created);
     const smuggled = { ...spec, driveKey: 'LEAK', apiKey: 'LEAK' };
     await fly.provider.create(smuggled);
@@ -81,10 +82,17 @@ describe('FlyMachinesProvider', () => {
     expect(config.env).toEqual({
       SANDBOX_ID: sandboxId,
       BOOT_TOKEN: 'boot-token',
+      REPLAY_STATE: 'replay-state',
       API_ORIGIN: 'https://agentdrive.xyz',
       IDLE_TIMEOUT_SEC: '1800',
     });
-    expect(config.guest).toEqual({ cpu_kind: 'shared', cpus: 2, memory_mb: 4096 });
+    expect(config.guest).toEqual({
+      cpu_kind: 'shared',
+      cpus: 2,
+      memory_mb: 4096,
+      // Edits that are not uploaded yet must survive a stop.
+      persist_rootfs: 'always',
+    });
     // Either would boot the machine again with a used boot token.
     expect(config.restart).toEqual({ policy: 'no' });
     expect(config.services[0].autostart).toBe(false);
@@ -125,7 +133,7 @@ describe('FlyMachinesProvider', () => {
     const machine = `/apps/${app}/machines/m1`;
     const config = { image: 'i', guest: { cpus: 2 }, env: { SANDBOX_ID: 's', BOOT_TOKEN: 'used' } };
     const fly = fakeFly({ [`GET ${machine}`]: { body: { id: 'm1', state: 'stopped', config } } });
-    await fly.provider.start(ref, { bootToken: 'fresh' });
+    await fly.provider.start(ref, { bootToken: 'fresh', replayState: 'state' });
     expect(fly.routes()).toEqual([
       `GET ${machine}`,
       `POST ${machine}`,
@@ -133,7 +141,7 @@ describe('FlyMachinesProvider', () => {
       `POST ${machine}/start`,
     ]);
     expect(fly.calls[1]!.body).toEqual({
-      config: { ...config, env: { SANDBOX_ID: 's', BOOT_TOKEN: 'fresh' } },
+      config: { ...config, env: { SANDBOX_ID: 's', BOOT_TOKEN: 'fresh', REPLAY_STATE: 'state' } },
       skip_launch: true,
     });
   });
@@ -199,6 +207,26 @@ describe('FlyMachinesProvider', () => {
     await gone.provider.destroy(ref);
     expect(await gone.provider.inspect(ref)).toEqual({ state: 'destroyed' });
     const broken = fakeFly({ [`DELETE /apps/${app}?force=true`]: { status: 500 } });
+    await expect(broken.provider.destroy(ref)).rejects.toMatchObject({ status: 500 });
+  });
+
+  it('does not call a machine destroyed when the reply has no state', async () => {
+    const route = `GET /apps/${app}/machines/m1`;
+    for (const body of [{}, { state: '' }, { state: null }, { state: 1 }]) {
+      const fly = fakeFly({ [route]: { body } });
+      await expect(fly.provider.inspect(ref)).rejects.toMatchObject({
+        name: 'FlyApiError',
+        status: 200,
+      });
+    }
+  });
+
+  it('deletes the sandbox when the router app is missing, but not when listing fails', async () => {
+    const list = 'GET /apps/ad-router/ip_assignments';
+    const missing = fakeFly({ [list]: { status: 404 } });
+    await missing.provider.destroy(ref);
+    expect(missing.routes()).toContain(`DELETE /apps/${app}?force=true`);
+    const broken = fakeFly({ [list]: { status: 500 } });
     await expect(broken.provider.destroy(ref)).rejects.toMatchObject({ status: 500 });
   });
 

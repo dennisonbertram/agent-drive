@@ -10,10 +10,12 @@ import {
   canWake,
   conflictPath,
   isChanging,
+  isUnattended,
   ledTone,
   MOUNT_TEXT,
   sessionHours,
   STATUS_TEXT,
+  wholeDriveWritable,
   writeScope,
   type RequestError,
   type Sandbox,
@@ -165,7 +167,7 @@ export default function SandboxDetailClient({
                   disabled={busy}
                   onClick={() => void session.wake(sandbox)}
                 >
-                  Wake &amp; re-seal
+                  {isUnattended(sandbox) ? 'Wake' : <>Wake &amp; re-seal</>}
                 </button>
               )}
               {canStop(sandbox) && (
@@ -240,7 +242,7 @@ export default function SandboxDetailClient({
               </Link>
             </div>
           )}
-          {canWake(sandbox) || status === 'awaiting_seal' ? (
+          {(canWake(sandbox) && !isUnattended(sandbox)) || status === 'awaiting_seal' ? (
             <AccountKeyBar session={session} />
           ) : null}
 
@@ -278,10 +280,9 @@ export default function SandboxDetailClient({
                   </Link>
                 </p>
                 <p className="sbx-scope">
-                  {sandbox.dedicatedDrive ? (
+                  {wholeDriveWritable(sandbox) ? (
                     <>
-                      Can read and write all files in <strong>{drive?.name}</strong>, and no other
-                      Drive.
+                      Can read and write all files in <strong>{drive?.name}</strong>.
                     </>
                   ) : sandbox.readOnly ? (
                     <>
@@ -293,6 +294,7 @@ export default function SandboxDetailClient({
                       <code>{writeScope(sandbox)}</code>.
                     </>
                   )}
+                  {sandbox.dedicatedDrive && ' It cannot read any other Drive.'}
                 </p>
                 <dl>
                   <dt>Mount</dt>
@@ -312,10 +314,28 @@ export default function SandboxDetailClient({
                     {sandbox.expiresAt ? new Date(sandbox.expiresAt).toLocaleString() : 'never'}
                   </dd>
                   <dt>Wake mode</dt>
-                  <dd>
-                    {sandbox.keyMode === 'ephemeral_seal' ? 'You seal each boot' : 'Unattended'}
-                  </dd>
+                  <dd>{isUnattended(sandbox) ? 'Unattended' : 'You seal each boot'}</dd>
                 </dl>
+                {status !== 'revoked' && status !== 'deleting' && (
+                  <>
+                    <p className="sbx-scope" id="sbx-unattended-note">
+                      {isUnattended(sandbox)
+                        ? 'Agent Drive stores this Drive’s key, encrypted with AWS KMS, and opens it at each boot. Turning this off deletes the stored key.'
+                        : 'Turn on unattended wake to start this sandbox while you are offline. Agent Drive then stores this Drive’s key, encrypted with AWS KMS, and opens it at each boot.'}
+                    </p>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      disabled={busy}
+                      aria-describedby="sbx-unattended-note"
+                      onClick={() => void session.setUnattended(sandbox, !isUnattended(sandbox))}
+                    >
+                      {isUnattended(sandbox)
+                        ? 'Turn off unattended wake'
+                        : 'Turn on unattended wake'}
+                    </button>
+                  </>
+                )}
               </section>
               <section className="billing-card">
                 <h2>Security boundary</h2>

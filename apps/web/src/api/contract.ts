@@ -33,6 +33,7 @@ export const API_CONTRACT = [
   'POST /api/v1/sandboxes/:id/stop',
   'POST /api/v1/sandboxes/:id/wake',
   'POST /api/v1/sandboxes/:id/revoke',
+  'POST|DELETE /api/v1/sandboxes/:id/unattended',
   'GET /api/shares/:id',
   'GET /api/console/billing',
   'PATCH /api/console/billing/settings',

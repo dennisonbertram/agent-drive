@@ -10,7 +10,8 @@
 //   POST heartbeat     { mountHealth, pendingUploads, conflicts, errorCode? }
 //   POST idle-stopped  { pendingUploads, conflicts }
 //
-// WebSocket, one process per connection on /ws:
+// WebSocket, one process per connection on /ws. With REPLAY_STATE set, only connections that carry it
+// as the `state` of `fly-replay-src` are accepted: the router adds it once it has checked a ticket.
 //   client text    { type: 'exec', command?, tty?, cols?, rows?, timeoutSec? }  No command: a shell
 //                  in tmux, which survives a dropped connection.
 //                  { type: 'resize', cols, rows } | { type: 'flush' } | { type: 'exit' }
@@ -19,7 +20,7 @@
 //                  | { type: 'error', code }
 //   server binary  raw output
 import { spawn } from 'node:child_process';
-import { createDecipheriv, createECDH, createHash, hkdfSync } from 'node:crypto';
+import { createDecipheriv, createECDH, createHash, hkdfSync, timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
@@ -38,7 +39,12 @@ const FLUSH_TIMEOUT_MS = 60_000;
 const UNMOUNT_TIMEOUT_MS = 15_000;
 const MAX_EXEC_SEC = 900;
 const MAX_MESSAGE_BYTES = 1024 * 1024;
+/** The size limit alone would let a client send empty fragments without end. */
+const MAX_FRAGMENTS = 256;
 const MAX_SESSIONS = 32;
+/** Keep a report far below the API's 256 KiB body limit, even when JSON escapes every byte. */
+const MAX_CONFLICTS = 100;
+const MAX_CONFLICT_BYTES = 16 * 1024;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -46,9 +52,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // ---------------------------------------------------------------- configuration
 
 export function readConfig(env) {
-  const { SANDBOX_ID, BOOT_TOKEN, API_ORIGIN, IDLE_TIMEOUT_SEC = '1800' } = env;
+  const { SANDBOX_ID, BOOT_TOKEN, REPLAY_STATE, API_ORIGIN, IDLE_TIMEOUT_SEC = '1800' } = env;
   if (!UUID.test(SANDBOX_ID ?? '')) throw new Error('SANDBOX_ID must be a UUID.');
   if (!BOOT_TOKEN) throw new Error('BOOT_TOKEN is missing.');
+  // Unset is allowed for local use. A damaged value must not turn the check off.
+  if (REPLAY_STATE !== undefined && !/^[\w-]{43}$/u.test(REPLAY_STATE))
+    throw new Error('REPLAY_STATE is invalid.');
   const origin = new URL(API_ORIGIN ?? '');
   if (origin.protocol !== 'https:') throw new Error('API_ORIGIN must use https.');
   const idle = Number(IDLE_TIMEOUT_SEC);
@@ -57,6 +66,7 @@ export function readConfig(env) {
   return {
     sandboxId: SANDBOX_ID,
     bootToken: BOOT_TOKEN,
+    replayState: REPLAY_STATE,
     apiOrigin: origin.origin,
     idleTimeoutMs: idle * 1000,
   };
@@ -85,6 +95,33 @@ export function mountEnvironment({ driveKey, apiKey, apiOrigin }) {
     AGENT_DRIVE_API_KEY: apiKey,
     AGENT_DRIVE_API_URL: apiOrigin,
   };
+}
+
+/** Whether a `fly-replay-src` header (`instance=…;region=…;t=…;state=…`) carries this state, once. */
+export function replayStateMatches(header, expected) {
+  const states = String(header ?? '')
+    .split(/[;,]/u)
+    .map((part) => part.trim())
+    .filter((part) => part.startsWith('state='));
+  if (states.length !== 1) return false;
+  const given = Buffer.from(states[0].slice('state='.length));
+  const wanted = Buffer.from(expected);
+  return given.length === wanted.length && timingSafeEqual(given, wanted);
+}
+
+/** The conflicts to report, limited in number and size. */
+export function capConflicts(conflicts) {
+  const kept = [];
+  let bytes = 0;
+  for (const path of conflicts.slice(0, MAX_CONFLICTS)) {
+    bytes += Buffer.byteLength(path);
+    if (bytes > MAX_CONFLICT_BYTES) break;
+    kept.push(path);
+  }
+  // Never empty when there are conflicts: an empty list means the sandbox is safe to delete.
+  if (!kept.length && conflicts.length)
+    kept.push(Buffer.from(conflicts[0]).subarray(0, 1024).toString());
+  return kept;
 }
 
 // ---------------------------------------------------------------- Device Seal
@@ -225,6 +262,7 @@ const systemDeps = {
   pollMs: 1000,
   heartbeatMs: HEARTBEAT_MS,
   mountTimeoutMs: MOUNT_TIMEOUT_MS,
+  flushTimeoutMs: FLUSH_TIMEOUT_MS,
   log: (event, fields) => process.stdout.write(`${JSON.stringify({ event, ...fields })}\n`),
 };
 
@@ -250,6 +288,7 @@ function acceptWebSocket(req, socket, { onText, onBinary, onClose }) {
   socket.setNoDelay(true);
   let pending = Buffer.alloc(0);
   let message = [];
+  let fragments = 0;
   let messageBytes = 0;
   let messageOpcode = 0;
   let closing = false;
@@ -293,13 +332,15 @@ function acceptWebSocket(req, socket, { onText, onBinary, onClose }) {
     // Opcode 0 continues a message that has started; 1 and 2 start one.
     if (opcode > 2 || (opcode === 0) !== messageOpcode > 0) return close(1002);
     if (opcode) messageOpcode = opcode;
-    message.push(data);
+    fragments += 1;
     messageBytes += data.length;
-    if (messageBytes > MAX_MESSAGE_BYTES) return close(1009);
+    if (fragments > MAX_FRAGMENTS || messageBytes > MAX_MESSAGE_BYTES) return close(1009);
+    if (data.length) message.push(data);
     if (!fin) return;
     const whole = Buffer.concat(message);
     const isText = messageOpcode === 1;
     message = [];
+    fragments = 0;
     messageBytes = 0;
     messageOpcode = 0;
     if (isText) onText(whole.toString());
@@ -454,7 +495,7 @@ export function createDaemon(config, overrides = {}) {
       if (!running) break;
       lastStatus = status;
       try {
-        await api('POST', 'heartbeat', status, 2);
+        await api('POST', 'heartbeat', { ...status, conflicts: capConflicts(status.conflicts) }, 2);
       } catch (error) {
         // The sandbox was revoked or deleted. Anything else is an outage: keep working.
         if (error instanceof Rejected && [401, 403, 404, 410].includes(error.status))
@@ -468,18 +509,30 @@ export function createDaemon(config, overrides = {}) {
     return 'signal';
   }
 
+  /** `confirmed` only when the mount itself answered that nothing is left to upload. */
   async function flushUploads() {
-    const deadline = Date.now() + FLUSH_TIMEOUT_MS;
+    const deadline = Date.now() + deps.flushTimeoutMs;
     while (Date.now() < deadline && mount.exitCode === null && mount.signalCode === null) {
       try {
         lastStatus = await deps.requestStatus('flush', deadline - Date.now());
-        if (!lastStatus.pendingUploads) return;
+        if (lastStatus.pendingUploads === 0) return { confirmed: true, status: lastStatus };
       } catch {
         // Try again until the grace period ends.
       }
       await sleep(deps.pollMs);
     }
+    return { confirmed: false, status: lastStatus };
   }
+
+  let clientFlush;
+  /**
+   * One flush at a time for all clients, so they cannot pile up sockets and mount threads.
+   * `shutDown` does not join it: that flush can have started before the last write.
+   */
+  const flushForClient = () =>
+    (clientFlush ??= deps.requestStatus('flush', deps.flushTimeoutMs).finally(() => {
+      clientFlush = undefined;
+    }));
 
   /** Refuses connections, uploads what is left, unmounts, and tells the control plane why. */
   async function shutDown(reason, errorCode) {
@@ -488,7 +541,15 @@ export function createDaemon(config, overrides = {}) {
     for (const session of sessions) session.close(errorCode ? 1011 : 1001);
     if (mount) {
       await deps.endAgentProcesses();
-      if (!errorCode) await flushUploads();
+      if (!errorCode) {
+        const { confirmed, status } = await flushUploads();
+        if (!confirmed) {
+          errorCode = 'flush_failed';
+          // The last count can be older than the last write, so it must not say that all is saved.
+          lastStatus = { ...status, pendingUploads: Math.max(1, status.pendingUploads) };
+          deps.log('flush_failed');
+        }
+      }
       // One SIGTERM only: a second makes the CLI exit without waiting for the unmount.
       mount.kill('SIGTERM');
       const force = setTimeout(() => mount.kill('SIGKILL'), UNMOUNT_TIMEOUT_MS);
@@ -496,9 +557,10 @@ export function createDaemon(config, overrides = {}) {
       clearTimeout(force);
     }
     const { pendingUploads, conflicts } = lastStatus;
-    const left = { pendingUploads, conflicts };
+    const left = { pendingUploads, conflicts: capConflicts(conflicts) };
     try {
-      if (reason === 'idle') await api('POST', 'idle-stopped', left, 3);
+      // `idle-stopped` means a clean stop and takes no error code.
+      if (reason === 'idle' && !errorCode) await api('POST', 'idle-stopped', left, 3);
       else
         await api(
           'POST',
@@ -515,16 +577,19 @@ export function createDaemon(config, overrides = {}) {
 
   function startSession(req, socket) {
     let child;
-    let exited = false;
+    let exited = false; // The process that was started.
+    let groupEnded = false; // Its whole group: background children can outlive it.
+    let timedOut = false;
     let tty = false;
     let timer;
-    const endChild = (signal) => {
-      if (!child?.pid || exited) return;
+    const signalGroup = (signal) => {
+      if (!child?.pid || groupEnded) return;
       try {
-        process.kill(-child.pid, signal); // The process group, so a command's children end too.
+        process.kill(-child.pid, signal);
       } catch {
         // It ended meanwhile.
       }
+      if (signal === 'SIGKILL') groupEnded = true;
     };
 
     const exec = (message) => {
@@ -532,21 +597,27 @@ export function createDaemon(config, overrides = {}) {
       if (child || (command !== undefined && (typeof command !== 'string' || !command)))
         return connection.close(1008);
       tty = command === undefined || message.tty === true;
+      const fail = () => {
+        connection.json({ type: 'error', code: 'exec_failed' });
+        connection.close(1011);
+      };
       try {
-        child = deps.spawnAgent({
+        const spawned = deps.spawnAgent({
           command,
           tty,
           cols: terminalSize(message.cols, 80),
           rows: terminalSize(message.rows, 24),
         });
+        // First, because a failed spawn reports itself on the next tick, and an error that nobody
+        // handles would end the daemon.
+        spawned.on('error', fail);
+        // Out of file descriptors (EMFILE), Node returns a child that has no streams at all.
+        if (!spawned.stdin || !spawned.stdout || !spawned.stderr || (tty && !spawned.stdio?.[3]))
+          throw new Error('The process has no streams.');
+        child = spawned;
       } catch {
-        connection.json({ type: 'error', code: 'exec_failed' });
-        return connection.close(1011);
+        return fail();
       }
-      child.on('error', () => {
-        connection.json({ type: 'error', code: 'exec_failed' });
-        connection.close(1011);
-      });
       // Writing to a program that has ended is not an error worth reporting.
       for (const stream of [child.stdin, child.stdio[3]]) stream?.on('error', () => undefined);
       // ponytail: stdout and stderr share one stream; separating them needs a tagged frame.
@@ -561,20 +632,22 @@ export function createDaemon(config, overrides = {}) {
       });
       child.on('close', (code, signal) => {
         clearTimeout(timer);
-        connection.json({ type: 'exit', code, signal });
+        // The command is done. A child that let go of its output was put in the background on
+        // purpose, and stays.
+        groupEnded = true;
+        connection.json(
+          timedOut
+            ? { type: 'exit', code: null, signal: 'SIGKILL' }
+            : { type: 'exit', code, signal },
+        );
         connection.close(1000);
       });
       if (!tty) {
         const asked = Number.isInteger(message.timeoutSec) ? message.timeoutSec : MAX_EXEC_SEC;
         const seconds = Math.min(Math.max(asked, 1), MAX_EXEC_SEC);
         timer = setTimeout(() => {
-          if (child?.pid) {
-            try {
-              process.kill(-child.pid, 'SIGKILL');
-            } catch {
-              // The process group already exited.
-            }
-          }
+          timedOut = true;
+          signalGroup('SIGKILL');
           child.stdout.destroy();
           child.stderr.destroy();
         }, seconds * 1000);
@@ -583,7 +656,7 @@ export function createDaemon(config, overrides = {}) {
 
     const flush = async () => {
       try {
-        const status = await deps.requestStatus('flush', FLUSH_TIMEOUT_MS);
+        const status = await flushForClient();
         connection.json({ type: 'flush', ...status });
       } catch {
         connection.json({ type: 'error', code: 'flush_failed' });
@@ -619,20 +692,34 @@ export function createDaemon(config, overrides = {}) {
     const onClose = () => {
       sessions.delete(connection);
       lastActive = Date.now();
-      clearTimeout(timer);
       // Hangs up a terminal; the tmux server behind a shell has its own session and lives on.
-      endChild(tty ? 'SIGHUP' : 'SIGKILL');
+      if (!tty) signalGroup('SIGKILL');
+      else if (!exited) signalGroup('SIGHUP');
+      clearTimeout(timer);
     };
     const connection = acceptWebSocket(req, socket, { onText, onBinary, onClose });
     sessions.add(connection);
   }
 
-  const server = createServer((_req, res) => {
+  // Node checks `headersTimeout` only at this interval, which is 30 seconds by default.
+  const server = createServer({ connectionsCheckingInterval: 5000 }, (_req, res) => {
     res.writeHead(running ? 200 : 503).end();
   });
+  server.maxConnections = MAX_SESSIONS;
+  server.headersTimeout = 10_000;
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => socket.destroy());
-    const refuse = (status) => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+    // Destroyed once the reply is sent: a client that never hangs up must not hold a connection.
+    const refuse = (status) => {
+      socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+      socket.destroySoon();
+    };
+    // Other machines may reach this port. Only the router knows the state, and it checks tickets.
+    if (
+      config.replayState !== undefined &&
+      !replayStateMatches(req.headers['fly-replay-src'], config.replayState)
+    )
+      return refuse('403 Forbidden');
     // Fail closed: nothing runs before the drive is mounted or after it is lost.
     if (!running || sessions.size >= MAX_SESSIONS) return refuse('503 Service Unavailable');
     if (req.url.split('?')[0] !== '/ws') return refuse('404 Not Found');
@@ -652,6 +739,8 @@ export function createDaemon(config, overrides = {}) {
       server.once('error', reject);
       server.listen(deps.port, resolve);
     });
+    // Accepting a connection can fail too, for example with EMFILE. That must not end the daemon.
+    server.on('error', () => deps.log('server_error'));
     const ecdh = createECDH('prime256v1');
     let seal;
     try {
@@ -702,6 +791,7 @@ export function createDaemon(config, overrides = {}) {
 if (import.meta.main) {
   const config = readConfig(process.env);
   delete process.env.BOOT_TOKEN;
+  delete process.env.REPLAY_STATE;
   const daemon = createDaemon(config);
   process.on('SIGTERM', daemon.stop);
   process.on('SIGINT', daemon.stop);

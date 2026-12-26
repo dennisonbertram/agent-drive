@@ -11,11 +11,18 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::Duration,
 };
 
 const MAX_REQUEST_BYTES: u64 = 4096;
+const MAX_CLIENTS: usize = 8;
+/// How long a client may take to send a request or to accept a reply.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,8 +115,27 @@ pub fn bind_status_socket(path: &Path) -> io::Result<(UnixListener, StatusSocket
     Ok((listener, file))
 }
 
+/// One of the `MAX_CLIENTS` places, given back on drop.
+struct ClientSlot(Arc<AtomicUsize>);
+impl ClientSlot {
+    fn claim(active: &Arc<AtomicUsize>) -> Option<Self> {
+        active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_CLIENTS).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self(active.clone()))
+    }
+}
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Answer clients in the background for the rest of the process. Each client
 /// has its own thread, so `status` still answers while a `flush` is waiting.
+/// Clients beyond `MAX_CLIENTS` get an error and are disconnected.
 pub fn serve_status<R, W>(listener: UnixListener, fs: DriveFs<R, W>) -> io::Result<()>
 where
     R: BufRead + Send + 'static,
@@ -118,15 +144,31 @@ where
     thread::Builder::new()
         .name("agent-drive-status".into())
         .spawn(move || {
+            let active = Arc::new(AtomicUsize::new(0));
             for stream in listener.incoming() {
-                let client = stream.and_then(|stream| {
+                let client = stream.and_then(|mut stream| {
+                    stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
+                    stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
+                    let Some(slot) = ClientSlot::claim(&active) else {
+                        // The client may be gone already; that is not an error here.
+                        let _ = send_reply(
+                            &mut stream,
+                            &Reply::Error {
+                                ok: false,
+                                error: "too many clients",
+                            },
+                        );
+                        return Ok(());
+                    };
                     let fs = fs.clone();
                     thread::Builder::new()
                         .name("agent-drive-status-client".into())
                         .spawn(move || {
+                            let _slot = slot;
                             // A client that disconnects needs no answer.
                             let _ = serve_client(stream, &fs);
                         })
+                        .map(drop)
                 });
                 if let Err(error) = client {
                     eprintln!("agent-drive-mount: status socket: {error}");
@@ -136,6 +178,12 @@ where
             }
         })?;
     Ok(())
+}
+
+fn send_reply(stream: &mut UnixStream, reply: &Reply) -> io::Result<()> {
+    let mut line = serde_json::to_vec(reply)?;
+    line.push(b'\n');
+    stream.write_all(&line)
 }
 
 fn serve_client<R: BufRead + Send, W: Write + Send>(
@@ -162,9 +210,7 @@ fn serve_client<R: BufRead + Send, W: Write + Send>(
                 error: "incomplete or oversized request",
             }
         };
-        let mut reply = serde_json::to_vec(&reply)?;
-        reply.push(b'\n');
-        stream.write_all(&reply)?;
+        send_reply(&mut stream, &reply)?;
         if !complete {
             return Ok(());
         }
@@ -227,6 +273,38 @@ mod tests {
 
         drop(file);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn socket_refuses_clients_beyond_the_limit_until_one_leaves() {
+        let dir = socket_dir();
+        let path = dir.path().join("status.sock");
+        let (listener, _file) = bind_status_socket(&path).unwrap();
+        let bridge = Bridge::new(io::Cursor::new(Vec::new()), Vec::new());
+        serve_status(listener, DriveFs::new(bridge, 1000, 1000)).unwrap();
+        let connect = || {
+            let mut client = UnixStream::connect(&path).unwrap();
+            client.set_read_timeout(Some(CLIENT_TIMEOUT)).unwrap();
+            // A refused client may be disconnected before it has sent anything.
+            let _ = client.write_all(b"{\"cmd\":\"status\"}\n");
+            let mut line = String::new();
+            BufReader::new(client.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            (client, serde_json::from_str::<Value>(&line).unwrap())
+        };
+        let mut clients: Vec<_> = (0..MAX_CLIENTS).map(|_| connect()).collect();
+        assert!(clients.iter().all(|(_, reply)| reply["ok"] == true));
+        let (_, refused) = connect();
+        assert_eq!(refused, json!({"ok": false, "error": "too many clients"}));
+
+        clients.pop();
+        // The server notices the disconnect a moment later.
+        let admitted = (0..100).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            connect().1["ok"] == true
+        });
+        assert!(admitted);
     }
 
     #[test]

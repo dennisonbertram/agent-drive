@@ -1,14 +1,17 @@
 import { spawn } from 'node:child_process';
 import { createECDH, randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sealDriveKey } from '../../../packages/agent-drive/src/seal';
 import {
   agentEnvironment,
+  capConflicts,
   createDaemon,
   mountEnvironment,
   readConfig,
+  replayStateMatches,
   unsealDriveKey,
 } from './ad-sandboxd.mjs';
 
@@ -20,6 +23,7 @@ const config = {
   apiOrigin: 'https://agentdrive.xyz',
   idleTimeoutMs: 60_000,
 };
+const state = 'r'.repeat(43);
 const healthy = { mountHealth: 'mounted', pendingUploads: 0, conflicts: [] as string[] };
 
 /** Stands in for the `agent-drive mount` process. */
@@ -44,16 +48,26 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
+/** The production version also switches to the agent user, which needs root. */
+const spawnShell = ({ command }: { command: string }) =>
+  spawn('/bin/sh', ['-c', command], {
+    env: agentEnvironment(),
+    stdio: ['pipe', 'pipe', 'pipe', 'ignore'],
+    detached: true,
+  });
+
 /** Runs a daemon against a control plane that seals `driveKey`, unless `seal` changes the reply. */
 function start({
   seal = (reply: Record<string, unknown>): unknown => reply,
   heartbeatStatus = 200,
   idleTimeoutMs = config.idleTimeoutMs,
+  replayState,
   overrides = {},
 }: {
   seal?: (reply: Record<string, unknown>) => unknown;
   heartbeatStatus?: number;
   idleTimeoutMs?: number;
+  replayState?: string;
   overrides?: Record<string, unknown>;
 } = {}) {
   const calls: Call[] = [];
@@ -85,19 +99,13 @@ function start({
     return healthy;
   });
   const daemon = createDaemon(
-    { ...config, idleTimeoutMs },
+    { ...config, idleTimeoutMs, replayState },
     {
       fetch,
       spawnMount,
       requestStatus,
       endAgentProcesses: async () => void steps.push('end agent processes'),
-      // The production version also switches to the agent user, which needs root.
-      spawnAgent: ({ command }: { command: string }) =>
-        spawn('/bin/sh', ['-c', command], {
-          env: agentEnvironment(),
-          stdio: ['pipe', 'pipe', 'pipe', 'ignore'],
-          detached: true,
-        }),
+      spawnAgent: spawnShell,
       port: 0,
       pollMs: 5,
       heartbeatMs: 10,
@@ -201,9 +209,12 @@ describe('environments', () => {
       IDLE_TIMEOUT_SEC: '300',
     };
     expect(readConfig(env)).toEqual({ ...config, idleTimeoutMs: 300_000 });
+    expect(readConfig({ ...env, REPLAY_STATE: state })).toMatchObject({ replayState: state });
     for (const bad of [
       { SANDBOX_ID: '../x' },
       { BOOT_TOKEN: '' },
+      { REPLAY_STATE: '' },
+      { REPLAY_STATE: 'short' },
       { API_ORIGIN: 'http://agentdrive.xyz' },
       { IDLE_TIMEOUT_SEC: '10' },
       { IDLE_TIMEOUT_SEC: 'soon' },
@@ -297,6 +308,37 @@ describe('stopping', () => {
     });
   });
 
+  it.each([
+    ['throws', 0, 1, async () => Promise.reject(new Error('no reply'))],
+    ['times out with uploads left', 3, 3, async () => ({ ...healthy, pendingUploads: 3 })],
+    [
+      'loses the mount before it replies',
+      0,
+      1,
+      async (mount: FakeMount) => {
+        mount.exit(1);
+        throw new Error('The status socket closed without a reply.');
+      },
+    ],
+  ])('reports flush_failed when the flush %s', async (_label, before, reported, flush) => {
+    const target: { mount?: FakeMount } = {};
+    const run = start({
+      idleTimeoutMs: 300,
+      overrides: {
+        flushTimeoutMs: 50,
+        requestStatus: async (cmd: string) =>
+          cmd === 'flush' ? flush(target.mount!) : { ...healthy, pendingUploads: before },
+      },
+    });
+    target.mount = run.mount;
+    expect(await run.exitCode).toBe(1);
+    expect(run.calls.some(({ path }) => path === 'idle-stopped')).toBe(false);
+    expect(run.calls.at(-1)).toMatchObject({
+      path: 'heartbeat',
+      body: { mountHealth: 'unmounted', pendingUploads: reported, errorCode: 'flush_failed' },
+    });
+  });
+
   it('does not count time with an open session as idle', async () => {
     const run = start({ idleTimeoutMs: 500 });
     await run.ready();
@@ -311,7 +353,109 @@ describe('stopping', () => {
   });
 });
 
+describe('replay state', () => {
+  /** Asks for an upgrade and returns the status. */
+  const upgrade = (url: string, source?: string) =>
+    new Promise<number>((resolve, reject) => {
+      const req = request(url, {
+        headers: {
+          connection: 'Upgrade',
+          upgrade: 'websocket',
+          'sec-websocket-version': '13',
+          'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+          ...(source === undefined ? {} : { 'fly-replay-src': source }),
+        },
+      });
+      req.on('response', (response) => {
+        response.resume();
+        resolve(response.statusCode!);
+      });
+      req.on('upgrade', (response, socket) => {
+        socket.destroy();
+        resolve(response.statusCode!);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+
+  it('accepts only connections that carry the state from the router', async () => {
+    const run = start({ replayState: state });
+    await run.ready();
+    for (const source of [undefined, '', 'instance=m1;region=iad', `state=${'x'.repeat(43)}`])
+      expect(await upgrade(run.url('http'), source), String(source)).toBe(403);
+    expect(await upgrade(run.url('http'), `instance=m1;region=iad;t=1;state=${state}`)).toBe(101);
+  });
+
+  it('refuses a partial, longer, renamed or repeated state', () => {
+    expect(replayStateMatches(`state=${state}`, state)).toBe(true);
+    for (const bad of [
+      state,
+      `state=${state.slice(1)}`,
+      `state=${state}x`,
+      `xstate=${state}`,
+      `state=guess;state=${state}`,
+      `state=guess, state=${state}`,
+    ])
+      expect(replayStateMatches(bad, state), bad).toBe(false);
+  });
+});
+
+describe('capConflicts', () => {
+  const size = (paths: string[]) => paths.reduce((sum, path) => sum + Buffer.byteLength(path), 0);
+
+  it('keeps short lists and limits the number and the UTF-8 size', () => {
+    expect(capConflicts(['/a', '/b'])).toEqual(['/a', '/b']);
+    expect(capConflicts([])).toEqual([]);
+    expect(capConflicts(Array.from({ length: 5000 }, (_, i) => `/${i}`))).toHaveLength(100);
+    const wide = capConflicts(Array.from({ length: 100 }, () => '\u00e9'.repeat(500)));
+    expect(wide).toHaveLength(16);
+    expect(size(wide)).toBeLessThanOrEqual(16 * 1024);
+  });
+
+  it('still reports a conflict whose path alone is too long', () => {
+    const kept = capConflicts(['\u{1f600}'.repeat(10_000)]);
+    expect(kept).toHaveLength(1);
+    expect(size(kept)).toBeLessThanOrEqual(1024);
+  });
+
+  it('is applied to heartbeats and to the final report', async () => {
+    const conflicts = Array.from({ length: 5000 }, (_, i) => `/drive/conflict-${i}.md`);
+    const run = start({
+      idleTimeoutMs: 300,
+      overrides: { requestStatus: async () => ({ ...healthy, conflicts }) },
+    });
+    expect(await run.exitCode).toBe(0);
+    const reports = run.calls.filter(({ path }) => path === 'heartbeat' || path === 'idle-stopped');
+    expect(reports.at(-1)!.path).toBe('idle-stopped');
+    expect(reports.length).toBeGreaterThan(1);
+    for (const { body } of reports) expect(body!.conflicts).toEqual(conflicts.slice(0, 100));
+  });
+});
+
 describe('WebSocket sessions', () => {
+  it.each([
+    ['without stdio', () => new EventEmitter()],
+    ['with empty streams', () => Object.assign(new EventEmitter(), { stdio: [], stdout: null })],
+  ])('survives EMFILE, when spawn returns a child %s and fails later', async (_label, child) => {
+    const run = start({
+      overrides: {
+        spawnAgent: () => {
+          const failed = child();
+          process.nextTick(() => failed.emit('error', new Error('spawn EMFILE')));
+          return failed;
+        },
+      },
+    });
+    await run.ready();
+    expect(run.daemon.server.maxConnections).toBe(32);
+    for (const message of [exec('id'), JSON.stringify({ type: 'exec' })]) {
+      const result = await converse(run.url('ws'), [message]);
+      expect(result.code).toBe(1011);
+      expect(result.control).toContainEqual({ type: 'error', code: 'exec_failed' });
+    }
+    expect((await globalThis.fetch(run.url('http'))).status).toBe(200);
+  });
+
   it('streams output and returns the exit code', async () => {
     const run = start();
     await run.ready();
@@ -376,6 +520,89 @@ describe('WebSocket sessions', () => {
     ]);
     expect(result.output).toContain('started');
     expect(Date.now() - startedAt).toBeLessThan(4000);
+    // The shell itself ended with 0, but the command as a whole did not finish.
+    expect(result.control).toEqual([{ type: 'exit', code: null, signal: 'SIGKILL' }]);
     expect(result.code).toBe(1000);
+  });
+
+  it('ends a background child when the client disconnects after the shell has ended', async () => {
+    let shell: ReturnType<typeof spawnShell> | undefined;
+    const run = start({
+      overrides: { spawnAgent: (options: { command: string }) => (shell = spawnShell(options)) },
+    });
+    await run.ready();
+    const socket = new WebSocket(run.url('ws'));
+    socket.binaryType = 'arraybuffer';
+    let output = '';
+    socket.onopen = () => socket.send(exec('sleep 30 & echo $!'));
+    socket.onmessage = ({ data }) => {
+      if (typeof data !== 'string') output += Buffer.from(data as ArrayBuffer).toString();
+    };
+    await vi.waitFor(() => {
+      expect(output).toMatch(/^\d+\n$/u);
+      expect(shell!.exitCode).toBe(0);
+    });
+    const alive = () => {
+      try {
+        return process.kill(Number(output), 0);
+      } catch {
+        return false;
+      }
+    };
+    expect(alive()).toBe(true);
+    socket.close();
+    await vi.waitFor(() => expect(alive()).toBe(false), 5000);
+  });
+
+  it('shares one flush between clients', async () => {
+    const flushing = Promise.withResolvers<typeof healthy>();
+    const requestStatus = vi.fn(async (cmd: string) =>
+      cmd === 'flush' ? flushing.promise : healthy,
+    );
+    const run = start({ overrides: { requestStatus } });
+    await run.ready();
+    const flush = JSON.stringify({ type: 'flush' });
+    const messages = [flush, flush, flush, exec('echo ready; cat'), new Uint8Array(0)];
+    const sessions = [converse(run.url('ws'), messages), converse(run.url('ws'), messages)];
+    await vi.waitFor(() => expect(requestStatus).toHaveBeenCalledWith('flush', 60_000));
+    // Later than every flush message, because each connection handles its messages in order.
+    for (const { control } of await Promise.all(sessions))
+      expect(control).toEqual([{ type: 'exit', code: 0, signal: null }]);
+    expect(requestStatus.mock.calls.filter(([cmd]) => cmd === 'flush')).toHaveLength(1);
+    flushing.resolve(healthy);
+  });
+
+  it('accepts 256 fragments in a message and closes with 1009 on one more', async () => {
+    const run = start();
+    await run.ready();
+    /** A masked client frame; the mask is zero, so the data stays readable. */
+    const frame = (first: number, data = '') =>
+      Buffer.concat([Buffer.from([first, 0x80 | data.length, 0, 0, 0, 0]), Buffer.from(data)]);
+    const exchange = (frames: Buffer[]) =>
+      new Promise<Buffer>((resolve, reject) => {
+        const req = request(run.url('http'), {
+          headers: {
+            connection: 'Upgrade',
+            upgrade: 'websocket',
+            'sec-websocket-version': '13',
+            'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+          },
+        });
+        req.on('upgrade', (_response, socket, head) => {
+          const received = [head];
+          socket.on('data', (chunk) => received.push(chunk));
+          socket.on('error', reject);
+          socket.on('close', () => resolve(Buffer.concat(received)));
+          socket.write(Buffer.concat(frames));
+        });
+        req.on('error', reject);
+        req.end();
+      });
+    const closed = (code: number) => Buffer.from([0x88, 2, code >> 8, code & 0xff]);
+    const empty = (count: number) => Array.from({ length: count }, () => frame(0x00));
+    // { type: 'exit' } asks for a normal close, so 1000 shows that the message arrived whole.
+    const accepted = [frame(0x01, '{"type":'), ...empty(254), frame(0x80, '"exit"}')];
+    expect(await exchange(accepted)).toEqual(closed(1000));
+    expect(await exchange([frame(0x01), ...empty(256)])).toEqual(closed(1009));
   });
 });

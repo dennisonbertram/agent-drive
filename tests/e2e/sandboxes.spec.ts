@@ -144,6 +144,16 @@ async function fakeSandboxes(page: Page, items: Sandbox[], drive: { id: string; 
       if (!item) return reply(404, { error: { code: 'not_found', message: 'Sandbox not found.' } });
       if (method === 'DELETE') {
         seen.deletes.push(url.search);
+        if (url.search !== '?force=true' && (item.pendingUploads || item.conflicts.length))
+          return reply(409, {
+            error: {
+              code: 'conflict',
+              message: 'The sandbox has files that are not saved to the drive yet.',
+              detail: 'unsaved_uploads',
+              pendingUploads: item.pendingUploads,
+              conflicts: item.conflicts,
+            },
+          });
         items.splice(items.indexOf(item), 1);
         return reply(200, { deleted: true });
       }
@@ -377,21 +387,26 @@ test('sandboxes: the list shows trouble, and delete protects unsaved work', asyn
     await expect(page).toHaveURL(new RegExp(`/console/sandboxes/${brokenId}$`));
     await expect(page.getByTestId('sandbox-alert')).toHaveCount(2);
 
-    // Unsaved work: only an explicit force goes through, and Escape backs out.
+    // Unsaved work: force is offered only after the server refused a plain delete, and Escape
+    // backs out.
     const opener = page.getByRole('button', { name: 'Delete', exact: true });
     await opener.click();
     const dialog = page.getByRole('dialog', { name: 'Delete broken-box?' });
+    await expect(dialog.getByRole('button', { name: 'Force delete anyway' })).toHaveCount(0);
+    await dialog.getByRole('button', { name: 'Delete sandbox' }).click();
     await expect(dialog).toContainText('2 pending uploads and 1 conflict');
     await expect(dialog).toContainText('/sandboxes/broken-box/report.md');
     await expect(dialog.getByRole('button', { name: 'Delete sandbox' })).toHaveCount(0);
     await page.keyboard.press('Escape');
     await expect(dialog).toHaveCount(0);
     await expect(opener).toBeFocused();
-    expect(api.deletes).toHaveLength(1);
+    expect(api.deletes).toEqual(['', '']);
+    // Reopening starts over: what the page remembers never forces a delete.
     await opener.click();
+    await dialog.getByRole('button', { name: 'Delete sandbox' }).click();
     await dialog.getByRole('button', { name: 'Force delete anyway' }).click();
     await expect(page).toHaveURL(/\/console\/sandboxes$/);
-    expect(api.deletes).toEqual(['', '?force=true']);
+    expect(api.deletes).toEqual(['', '', '', '?force=true']);
     await expect(page.getByRole('heading', { name: /its own machine/ })).toBeVisible();
   });
 });

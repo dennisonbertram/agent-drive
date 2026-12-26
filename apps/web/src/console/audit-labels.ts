@@ -36,6 +36,8 @@ const LABELS: Record<string, string> = {
   'sandbox.stop': 'Stopped a sandbox',
   'sandbox.wake': 'Woke a sandbox',
   'sandbox.revoke': 'Revoked a sandbox',
+  'sandbox.unattended.enable': 'Turned on unattended wake for a sandbox',
+  'sandbox.unattended.disable': 'Turned off unattended wake for a sandbox',
   'sandbox.delete': 'Deleted a sandbox',
   'keys.list': 'Listed API keys',
   'keys.create': 'Created an API key',

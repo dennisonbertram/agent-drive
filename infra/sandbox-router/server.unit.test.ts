@@ -2,8 +2,12 @@ import { createHash } from 'node:crypto';
 import { createServer, request, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { signSandboxTicket, type SandboxTicket } from '../../apps/web/src/sandboxes/ticket';
-import { createRouter, verifyTicket } from './server.mjs';
+import {
+  deriveReplayState as controlPlaneState,
+  signSandboxTicket,
+  type SandboxTicket,
+} from '../../apps/web/src/sandboxes/ticket';
+import { createRouter, deriveReplayState, verifyTicket } from './server.mjs';
 
 const secret = 's'.repeat(32);
 const sandboxId = '11111111-1111-4111-8111-111111111111';
@@ -34,7 +38,12 @@ async function listen(server: Server) {
 }
 
 /** Sends an upgrade request and returns the plain HTTP answer. */
-function upgrade(port: number, protocol?: string, path = '/ws') {
+function upgrade(
+  port: number,
+  protocol?: string,
+  path = '/ws',
+  extra: Record<string, string> = {},
+) {
   return new Promise<IncomingMessage>((resolve, reject) => {
     const req = request({
       port,
@@ -45,6 +54,7 @@ function upgrade(port: number, protocol?: string, path = '/ws') {
         upgrade: 'websocket',
         'sec-websocket-version': '13',
         'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        ...extra,
         ...(protocol === undefined ? {} : { 'sec-websocket-protocol': protocol }),
       },
     });
@@ -102,7 +112,31 @@ describe('router', () => {
   it('replays a valid ticket to exactly that machine', async () => {
     const port = await listen(createRouter({ secret }));
     const response = await upgrade(port, `ad-ticket.${sign()}`);
-    expect(response.headers['fly-replay']).toBe(`app=ad-sbx-${sandboxId};instance=148e21ea7e4089`);
+    expect(response.headers['fly-replay']).toBe(
+      `app=ad-sbx-${sandboxId};instance=148e21ea7e4089;state=${deriveReplayState(sandboxId, secret)}`,
+    );
+  });
+
+  it('derives the state the control plane gave the machine, different for each sandbox', () => {
+    const state = deriveReplayState(sandboxId, secret);
+    expect(state).toMatch(/^[\w-]{43}$/u);
+    expect(controlPlaneState(sandboxId, secret)).toBe(state);
+    expect(deriveReplayState('22222222-2222-4222-8222-222222222222', secret)).not.toBe(state);
+    expect(deriveReplayState(sandboxId, 'x'.repeat(32))).not.toBe(state);
+  });
+
+  it('sends a direct target its own state in place of one from the client', async () => {
+    const seen: string[][] = [];
+    const daemon = createServer();
+    daemon.on('upgrade', (req: IncomingMessage, socket: Socket) => {
+      seen.push(req.rawHeaders.filter((_, i, all) => /^fly-replay-src$/iu.test(all[i - 1] ?? '')));
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    });
+    const target = await listen(daemon);
+    const port = await listen(createRouter({ secret, directTarget: `127.0.0.1:${target}` }));
+    const forged = { 'Fly-Replay-Src': 'state=forged' };
+    expect((await upgrade(port, `ad-ticket.${sign()}`, '/ws', forged)).statusCode).toBe(403);
+    expect(seen).toEqual([[`state=${deriveReplayState(sandboxId, secret)}`]]);
   });
 
   it('answers without a replay when the ticket or path is wrong', async () => {
