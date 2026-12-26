@@ -109,7 +109,7 @@ Cloud Sandboxes:
   sandbox wake NAME [--json]            Start a stopped sandbox and unlock its drive
   sandbox unattended NAME on|off [--json]
                                         Let the sandbox wake with no client online, or delete its stored drive key
-  sandbox stop NAME [--json]            Finish uploads and stop; /workspace is not kept
+  sandbox stop NAME [--json]            Finish uploads and stop; /workspace is not saved to the drive
   sandbox revoke NAME [--json]          End the sandbox's drive access at once and stop it
   sandbox rm NAME [--force] [--json]    Delete a sandbox; its drive is kept
 
@@ -1277,7 +1277,8 @@ Run cloud Linux machines with your encrypted drive mounted at /drive. Needs a De
 and an API key with the delegate or manage scope.
 
   /drive       Your encrypted drive. Files persist and appear in the console and on other machines.
-  /workspace   Fast local disk for clones, installs and builds. It is lost when the sandbox stops.
+  /workspace   Fast local disk for clones, installs and builds. It is not synced or backed up to the
+               drive, and it is deleted with the sandbox.
 
 Subcommands:
   create NAME   Start a sandbox and unlock its drive
@@ -1389,7 +1390,8 @@ Revoking or deleting the sandbox also deletes the stored key.
     'sandbox stop',
     `Usage: agent-drive sandbox stop NAME [--json] [--api URL]
 
-Finish uploading files in /drive and stop the sandbox. /workspace and running programs are not kept.
+Finish uploading files in /drive and stop the sandbox. Running programs end. /workspace stays on the
+sandbox's local disk; it is not saved to the drive and is deleted with the sandbox.
 `,
   ],
   [

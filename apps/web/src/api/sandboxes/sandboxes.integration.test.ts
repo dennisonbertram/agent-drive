@@ -247,12 +247,16 @@ describe('create', () => {
     expect((await mkdir(apiKey, '/sandboxes/pr-bot/out')).ok).toBe(true);
     expect((await mkdir(apiKey, '/other')).status).toBe(403);
 
-    // The boot token ended with the handoff, and no secret is stored or given to the machine.
+    // The boot token ended with the first heartbeat, and no secret is stored or given to the machine.
     expect((await daemon(sandbox.id, 'POST', 'heartbeat', bootToken, report())).status).toBe(401);
-    expect((await daemon(sandbox.id, 'GET', 'seal', daemonToken)).status).toBe(409);
+    expect((await daemon(sandbox.id, 'GET', 'seal', daemonToken)).status).toBe(401);
     const stored = JSON.stringify([await row(sandbox.id), machine(sandbox.id)]);
     for (const secret of [driveSecret, apiKey, daemonToken]) expect(stored).not.toContain(secret);
-    expect((await row(sandbox.id))!.boot_token_hash).toBe(hash(daemonToken));
+    expect(await row(sandbox.id)).toMatchObject({
+      boot_token_hash: null,
+      pending_seal_json: null,
+      daemon_token_hash: hash(daemonToken),
+    });
   });
 
   it('refuses a write folder where a file is', async () => {
@@ -404,6 +408,29 @@ describe('create', () => {
     expect(fly.machines.size).toBe(5);
   });
 
+  it('limits how many sandboxes an account keeps, stopped ones included', async () => {
+    const owner = await fixture();
+    const { id } = await create(owner, 'first');
+    await pool.query(
+      `INSERT INTO sandboxes (account_id, agent_id, machine_id, api_key_id, name, image, status)
+       SELECT account_id, agent_id, machine_id, api_key_id, 'kept-' || n, image, 'stopped'
+         FROM sandboxes, generate_series(1, 49) AS n WHERE id = $1`,
+      [id],
+    );
+    const send = () =>
+      api(owner.key, 'POST', 'sandboxes', { name: 'one-more', driveId: owner.driveId });
+    const refused = await expectStatus(await send(), 429);
+    expect(refused.error).toMatchObject({
+      code: 'rate_limited',
+      detail: 'sandbox_limit_exceeded',
+    });
+    await pool.query(
+      `UPDATE sandboxes SET status = 'deleting' WHERE account_id = $1 AND name = 'kept-1'`,
+      [owner.accountId],
+    );
+    await expectStatus(await send(), 201);
+  });
+
   it('returns the first sandbox when a create is repeated', async () => {
     const owner = await fixture();
     const send = (name: string, extra: Json = {}) =>
@@ -434,6 +461,14 @@ describe('create', () => {
       await api(delegate, 'POST', 'sandboxes', { ...body, ttlSec: 300 }),
       201,
     );
+    const headless = {
+      name: 'headless',
+      driveId: owner.driveId,
+      ttlSec: 300,
+      keyMode: 'unattended_bundle',
+      unattendedDriveKey: driveSecret,
+    };
+    expect((await api(delegate, 'POST', 'sandboxes', headless)).status).toBe(403);
     const owned = await create(owner, 'owned');
     expect((await api(stranger, 'GET', `sandboxes/${sandbox.id}`)).status).toBe(404);
     expect((await api(delegate, 'DELETE', `sandboxes/${owned.id}?force=true`)).status).toBe(403);
@@ -468,6 +503,81 @@ describe('running', () => {
     });
   });
 
+  it('hands the seal over again after a lost reply, until the first heartbeat', async () => {
+    const owner = await fixture();
+    const { id } = await create(owner, 'retry');
+    const { bootToken } = machine(id)!.spec;
+    const { privateKey, publicKey } = await generateDeviceKeyPair();
+    const body = { bootPublicKey: publicKey };
+    await expectStatus(await daemon(id, 'POST', 'boot', bootToken, body), 204);
+    await expectStatus(
+      await api(
+        owner.key,
+        'POST',
+        `sandboxes/${id}/seal`,
+        await sealDriveKey(publicKey, owner.driveId, driveSecret),
+      ),
+      202,
+    );
+    const lost = await expectStatus(await daemon(id, 'GET', 'seal', bootToken), 200);
+    const handed = await expectStatus(await daemon(id, 'GET', 'seal', bootToken), 200);
+    expect(handed.sealedDriveKey).toEqual(lost.sealedDriveKey);
+    expect(await unsealDriveKey(privateKey, owner.driveId, handed.sealedDriveKey)).toBe(
+      driveSecret,
+    );
+    // Only the newest credentials work, and the boot can no longer change its key pair.
+    expect((await api(lost.apiKey, 'GET', 'whoami')).status).toBe(401);
+    expect((await api(handed.apiKey, 'GET', 'whoami')).status).toBe(200);
+    expect((await daemon(id, 'POST', 'heartbeat', lost.daemonToken, report())).status).toBe(401);
+    expect((await daemon(id, 'POST', 'boot', bootToken, body)).status).toBe(409);
+    // The boot token cannot report the drive as ready.
+    await expectStatus(await daemon(id, 'POST', 'heartbeat', bootToken, report()), 204);
+    expect(await row(id)).toMatchObject({ status: 'starting', boot_token_hash: hash(bootToken) });
+
+    await expectStatus(await daemon(id, 'POST', 'heartbeat', handed.daemonToken, report()), 204);
+    expect(await row(id)).toMatchObject({
+      status: 'running',
+      boot_token_hash: null,
+      pending_seal_json: null,
+      daemon_token_hash: hash(handed.daemonToken),
+    });
+    expect((await daemon(id, 'GET', 'seal', bootToken)).status).toBe(401);
+    await expectStatus(await daemon(id, 'POST', 'heartbeat', handed.daemonToken, report()), 204);
+  });
+
+  it('keeps a wake whose start reply was lost after the seal was fetched', async () => {
+    const owner = await fixture();
+    const { id } = await create(owner, 'late-reply');
+    const { daemonToken } = await boot(owner, id);
+    const stopped = { pendingUploads: 0, conflicts: [] };
+    await expectStatus(await daemon(id, 'POST', 'idle-stopped', daemonToken, stopped), 204);
+    vi.spyOn(fly, 'start').mockImplementationOnce(async (_ref, options) => {
+      const bootToken = options!.bootToken!;
+      const { publicKey } = await generateDeviceKeyPair();
+      const body = { bootPublicKey: publicKey };
+      await expectStatus(await daemon(id, 'POST', 'boot', bootToken, body), 204);
+      const seal = await sealDriveKey(publicKey, owner.driveId, driveSecret);
+      await expectStatus(await api(owner.key, 'POST', `sandboxes/${id}/seal`, seal), 202);
+      await expectStatus(await daemon(id, 'GET', 'seal', bootToken), 200);
+      throw new Error('The reply was lost.');
+    });
+    await expectStatus(await api(owner.key, 'POST', `sandboxes/${id}/wake`), 202);
+    expect(await row(id)).toMatchObject({ status: 'starting' });
+  });
+
+  it('keeps the hours paid for this month after a downgrade', async () => {
+    const owner = await fixture('team');
+    const seen = async () =>
+      (await expectStatus(await api(owner.key, 'GET', 'sandboxes'), 200)).usage;
+    // Before anything has written this month's snapshot, the current plan counts.
+    expect(await seen()).toMatchObject({ hoursLimit: 1000, maxConcurrent: 25 });
+    await billingSummary(owner.accountId);
+    await pool.query(`UPDATE billing_accounts SET plan = 'developer' WHERE account_id = $1`, [
+      owner.accountId,
+    ]);
+    expect(await seen()).toMatchObject({ hoursLimit: 1000, maxConcurrent: 5 });
+  });
+
   it('flushes before it stops, and wakes with new keys (TEST-007)', async () => {
     const owner = await fixture();
     const { id } = await create(owner, 'sleeper');
@@ -479,7 +589,11 @@ describe('running', () => {
     expect(await row(id)).toMatchObject({ status: 'stopping', pending_uploads: 1 });
     const stopped = { pendingUploads: 0, conflicts: [] };
     await expectStatus(await daemon(id, 'POST', 'idle-stopped', first.daemonToken, stopped), 204);
-    expect(await row(id)).toMatchObject({ status: 'stopped', boot_token_hash: null });
+    expect(await row(id)).toMatchObject({
+      status: 'stopped',
+      boot_token_hash: null,
+      daemon_token_hash: null,
+    });
     expect(
       (await pool.query('SELECT ended_at FROM sandbox_usage_events WHERE sandbox_id = $1', [id]))
         .rows,
@@ -763,6 +877,39 @@ describe('ending access', () => {
       expect(await row(id)).toMatchObject({ status: 'revoked', error_code: null });
       expect(machine(id)!.state).toBe('stopped');
     }
+  });
+
+  it('revokes what a delegate created with its agent or its key', async () => {
+    const owner = await fixture();
+    const scopes = ['read', 'write', 'delete', 'delegate'];
+    const kept = await create(owner, 'kept');
+    for (const how of ['agent', 'key']) {
+      const delegate = await insertKey(owner.accountId, scopes, [owner.driveId]);
+      const { rows } = await pool.query<{ id: string; agent_id: string }>(
+        'SELECT id, agent_id FROM api_keys WHERE token_hash = $1',
+        [hash(delegate)],
+      );
+      const { id: keyId, agent_id: agentId } = rows[0]!;
+      const { sandbox } = await expectStatus(
+        await api(delegate, 'POST', 'sandboxes', {
+          name: `by-${how}`,
+          driveId: owner.driveId,
+          ttlSec: 300,
+        }),
+        201,
+      );
+      const { apiKey } = await boot(owner, sandbox.id);
+      await expectStatus(
+        how === 'agent'
+          ? await consoleApi(owner.userId, 'POST', `agents/${agentId}/revoke`, {})
+          : await api(owner.key, 'DELETE', `keys/${keyId}`),
+        200,
+      );
+      expect(await row(sandbox.id)).toMatchObject({ status: 'revoked', error_code: null });
+      expect(machine(sandbox.id)!.state).toBe('stopped');
+      expect((await api(apiKey, 'GET', 'whoami')).status).toBe(401);
+    }
+    expect((await row(kept.id))!.status).toBe('starting');
   });
 
   it('will not delete unsaved files unless forced, and keeps the drive (TEST-011)', async () => {

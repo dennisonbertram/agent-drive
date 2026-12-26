@@ -179,11 +179,12 @@ All take `--drive ID` (and optional `--api URL` / `--key-file PATH`) unless note
 heavy work away from this machine, or work that must continue after this session. It needs a paid
 plan and a key with the `delegate` or `manage` scope.
 
-- `/workspace` is fast, ephemeral local disk. Clone, install and build there; commands start there.
-  It is lost when the sandbox stops, which also happens after 30 idle minutes.
+- `/workspace` is fast local sandbox disk. Clone, install and build there; commands start there. It
+  is not synced or backed up to the encrypted drive, and it is deleted with the sandbox. Running
+  programs end when the sandbox stops, which also happens after 30 idle minutes.
 - `/drive` is the encrypted drive and persists. Copy every result worth keeping there before you
-  stop. By default the sandbox can write only under `/drive/sandboxes/<name>`. Do not run `git` or
-  `npm install` inside `/drive`; it is slower and cannot rename folders.
+  delete the sandbox. By default the sandbox can write only under `/drive/sandboxes/<name>`. Do not
+  run `git` or `npm install` inside `/drive`; it is slower and cannot rename folders.
 
 ```sh
 agent-drive sandbox create pr-bot --ttl 2h --json

@@ -3,6 +3,7 @@ import { createECDH, randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { request } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { PassThrough, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sealDriveKey } from '../../../packages/agent-drive/src/seal';
 import {
@@ -196,8 +197,13 @@ describe('environments', () => {
   it('gives the mount its keys but not the boot token', () => {
     vi.stubEnv('BOOT_TOKEN', 'LEAK');
     cleanups.push(() => vi.unstubAllEnvs());
-    const env = mountEnvironment({ driveKey, apiKey: 'api-key', apiOrigin: config.apiOrigin });
-    expect(env).toMatchObject({ AGENT_DRIVE_KEY: driveKey, AGENT_DRIVE_API_KEY: 'api-key' });
+    const { apiOrigin, sandboxId } = config;
+    const env = mountEnvironment({ driveKey, apiKey: 'api-key', apiOrigin, sandboxId });
+    expect(env).toMatchObject({
+      AGENT_DRIVE_KEY: driveKey,
+      AGENT_DRIVE_API_KEY: 'api-key',
+      AGENT_DRIVE_WRITEBACK_NAMESPACE: sandboxId,
+    });
     expect(JSON.stringify(env)).not.toContain('LEAK');
   });
 
@@ -232,6 +238,7 @@ describe('boot', () => {
       driveKey,
       apiKey: 'api-key',
       apiOrigin: config.apiOrigin,
+      sandboxId: config.sandboxId,
     });
     await vi.waitFor(() =>
       expect(run.calls).toContainEqual({
@@ -488,6 +495,73 @@ describe('WebSocket sessions', () => {
     await run.ready();
     const result = await converse(run.url('ws'), [exec('sleep 30', { timeoutSec: 1 })]);
     expect(result.control).toEqual([{ type: 'exit', code: null, signal: 'SIGKILL' }]);
+  });
+
+  /** Like `spawnShell`, with the resize pipe that a terminal needs. */
+  const spawnTerminal = ({ command = 'sleep 1.5; echo shell' }: { command?: string }) =>
+    spawn('/bin/sh', ['-c', command], {
+      env: agentEnvironment(),
+      stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+      detached: true,
+    });
+
+  it('limits a command on a terminal, but not an interactive shell', async () => {
+    const run = start({ overrides: { spawnAgent: spawnTerminal } });
+    await run.ready();
+    const [command, shell] = await Promise.all([
+      converse(run.url('ws'), [exec('sleep 30', { tty: true, timeoutSec: 1 })]),
+      converse(run.url('ws'), [JSON.stringify({ type: 'exec', timeoutSec: 1 })]),
+    ]);
+    expect(command.control).toEqual([{ type: 'exit', code: null, signal: 'SIGKILL' }]);
+    expect(shell.output).toBe('shell\n');
+    expect(shell.control).toEqual([{ type: 'exit', code: 0, signal: null }]);
+  });
+
+  /** A session with a program that reads its input only when `read` is called. */
+  async function slowReader(stdinDrainMs: number) {
+    let read: (() => void) | undefined;
+    const stdin = new Writable({
+      highWaterMark: 1,
+      write: (_chunk, _encoding, done) => void (read = done),
+    });
+    const [stdout, stderr] = [new PassThrough(), new PassThrough()];
+    const child = Object.assign(new EventEmitter(), {
+      ...{ stdin, stdout, stderr },
+      stdio: [stdin, stdout, stderr, new PassThrough()],
+    });
+    const run = start({ overrides: { spawnAgent: () => child, stdinDrainMs } });
+    await run.ready();
+    const socket = new WebSocket(run.url('ws'));
+    const closed = new Promise<number>((resolve) => {
+      socket.onclose = ({ code }) => resolve(code);
+    });
+    await new Promise((resolve) => (socket.onopen = resolve));
+    socket.send(JSON.stringify({ type: 'exec' }));
+    const listeners = () => [stdin.listenerCount('drain'), stdin.listenerCount('close')];
+    return { socket, closed, listeners, idle: listeners(), read: () => read!() };
+  }
+
+  it('leaves no listeners behind after repeated large pastes', async () => {
+    const { socket, closed, listeners, idle, read } = await slowReader(60_000);
+    const waiting = idle.map((count) => count + 1);
+    for (let paste = 0; paste < 5; paste += 1) {
+      socket.send(new Uint8Array(100_000));
+      await vi.waitFor(() => expect(listeners()).toEqual(waiting));
+      read();
+      await vi.waitFor(() => expect(listeners()).toEqual(idle));
+    }
+    socket.send(JSON.stringify({ type: 'exit' }));
+    expect(await closed).toBe(1000);
+  });
+
+  it('listens to the client again when a program never reads its input', async () => {
+    const { socket, closed, listeners, idle } = await slowReader(100);
+    socket.send(new Uint8Array(100_000));
+    await vi.waitFor(() => expect(listeners()).not.toEqual(idle));
+    // Not seen while the socket is paused.
+    socket.send(JSON.stringify({ type: 'exit' }));
+    expect(await closed).toBe(1000);
+    expect(listeners()).toEqual(idle);
   });
 
   it('answers flush and closes on a malformed or repeated request', async () => {

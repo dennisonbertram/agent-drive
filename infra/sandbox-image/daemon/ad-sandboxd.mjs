@@ -13,7 +13,7 @@
 // WebSocket, one process per connection on /ws. With REPLAY_STATE set, only connections that carry it
 // as the `state` of `fly-replay-src` are accepted: the router adds it once it has checked a ticket.
 //   client text    { type: 'exec', command?, tty?, cols?, rows?, timeoutSec? }  No command: a shell
-//                  in tmux, which survives a dropped connection.
+//                  in tmux, which survives a dropped connection and has no time limit.
 //                  { type: 'resize', cols, rows } | { type: 'flush' } | { type: 'exit' }
 //   client binary  stdin; an empty frame is end of input
 //   server text    { type: 'exit', code, signal } | { type: 'flush', ...status }
@@ -38,6 +38,7 @@ const MOUNT_TIMEOUT_MS = 30_000;
 const FLUSH_TIMEOUT_MS = 60_000;
 const UNMOUNT_TIMEOUT_MS = 15_000;
 const MAX_EXEC_SEC = 900;
+const STDIN_DRAIN_MS = 30_000;
 const MAX_MESSAGE_BYTES = 1024 * 1024;
 /** The size limit alone would let a client send empty fragments without end. */
 const MAX_FRAGMENTS = 256;
@@ -86,7 +87,7 @@ export function agentEnvironment() {
 }
 
 /** The only environment that holds the unsealed keys: the root mount process. */
-export function mountEnvironment({ driveKey, apiKey, apiOrigin }) {
+export function mountEnvironment({ driveKey, apiKey, apiOrigin, sandboxId }) {
   return {
     HOME: '/root',
     PATH,
@@ -94,6 +95,8 @@ export function mountEnvironment({ driveKey, apiKey, apiOrigin }) {
     AGENT_DRIVE_KEY: driveKey,
     AGENT_DRIVE_API_KEY: apiKey,
     AGENT_DRIVE_API_URL: apiOrigin,
+    // Each wake brings a new API key. Uploads left on the disk must still be found.
+    AGENT_DRIVE_WRITEBACK_NAMESPACE: sandboxId,
   };
 }
 
@@ -263,6 +266,7 @@ const systemDeps = {
   heartbeatMs: HEARTBEAT_MS,
   mountTimeoutMs: MOUNT_TIMEOUT_MS,
   flushTimeoutMs: FLUSH_TIMEOUT_MS,
+  stdinDrainMs: STDIN_DRAIN_MS,
   log: (event, fields) => process.stdout.write(`${JSON.stringify({ event, ...fields })}\n`),
 };
 
@@ -582,6 +586,7 @@ export function createDaemon(config, overrides = {}) {
     let timedOut = false;
     let tty = false;
     let timer;
+    let resumeInput; // Set while the client's input waits for the program to read.
     const signalGroup = (signal) => {
       if (!child?.pid || groupEnded) return;
       try {
@@ -642,7 +647,8 @@ export function createDaemon(config, overrides = {}) {
         );
         connection.close(1000);
       });
-      if (!tty) {
+      // Only an interactive shell runs without a limit.
+      if (command !== undefined) {
         const asked = Number.isInteger(message.timeoutSec) ? message.timeoutSec : MAX_EXEC_SEC;
         const seconds = Math.min(Math.max(asked, 1), MAX_EXEC_SEC);
         timer = setTimeout(() => {
@@ -683,11 +689,29 @@ export function createDaemon(config, overrides = {}) {
         // On a terminal, end of input is the Ctrl-D byte.
         if (!tty) child.stdin.end();
       } else if (child.stdin.writable && !child.stdin.write(data)) {
-        socket.pause();
-        const resume = () => socket.resume();
-        child.stdin.once('drain', resume);
-        child.stdin.once('close', resume);
+        pauseInput();
       }
+    };
+    /**
+     * Stops reading from the client until the program has read its input. After `stdinDrainMs` it
+     * reads on anyway, because a paused socket hides whether the client is still there. The next
+     * input pauses it again, so little can pile up.
+     */
+    const pauseInput = () => {
+      // One chunk from the socket can hold several frames.
+      if (resumeInput) return;
+      const { stdin } = child;
+      resumeInput = () => {
+        clearTimeout(drainTimer);
+        stdin.off('drain', resumeInput);
+        stdin.off('close', resumeInput);
+        resumeInput = undefined;
+        socket.resume();
+      };
+      const drainTimer = setTimeout(resumeInput, deps.stdinDrainMs);
+      stdin.on('drain', resumeInput);
+      stdin.on('close', resumeInput);
+      socket.pause();
     };
     const onClose = () => {
       sessions.delete(connection);
@@ -696,6 +720,7 @@ export function createDaemon(config, overrides = {}) {
       if (!tty) signalGroup('SIGKILL');
       else if (!exited) signalGroup('SIGHUP');
       clearTimeout(timer);
+      resumeInput?.();
     };
     const connection = acceptWebSocket(req, socket, { onText, onBinary, onClose });
     sessions.add(connection);
@@ -764,7 +789,8 @@ export function createDaemon(config, overrides = {}) {
     }
     try {
       const { driveId, apiKey } = seal;
-      mount = deps.spawnMount({ driveId, driveKey, apiKey, apiOrigin: config.apiOrigin });
+      const { apiOrigin, sandboxId } = config;
+      mount = deps.spawnMount({ driveId, driveKey, apiKey, apiOrigin, sandboxId });
     } catch {
       return shutDown('error', 'mount_failed');
     }

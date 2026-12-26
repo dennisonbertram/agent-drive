@@ -1260,8 +1260,13 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
     const keyId = uuid(parts[1], 'key id');
     const { row, sandboxes } = await withTransaction(async (client) => {
       // A key's agent and OAuth client never change, so this unlocked read is safe to lock by.
-      const key = await client.query<{ agent_id: string; oauth_client_id: string | null }>(
-        'SELECT agent_id, oauth_client_id FROM api_keys WHERE id = $1 AND account_id = $2',
+      const key = await client.query<{
+        agent_id: string;
+        oauth_client_id: string | null;
+        scopes: string[];
+        revoked_at: Date | null;
+      }>(
+        'SELECT agent_id, oauth_client_id, scopes, revoked_at FROM api_keys WHERE id = $1 AND account_id = $2',
         [keyId, auth.accountId],
       );
       const owner = key.rows[0];
@@ -1281,10 +1286,20 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
         'UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1 AND account_id = $2 RETURNING id, revoked_at',
         [keyId, auth.accountId],
       );
-      return {
-        row: result.rows[0],
-        sandboxes: owner ? await revokeSandboxes(client, auth.accountId, { apiKeyId: keyId }) : [],
-      };
+      const sandboxes = owner
+        ? await revokeSandboxes(client, auth.accountId, { apiKeyId: keyId })
+        : [];
+      // A sandbox records the agent that created it, not the key, so losing any key that can create
+      // sandboxes ends all of that agent's. Repeating the delete must not end newer ones.
+      if (
+        owner &&
+        !owner.revoked_at &&
+        owner.scopes.some((scope) => scope === 'delegate' || scope === 'manage')
+      )
+        sandboxes.push(
+          ...(await revokeSandboxes(client, auth.accountId, { issuedByAgentId: owner.agent_id })),
+        );
+      return { row: result.rows[0], sandboxes };
     });
     if (!row) throw new ApiError('not_found', 'API key not found.');
     await stopRevokedSandboxes(sandboxes);

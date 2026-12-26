@@ -299,7 +299,12 @@ test('sandboxes: create from a Drive, seal its key, use the shell, stop, wake, r
     await expectNoStoredSecrets(page, driveKey, ['agent-drive:last-drive']);
 
     // The terminal: ticket in the subprotocol, size first, then keys as bytes, then resizes.
+    // It opens only when asked, so a forgotten tab never keeps the machine awake.
     const terminal = page.getByTestId('web-terminal');
+    const openTerminal = page.getByRole('button', { name: 'Open terminal' });
+    await expect(openTerminal).toBeVisible();
+    expect(shell.protocols).toEqual([]);
+    await openTerminal.click();
     await expect(terminal).toContainText('shell is ready');
     expect(shell.protocols).toEqual(['ad-ticket.ticket-1']);
     expect(JSON.parse(shell.text[0]!)).toEqual({
@@ -315,6 +320,9 @@ test('sandboxes: create from a Drive, seal its key, use the shell, stop, wake, r
     await page.keyboard.press('Control+.');
     await expect(page.getByRole('button', { name: 'Reconnect the terminal' })).toBeFocused();
     await page.setViewportSize({ width: 1440, height: 900 });
+    await page.getByRole('button', { name: 'Disconnect the terminal' }).click();
+    await expect(page.getByText('Disconnected', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Disconnect the terminal' })).toHaveCount(0);
 
     await page.getByRole('button', { name: 'Stop ($0 idle)' }).click();
     await expect(page.getByTestId('sandbox-status')).toHaveText('stopped');
@@ -340,6 +348,73 @@ test('sandboxes: create from a Drive, seal its key, use the shell, stop, wake, r
     await revoke.getByRole('button', { name: 'Revoke & stop' }).click();
     await expect(page.getByTestId('sandbox-status')).toHaveText('revoked');
     await expect(page.getByTestId('sandbox-revoked')).toBeVisible();
+  });
+});
+
+test('sandboxes: an unused terminal disconnects, and a late poll cannot undo a stop', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  test.setTimeout(120_000);
+  await withUser(async (userId) => {
+    const drive = await signIn(context, baseURL!, userId, 'developer');
+    const item = sandbox({ name: 'quiet-box', drive });
+    await fakeSandboxes(page, [item], drive);
+    await page.routeWebSocket('wss://sandbox.test/connect', (socket) => {
+      socket.onMessage(() => undefined);
+    });
+    await page.clock.install();
+    await page.goto(`/console/sandboxes/${item.id}`);
+    await page.getByRole('button', { name: 'Open terminal' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+
+    // Input restarts the 30 minutes.
+    await page.clock.fastForward('20:00');
+    await page.keyboard.type('l');
+    await page.clock.fastForward('20:00');
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+    await page.clock.fastForward('11:00');
+    await expect(page.getByText('Disconnected after 30 min of inactivity')).toBeVisible();
+
+    // Hold one poll that still says "running", stop the sandbox, then let the poll answer.
+    let release = () => {};
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const stale = structuredClone(item);
+    let held = false;
+    await page.route(
+      (url) => url.pathname === `${API}/${item.id}`,
+      async (route) => {
+        if (held) return route.fallback();
+        held = true;
+        await released;
+        await route.fulfill({ json: { sandbox: stale } });
+      },
+    );
+    await page.clock.fastForward('00:16');
+    await expect.poll(() => held).toBe(true);
+    await page.getByRole('button', { name: 'Stop ($0 idle)' }).click();
+    const status = page.getByTestId('sandbox-status');
+    await expect(status).toHaveText('stopped');
+    // Every status the page shows from here on, so a brief wrong one is caught too.
+    await status.evaluate((element) => {
+      const shown: string[] = [];
+      Object.assign(window, { shown });
+      new MutationObserver(() => shown.push(element.textContent)).observe(element, {
+        characterData: true,
+        childList: true,
+        subtree: true,
+      });
+    });
+    const answered = page.waitForResponse((response) => response.url().endsWith(item.id));
+    release();
+    await (await answered).finished();
+    // The next poll has been answered and applied after the stale one.
+    const next = page.waitForResponse((response) => response.url().endsWith(item.id));
+    await page.clock.fastForward('00:16');
+    await (await next).finished();
+    await expect(status).toHaveText('stopped');
+    expect(await page.evaluate(() => (window as unknown as { shown: string[] }).shown)).toEqual([]);
   });
 });
 

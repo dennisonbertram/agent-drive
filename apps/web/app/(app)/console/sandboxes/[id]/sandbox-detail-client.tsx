@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { vaultRequest } from '@/src/console/vault';
 import {
   alertsFor,
@@ -55,23 +55,42 @@ export default function SandboxDetailClient({
   const [notice, setNotice] = useState('');
   const [modal, setModal] = useState<'revoke' | 'delete' | null>(null);
 
+  // Requests are numbered as they start. An answer older than the newest action or the newest
+  // applied answer is dropped, so a slow poll never puts back an earlier state.
+  const generation = useRef(0);
+  const applied = useRef(0);
+  const supersede = useCallback(() => {
+    applied.current = ++generation.current;
+  }, []);
+  const applyAction = useCallback(
+    (next: Sandbox) => {
+      supersede();
+      setSandbox(next);
+    },
+    [supersede],
+  );
+
   const session = useSandboxSession({
     clerkEnabled,
-    onSandbox: setSandbox,
+    onSandbox: applyAction,
     onError: setError,
     onNotice: setNotice,
   });
   const { loadAccount } = session;
 
   const refresh = useCallback(async () => {
+    const started = ++generation.current;
     try {
       const result = (await vaultRequest(`sandboxes/${encodeURIComponent(id)}`)) as {
         sandbox: Sandbox;
       };
+      if (started < applied.current) return;
+      applied.current = started;
       setSandbox(result.sandbox);
       setNow(Date.now());
       setLoadError('');
     } catch (reason) {
+      if (started < applied.current) return;
       const { status, message } = reason as RequestError;
       // 422 or 400: the address does not hold a sandbox id at all.
       if (status === 404 || status === 400 || status === 422) setMissing(true);
@@ -90,6 +109,10 @@ export default function SandboxDetailClient({
   usePoll(refresh, sandbox && isChanging(sandbox) ? 3000 : 15_000);
 
   const busy = session.busy.includes(id);
+  const act = (run: () => Promise<void>) => {
+    supersede();
+    void run();
+  };
   const frame = (content: ReactNode) => (
     <div className="billing-page sbx-page">
       <AccountHeader current="sandboxes" clerkEnabled={clerkEnabled} />
@@ -155,7 +178,7 @@ export default function SandboxDetailClient({
                 <button
                   type="button"
                   className="button primary"
-                  onClick={() => void session.wake(sandbox)}
+                  onClick={() => act(() => session.wake(sandbox))}
                 >
                   Seal Drive key
                 </button>
@@ -165,7 +188,7 @@ export default function SandboxDetailClient({
                   type="button"
                   className="button primary"
                   disabled={busy}
-                  onClick={() => void session.wake(sandbox)}
+                  onClick={() => act(() => session.wake(sandbox))}
                 >
                   {isUnattended(sandbox) ? 'Wake' : <>Wake &amp; re-seal</>}
                 </button>
@@ -174,7 +197,7 @@ export default function SandboxDetailClient({
                 <button
                   type="button"
                   className="button secondary"
-                  onClick={() => void session.stop(sandbox)}
+                  onClick={() => act(() => session.stop(sandbox))}
                 >
                   Stop ($0 idle)
                 </button>
@@ -328,7 +351,9 @@ export default function SandboxDetailClient({
                       className="button secondary"
                       disabled={busy}
                       aria-describedby="sbx-unattended-note"
-                      onClick={() => void session.setUnattended(sandbox, !isUnattended(sandbox))}
+                      onClick={() =>
+                        act(() => session.setUnattended(sandbox, !isUnattended(sandbox)))
+                      }
                     >
                       {isUnattended(sandbox)
                         ? 'Turn off unattended wake'
@@ -355,7 +380,7 @@ export default function SandboxDetailClient({
           sandbox={sandbox}
           onClose={() => setModal(null)}
           onRevoked={(next) => {
-            setSandbox(next);
+            applyAction(next);
             setModal(null);
             setNotice(`${name} was revoked.`);
           }}
@@ -365,7 +390,10 @@ export default function SandboxDetailClient({
         <DeleteDialog
           sandbox={sandbox}
           onClose={() => setModal(null)}
-          onDeleted={() => router.push('/console/sandboxes')}
+          onDeleted={() => {
+            supersede();
+            router.push('/console/sandboxes');
+          }}
         />
       )}
     </>

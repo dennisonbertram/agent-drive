@@ -388,7 +388,7 @@ function Row({
             <button
               type="button"
               className="button secondary"
-              aria-label={`Seal the Drive key to ${name}`}
+              aria-label={`Seal key for ${name}`}
               onClick={onWake}
             >
               Seal key

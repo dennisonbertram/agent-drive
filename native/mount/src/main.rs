@@ -155,6 +155,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let status_fs = fs.clone();
     let session = fuser::Session::new(fs, &mountpoint, &config)?;
     let mount_id = owned_mount_id(&mountpoint)?;
+    status_fs.recover_closed_writes();
     if let Some(listener) = status_listener {
         serve_status(listener, status_fs)?;
     }

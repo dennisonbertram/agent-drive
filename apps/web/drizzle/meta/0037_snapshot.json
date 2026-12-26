@@ -4979,6 +4979,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "daemon_token_hash": {
+          "name": "daemon_token_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "boot_public_key": {
           "name": "boot_public_key",
           "type": "text",

@@ -553,14 +553,25 @@ export class AgentDriveClient {
     return this.baseUrl.origin;
   }
 
-  /** Opaque local-journal scope. It contains no API key or drive key. */
+  /**
+   * Opaque local-journal scope. It contains no API key or drive key. AGENT_DRIVE_WRITEBACK_NAMESPACE
+   * replaces the key's fingerprint, so journals stay reachable after the API key is rotated.
+   */
   writebackScopeId(driveId: string) {
-    const credentialFingerprint = createHash('sha256').update(this.options.apiKey).digest('hex');
+    const namespace = process.env.AGENT_DRIVE_WRITEBACK_NAMESPACE;
+    if (namespace !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u.test(namespace))
+      throw new TypeError(
+        'AGENT_DRIVE_WRITEBACK_NAMESPACE must be 1 to 64 letters, digits, hyphens or underscores.',
+      );
+    const owner =
+      namespace === undefined
+        ? createHash('sha256').update(this.options.apiKey).digest('hex')
+        : `namespace:${namespace}`;
     const scopedIdentity = JSON.stringify([
       'agent-drive-mount-writeback-v1',
       this.baseUrl.href,
       driveId,
-      credentialFingerprint,
+      owner,
     ]);
     return createHash('sha256').update(scopedIdentity).digest('hex');
   }

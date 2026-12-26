@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, responseForError } from '../api/errors';
 import {
   assertSandboxAllowed,
+  assertSandboxTotal,
   sandboxIdleTimeout,
+  sandboxIncludedHours,
   sandboxName,
   sandboxOverageCents,
   sandboxOverageRate,
@@ -78,6 +80,28 @@ describe('sandbox plan gate', () => {
       status: 429,
       details: { detail: 'concurrency_limit_exceeded' },
     });
+  });
+
+  it.each([
+    ['developer', 50],
+    ['team', 250],
+  ] as const)('keeps at most ten times the concurrency of %s: %i', (plan, limit) => {
+    const { maxConcurrent } = assertSandboxAllowed({ ...paid, plan });
+    expect(() => assertSandboxTotal(maxConcurrent, limit - 1)).not.toThrow();
+    expect(thrown(() => assertSandboxTotal(maxConcurrent, limit))).toMatchObject({
+      code: 'rate_limited',
+      status: 429,
+      details: { detail: 'sandbox_limit_exceeded' },
+    });
+  });
+
+  it.each([
+    [0, 0],
+    [1999, 0],
+    [2000, 100],
+    [20000, 1000],
+  ])('a month paid at %i cents includes %i hours', (baseCents, hours) => {
+    expect(sandboxIncludedHours(baseCents)).toBe(hours);
   });
 
   it('stops at the account spend cap', () => {

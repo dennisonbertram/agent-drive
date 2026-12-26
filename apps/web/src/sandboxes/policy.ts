@@ -1,6 +1,6 @@
 import { ApiError } from '../api/errors';
 import { canonicalPath, stringField } from '../api/validation';
-import { billingOrigin, monthBounds, type PlanName } from '../billing/policy';
+import { billingOrigin, monthBounds, PLANS, type PlanName } from '../billing/policy';
 import type { SandboxStatus } from './provider';
 
 export const SANDBOX_PLANS = {
@@ -62,6 +62,25 @@ export function assertSandboxAllowed(account: {
       { detail: 'concurrency_limit_exceeded' },
     );
   return allowance;
+}
+
+/** Stopped sandboxes still hold a disk and an app at the provider, so they are limited too. */
+export function assertSandboxTotal(maxConcurrent: number, total: number) {
+  const limit = 10 * maxConcurrent;
+  if (total >= limit)
+    throw new ApiError(
+      'rate_limited',
+      `Your plan keeps up to ${limit} sandboxes. Delete one to create another.`,
+      429,
+      // Cast until the `detail` union in api/errors.ts lists this value.
+      { detail: 'sandbox_limit_exceeded' as string as 'concurrency_limit_exceeded' },
+    );
+}
+
+/** Hours included by the highest plan paid for a month, as sandboxMonthCents bills them. */
+export function sandboxIncludedHours(baseCents: number): number {
+  const plan = (['team', 'developer'] as const).find((name) => baseCents >= PLANS[name].baseCents);
+  return plan ? SANDBOX_PLANS[plan].includedSeconds / 3600 : 0;
 }
 
 export function sandboxName(value: unknown): string {

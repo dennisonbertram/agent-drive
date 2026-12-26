@@ -1238,10 +1238,12 @@ export const sandboxes = pgTable(
       .notNull()
       .default(sql`'[]'::jsonb`),
     keyMode: text('key_mode').$type<KeyMode>().notNull().default('ephemeral_seal'),
-    // SHA-256 of the one-time boot token. Cleared once the daemon has fetched its seal.
+    // SHA-256 of the boot token. Cleared by the first heartbeat sent with the daemon token.
     bootTokenHash: text('boot_token_hash'),
+    // SHA-256 of the token handed over with the seal. Each repeated fetch replaces it.
+    daemonTokenHash: text('daemon_token_hash'),
     bootPublicKey: text('boot_public_key'),
-    // Drive key sealed to bootPublicKey, held only until the daemon fetches it.
+    // Drive key sealed to bootPublicKey, held until the daemon's first heartbeat proves it arrived.
     pendingSealJson: jsonb('pending_seal_json').$type<{ epk: string; iv: string; ct: string }>(),
     idempotencyKey: text('idempotency_key'),
     idleTimeoutSec: integer('idle_timeout_sec').notNull().default(1800),

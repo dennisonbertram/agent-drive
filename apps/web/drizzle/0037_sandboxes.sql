@@ -56,6 +56,7 @@ CREATE TABLE "sandboxes" (
 	"conflicts_json" jsonb DEFAULT '[]'::jsonb NOT NULL,
 	"key_mode" text DEFAULT 'ephemeral_seal' NOT NULL,
 	"boot_token_hash" text,
+	"daemon_token_hash" text,
 	"boot_public_key" text,
 	"pending_seal_json" jsonb,
 	"idempotency_key" text,

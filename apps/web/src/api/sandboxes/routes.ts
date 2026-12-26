@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { billingState, enforceWriteBudget, lockBillingAccount } from '../../billing/ledger';
-import type { PlanName } from '../../billing/policy';
+import { monthBounds, PLANS, type PlanName } from '../../billing/policy';
 import { getPool, withTransaction } from '../../db/client';
 import { sandboxMonth } from '../../sandboxes/billing';
 import { emitSandboxEvent } from '../../sandboxes/events';
@@ -20,10 +20,12 @@ import {
 } from '../../sandboxes/lifecycle';
 import {
   assertSandboxAllowed,
+  assertSandboxTotal,
   CONCURRENT_STATUSES,
   periodMonth,
   SANDBOX_PLANS,
   sandboxIdleTimeout,
+  sandboxIncludedHours,
   sandboxKeyGrant,
   sandboxName,
   sandboxTtl,
@@ -181,32 +183,47 @@ function assertCanRemove(auth: Caller, row: ViewRow) {
 }
 
 async function usage(accountId: string) {
-  const { liveSeconds } = await sandboxMonth(getPool(), accountId);
-  const { rows } = await getPool().query<{ plan: PlanName | null; concurrent: number }>(
+  const now = new Date();
+  const { liveSeconds } = await sandboxMonth(getPool(), accountId, now);
+  const { rows } = await getPool().query<{
+    plan: PlanName | null;
+    base_cents: string | null;
+    concurrent: number;
+  }>(
     `SELECT (SELECT plan FROM billing_accounts WHERE account_id = $1) AS plan,
+            (SELECT base_cents::text FROM billing_periods
+              WHERE account_id = $1 AND period_start = $3) AS base_cents,
             (SELECT count(*)::int FROM sandboxes
               WHERE account_id = $1 AND status = ANY($2::text[])) AS concurrent`,
-    [accountId, CONCURRENT_STATUSES],
+    [accountId, CONCURRENT_STATUSES, monthBounds(now).start],
   );
-  const allowance = SANDBOX_PLANS[rows[0]!.plan ?? 'free'];
+  const plan = rows[0]!.plan ?? 'free';
+  // A downgrade keeps the month's paid hours. An upgrade may not be in the snapshot yet.
+  const baseCents = Math.max(Number(rows[0]!.base_cents ?? 0), PLANS[plan].baseCents);
   return {
-    periodMonth: periodMonth(new Date()),
+    periodMonth: periodMonth(now),
     hoursUsed: Math.round((liveSeconds / 3600) * 100) / 100,
-    hoursLimit: (allowance?.includedSeconds ?? 0) / 3600,
+    hoursLimit: sandboxIncludedHours(baseCents),
     concurrent: rows[0]!.concurrent,
-    maxConcurrent: allowance?.maxConcurrent ?? 0,
+    maxConcurrent: SANDBOX_PLANS[plan]?.maxConcurrent ?? 0,
   };
 }
 
-/** Checks plan, spend cap and concurrency. Locks the account, so two requests cannot both pass. */
+/**
+ * Checks plan, spend cap and concurrency, and for a create (no `exceptId`) the total too. Locks the
+ * account, so two requests cannot both pass.
+ */
 async function assertAllowed(client: PoolClient, accountId: string, exceptId: string | null) {
   const state = await billingState(client, accountId);
-  const { rows } = await client.query<{ n: number }>(
-    `SELECT count(*)::int AS n FROM sandboxes
-      WHERE account_id = $1 AND status = ANY($2::text[]) AND id IS DISTINCT FROM $3::uuid`,
+  const { rows } = await client.query<{ concurrent: number; total: number }>(
+    `SELECT count(*) FILTER (WHERE status = ANY($2::text[]))::int AS concurrent,
+            count(*) FILTER (WHERE status <> 'deleting')::int AS total
+       FROM sandboxes WHERE account_id = $1 AND id IS DISTINCT FROM $3::uuid`,
     [accountId, CONCURRENT_STATUSES, exceptId],
   );
-  assertSandboxAllowed({ ...sandboxAccount(state), concurrent: rows[0]!.n });
+  const { concurrent, total } = rows[0]!;
+  const { maxConcurrent } = assertSandboxAllowed({ ...sandboxAccount(state), concurrent });
+  if (exceptId === null) assertSandboxTotal(maxConcurrent, total);
 }
 
 function idempotencyKey(request: Request) {
@@ -527,6 +544,7 @@ async function createSandbox(request: Request, auth: Caller) {
   const input = parseCreate(await jsonBody(request), delegated);
   if (input.newDrive && delegated)
     throw new ApiError('permission_denied', 'Creating a drive needs the manage scope.');
+  if (input.keyMode === 'unattended_bundle') assertManagesUnattended(auth);
   assertHoldsAccess(auth, input.driveId, input.grant);
   const key = idempotencyKey(request);
   const { image, apiOrigin } = sandboxImageConfig();
@@ -757,8 +775,8 @@ async function wakeSandbox(request: Request, auth: Caller, view: ViewRow) {
     await assertAllowed(client, auth.accountId, current.id);
     // `unsaved_uploads` stays until the drive is mounted again: a failed wake saves nothing.
     await client.query(
-      `UPDATE sandboxes SET status = 'starting', boot_token_hash = $2, boot_public_key = NULL,
-          pending_seal_json = NULL,
+      `UPDATE sandboxes SET status = 'starting', boot_token_hash = $2, daemon_token_hash = NULL,
+          boot_public_key = NULL, pending_seal_json = NULL,
           error_code = CASE WHEN error_code = 'unsaved_uploads' THEN error_code END,
           error_message = CASE WHEN error_code = 'unsaved_uploads' THEN error_message END,
           mount_health = 'unmounted', last_active_at = now()
@@ -773,7 +791,8 @@ async function wakeSandbox(request: Request, auth: Caller, view: ViewRow) {
     // A start whose reply was lost may still boot. Once it has called back, leave it running.
     const undone = await getPool().query(
       `UPDATE sandboxes SET status = 'stopped', boot_token_hash = NULL
-        WHERE id = $1 AND status = 'starting' AND boot_token_hash = $2`,
+        WHERE id = $1 AND status = 'starting' AND boot_token_hash = $2
+          AND daemon_token_hash IS NULL`,
       [row.id, sha256(bootToken)],
     );
     if (undone.rowCount) throw unavailable('The sandbox could not be woken. Try again shortly.');

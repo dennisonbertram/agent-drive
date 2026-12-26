@@ -218,6 +218,15 @@ struct FlushResponse {
     version: CommittedVersion,
 }
 #[derive(Debug, Deserialize)]
+struct RecoverWritebackResponse {
+    committed: Vec<String>,
+    #[serde(default)]
+    pending: Vec<String>,
+    conflicts: Vec<String>,
+    /// The reply was full: ask again for the remaining paths.
+    more: bool,
+}
+#[derive(Debug, Deserialize)]
 struct MutationResponse {
     #[serde(default)]
     entry: Option<serde_json::Value>,
@@ -629,6 +638,12 @@ impl<R: BufRead, W: Write> Bridge<R, W> {
         Ok(())
     }
 
+    /// Retry the uploads of staged files whose handles are closed.
+    fn recover_writeback(&mut self) -> Result<RecoverWritebackResponse, MountError> {
+        let response = self.request("recoverWriteback", serde_json::json!({}))?;
+        Ok(serde_json::from_value(response.body)?)
+    }
+
     /// Durable write acknowledgement: tells the writeback journal that the
     /// mount replied to the kernel for the staged handle's mutations, so
     /// recovery may publish them again. Best-effort — callers ignore the
@@ -994,9 +1009,9 @@ struct State {
     unsettled: HashSet<u64>,
     /// Paths whose staged edits were retained locally instead of being
     /// uploaded; the value says whether a remote change caused it (a
-    /// conflict). Retained journals are only recovered by the next mount, so
-    /// an entry outlives its handle and goes away only when a retry on that
-    /// handle publishes the edits or the staged file is replaced or deleted.
+    /// conflict). An entry outlives its handle and goes away when a retry on
+    /// that handle or `recover_closed_writes` publishes the edits, or when
+    /// the staged file is replaced or deleted.
     unsaved: BTreeMap<String, bool>,
     directory_handles: HashMap<u64, DirectoryHandleState>,
     lookup_refs: HashMap<u64, u64>,
@@ -1156,7 +1171,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         }
     }
     /// Publish every open staged file, as an fsync of each would, waiting for
-    /// writes in progress. Failures stay visible in the returned status.
+    /// writes in progress, then retry the failed uploads of closed files.
+    /// Failures stay visible in the returned status.
     pub fn flush_all(&self) -> MountStatus {
         let staged: Vec<u64> = self
             .state
@@ -1170,7 +1186,35 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         for fh in staged {
             let _ = self.flush_handle(fh);
         }
+        self.recover_closed_writes();
         self.status()
+    }
+    /// Ask the bridge to publish edits whose handles are already closed.
+    pub fn recover_closed_writes(&self) {
+        if !self.read_write || !self.capabilities.supports("recoverWriteback") {
+            return;
+        }
+        loop {
+            // The bridge stays locked while the result is recorded, so a later
+            // failure on the same path cannot be cleared by this older success.
+            let mut bridge = self.bridge.lock().unwrap();
+            let Ok(recovered) = bridge.recover_writeback() else {
+                return;
+            };
+            let mut state = self.state.write().unwrap();
+            for path in &recovered.committed {
+                state.unsaved.remove(path);
+            }
+            for path in &recovered.pending {
+                state.unsaved.entry(path.clone()).or_insert(false);
+            }
+            for path in &recovered.conflicts {
+                state.unsaved.insert(path.clone(), true);
+            }
+            if !recovered.more {
+                return;
+            }
+        }
     }
     /// Remember that `fh`'s staged edits stay local for now.
     fn record_unsaved(&self, fh: u64, conflict: bool) {
@@ -2949,12 +2993,11 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             // Only a clean close that reports no recovery file proves that
             // no edits were left behind.
             let mut retained = true;
+            // Held until the outcome is recorded: `recover_closed_writes` must
+            // not publish this journal before its `unsaved` entry exists.
+            let mut bridge = self.bridge.lock().unwrap();
             if self.capabilities.supports("closeWrite") {
-                let closed = self
-                    .bridge
-                    .lock()
-                    .unwrap()
-                    .close_write(&handle_id, automatic_recovery, detached_close);
+                let closed = bridge.close_write(&handle_id, automatic_recovery, detached_close);
                 match closed {
                     Ok(path) => {
                         // The writeback's answer is authoritative: it names a
@@ -2974,7 +3017,6 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                             recovery_path = None;
                         }
                         retained = (!detached_close && dirty) || recovery_path.is_some();
-                        }
                     }
                     Err(error) => {
                         self.update_recovery_path(fh, &error);
@@ -3036,7 +3078,10 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     flush_failure = Some(failure);
                 }
             }
-            let released = self.bridge.lock().unwrap().release(&stage.handle_id);
+            // Held until the outcome is recorded: `recover_closed_writes` must
+            // not publish this journal before its `unsaved` entry exists.
+            let mut bridge = self.bridge.lock().unwrap();
+            let released = bridge.release(&stage.handle_id);
             // The bridge release retries the publish. The committed
             // attributes come back only when both the flush and the retry
             // prove nothing went live; a release refused locally says
@@ -10782,6 +10827,42 @@ mod tests {
             let status = fs.status();
             assert_eq!((status.pending_uploads, status.conflicts.len()), (pending, 0));
         }
+    }
+
+    #[test]
+    fn flush_all_retries_closed_files_and_clears_only_the_committed_ones() {
+        let mut fs = status_fs(concat!(
+            "{\"id\":1,\"ok\":true,\"committed\":[\"/a\"],\"conflicts\":[],\"more\":true}\n",
+            "{\"id\":2,\"ok\":true,\"committed\":[\"/b\"],\"conflicts\":[\"/c\",\"/other\"],\"more\":false}\n",
+            "{\"id\":3,\"ok\":false,\"errno\":\"EIO\"}\n",
+        ));
+        for path in ["/a", "/b", "/c", "/d"] {
+            fs.state.write().unwrap().unsaved.insert(path.into(), false);
+        }
+        // A bridge without the operation is never asked.
+        assert_eq!(fs.flush_all().pending_uploads, 4);
+        assert!(sent_ops(&fs).is_empty());
+
+        fs.capabilities = Arc::new(write_capabilities(MAX_WRITE, &["recoverWriteback"]));
+        // The second flush fails in the bridge and changes nothing.
+        for _ in 0..2 {
+            let status = fs.flush_all();
+            assert_eq!(status.pending_uploads, 1);
+            assert_eq!(status.conflicts, ["/c", "/other"]);
+        }
+        assert_eq!(sent_ops(&fs), ["recoverWriteback"; 3]);
+    }
+
+    #[test]
+    fn startup_recovery_populates_leftover_pending_and_conflicts_on_first_status() {
+        let mut fs = status_fs(
+            "{\"id\":1,\"ok\":true,\"committed\":[],\"pending\":[\"/pending.txt\"],\"conflicts\":[\"/leftover.txt\"],\"more\":false}\n",
+        );
+        fs.capabilities = Arc::new(write_capabilities(MAX_WRITE, &["recoverWriteback"]));
+        fs.recover_closed_writes();
+        let status = fs.status();
+        assert_eq!(status.pending_uploads, 1);
+        assert_eq!(status.conflicts, ["/leftover.txt"]);
     }
 
     #[test]

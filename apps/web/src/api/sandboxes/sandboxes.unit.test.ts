@@ -84,6 +84,17 @@ describe('sandboxEndpoint', () => {
     ])
       await expect(call(auth, body)).rejects.toMatchObject({ code: 'permission_denied' });
   });
+  it('refuses to store a drive key for a delegate key', async () => {
+    const unattended = {
+      ...body,
+      keyMode: 'unattended_bundle',
+      unattendedDriveKey: Buffer.alloc(32, 7).toString('base64url'),
+    };
+    await expect(call(delegate, unattended)).rejects.toMatchObject({
+      code: 'permission_denied',
+      message: expect.stringContaining('manage scope'),
+    });
+  });
   it('refuses unknown fields, both drive options, and unattended mode without a key', async () => {
     const manage = { scopes: ['manage'] };
     for (const change of [{ extra: 1 }, { newDrive: {} }, { keyMode: 'unattended_bundle' }])
@@ -163,6 +174,17 @@ describe('daemon callbacks', () => {
       query.mockResolvedValueOnce({ rows: [{ account_id: 'a', boot_token_hash: stored }] });
       expect((await callback(`${id}/heartbeat`, 'token')).status).toBe(401);
     }
+  });
+  it('never lets the daemon token boot or fetch a seal', async () => {
+    const row = { account_id: 'a', boot_token_hash: hash('boot'), daemon_token_hash: hash('d') };
+    for (const [operation, method] of [
+      ['boot', 'POST'],
+      ['seal', 'GET'],
+    ] as const) {
+      query.mockResolvedValueOnce({ rows: [row] });
+      expect((await callback(`${id}/${operation}`, 'd', method)).status).toBe(401);
+    }
+    expect(query).toHaveBeenCalledTimes(2); // Only the lookups.
   });
   it('knows only its four routes', async () => {
     for (const [path, method] of [

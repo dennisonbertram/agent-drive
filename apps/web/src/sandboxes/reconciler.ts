@@ -121,7 +121,7 @@ async function reconcile(row: SandboxRow, step: Step) {
           `UPDATE sandboxes SET status = 'stopping',
               error_code = CASE WHEN error_code = 'unsaved_uploads' THEN error_code
                                 ELSE 'boot_timeout' END,
-              boot_token_hash = NULL, boot_public_key = NULL, pending_seal_json = NULL
+              boot_token_hash = NULL, daemon_token_hash = NULL, boot_public_key = NULL, pending_seal_json = NULL
             WHERE id = $1`,
           [current.id],
         );

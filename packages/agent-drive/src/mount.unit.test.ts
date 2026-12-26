@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { encryptedSize } from './crypto-format.js';
-import { AgentDriveApiError } from './client.js';
+import { AgentDriveApiError, AgentDriveClient } from './client.js';
 import {
   createMountBridge,
   resolveMountHelper,
@@ -1077,6 +1077,155 @@ describe('mount bridge', () => {
       expect(writeback.release).not.toHaveBeenCalled();
     } finally {
       await bridge.close();
+    }
+  });
+
+  it('retries the failed upload of a closed file and leaves open files alone', async () => {
+    let failure: Error | undefined = Object.assign(new Error('offline'), { status: 503 });
+    const client = {
+      browse: vi.fn(async () => ({ items: [], nextCursor: null })),
+      openRangeReader: vi.fn(),
+      writebackScopeId: () => 'a'.repeat(64),
+      putStream: vi.fn(async (_driveId: string, path: string) => {
+        if (failure) throw failure;
+        return { ...mountedVersion(VERSION, 3), path };
+      }),
+    };
+    const writeback = await createMountWriteback({
+      client: client as never,
+      driveId: DRIVE,
+      journalRoot: await scratch(),
+      writeAcknowledgement: true,
+    });
+    const bridge = await createMountBridge(client as never, DRIVE, {
+      capabilities: {
+        readOnly: false,
+        write: true,
+        delete: false,
+        writePaths: ['/docs'],
+        maxReadBytes: 1024 * 1024,
+        maxWriteBytes: 1024 * 1024,
+        ops: ['openWrite', 'write', 'flush', 'release', 'closeWrite', 'ackWrite'],
+      },
+      writeback,
+    });
+    const save = async (path: string) => {
+      const opened = await bridge.request({ id: 1, op: 'openWrite', path, baseVersionId: null });
+      const { handleId } = opened as { handleId: string };
+      await bridge.request({
+        id: 2,
+        op: 'write',
+        handleId,
+        offset: 0,
+        data: Buffer.from('new').toString('base64'),
+      });
+      await bridge.request({ id: 3, op: 'ackWrite', handleId });
+      return handleId;
+    };
+    const recover = () => bridge.request({ id: 4, op: 'recoverWriteback' });
+    try {
+      await expect(bridge.request({ id: 0, op: 'capabilities' })).resolves.toMatchObject({
+        capabilities: { ops: expect.arrayContaining(['recoverWriteback']) },
+      });
+      for (const path of ['/docs/closed.txt', '/docs/changed.txt'])
+        await expect(
+          bridge.request({ id: 5, op: 'release', handleId: await save(path) }),
+        ).resolves.toMatchObject({ ok: false });
+      await save('/docs/open.txt');
+      const none = { id: 4, ok: true, committed: [], pending: [], conflicts: [], more: false };
+      await expect(recover()).resolves.toEqual({
+        ...none,
+        pending: expect.arrayContaining(['/docs/closed.txt', '/docs/changed.txt']),
+      });
+
+      failure = undefined;
+      client.putStream.mockClear();
+      client.putStream.mockImplementation(async (_driveId, path) => {
+        if (path === '/docs/changed.txt')
+          throw Object.assign(new Error('changed'), {
+            status: 409,
+            code: 'conflict',
+            state: 'live',
+          });
+        return { ...mountedVersion(VERSION, 3), path };
+      });
+      await expect(recover()).resolves.toEqual({
+        ...none,
+        committed: ['/docs/closed.txt'],
+        conflicts: ['/docs/changed.txt'],
+      });
+      expect(client.putStream.mock.calls.map(([, path]) => path).sort()).toEqual([
+        '/docs/changed.txt',
+        '/docs/closed.txt',
+      ]);
+    } finally {
+      await bridge.close().catch(() => undefined);
+    }
+  });
+
+  it('splits a long recovery result into replies the helper accepts', async () => {
+    const paths = Array.from({ length: 100 }, (_, i) => `/docs/${i}-${'\u00e9'.repeat(900)}`);
+    const recover = vi.fn(async (options?: { closedOnly?: boolean }) =>
+      options?.closedOnly ? paths.map((path) => ({ path, state: 'committed' })) : [],
+    );
+    const bridge = await createMountBridge(
+      { browse: vi.fn(), openRangeReader: vi.fn() } as never,
+      DRIVE,
+      {
+        capabilities: {
+          readOnly: false,
+          write: true,
+          delete: false,
+          writePaths: [],
+          maxReadBytes: 1024 * 1024,
+          maxWriteBytes: 1024 * 1024,
+          ops: ['ackWrite'],
+        },
+        writeback: { recover, close: vi.fn(async () => {}) } as never,
+      },
+    );
+    try {
+      const seen: string[] = [];
+      for (let more = true; more; ) {
+        const reply = (await bridge.request({ id: 1, op: 'recoverWriteback' })) as {
+          committed: string[];
+          more: boolean;
+        };
+        expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThan(64 * 1024);
+        expect(reply.committed.length).toBeGreaterThan(0);
+        seen.push(...reply.committed);
+        more = reply.more;
+      }
+      expect(seen).toEqual(paths);
+      // Startup recovery, then one recovery for all the replies.
+      expect(recover).toHaveBeenCalledTimes(2);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it('keeps the journal scope across API keys only inside a valid namespace', () => {
+    const scope = (apiKey: string, driveId = DRIVE) =>
+      new AgentDriveClient({
+        apiUrl: 'http://localhost:3000',
+        apiKey,
+        driveKey: Buffer.alloc(32).toString('base64url'),
+      }).writebackScopeId(driveId);
+    const unscoped = scope('first');
+    expect(scope('second')).not.toBe(unscoped);
+
+    vi.stubEnv('AGENT_DRIVE_WRITEBACK_NAMESPACE', DRIVE);
+    const scoped = scope('first');
+    expect(scoped).toMatch(/^[a-f0-9]{64}$/u);
+    expect(scoped).not.toBe(unscoped);
+    expect(scope('second')).toBe(scoped);
+    expect(scope('first', VERSION)).not.toBe(scoped);
+    vi.stubEnv('AGENT_DRIVE_WRITEBACK_NAMESPACE', VERSION);
+    expect(scope('first')).not.toBe(scoped);
+
+    for (const bad of ['', '../x', 'a/b', '-a', 'a b', 'a\n', 'a'.repeat(65)]) {
+      vi.stubEnv('AGENT_DRIVE_WRITEBACK_NAMESPACE', bad);
+      expect(() => scope('first'), JSON.stringify(bad)).toThrow('AGENT_DRIVE_WRITEBACK_NAMESPACE');
     }
   });
 

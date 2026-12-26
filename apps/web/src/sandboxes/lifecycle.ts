@@ -181,27 +181,38 @@ export async function beginDelete(client: PoolClient, row: SandboxRow) {
   await closeAccess(client, row);
   await client.query(
     `UPDATE sandboxes SET status = 'deleting', error_code = NULL, error_message = NULL,
-        mount_health = 'unmounted', boot_token_hash = NULL, boot_public_key = NULL,
-        pending_seal_json = NULL
+        mount_health = 'unmounted', boot_token_hash = NULL, daemon_token_hash = NULL,
+        boot_public_key = NULL, pending_seal_json = NULL
       WHERE id = $1`,
     [row.id],
   );
 }
 
-/** Revokes the matching sandboxes and returns them. Follow with `stopRevoked` after the commit. */
+/**
+ * Revokes the matching sandboxes and returns them. Follow with `stopRevoked` after the commit.
+ * `agentId` matches sandboxes that run as the agent and those it created.
+ */
 export async function revokeSandboxes(
   client: PoolClient,
   accountId: string,
-  match: { sandboxId: string } | { agentId: string } | { apiKeyId: string },
+  match:
+    | { sandboxId: string }
+    | { agentId: string }
+    | { apiKeyId: string }
+    | { issuedByAgentId: string },
 ) {
-  const [column, value] =
+  const issued =
+    'api_key_id IN (SELECT id FROM api_keys WHERE account_id = $1 AND issued_by_agent_id = $2)';
+  const [condition, value] =
     'sandboxId' in match
-      ? ['id', match.sandboxId]
+      ? ['id = $2', match.sandboxId]
       : 'agentId' in match
-        ? ['agent_id', match.agentId]
-        : ['api_key_id', match.apiKeyId];
+        ? [`(agent_id = $2 OR ${issued})`, match.agentId]
+        : 'apiKeyId' in match
+          ? ['api_key_id = $2', match.apiKeyId]
+          : [issued, match.issuedByAgentId];
   const { rows } = await client.query<SandboxRow>(
-    `SELECT * FROM sandboxes WHERE account_id = $1 AND ${column} = $2
+    `SELECT * FROM sandboxes WHERE account_id = $1 AND ${condition}
         AND status NOT IN ('revoked', 'deleting') ORDER BY id FOR UPDATE`,
     [accountId, value],
   );
@@ -209,8 +220,8 @@ export async function revokeSandboxes(
     await closeAccess(client, row);
     await client.query(
       `UPDATE sandboxes SET status = 'revoked', error_code = $2, error_message = NULL,
-          mount_health = 'unmounted', boot_token_hash = NULL, boot_public_key = NULL,
-          pending_seal_json = NULL
+          mount_health = 'unmounted', boot_token_hash = NULL, daemon_token_hash = NULL,
+          boot_public_key = NULL, pending_seal_json = NULL
         WHERE id = $1`,
       [row.id, row.status === 'stopped' ? null : 'stop_pending'],
     );
@@ -263,8 +274,8 @@ export async function recordStopped(
   await client.query(
     `UPDATE sandboxes SET status = $2, error_code = $3, error_message = $4,
         mount_health = 'unmounted', mount_health_updated_at = now(), pending_uploads = $5,
-        conflicts_json = $6::jsonb, boot_token_hash = NULL, boot_public_key = NULL,
-        pending_seal_json = NULL
+        conflicts_json = $6::jsonb, boot_token_hash = NULL, daemon_token_hash = NULL,
+        boot_public_key = NULL, pending_seal_json = NULL
       WHERE id = $1`,
     [
       row.id,
