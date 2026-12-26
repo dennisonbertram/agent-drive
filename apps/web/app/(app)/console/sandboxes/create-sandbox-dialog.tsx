@@ -49,6 +49,8 @@ export function CreateSandboxDialog({
   const [readOnly, setReadOnly] = useState(false);
   const [unattended, setUnattended] = useState(false);
   const [step, setStep] = useState('');
+  /** The request is on its way, so closing the dialog no longer cancels it. */
+  const [sent, setSent] = useState(false);
   const [failure, setFailure] = useState<Failure | null>(null);
   const attempt = useRef<Attempt | null>(null);
   const open = useRef(true);
@@ -59,6 +61,12 @@ export function CreateSandboxDialog({
       attempt.current = null;
     };
   }, []);
+
+  // An attempt can hold a new Drive's key, which goes when the Account Key does.
+  const vaultEpoch = session.vault.epochNow;
+  useEffect(() => {
+    attempt.current = null;
+  }, [vaultEpoch]);
 
   const drive = drives.find((item) => item.id === driveId);
   const shownName = name || '<name>';
@@ -71,6 +79,7 @@ export function CreateSandboxDialog({
     if (sandboxes.some((item) => item.name === name))
       return setFailure({ field: 'name', message: `A sandbox named “${name}” already exists.` });
     let created: string | undefined;
+    const epoch = session.vault.epochNow;
     try {
       setStep('Opening the Drive key in this browser…');
       const choices = JSON.stringify([name, mode, mode === 'new' || driveId, readOnly, unattended]);
@@ -87,6 +96,7 @@ export function CreateSandboxDialog({
       let body: Record<string, unknown>;
       if (current.newDriveKey) {
         if (!(await session.unlock())) return setStep('');
+        session.assertUnlockedSince(epoch);
         const record = session.vault.record;
         if (!record) throw new Error('Your Account Key was locked. Unlock it and try again.');
         key = current.newDriveKey;
@@ -106,13 +116,15 @@ export function CreateSandboxDialog({
         };
       } else {
         if (!drive) throw new Error('Choose a Drive.');
-        key = await session.driveKeyFor(drive);
+        key = await session.driveKeyFor(drive, () => open.current);
         if (!key) return setStep('');
         body = { name, driveId: drive.id, readOnly };
       }
       if (unattended) body = { ...body, keyMode: 'unattended_bundle', unattendedDriveKey: key };
       if (!open.current) return;
+      session.assertUnlockedSince(epoch);
       setStep('Creating the sandbox…');
+      setSent(true);
       const { sandbox } = (await vaultRequest('sandboxes', 'POST', body, {
         'Idempotency-Key': current.idempotencyKey,
       })) as { sandbox: Sandbox };
@@ -120,7 +132,7 @@ export function CreateSandboxDialog({
       onCreated(sandbox);
       if (open.current) setStep('Starting the machine…');
       let sealed = false;
-      const ready = await session.seal(sandbox.id, current.driveId, key, (now) => {
+      const ready = await session.seal(sandbox.id, current.driveId, key, epoch, (now) => {
         if (!open.current) return;
         if (now.status === 'awaiting_seal') {
           sealed = true;
@@ -138,6 +150,7 @@ export function CreateSandboxDialog({
       if (status !== undefined && status < 500) attempt.current = null;
       if (!open.current) return onError(message);
       setStep('');
+      setSent(false);
       setFailure({
         message,
         code: details?.code,
@@ -290,7 +303,7 @@ export function CreateSandboxDialog({
         </p>
         <div className="sbx-dialog-actions">
           <button type="button" className="button secondary" onClick={onClose}>
-            {step ? 'Continue in background' : 'Cancel'}
+            {sent ? 'Continue in background' : 'Cancel'}
           </button>
           <button className="button primary" disabled={Boolean(step) || Boolean(failure?.created)}>
             {step ? 'Creating…' : 'Create sandbox'}

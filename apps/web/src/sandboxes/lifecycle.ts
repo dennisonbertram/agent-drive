@@ -106,7 +106,8 @@ export function sandboxAccount(state: BillingState) {
 export async function startUsage(client: PoolClient, row: SandboxRow, at: Date) {
   await client.query(
     `INSERT INTO sandbox_usage_events (account_id, sandbox_id, period_month, started_at, checkpointed_at)
-     VALUES ($1, $2, $3, $4, $4)`,
+     VALUES ($1, $2, $3, $4, $4)
+     ON CONFLICT (sandbox_id) WHERE ended_at IS NULL DO NOTHING`,
     [row.account_id, row.id, periodMonth(at), at],
   );
 }
@@ -222,8 +223,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   key_unseal_failed: 'The drive key could not be opened in the sandbox.',
   boot_timeout: 'The sandbox was not ready in time.',
   machine_lost: 'The sandbox machine stopped unexpectedly.',
-  unsaved_uploads:
-    'The sandbox stopped before it confirmed that every file was uploaded, so it was not deleted.',
+  unsaved_uploads: 'The sandbox stopped before it confirmed that every file was uploaded.',
 };
 
 /**
@@ -250,12 +250,16 @@ export async function recordStopped(
     outcome.pendingUploads !== undefined && outcome.conflicts !== undefined && !outcome.errorCode;
   const unsaved = !confirmed || pendingUploads > 0 || conflicts.length > 0;
   const deleteAsked = row.error_code === 'delete_pending';
+  // Set when it was mounted, or when an earlier stop left the mark and no mount has cleared it. A
+  // clean report from a boot that never mounted says nothing about those older files.
+  const mayHaveUnsaved =
+    row.error_code === 'unsaved_uploads' || (row.mount_health !== 'unmounted' && !confirmed);
   emitSandboxEvent('sandbox.stopped', { ...eventIds(row), durationSec: seconds });
   if ((row.expires_at && row.expires_at.getTime() <= Date.now()) || (deleteAsked && !unsaved)) {
     await beginDelete(client, row);
     return true;
   }
-  const errorCode = deleteAsked ? 'unsaved_uploads' : (outcome.errorCode ?? null);
+  const errorCode = deleteAsked || mayHaveUnsaved ? 'unsaved_uploads' : (outcome.errorCode ?? null);
   await client.query(
     `UPDATE sandboxes SET status = $2, error_code = $3, error_message = $4,
         mount_health = 'unmounted', mount_health_updated_at = now(), pending_uploads = $5,

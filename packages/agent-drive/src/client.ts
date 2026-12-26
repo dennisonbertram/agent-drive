@@ -814,11 +814,42 @@ export class AgentDriveClient {
 
   /**
    * The key of this drive, for sealing it to another recipient. Throws when this machine has no key
-   * for the drive, or one that does not open what is already stored there.
+   * for the drive, or one that does not open what is already stored there. When nothing there can
+   * check the key (an empty drive, or an API key that may not read), it must be the key saved for
+   * this drive, or AGENT_DRIVE_KEY_<ID> when none is saved: a wrong key would be used for good.
    */
   async requireDriveKey(driveId: string): Promise<string> {
-    decodeDriveKey(this.keyFor(driveId));
-    return (await this.verifiedKeyFor(driveId))!;
+    const key = this.keyFor(driveId);
+    decodeDriveKey(key);
+    const verdict = await verifyDriveKey(
+      (path) => this.request<unknown>(path),
+      driveId,
+      key!,
+    ).catch((error: unknown) => {
+      if (error instanceof AgentDriveApiError && error.code === 'permission_denied')
+        return 'unverifiable' as const;
+      throw error;
+    });
+    if (verdict === 'mismatch') throw new DriveKeyMismatchError(driveId);
+    if (verdict !== 'unverifiable') return key!;
+    // Imported here because config.js loads this module, and only this check needs it.
+    const { driveKeyEnvironmentName, driveRecordEntry, keysForOrigin } = await import(
+      './config.js'
+    );
+    const { loadConfig } = await import('./credentials.js');
+    const { apiUrl, apiKey } = this.options;
+    const saved = driveRecordEntry(
+      keysForOrigin(await loadConfig(apiUrl, apiKey), this.apiOrigin),
+      driveId,
+    );
+    const environmentName = driveKeyEnvironmentName(driveId);
+    if (key === (saved ?? process.env[environmentName]?.trim())) return key!;
+    throw new DriveCryptoError(
+      'invalid_drive_key',
+      saved === undefined
+        ? `Nothing in drive ${driveId} can confirm that this key belongs to it. Set ${environmentName}, or save the key for this drive with \`agent-drive login\`; AGENT_DRIVE_KEY and --key-file are not accepted here.`
+        : `The drive key in use differs from the key saved for drive ${driveId}, and nothing in the drive can confirm it. Unset AGENT_DRIVE_KEY and ${environmentName}, and leave out --key-file, to use the saved key.`,
+    );
   }
 
   async whoami() {

@@ -91,6 +91,56 @@ describe('sandboxEndpoint', () => {
   });
 });
 
+describe('a delegate key on a sandbox of its drive', () => {
+  const act = (issuedBy: string, method: string, action: string) => {
+    query.mockResolvedValueOnce({
+      rows: [
+        {
+          id,
+          drive_id: driveId,
+          key_scopes: ['read'],
+          key_write_paths: [],
+          issued_by_agent_id: issuedBy,
+        },
+      ],
+    });
+    const request = new Request(`${root}/api/v1/sandboxes/${id}/${action}`, {
+      method,
+      headers: { 'content-type': 'application/json' },
+      ...(method === 'POST' ? { body: '{}' } : {}),
+    });
+    return sandboxEndpoint(
+      request,
+      {
+        accountId: 'a',
+        agentId: 'delegate',
+        scopes: ['read', 'write', 'delete', 'delegate'],
+        writePaths: [],
+        driveIds: [driveId],
+      },
+      ['sandboxes', id, action],
+      new URL(request.url),
+    );
+  };
+
+  it.each(['connect', 'seal', 'wake', 'stop'])(
+    'cannot %s one it did not create',
+    async (action) => {
+      await expect(act('owner', 'POST', action)).rejects.toMatchObject({
+        code: 'permission_denied',
+      });
+      expect(query).toHaveBeenCalledOnce(); // Only the lookup.
+    },
+  );
+  it('cannot change unattended wake, even on its own', async () => {
+    for (const method of ['POST', 'DELETE'])
+      await expect(act('delegate', method, 'unattended')).rejects.toMatchObject({
+        code: 'permission_denied',
+      });
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('daemon callbacks', () => {
   const callback = (path: string, token?: string, method = 'POST') =>
     handleInternalSandboxRequest(

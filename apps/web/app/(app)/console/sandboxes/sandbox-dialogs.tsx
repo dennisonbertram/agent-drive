@@ -29,7 +29,7 @@ function useAction() {
       setBusy(false);
     }
   };
-  return { busy, error, run };
+  return { busy, error, run, setBusy };
 }
 
 export function RevokeDialog({
@@ -93,20 +93,34 @@ export function DeleteDialog({
   onDeleted: (gone: boolean) => void;
   onClose: () => void;
 }) {
-  const { busy, error, run } = useAction();
-  // The server's answer is newer than the last report this page loaded.
-  const refused = error?.details?.detail === 'unsaved_uploads' ? error.details : null;
+  const { busy, error, run, setBusy } = useAction();
+  // Set only by the server's refusal of an ordinary delete. The counts this page loaded can be
+  // stale, so they are shown but never decide to discard files.
+  const [refused, setRefused] = useState<RequestError['details'] | null>(null);
   const unsaved = {
     pendingUploads: refused?.pendingUploads ?? sandbox.pendingUploads,
     conflicts: refused?.conflicts ?? sandbox.conflicts,
   };
+  // False after a refusal when it stopped without a last report: then there is nothing to count.
   const known = hasUnsavedWork(unsaved);
-  // It can also have stopped without a last report, and then there is nothing to count.
-  const blocked = known || refused !== null || sandbox.errorCode === 'unsaved_uploads';
+  const remove = async () => {
+    try {
+      const result = (await vaultRequest(
+        `sandboxes/${sandbox.id}${refused ? '?force=true' : ''}`,
+        'DELETE',
+      )) as { deleted: boolean };
+      onDeleted(result.deleted);
+    } catch (reason) {
+      const { status, details } = reason as RequestError;
+      if (status !== 409 || details?.detail !== 'unsaved_uploads') throw reason;
+      setRefused(details);
+      setBusy(false);
+    }
+  };
   return (
     <Dialog title={`Delete ${sandbox.name}?`} className="sbx-dialog" onClose={onClose}>
       <div className="sbx-form">
-        {blocked ? (
+        {refused ? (
           <div className="sbx-scope is-danger" role="alert">
             <p>
               {known ? (
@@ -137,16 +151,24 @@ export function DeleteDialog({
             )}
           </div>
         ) : (
-          <p>
-            This removes the machine and its API key. Every saved file stays in{' '}
-            <code>
-              {sandbox.drive?.name}:{writeScope(sandbox)}
-            </code>
-            .
-          </p>
+          <>
+            <p>
+              This removes the machine and its API key. Every saved file stays in{' '}
+              <code>
+                {sandbox.drive?.name}:{writeScope(sandbox)}
+              </code>
+              .
+            </p>
+            {(known || sandbox.errorCode === 'unsaved_uploads') && (
+              <p className="sbx-scope">
+                The last report shows work that may not be saved yet. If it is still unsaved, the
+                sandbox is not deleted and you choose what happens next.
+              </p>
+            )}
+          </>
         )}
         <p className="sbx-form-error" role="alert">
-          {refused ? '' : error?.message}
+          {error?.message}
         </p>
         <div className="sbx-dialog-actions">
           <button type="button" className="button secondary" data-autofocus onClick={onClose}>
@@ -156,17 +178,9 @@ export function DeleteDialog({
             type="button"
             className="button sbx-danger-fill"
             disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                const result = (await vaultRequest(
-                  `sandboxes/${sandbox.id}${blocked ? '?force=true' : ''}`,
-                  'DELETE',
-                )) as { deleted: boolean };
-                onDeleted(result.deleted);
-              })
-            }
+            onClick={() => void run(remove)}
           >
-            {busy ? 'Deleting…' : blocked ? 'Force delete anyway' : 'Delete sandbox'}
+            {busy ? 'Deleting…' : refused ? 'Force delete anyway' : 'Delete sandbox'}
           </button>
         </div>
       </div>

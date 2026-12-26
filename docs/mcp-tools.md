@@ -70,7 +70,7 @@ Most MCP tools match a CLI command. Four have different names:
 | `sandbox create`, `sandbox status`, `sandbox exec`, `sandbox stop` | `sandbox_create`, `sandbox_status`, `sandbox_exec`, `sandbox_stop` |
 | `sandbox ls`, `sandbox rm`                                         | `sandbox_list`, `sandbox_delete`                                   |
 
-These CLI commands have no MCP tool: `login`, `check`, `agent create`, `drive create`, `key create`, `key revoke`, `mount`, `mount status`, `unmount`, `doctor`, `offline ...`, `connect`, `mounts ...`, `jobs ...`, `sandbox shell`, `sandbox wake`, `sandbox revoke`, `sync`, `backup`, `grant`, `credentials ...`, `account seal`, `skill install`, `capture` and `version`. See the [CLI reference](cli.md).
+These CLI commands have no MCP tool: `login`, `check`, `agent create`, `drive create`, `key create`, `key revoke`, `mount`, `mount status`, `unmount`, `doctor`, `offline ...`, `connect`, `mounts ...`, `jobs ...`, `sandbox shell`, `sandbox wake`, `sandbox unattended`, `sandbox revoke`, `sync`, `backup`, `grant`, `credentials ...`, `account seal`, `skill install`, `capture` and `version`. See the [CLI reference](cli.md).
 
 ## Tool reference
 
@@ -377,18 +377,18 @@ Without `outputPath`, the result is `{ text }` for printable UTF-8 up to 64 KiB.
 
 ### sandbox_create
 
-Creates a cloud sandbox with a drive mounted at `/drive` and waits up to 50 seconds until it runs. `/drive` persists; `/workspace` is fast local disk that is lost when the sandbox stops. See [Cloud sandboxes](cli.md#cloud-sandboxes). Only the local server has the `sandbox_*` tools, because the drive key is sealed to the sandbox on your machine.
+Creates a cloud sandbox with a drive mounted at `/drive` and waits up to 50 seconds until it runs. `/drive` persists; `/workspace` is fast local disk that is never saved to the drive. See [Cloud sandboxes](cli.md#cloud-sandboxes). Only the local server has the `sandbox_*` tools, because the drive key is sealed to the sandbox on your machine.
 
-| Argument         | Type                          | Notes                                                                   |
-| ---------------- | ----------------------------- | ----------------------------------------------------------------------- |
-| `name`           | string                        | Required. 3 to 48 lowercase letters, digits or hyphens.                 |
-| `driveId`        | string, optional              | This machine must have the drive's key; otherwise nothing is created.   |
-| `readOnly`       | boolean, optional             | Mount the drive without write access.                                   |
-| `writePath`      | string, optional              | The folder the sandbox can write. Default `/sandboxes/<name>`.          |
-| `ttlSec`         | integer 60 to 86400, optional | The sandbox is deleted after this many seconds. Default 7200 (2 hours). |
-| `idleTimeoutSec` | integer 300 to 3600, optional | Stops after this long without a command. Default 1800.                  |
+| Argument         | Type                          | Notes                                                                                                                                                              |
+| ---------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `name`           | string                        | Required. 3 to 48 lowercase letters, digits or hyphens.                                                                                                            |
+| `driveId`        | string, optional              | This machine must have the drive's key; otherwise nothing is created. For an empty drive it must be the key saved for that drive, or `AGENT_DRIVE_KEY_<DRIVE_ID>`. |
+| `readOnly`       | boolean, optional             | Mount the drive without write access.                                                                                                                              |
+| `writePath`      | string, optional              | The folder the sandbox can write. Default `/sandboxes/<name>`.                                                                                                     |
+| `ttlSec`         | integer 60 to 86400, optional | The sandbox is deleted after this many seconds. Default 7200 (2 hours).                                                                                            |
+| `idleTimeoutSec` | integer 300 to 3600, optional | Stops after this long without a command. Default 1800.                                                                                                             |
 
-Result: the sandbox. The API key needs the `delegate` or `manage` scope; without it the tool returns `permission_denied` at once. If the sandbox is still starting after 50 seconds, the tool returns `sandbox_not_ready`; call `sandbox_exec` to continue. To give a sandbox its own drive, use `agent-drive sandbox create --new-drive`. Annotations: `readOnlyHint: false`, `destructiveHint: false`.
+Result: the sandbox. The API key needs the `delegate` or `manage` scope; without it the tool returns `permission_denied` at once. If the sandbox is still starting after 50 seconds, the tool returns `sandbox_not_ready`; call `sandbox_exec` to continue. To give a sandbox its own drive, use the CLI: `agent-drive sandbox create pr-bot --new-drive`. To let a sandbox wake without this machine's drive key, use `agent-drive sandbox unattended pr-bot on`; the service then stores the drive key encrypted with AWS KMS (see [Unattended wake](cli.md#unattended-wake)). Annotations: `readOnlyHint: false`, `destructiveHint: false`.
 
 ### sandbox_list
 
@@ -411,17 +411,17 @@ Annotations: `readOnlyHint: true`.
 
 Runs a shell command as the `agent` user, starting in `/workspace`. A stopped sandbox is woken first.
 
-| Argument     | Type                       | Notes                                                    |
-| ------------ | -------------------------- | -------------------------------------------------------- |
-| `name`       | string                     | Required.                                                |
-| `command`    | string                     | Required. A shell command line. It gets no stdin.        |
-| `timeoutSec` | integer 1 to 900, optional | Default 300. Your MCP client may have a shorter timeout. |
+| Argument     | Type                       | Notes                                                        |
+| ------------ | -------------------------- | ------------------------------------------------------------ |
+| `name`       | string                     | Required.                                                    |
+| `command`    | string                     | Required. A shell command line, not blank. It gets no stdin. |
+| `timeoutSec` | integer 1 to 900, optional | Default 300. Your MCP client may have a shorter timeout.     |
 
 Result: `{ exitCode, signal, timedOut, output, truncated }`. `output` is the last 64 KiB of stdout and stderr together. A command that fails is a normal result with a non-zero `exitCode`; a timeout gives `124`. Annotations: `readOnlyHint: false`, `destructiveHint: true`.
 
 ### sandbox_stop
 
-Finishes uploading the files in `/drive`, then stops the sandbox. `/workspace` is not kept.
+Finishes uploading the files in `/drive`, then stops the sandbox. `/workspace` is never saved to the drive.
 
 | Argument | Type   | Notes     |
 | -------- | ------ | --------- |

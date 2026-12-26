@@ -20,6 +20,9 @@ import { Dialog } from '../dialog';
 import { UnlockDialog, type UnlockMode } from '../unlock-dialog';
 import { useVault, vaultFailure } from '../use-vault';
 
+const LOCKED =
+  'The Account Key was locked or reset before the Drive key was handed over. Unlock it and try again.';
+
 export type Drive = { id: string; name: string; agentOnly?: boolean };
 
 export async function allPages<T, Extra = object>(path: string) {
@@ -97,10 +100,7 @@ export function useSandboxSession({
     open?.settle(result);
   }, []);
   const abortSeals = useCallback(() => {
-    for (const controller of seals.current)
-      controller.abort(
-        new Error('The Account Key was locked before the Drive key was handed over.'),
-      );
+    for (const controller of seals.current) controller.abort(new Error(LOCKED));
     seals.current.clear();
   }, []);
 
@@ -116,6 +116,13 @@ export function useSandboxSession({
     },
   });
   const hasPasskey = vault.record?.passkey != null && passkeyCapable;
+  /**
+   * Throws once the key was locked, reset or dropped (unmount, sign-out) after `epoch` was read.
+   * Read `vault.epochNow` before asking for a drive key and check it after every await.
+   */
+  const assertUnlockedSince = (epoch: number) => {
+    if (epoch !== vault.epochNow) throw new Error(LOCKED);
+  };
   // A call, so TypeScript does not assume the status is unchanged after an await.
   const status = (): VaultStatus => vault.status;
 
@@ -158,8 +165,11 @@ export function useSandboxSession({
     return (await open({ drive: null, mode })) !== null && status() === 'unlocked';
   }
 
-  /** The drive's key from the account, else from the user. Null when they closed the dialog. */
-  async function driveKeyFor(drive: Drive): Promise<string | null> {
+  /**
+   * The drive's key from the account, else from the user. Null when they closed the dialog, or when
+   * `wanted` says that nobody waits for the key any more.
+   */
+  async function driveKeyFor(drive: Drive, wanted = () => true): Promise<string | null> {
     let note: string | undefined;
     if (!drive.agentOnly) {
       if (!(await unlock())) return null;
@@ -173,6 +183,7 @@ export function useSandboxSession({
       } else note = 'This Drive is not in your account yet. Load its key once to add it.';
       if (epoch !== vault.epochNow) return null;
     }
+    if (!wanted()) return null;
     return open({ drive, mode: 'recovery', note });
   }
 
@@ -215,13 +226,18 @@ export function useSandboxSession({
     }
   }
 
-  /** Follows one boot to its end, sealing the key when the sandbox asks for it. */
+  /**
+   * Follows one boot to its end, sealing the key when the sandbox asks for it. `epoch` is
+   * `vault.epochNow` from before the key was obtained; a lock since then refuses the handoff.
+   */
   async function seal(
     id: string,
     driveId: string,
     driveKey: string | null,
+    epoch: number,
     onUpdate?: (sandbox: Sandbox) => void,
   ) {
+    assertUnlockedSince(epoch);
     const controller = new AbortController();
     seals.current.add(controller);
     try {
@@ -230,7 +246,12 @@ export function useSandboxSession({
           id,
           driveId,
           driveKey,
-          request: vaultRequest,
+          request: async (path, method, body) => {
+            // Unmounting drops the key without reporting a lock, so the epoch decides here too.
+            if (epoch !== vault.epochNow) controller.abort(new Error(LOCKED));
+            controller.signal.throwIfAborted();
+            return vaultRequest(path, method, body);
+          },
           signal: controller.signal,
           onUpdate: (sandbox) => {
             onSandbox(sandbox);
@@ -259,8 +280,10 @@ export function useSandboxSession({
   const setUnattended = (sandbox: Sandbox, on: boolean) =>
     report(async () => {
       if (on && !sandbox.drive) throw new Error('This sandbox has no Drive attached.');
+      const epoch = vault.epochNow;
       const driveKey = on ? await attachedKey(sandbox.drive!) : null;
       if (on && !driveKey) return;
+      if (on) assertUnlockedSince(epoch);
       const changed = (await working(sandbox.id, () =>
         vaultRequest(
           `sandboxes/${sandbox.id}/unattended`,
@@ -282,8 +305,10 @@ export function useSandboxSession({
       if (!sandbox.drive) throw new Error('This sandbox has no Drive attached.');
       // One that already waits for a key may have booted before unattended wake was turned on.
       const alone = isUnattended(sandbox) && sandbox.status !== 'awaiting_seal';
+      const epoch = vault.epochNow;
       const key = alone ? null : await attachedKey(sandbox.drive);
       if (!key && !alone) return;
+      assertUnlockedSince(epoch);
       if (sandbox.status !== 'awaiting_seal') {
         const woken = (await working(sandbox.id, () =>
           vaultRequest(
@@ -294,7 +319,7 @@ export function useSandboxSession({
         )) as { sandbox: Sandbox };
         onSandbox(woken.sandbox);
       }
-      const ready = await seal(sandbox.id, sandbox.drive.id, key);
+      const ready = await seal(sandbox.id, sandbox.drive.id, key, epoch);
       if (ready.status === 'running') onNotice(`${sandbox.name} is running with /drive mounted.`);
       else throw new Error(ready.errorMessage ?? `${sandbox.name} is ${ready.status}.`);
     });
@@ -387,6 +412,7 @@ export function useSandboxSession({
     busy,
     loadAccount,
     unlock,
+    assertUnlockedSince,
     driveKeyFor,
     seal,
     wake,

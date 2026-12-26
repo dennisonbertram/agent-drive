@@ -15,6 +15,7 @@ import {
   MOUNT_TEXT,
   sessionHours,
   STATUS_TEXT,
+  wholeDriveWritable,
   writeScope,
   type RequestError,
   type Sandbox,
@@ -279,10 +280,9 @@ export default function SandboxDetailClient({
                   </Link>
                 </p>
                 <p className="sbx-scope">
-                  {sandbox.dedicatedDrive ? (
+                  {wholeDriveWritable(sandbox) ? (
                     <>
-                      Can read and write all files in <strong>{drive?.name}</strong>, and no other
-                      Drive.
+                      Can read and write all files in <strong>{drive?.name}</strong>.
                     </>
                   ) : sandbox.readOnly ? (
                     <>
@@ -294,6 +294,7 @@ export default function SandboxDetailClient({
                       <code>{writeScope(sandbox)}</code>.
                     </>
                   )}
+                  {sandbox.dedicatedDrive && ' It cannot read any other Drive.'}
                 </p>
                 <dl>
                   <dt>Mount</dt>

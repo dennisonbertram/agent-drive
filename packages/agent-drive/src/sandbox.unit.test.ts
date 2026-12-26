@@ -1,12 +1,12 @@
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ReadStream, WriteStream } from 'node:tty';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { accountKeyFingerprint } from './account-seal.js';
 import { AgentDriveClient } from './client.js';
-import { readConfig, writeConfig } from './config.js';
+import { driveKeyEnvironmentName, readConfig, writeConfig } from './config.js';
 import { generateDriveKey } from './crypto.js';
 import { commandLine, outputTail, parseTtl, redactSandbox, SandboxClient } from './sandbox.js';
 import {
@@ -137,6 +137,30 @@ describe('SandboxClient', () => {
     expect((await sandboxes.unlock(created, KEY)).status).toBe('running');
     expect(api.unsealed).toEqual([KEY]);
     expect(JSON.stringify(api.calls)).not.toContain(KEY);
+  });
+
+  it('never seals to a second boot key, even when the first seal seemed to fail', async () => {
+    const [first, second] = [await generateDeviceKeyPair(), await generateDeviceKeyPair()];
+    for (const sealReply of [undefined, apiError(503, 'internal_error', 'Try again.')]) {
+      const waiting = sandboxRecord({ status: 'awaiting_seal', bootPublicKey: first.publicKey });
+      const api = await fakeSandboxApi({
+        sandbox: waiting,
+        intercept: ({ method, path }) =>
+          path.endsWith('/seal')
+            ? (sealReply ?? Response.json({ sandbox: waiting }, { status: 202 }))
+            : method === 'GET'
+              ? Response.json({ sandbox: { ...waiting, bootPublicKey: second.publicKey } })
+              : undefined,
+      });
+      await expect(clientFor(api).unlock(waiting, KEY)).rejects.toMatchObject({
+        code: 'sandbox_failed',
+        message: expect.stringContaining('restarted while it was starting'),
+      });
+      const seals = api.calls.filter((call) => call.path.endsWith('/seal'));
+      expect(seals).toHaveLength(1);
+      const sealed = seals[0]!.body as unknown as SealedDriveKey;
+      expect(await unsealDriveKey(first.privateKey, DRIVE_ID, sealed)).toBe(KEY);
+    }
   });
 
   it('repeats a create whose reply was lost with the same idempotency key', async () => {
@@ -283,6 +307,54 @@ describe('SandboxClient', () => {
   });
 });
 
+describe('requireDriveKey', () => {
+  const [ID, envName] = [DRIVE_ID, driveKeyEnvironmentName(DRIVE_ID)];
+  async function required(
+    driveKey: string,
+    options: { saved?: string; env?: string; intercept?: () => Response } = {},
+  ) {
+    const dir = await mkdtemp(join(tmpdir(), 'agent-drive-key-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    vi.stubEnv('AGENT_DRIVE_CONFIG', join(dir, 'config.json'));
+    vi.stubEnv('AGENT_DRIVE_CREDENTIALS', '');
+    vi.stubEnv('AGENT_DRIVE_API_URL', '');
+    vi.stubEnv(envName, options.env ?? '');
+    if (options.saved)
+      await writeConfig({
+        apiUrl: 'https://x.test/api',
+        apiKey: 'tok',
+        driveKeys: { [ID]: options.saved },
+        driveKeyOrigins: { [ID]: 'https://x.test' },
+      });
+    const { intercept } = options;
+    const { fetch } = await fakeSandboxApi(intercept ? { intercept } : {});
+    const client = new AgentDriveClient({
+      apiUrl: 'https://x.test/api',
+      apiKey: 'tok',
+      driveKey,
+      fetch,
+    });
+    return client.requireDriveKey(ID);
+  }
+
+  it('accepts only a key tied to the drive while the drive is empty', async () => {
+    const other = generateDriveKey();
+    await expect(required(KEY)).rejects.toMatchObject({ code: 'invalid_drive_key' });
+    await expect(required(KEY, { env: KEY })).resolves.toBe(KEY);
+    await expect(required(KEY, { saved: KEY })).resolves.toBe(KEY);
+    await expect(required(other, { saved: KEY })).rejects.toThrow(/differs from the key saved/);
+    await expect(required(other, { saved: KEY, env: other })).rejects.toThrow(/differs from/);
+  });
+
+  it('applies the same rule when the API key may not read the drive', async () => {
+    const intercept = () => apiError(403, 'permission_denied', 'No read scope.');
+    await expect(required(KEY, { intercept })).rejects.toMatchObject({
+      code: 'invalid_drive_key',
+    });
+    await expect(required(KEY, { intercept, saved: KEY })).resolves.toBe(KEY);
+  });
+});
+
 describe('agent-drive sandbox', () => {
   it('refuses invalid commands before any request', async () => {
     const cases: [string[], RegExp][] = [
@@ -322,6 +394,47 @@ describe('agent-drive sandbox', () => {
       ttlSec: 7200,
     });
     expect(api.unsealed).toEqual([KEY]);
+  });
+
+  it('creates nothing on an empty drive with a generic key or --key-file', async () => {
+    const other = generateDriveKey();
+    const dir = await mkdtemp(join(tmpdir(), 'agent-drive-key-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const keyFile = join(dir, 'other.key');
+    await writeFile(keyFile, other);
+    const cases: [string[], Record<string, string>][] = [
+      [[], { AGENT_DRIVE_KEY: other }],
+      [['--key-file', keyFile], {}],
+    ];
+    for (const [flags, env] of cases) {
+      const api = await fakeSandboxApi({});
+      const result = await runCli(['create', 'pr-bot', ...flags], api, env);
+      expect(result.exitCode).toBe(1);
+      expect(result.err).toContain('differs from the key saved');
+      expect(api.calls.some((call) => call.path === 'sandboxes')).toBe(false);
+    }
+  });
+
+  it('leaves the default drive alone when the sandbox uses another one', async () => {
+    const otherDrive = '22222222-2222-4222-8222-222222222222';
+    const otherKey = generateDriveKey();
+    const api = await fakeSandboxApi({
+      sandbox: sandboxRecord({ status: 'stopped', drive: { id: otherDrive, name: 'Other' } }),
+      intercept: ({ path }) =>
+        path.startsWith(`drives/${otherDrive}/search`)
+          ? Response.json({ items: [], nextCursor: null })
+          : path === `drives/${otherDrive}/trace-inbox`
+            ? Response.json({ inbox: null })
+            : undefined,
+    });
+    const result = await runCli(['wake', 'pr-bot', '--json'], api, {
+      [driveKeyEnvironmentName(otherDrive)]: otherKey,
+    });
+    expect(result.exitCode, result.err).toBe(0);
+    expect(api.unsealed).toEqual([otherKey]);
+    expect(
+      api.calls.filter(({ path }) => path.includes(DRIVE_ID) || path.startsWith('account-key')),
+    ).toEqual([]);
   });
 
   it('gives a --new-drive sandbox its own key, sealed only to a verified account key', async () => {
@@ -441,6 +554,18 @@ describe('agent-drive sandbox', () => {
       truncated: false,
     });
     expect(commands).toEqual([`echo --json 'a b'`, 'echo hi | cat']);
+  });
+
+  it('ends exec quietly when the reader of its output goes away', async () => {
+    const server = await daemon((frame, session) => {
+      if (Buffer.isBuffer(frame)) return;
+      session.binary('line\n');
+      // The command never ends by itself; only the closed pipe can end the session.
+      process.stdout.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+    });
+    const api = await fakeSandboxApi({ sandbox: sandboxRecord(), wsUrl: server.url });
+    const result = await runCli(['exec', 'pr-bot', '--', 'yes'], api);
+    expect(result).toMatchObject({ exitCode: 141, err: '' });
   });
 
   it('lists, stops, wakes, revokes and removes by name', async () => {

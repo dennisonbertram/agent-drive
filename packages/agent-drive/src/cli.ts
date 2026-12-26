@@ -302,7 +302,12 @@ function uploadRateLimiter(args: ReturnType<typeof parse>) {
 
 async function connect(
   args: ReturnType<typeof parse>,
-  options: { requireDriveKey?: boolean; uploadRateLimiter?: RateLimiter | undefined } = {},
+  options: {
+    requireDriveKey?: boolean;
+    /** False: load and seal no drive key, for a command that finds out its drive later. */
+    loadDriveKey?: boolean;
+    uploadRateLimiter?: RateLimiter | undefined;
+  } = {},
 ) {
   const connection = await resolveConnection(args.values.api);
   reportEnvBackupsInBackground(connection.apiUrl, connection.apiKey);
@@ -314,9 +319,10 @@ async function connect(
   }
   const driveFlag = args.values.drive?.[0];
   const drive = driveFlag ? canonicalDriveId(driveFlag) : defaultDrive;
-  const driveKey = drive
-    ? await resolveDriveKey(drive, connection.apiUrl, args.values['key-file'], connection.config)
-    : undefined;
+  const driveKey =
+    drive && options.loadDriveKey !== false
+      ? await resolveDriveKey(drive, connection.apiUrl, args.values['key-file'], connection.config)
+      : undefined;
   if (options.requireDriveKey && drive) decodeDriveKey(driveKey);
   const client = new AgentDriveClient({
     apiUrl: connection.apiUrl,
@@ -751,9 +757,10 @@ async function runSandbox(raw: string[]) {
   const parsed = parseSandboxCommand(raw);
   const { args, mode, name } = parsed;
   const json = args.values.json === true;
-  const connected = await connect(args);
+  // A sandbox's drive is known only once it is found, so its key is resolved then, per drive. The
+  // default drive may be another one, and its key has no part in this command.
+  const connected = await connect(args, { loadDriveKey: false });
   const { client, connection } = connected;
-  // A sandbox's drive is known only once it is found, so its key is resolved then, per drive.
   const driveKeyFor = async (driveId: string) => {
     const driveKey = await resolveDriveKey(
       driveId,
@@ -778,6 +785,16 @@ async function runSandbox(raw: string[]) {
   };
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
   for (const signal of signals) process.on(signal, onSignal);
+  // The reader of a pipe left (`sandbox exec ... | head`): end the session without an error.
+  let pipeClosed = false;
+  const onStdoutError = (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EPIPE') throw error;
+    pipeClosed = true;
+    process.exitCode = 141;
+    controller.abort(error);
+  };
+  // Never removed: the error of the last write can arrive after the command has finished.
+  if (mode === 'exec') process.stdout.on('error', onStdoutError);
   const sandboxes = new SandboxClient(client, { signal: controller.signal });
   const find = () => sandboxes.byName(name);
   try {
@@ -801,7 +818,7 @@ async function runSandbox(raw: string[]) {
       if (json) output({ sandbox: sandboxView(sandbox) });
       else
         process.stdout.write(
-          `${formatSandbox(sandbox)}\n/drive is your encrypted drive and persists. /workspace is fast local disk for clones and builds; it is lost when the sandbox stops.\nOpen a shell: agent-drive sandbox shell ${name}\n`,
+          `${formatSandbox(sandbox)}\n/drive is your encrypted drive and persists. /workspace is fast local disk for clones and builds; it is never saved to the drive.\nOpen a shell: agent-drive sandbox shell ${name}\n`,
         );
     } else if (mode === 'unattended') {
       const found = await find();
@@ -825,7 +842,7 @@ async function runSandbox(raw: string[]) {
       });
       if (json) output({ ...result, ...tail.result() });
       else if (result.timedOut) process.stderr.write('The command reached its --timeout.\n');
-      process.exitCode = result.exitCode;
+      if (!pipeClosed) process.exitCode = result.exitCode;
     } else if (mode === 'shell') {
       process.exitCode = await sandboxes.shell((await find()).id, {
         stdin: process.stdin,
@@ -836,7 +853,7 @@ async function runSandbox(raw: string[]) {
       if (json) output({ sandbox: sandboxView(sandbox) });
       else
         process.stdout.write(
-          `${name} is ${sandbox.status}. Files in /drive finish uploading first; /workspace is not kept.\n`,
+          `${name} is ${sandbox.status}. Files in /drive finish uploading first; /workspace is never saved to the drive.\n`,
         );
     } else if (mode === 'revoke') {
       const sandbox = await sandboxes.revoke((await find()).id);
@@ -861,6 +878,8 @@ async function runSandbox(raw: string[]) {
       process.exitCode = exitCodes[interruptedBy];
       return;
     }
+    // 128 + SIGPIPE, as a shell reports a local command that lost its reader.
+    if (pipeClosed) return;
     if (!(error instanceof AgentDriveApiError)) throw error;
     const lines = [
       error.message,

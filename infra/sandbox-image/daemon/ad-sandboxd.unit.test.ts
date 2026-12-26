@@ -48,6 +48,14 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
+/** The production version also switches to the agent user, which needs root. */
+const spawnShell = ({ command }: { command: string }) =>
+  spawn('/bin/sh', ['-c', command], {
+    env: agentEnvironment(),
+    stdio: ['pipe', 'pipe', 'pipe', 'ignore'],
+    detached: true,
+  });
+
 /** Runs a daemon against a control plane that seals `driveKey`, unless `seal` changes the reply. */
 function start({
   seal = (reply: Record<string, unknown>): unknown => reply,
@@ -97,13 +105,7 @@ function start({
       spawnMount,
       requestStatus,
       endAgentProcesses: async () => void steps.push('end agent processes'),
-      // The production version also switches to the agent user, which needs root.
-      spawnAgent: ({ command }: { command: string }) =>
-        spawn('/bin/sh', ['-c', command], {
-          env: agentEnvironment(),
-          stdio: ['pipe', 'pipe', 'pipe', 'ignore'],
-          detached: true,
-        }),
+      spawnAgent: spawnShell,
       port: 0,
       pollMs: 5,
       heartbeatMs: 10,
@@ -306,6 +308,37 @@ describe('stopping', () => {
     });
   });
 
+  it.each([
+    ['throws', 0, 1, async () => Promise.reject(new Error('no reply'))],
+    ['times out with uploads left', 3, 3, async () => ({ ...healthy, pendingUploads: 3 })],
+    [
+      'loses the mount before it replies',
+      0,
+      1,
+      async (mount: FakeMount) => {
+        mount.exit(1);
+        throw new Error('The status socket closed without a reply.');
+      },
+    ],
+  ])('reports flush_failed when the flush %s', async (_label, before, reported, flush) => {
+    const target: { mount?: FakeMount } = {};
+    const run = start({
+      idleTimeoutMs: 300,
+      overrides: {
+        flushTimeoutMs: 50,
+        requestStatus: async (cmd: string) =>
+          cmd === 'flush' ? flush(target.mount!) : { ...healthy, pendingUploads: before },
+      },
+    });
+    target.mount = run.mount;
+    expect(await run.exitCode).toBe(1);
+    expect(run.calls.some(({ path }) => path === 'idle-stopped')).toBe(false);
+    expect(run.calls.at(-1)).toMatchObject({
+      path: 'heartbeat',
+      body: { mountHealth: 'unmounted', pendingUploads: reported, errorCode: 'flush_failed' },
+    });
+  });
+
   it('does not count time with an open session as idle', async () => {
     const run = start({ idleTimeoutMs: 500 });
     await run.ready();
@@ -487,6 +520,89 @@ describe('WebSocket sessions', () => {
     ]);
     expect(result.output).toContain('started');
     expect(Date.now() - startedAt).toBeLessThan(4000);
+    // The shell itself ended with 0, but the command as a whole did not finish.
+    expect(result.control).toEqual([{ type: 'exit', code: null, signal: 'SIGKILL' }]);
     expect(result.code).toBe(1000);
+  });
+
+  it('ends a background child when the client disconnects after the shell has ended', async () => {
+    let shell: ReturnType<typeof spawnShell> | undefined;
+    const run = start({
+      overrides: { spawnAgent: (options: { command: string }) => (shell = spawnShell(options)) },
+    });
+    await run.ready();
+    const socket = new WebSocket(run.url('ws'));
+    socket.binaryType = 'arraybuffer';
+    let output = '';
+    socket.onopen = () => socket.send(exec('sleep 30 & echo $!'));
+    socket.onmessage = ({ data }) => {
+      if (typeof data !== 'string') output += Buffer.from(data as ArrayBuffer).toString();
+    };
+    await vi.waitFor(() => {
+      expect(output).toMatch(/^\d+\n$/u);
+      expect(shell!.exitCode).toBe(0);
+    });
+    const alive = () => {
+      try {
+        return process.kill(Number(output), 0);
+      } catch {
+        return false;
+      }
+    };
+    expect(alive()).toBe(true);
+    socket.close();
+    await vi.waitFor(() => expect(alive()).toBe(false), 5000);
+  });
+
+  it('shares one flush between clients', async () => {
+    const flushing = Promise.withResolvers<typeof healthy>();
+    const requestStatus = vi.fn(async (cmd: string) =>
+      cmd === 'flush' ? flushing.promise : healthy,
+    );
+    const run = start({ overrides: { requestStatus } });
+    await run.ready();
+    const flush = JSON.stringify({ type: 'flush' });
+    const messages = [flush, flush, flush, exec('echo ready; cat'), new Uint8Array(0)];
+    const sessions = [converse(run.url('ws'), messages), converse(run.url('ws'), messages)];
+    await vi.waitFor(() => expect(requestStatus).toHaveBeenCalledWith('flush', 60_000));
+    // Later than every flush message, because each connection handles its messages in order.
+    for (const { control } of await Promise.all(sessions))
+      expect(control).toEqual([{ type: 'exit', code: 0, signal: null }]);
+    expect(requestStatus.mock.calls.filter(([cmd]) => cmd === 'flush')).toHaveLength(1);
+    flushing.resolve(healthy);
+  });
+
+  it('accepts 256 fragments in a message and closes with 1009 on one more', async () => {
+    const run = start();
+    await run.ready();
+    /** A masked client frame; the mask is zero, so the data stays readable. */
+    const frame = (first: number, data = '') =>
+      Buffer.concat([Buffer.from([first, 0x80 | data.length, 0, 0, 0, 0]), Buffer.from(data)]);
+    const exchange = (frames: Buffer[]) =>
+      new Promise<Buffer>((resolve, reject) => {
+        const req = request(run.url('http'), {
+          headers: {
+            connection: 'Upgrade',
+            upgrade: 'websocket',
+            'sec-websocket-version': '13',
+            'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+          },
+        });
+        req.on('upgrade', (_response, socket, head) => {
+          const received = [head];
+          socket.on('data', (chunk) => received.push(chunk));
+          socket.on('error', reject);
+          socket.on('close', () => resolve(Buffer.concat(received)));
+          socket.write(Buffer.concat(frames));
+        });
+        req.on('error', reject);
+        req.end();
+      });
+    const closed = (code: number) => Buffer.from([0x88, 2, code >> 8, code & 0xff]);
+    const empty = (count: number) => Array.from({ length: count }, () => frame(0x00));
+    // { type: 'exit' } asks for a normal close, so 1000 shows that the message arrived whole.
+    const accepted = [frame(0x01, '{"type":'), ...empty(254), frame(0x80, '"exit"}')];
+    expect(await exchange(accepted)).toEqual(closed(1000));
+    expect(await exchange([frame(0x01), ...empty(256)])).toEqual(closed(1009));
   });
 });

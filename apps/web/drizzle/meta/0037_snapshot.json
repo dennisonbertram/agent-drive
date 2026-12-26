@@ -4793,6 +4793,22 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "sandbox_usage_events_open_unique": {
+          "name": "sandbox_usage_events_open_unique",
+          "columns": [
+            {
+              "expression": "sandbox_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"sandbox_usage_events\".\"ended_at\" IS NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {

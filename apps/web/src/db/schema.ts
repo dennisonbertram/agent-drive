@@ -1347,6 +1347,10 @@ export const sandboxUsageEvents = pgTable(
       table.periodMonth,
       table.startedAt,
     ),
+    // One open stretch per sandbox, so no time is billed twice.
+    uniqueIndex('sandbox_usage_events_open_unique')
+      .on(table.sandboxId)
+      .where(sql`${table.endedAt} IS NULL`),
     check(
       'sandbox_usage_events_period_month_check',
       sql`${table.periodMonth} ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'`,

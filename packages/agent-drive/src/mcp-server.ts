@@ -900,7 +900,7 @@ export function createMcpServer(
       'sandbox_create',
       {
         description:
-          "Create a cloud sandbox (a Linux machine with git, node, python, claude and codex) attached to a drive, and wait until it runs. /drive is the encrypted drive and persists; the sandbox can write under writePath (default /sandboxes/<name>). /workspace is fast local disk that is lost when the sandbox stops. The sandbox is deleted after ttlSec (default 2 hours); the drive is kept. Needs this drive's key on this machine and an API key with the delegate or manage scope.",
+          "Create a cloud sandbox (a Linux machine with git, node, python, claude and codex) attached to a drive, and wait until it runs. /drive is the encrypted drive and persists; the sandbox can write under writePath (default /sandboxes/<name>). /workspace is fast local disk that is never saved to the drive. The sandbox is deleted after ttlSec (default 2 hours); the drive is kept. Needs this drive's key on this machine and an API key with the delegate or manage scope.",
         inputSchema: {
           name,
           driveId: id.optional(),
@@ -966,7 +966,7 @@ export function createMcpServer(
           'Run a shell command in a sandbox as the agent user, starting in /workspace, and return its exit code and the last 64 KiB of its output (stdout and stderr together). A stopped sandbox is woken first. Save results that must last under /drive. The command gets no stdin and ends after timeoutSec (default 300, at most 900) with exit code 124.',
         inputSchema: {
           name,
-          command: z.string().min(1).max(100_000),
+          command: z.string().trim().min(1).max(100_000),
           timeoutSec: z.number().int().min(1).max(MAX_EXEC_SEC).default(DEFAULT_EXEC_SEC),
         },
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
@@ -989,7 +989,7 @@ export function createMcpServer(
       'sandbox_stop',
       {
         description:
-          'Stop a sandbox. Files in /drive finish uploading first; /workspace and running processes are lost. sandbox_exec wakes it again.',
+          'Stop a sandbox. Files in /drive finish uploading first; running processes are lost, and /workspace is never saved to the drive. sandbox_exec wakes it again.',
         inputSchema: { name },
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
       },

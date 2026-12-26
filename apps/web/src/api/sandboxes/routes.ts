@@ -153,11 +153,24 @@ function assertHoldsAccess(
   });
 }
 
-const assertCanUse = (auth: Caller, row: ViewRow) =>
+/** Holding the drive is not enough: a shell, seal, stop or wake would take over someone else's. */
+function assertCanUse(auth: Caller, row: ViewRow) {
+  if (!fullAccount(auth) && row.issued_by_agent_id !== auth.agentId)
+    throw new ApiError(
+      'permission_denied',
+      'A delegate key can use only the sandboxes it created.',
+    );
   assertHoldsAccess(auth, row.drive_id ?? '', {
     scopes: row.key_scopes,
     writePaths: row.key_write_paths,
   });
+}
+
+/** A stored drive key outlives any one boot, so only the account decides whether to keep one. */
+function assertManagesUnattended(auth: Caller) {
+  if (!fullAccount(auth))
+    throw new ApiError('permission_denied', 'Changing unattended wake needs the manage scope.');
+}
 
 function assertCanRemove(auth: Caller, row: ViewRow) {
   if (fullAccount(auth) || (row.issued_by_agent_id === auth.agentId && row.expires_at)) return;
@@ -302,6 +315,41 @@ async function insertDrive(
   );
 }
 
+/**
+ * Creates the folders a sandbox may write, and their parents, on an existing drive. The sandbox's
+ * own key cannot: `/sandboxes` is outside its write path. The caller holds the drive row lock.
+ */
+async function ensureWriteFolders(client: PoolClient, driveId: string, writePaths: string[]) {
+  const folders = [
+    ...new Set(
+      writePaths
+        .filter((path) => path !== '/')
+        .flatMap((path) =>
+          path
+            .split('/')
+            .slice(1)
+            .map((_, index, parts) => `/${parts.slice(0, index + 1).join('/')}`),
+        ),
+    ),
+  ];
+  if (!folders.length) return;
+  const file = await client.query<{ path: string }>(
+    `SELECT path FROM files
+      WHERE drive_id = $1 AND deleted_at IS NULL AND path = ANY($2::text[]) LIMIT 1`,
+    [driveId, folders],
+  );
+  if (file.rows[0])
+    throw new ApiError(
+      'conflict',
+      `The sandbox needs a folder at ${file.rows[0].path}, but a file is there.`,
+    );
+  await client.query(
+    `INSERT INTO drive_directories (drive_id, path) SELECT $1::uuid, unnest($2::text[])
+     ON CONFLICT (drive_id, path) DO NOTHING`,
+    [driveId, folders],
+  );
+}
+
 /** The sandbox an earlier request with this key created, if any. */
 async function findReplay(
   client: PoolClient,
@@ -316,7 +364,14 @@ async function findReplay(
   );
   const row = rows[0];
   if (!row) return undefined;
-  if (row.name !== input.name || row.drive_id !== input.driveId || row.key_mode !== input.keyMode)
+  if (
+    row.name !== input.name ||
+    row.drive_id !== input.driveId ||
+    row.key_mode !== input.keyMode ||
+    row.read_only !== input.readOnly ||
+    row.idle_timeout_sec !== input.idleTimeoutSec ||
+    JSON.stringify(row.write_paths) !== JSON.stringify(input.writePaths)
+  )
     throw new ApiError('conflict', 'This Idempotency-Key was used for a different sandbox.');
   if (row.status === 'deleting')
     throw new ApiError('conflict', 'This sandbox is being removed. Try again shortly.');
@@ -357,10 +412,11 @@ async function insertSandbox(
   if (input.newDrive) await insertDrive(client, accountId, input.newDrive);
   else {
     const drive = await client.query(
-      'SELECT 1 FROM drives WHERE id = $1 AND account_id = $2 AND deleting_at IS NULL',
+      'SELECT 1 FROM drives WHERE id = $1 AND account_id = $2 AND deleting_at IS NULL FOR UPDATE',
       [input.driveId, accountId],
     );
     if (!drive.rowCount) throw new ApiError('not_found', 'Drive not found.');
+    await ensureWriteFolders(client, input.driveId, input.writePaths);
   }
   // The agent outlives the sandbox, because file versions refer to it, so a name can come back.
   const identity = `sandbox:${input.name}`;
@@ -429,15 +485,41 @@ async function insertSandbox(
 async function abandonCreate(accountId: string, sandboxId: string, newDriveId?: string) {
   await withTransaction(async (client) => {
     await beginDelete(client, await lockSandbox(client, accountId, sandboxId));
+    // The account lock is held, so nothing can start using the drive between check and delete.
     if (newDriveId)
       await client.query(
         `DELETE FROM drives d WHERE d.id = $1 AND d.account_id = $2
             AND NOT EXISTS (SELECT 1 FROM files f WHERE f.drive_id = d.id)
-            AND NOT EXISTS (SELECT 1 FROM upload_intents u WHERE u.drive_id = d.id)`,
-        [newDriveId, accountId],
+            AND NOT EXISTS (SELECT 1 FROM upload_intents u WHERE u.drive_id = d.id)
+            AND NOT EXISTS (SELECT 1 FROM drive_directories f WHERE f.drive_id = d.id)
+            AND NOT EXISTS (SELECT 1 FROM sandbox_drives sd
+                             WHERE sd.drive_id = d.id AND sd.sandbox_id <> $3)`,
+        [newDriveId, accountId, sandboxId],
       );
   });
   await finishDelete(sandboxId, { createEnded: true });
+}
+
+/**
+ * Without the machine ID nothing can stop the machine, so a passing database error is retried.
+ * Returns the status, or undefined when the row is gone.
+ */
+async function recordMachine(sandboxId: string, ref: SandboxRef) {
+  for (let tries = 1; ; tries += 1) {
+    try {
+      // The daemon may already have called back, and the owner may have revoked or deleted it.
+      const { rows } = await getPool().query<{ status: string }>(
+        `UPDATE sandboxes SET provider_app_name = $2, provider_network = $3, provider_machine_id = $4,
+            status = CASE WHEN status = 'creating' THEN 'starting' ELSE status END
+          WHERE id = $1 RETURNING status`,
+        [sandboxId, ref.appName, ref.network, ref.machineId],
+      );
+      return rows[0]?.status;
+    } catch (error) {
+      if (tries === 3) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 200 * tries));
+    }
+  }
 }
 
 async function createSandbox(request: Request, auth: Caller) {
@@ -502,14 +584,16 @@ async function createSandbox(request: Request, auth: Caller) {
     await attempt(() => abandonCreate(accountId, sandboxId, input.newDrive?.id));
     throw unavailable('The sandbox could not be started. Try again shortly.');
   }
-  // The daemon may already have called back, and the owner may already have revoked or deleted it.
-  const { rows } = await getPool().query<{ status: string }>(
-    `UPDATE sandboxes SET provider_app_name = $2, provider_network = $3, provider_machine_id = $4,
-        status = CASE WHEN status = 'creating' THEN 'starting' ELSE status END
-      WHERE id = $1 RETURNING status`,
-    [sandboxId, ref.appName, ref.network, ref.machineId],
-  );
-  const status = rows[0]?.status;
+  let status: string | undefined;
+  try {
+    status = await recordMachine(sandboxId, ref);
+  } catch {
+    console.error('The sandbox machine could not be recorded.');
+    // Destroyed first: the database may still be down, and the reconciler removes the row later.
+    await attempt(() => provider.destroy(ref));
+    await attempt(() => abandonCreate(accountId, sandboxId, input.newDrive?.id));
+    throw unavailable('The sandbox could not be started. Try again shortly.');
+  }
   if (status === 'revoked') await attempt(() => stopRevoked(sandboxId));
   if (status === 'deleting') await attempt(() => finishDelete(sandboxId));
   if (!status) await attempt(() => provider.destroy(ref));
@@ -569,7 +653,7 @@ async function optionalBody(request: Request): Promise<Record<string, unknown>> 
 
 /** Stores the drive key, encrypted by KMS, so the sandbox can wake with no client online. */
 async function enableUnattended(request: Request, auth: Caller, view: ViewRow) {
-  assertCanUse(auth, view);
+  assertManagesUnattended(auth);
   const body = await jsonBody(request);
   onlyFields(body, ['driveKey']);
   const driveKey = fixedBytesField(body.driveKey, 'driveKey', 32);
@@ -592,7 +676,7 @@ async function enableUnattended(request: Request, auth: Caller, view: ViewRow) {
 }
 
 async function disableUnattended(auth: Caller, view: ViewRow) {
-  assertCanUse(auth, view);
+  assertManagesUnattended(auth);
   await withTransaction(async (client) => {
     const row = await lockSandbox(client, auth.accountId, view.id);
     await client.query('DELETE FROM sandbox_secrets WHERE sandbox_id = $1', [row.id]);
@@ -671,9 +755,12 @@ async function wakeSandbox(request: Request, auth: Caller, view: ViewRow) {
         );
     }
     await assertAllowed(client, auth.accountId, current.id);
+    // `unsaved_uploads` stays until the drive is mounted again: a failed wake saves nothing.
     await client.query(
       `UPDATE sandboxes SET status = 'starting', boot_token_hash = $2, boot_public_key = NULL,
-          pending_seal_json = NULL, error_code = NULL, error_message = NULL,
+          pending_seal_json = NULL,
+          error_code = CASE WHEN error_code = 'unsaved_uploads' THEN error_code END,
+          error_message = CASE WHEN error_code = 'unsaved_uploads' THEN error_message END,
           mount_health = 'unmounted', last_active_at = now()
         WHERE id = $1`,
       [current.id, sha256(bootToken)],

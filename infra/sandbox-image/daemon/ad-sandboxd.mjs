@@ -39,6 +39,8 @@ const FLUSH_TIMEOUT_MS = 60_000;
 const UNMOUNT_TIMEOUT_MS = 15_000;
 const MAX_EXEC_SEC = 900;
 const MAX_MESSAGE_BYTES = 1024 * 1024;
+/** The size limit alone would let a client send empty fragments without end. */
+const MAX_FRAGMENTS = 256;
 const MAX_SESSIONS = 32;
 /** Keep a report far below the API's 256 KiB body limit, even when JSON escapes every byte. */
 const MAX_CONFLICTS = 100;
@@ -260,6 +262,7 @@ const systemDeps = {
   pollMs: 1000,
   heartbeatMs: HEARTBEAT_MS,
   mountTimeoutMs: MOUNT_TIMEOUT_MS,
+  flushTimeoutMs: FLUSH_TIMEOUT_MS,
   log: (event, fields) => process.stdout.write(`${JSON.stringify({ event, ...fields })}\n`),
 };
 
@@ -285,6 +288,7 @@ function acceptWebSocket(req, socket, { onText, onBinary, onClose }) {
   socket.setNoDelay(true);
   let pending = Buffer.alloc(0);
   let message = [];
+  let fragments = 0;
   let messageBytes = 0;
   let messageOpcode = 0;
   let closing = false;
@@ -328,13 +332,15 @@ function acceptWebSocket(req, socket, { onText, onBinary, onClose }) {
     // Opcode 0 continues a message that has started; 1 and 2 start one.
     if (opcode > 2 || (opcode === 0) !== messageOpcode > 0) return close(1002);
     if (opcode) messageOpcode = opcode;
-    message.push(data);
+    fragments += 1;
     messageBytes += data.length;
-    if (messageBytes > MAX_MESSAGE_BYTES) return close(1009);
+    if (fragments > MAX_FRAGMENTS || messageBytes > MAX_MESSAGE_BYTES) return close(1009);
+    if (data.length) message.push(data);
     if (!fin) return;
     const whole = Buffer.concat(message);
     const isText = messageOpcode === 1;
     message = [];
+    fragments = 0;
     messageBytes = 0;
     messageOpcode = 0;
     if (isText) onText(whole.toString());
@@ -503,18 +509,30 @@ export function createDaemon(config, overrides = {}) {
     return 'signal';
   }
 
+  /** `confirmed` only when the mount itself answered that nothing is left to upload. */
   async function flushUploads() {
-    const deadline = Date.now() + FLUSH_TIMEOUT_MS;
+    const deadline = Date.now() + deps.flushTimeoutMs;
     while (Date.now() < deadline && mount.exitCode === null && mount.signalCode === null) {
       try {
         lastStatus = await deps.requestStatus('flush', deadline - Date.now());
-        if (!lastStatus.pendingUploads) return;
+        if (lastStatus.pendingUploads === 0) return { confirmed: true, status: lastStatus };
       } catch {
         // Try again until the grace period ends.
       }
       await sleep(deps.pollMs);
     }
+    return { confirmed: false, status: lastStatus };
   }
+
+  let clientFlush;
+  /**
+   * One flush at a time for all clients, so they cannot pile up sockets and mount threads.
+   * `shutDown` does not join it: that flush can have started before the last write.
+   */
+  const flushForClient = () =>
+    (clientFlush ??= deps.requestStatus('flush', deps.flushTimeoutMs).finally(() => {
+      clientFlush = undefined;
+    }));
 
   /** Refuses connections, uploads what is left, unmounts, and tells the control plane why. */
   async function shutDown(reason, errorCode) {
@@ -523,7 +541,15 @@ export function createDaemon(config, overrides = {}) {
     for (const session of sessions) session.close(errorCode ? 1011 : 1001);
     if (mount) {
       await deps.endAgentProcesses();
-      if (!errorCode) await flushUploads();
+      if (!errorCode) {
+        const { confirmed, status } = await flushUploads();
+        if (!confirmed) {
+          errorCode = 'flush_failed';
+          // The last count can be older than the last write, so it must not say that all is saved.
+          lastStatus = { ...status, pendingUploads: Math.max(1, status.pendingUploads) };
+          deps.log('flush_failed');
+        }
+      }
       // One SIGTERM only: a second makes the CLI exit without waiting for the unmount.
       mount.kill('SIGTERM');
       const force = setTimeout(() => mount.kill('SIGKILL'), UNMOUNT_TIMEOUT_MS);
@@ -533,7 +559,8 @@ export function createDaemon(config, overrides = {}) {
     const { pendingUploads, conflicts } = lastStatus;
     const left = { pendingUploads, conflicts: capConflicts(conflicts) };
     try {
-      if (reason === 'idle') await api('POST', 'idle-stopped', left, 3);
+      // `idle-stopped` means a clean stop and takes no error code.
+      if (reason === 'idle' && !errorCode) await api('POST', 'idle-stopped', left, 3);
       else
         await api(
           'POST',
@@ -550,16 +577,19 @@ export function createDaemon(config, overrides = {}) {
 
   function startSession(req, socket) {
     let child;
-    let exited = false;
+    let exited = false; // The process that was started.
+    let groupEnded = false; // Its whole group: background children can outlive it.
+    let timedOut = false;
     let tty = false;
     let timer;
-    const endChild = (signal) => {
-      if (!child?.pid || exited) return;
+    const signalGroup = (signal) => {
+      if (!child?.pid || groupEnded) return;
       try {
-        process.kill(-child.pid, signal); // The process group, so a command's children end too.
+        process.kill(-child.pid, signal);
       } catch {
         // It ended meanwhile.
       }
+      if (signal === 'SIGKILL') groupEnded = true;
     };
 
     const exec = (message) => {
@@ -602,20 +632,22 @@ export function createDaemon(config, overrides = {}) {
       });
       child.on('close', (code, signal) => {
         clearTimeout(timer);
-        connection.json({ type: 'exit', code, signal });
+        // The command is done. A child that let go of its output was put in the background on
+        // purpose, and stays.
+        groupEnded = true;
+        connection.json(
+          timedOut
+            ? { type: 'exit', code: null, signal: 'SIGKILL' }
+            : { type: 'exit', code, signal },
+        );
         connection.close(1000);
       });
       if (!tty) {
         const asked = Number.isInteger(message.timeoutSec) ? message.timeoutSec : MAX_EXEC_SEC;
         const seconds = Math.min(Math.max(asked, 1), MAX_EXEC_SEC);
         timer = setTimeout(() => {
-          if (child?.pid) {
-            try {
-              process.kill(-child.pid, 'SIGKILL');
-            } catch {
-              // The process group already exited.
-            }
-          }
+          timedOut = true;
+          signalGroup('SIGKILL');
           child.stdout.destroy();
           child.stderr.destroy();
         }, seconds * 1000);
@@ -624,7 +656,7 @@ export function createDaemon(config, overrides = {}) {
 
     const flush = async () => {
       try {
-        const status = await deps.requestStatus('flush', FLUSH_TIMEOUT_MS);
+        const status = await flushForClient();
         connection.json({ type: 'flush', ...status });
       } catch {
         connection.json({ type: 'error', code: 'flush_failed' });
@@ -660,21 +692,28 @@ export function createDaemon(config, overrides = {}) {
     const onClose = () => {
       sessions.delete(connection);
       lastActive = Date.now();
-      clearTimeout(timer);
       // Hangs up a terminal; the tmux server behind a shell has its own session and lives on.
-      endChild(tty ? 'SIGHUP' : 'SIGKILL');
+      if (!tty) signalGroup('SIGKILL');
+      else if (!exited) signalGroup('SIGHUP');
+      clearTimeout(timer);
     };
     const connection = acceptWebSocket(req, socket, { onText, onBinary, onClose });
     sessions.add(connection);
   }
 
-  const server = createServer((_req, res) => {
+  // Node checks `headersTimeout` only at this interval, which is 30 seconds by default.
+  const server = createServer({ connectionsCheckingInterval: 5000 }, (_req, res) => {
     res.writeHead(running ? 200 : 503).end();
   });
   server.maxConnections = MAX_SESSIONS;
+  server.headersTimeout = 10_000;
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => socket.destroy());
-    const refuse = (status) => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+    // Destroyed once the reply is sent: a client that never hangs up must not hold a connection.
+    const refuse = (status) => {
+      socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+      socket.destroySoon();
+    };
     // Other machines may reach this port. Only the router knows the state, and it checks tickets.
     if (
       config.replayState !== undefined &&

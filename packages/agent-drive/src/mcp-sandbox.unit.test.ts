@@ -1,7 +1,10 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { afterEach, describe, expect, it } from 'vitest';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentDriveClient } from './client.js';
+import { driveKeyEnvironmentName } from './config.js';
 import { generateDriveKey } from './crypto.js';
 import { createMcpServer } from './mcp.js';
 import {
@@ -23,7 +26,18 @@ const SANDBOX_TOOLS = [
   'sandbox_stop',
 ];
 const cleanups: Array<() => Promise<unknown>> = [];
+beforeEach(() => {
+  // The drive is empty, so its key has to be tied to it: here by its own variable, never by a
+  // config file of the machine that runs the tests.
+  vi.stubEnv(
+    'AGENT_DRIVE_CONFIG',
+    join(tmpdir(), `agent-drive-none-${process.pid}`, 'config.json'),
+  );
+  vi.stubEnv('AGENT_DRIVE_CREDENTIALS', '');
+  vi.stubEnv(driveKeyEnvironmentName(DRIVE_ID), KEY);
+});
 afterEach(async () => {
+  vi.unstubAllEnvs();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
@@ -142,6 +156,27 @@ describe('MCP sandbox tools (TEST-012)', () => {
       truncated: false,
     });
     expect(api.unsealed).toEqual([KEY]);
+  });
+
+  it('refuses a blank command before it wakes the sandbox', async () => {
+    const api = await fakeSandboxApi({ sandbox: sandboxRecord({ status: 'stopped' }) });
+    const { call } = await open(api);
+    for (const command of ['', ' ', '\n\t '])
+      expect((await call('sandbox_exec', { name: 'pr-bot', command })).isError).toBe(true);
+    expect(api.calls).toEqual([]);
+  });
+
+  it('starts nothing with a key that an empty drive cannot confirm', async () => {
+    const api = await fakeSandboxApi({ sandbox: sandboxRecord({ status: 'stopped' }) });
+    const { call } = await open(api, { driveKey: generateDriveKey() });
+    for (const [tool, args] of [
+      ['sandbox_create', { name: 'pr-bot' }],
+      ['sandbox_exec', { name: 'pr-bot', command: 'ls' }],
+    ] as const)
+      expect(JSON.parse((await call(tool, args)).text)).toMatchObject({
+        error: { code: 'invalid_drive_key' },
+      });
+    expect(api.calls.filter((item) => item.method === 'POST')).toEqual([]);
   });
 
   it('lists, inspects, stops and deletes by name, and reports unsaved files', async () => {

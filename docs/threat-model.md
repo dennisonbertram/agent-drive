@@ -6,7 +6,7 @@ This page states what Agent Drive protects, what the service can see, and what i
 
 - **File contents.** Each file version is encrypted on the client with AES-256-GCM before upload. The service and the object store hold ciphertext only.
 - **File keys.** Each version has its own random file key, wrapped by the drive key. The service stores the wrapped key and cannot unwrap it.
-- **The drive key.** It is generated on the client and is never sent to the API or to object storage, unless the owner connects that drive to a hosted assistant (see [Drives connected through remote MCP](#drives-connected-through-remote-mcp)) or turns on unattended wake for a cloud sandbox (see [Sandboxes that wake unattended](#sandboxes-that-wake-unattended)).
+- **The drive key.** It is generated on the client and is never sent to the API or to object storage, unless the owner connects that drive to a hosted assistant (see [Drives connected through remote MCP](#drives-connected-through-remote-mcp)) or turns on unattended wake for a cloud sandbox (see [Sandboxes that wake unattended](#sandboxes-that-wake-unattended)). A cloud sandbox holds the drive key while it runs (see [Cloud sandboxes](#cloud-sandboxes)).
 - **Passphrases and the account private key.** The console derives keys in the browser. The service stores the account public key, a private key it cannot unwrap, and sealed slots. It never receives the passphrase. An enrolled passkey wraps the same private key with its WebAuthn PRF output; the service stores only the public credential ID, an IV and the wrapped key, and never receives the PRF output.
 - **Share link keys.** The file key sits in the URL fragment (`#k=`). Browsers do not send the fragment to servers, so the service does not receive it.
 - **The capture proxy's local port.** `agent-drive capture` generates a fresh secret per run. Anthropic and OpenAI SDK clients launched by Codex descendants carry it as the first path segment. Codex sends it in a custom HTTP header, so it does not appear in Codex's command-line arguments. Requests without it get a 401 and are never forwarded or recorded, and the secret is stripped before forwarding so it never reaches the model API. This keeps other local processes from relaying through the proxy; it does not protect against software that can read the child process's environment or memory.
@@ -41,9 +41,19 @@ A person can connect a drive to a hosted assistant (Claude, ChatGPT, Grok and ot
 - **Limits.** Access tokens do not expire; revoke them in the console (API keys). Revoking a key removes its stored copy. Revoking an agent removes its copies and its recovery codes. Deleting the drive or the account removes all copies. Drives that were never connected are unaffected and keep every guarantee above.
 - **Origin checks.** `/mcp` authenticates only with a bearer token and never reads cookies, so it does not restrict the `Origin` header: a page in another origin gains nothing it could not do with the token itself. This is a design decision, not a tested property.
 
+## Cloud sandboxes
+
+A cloud sandbox is a machine that Agent Drive runs, and it works on decrypted files. Its protection differs from a drive you open only on your own machines:
+
+- **Your client seals the drive key to each boot.** The new machine makes a key pair in memory, and your browser, CLI or local MCP server seals the drive key to its public key (`bootPublicKey`). The service stores and relays only the sealed key, which it cannot open.
+- **The service relays `bootPublicKey`.** The client has no independent proof that the key came from the sandbox. A malicious or compromised service could send a public key of its own at the start of a boot and open the drive key sealed to it. The client pins the first key it seals to and refuses a changed one during the same start, which stops a later swap but not a false first key.
+- **A running sandbox holds the drive key in memory.** It needs the key to mount `/drive`. Anyone who controls the running machine, including root on it or the infrastructure that hosts it, can read the key and the files it opens. That key opens every file in the drive, whatever the sandbox's write path is.
+- **The disk is kept while the sandbox is stopped.** It holds `/workspace` and any `/drive` changes that were not uploaded yet. The drive key is not written to it. Deleting the sandbox deletes the disk.
+- **Revoking cannot take a key back.** It stops the machine and its API access, but not the use of a key that was already copied. For untrusted code, use `--new-drive`, so that the sandbox only ever holds the key of its own drive.
+
 ## Sandboxes that wake unattended
 
-By default the owner's client seals the drive key to each boot of a cloud sandbox, and the service cannot open it. The owner can turn on unattended wake for one sandbox, so that it starts with no client online. For that sandbox's drive:
+By default the owner's client seals the drive key to each boot of a cloud sandbox, and the service does not store a copy it can open. The owner can turn on unattended wake for one sandbox, so that it starts with no client online. For that sandbox's drive:
 
 - **The stored key needs AWS KMS.** The client sends the drive key to the service, which stores it encrypted with AES-256-GCM under its own data key. Only the KMS key can unwrap that data key. The sandbox, account and drive are bound to both layers, so a stored key copied to another sandbox does not open. A database copy alone cannot open it.
 - **The running service sees the drive key** when unattended wake is turned on and at each boot, in memory only. It seals the key to the key pair the new machine made for that boot. The key is never logged, stored on the machine or put in its settings. A compromised service that can call KMS could open the stored key.

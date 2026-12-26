@@ -187,9 +187,11 @@ async function heartbeat(client: PoolClient, row: SandboxRow, report: Report): P
   }
   const ready = mountHealth === 'mounted' && row.status === 'starting';
   const now = new Date();
+  // The daemon has the files from before the last stop again, and counts them itself from here on.
+  const recovered = mountHealth === 'mounted' && row.error_code === 'unsaved_uploads';
   await client.query(
     `UPDATE sandboxes SET mount_health = $2, mount_health_updated_at = $3, pending_uploads = $4,
-        conflicts_json = $5::jsonb, status = $6
+        conflicts_json = $5::jsonb, status = $6, error_code = $7, error_message = $8
       WHERE id = $1`,
     [
       row.id,
@@ -198,6 +200,8 @@ async function heartbeat(client: PoolClient, row: SandboxRow, report: Report): P
       pendingUploads,
       JSON.stringify(conflicts),
       ready ? 'running' : row.status,
+      recovered ? null : row.error_code,
+      recovered ? null : row.error_message,
     ],
   );
   if (ready) {

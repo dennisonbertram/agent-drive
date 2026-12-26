@@ -35,8 +35,9 @@ export class FlyApiError extends Error {
   constructor(
     readonly operation: string,
     readonly status: number,
+    problem = `failed with HTTP ${status}`,
   ) {
-    super(`Fly ${operation} failed with HTTP ${status}.`);
+    super(`Fly ${operation} ${problem}.`);
     this.name = 'FlyApiError';
   }
 }
@@ -108,7 +109,8 @@ export class FlyMachinesProvider implements SandboxProvider {
           ...(this.options.region ? { region: this.options.region } : {}),
           config: {
             image: spec.image,
-            guest,
+            // Edits that are not uploaded yet are on the root disk. They must survive a stop.
+            guest: { ...guest, persist_rootfs: 'always' },
             // The only values a machine ever gets. Drive keys and API keys reach it sealed, later.
             env: {
               SANDBOX_ID: spec.sandboxId,
@@ -190,10 +192,18 @@ export class FlyMachinesProvider implements SandboxProvider {
   }
 
   async inspect(ref: SandboxRef) {
-    const machine = await this.tolerateMissing(
-      this.request<FlyMachine>('get machine', 'GET', machinePath(ref)),
-    );
-    return { state: machine?.state ?? 'destroyed' };
+    const operation = 'get machine';
+    let machine: Partial<FlyMachine> | null | undefined;
+    try {
+      machine = await this.request(operation, 'GET', machinePath(ref));
+    } catch (error) {
+      if (error instanceof FlyApiError && error.status === 404) return { state: 'destroyed' };
+      throw error;
+    }
+    // Only a 404 proves that the machine is gone.
+    if (typeof machine?.state !== 'string' || !machine.state)
+      throw new FlyApiError(operation, 200, 'returned no machine state');
+    return { state: machine.state };
   }
 
   /** Deletes the app and the router's address on its network. Safe to repeat. */
@@ -203,10 +213,13 @@ export class FlyMachinesProvider implements SandboxProvider {
     );
     if (!this.options.router) return;
     const addresses = `/apps/${this.options.router.appName}/ip_assignments`;
-    const { ips } = await this.request<{
-      ips?: { ip: string; network?: { name?: string } | null }[];
-    }>('list router addresses', 'GET', addresses);
-    for (const { ip } of (ips ?? []).filter((entry) => entry.network?.name === network))
+    // Without the router app there is no address to release.
+    const listed = await this.tolerateMissing(
+      this.request<{
+        ips?: { ip: string; network?: { name?: string } | null }[];
+      }>('list router addresses', 'GET', addresses),
+    );
+    for (const { ip } of (listed?.ips ?? []).filter((entry) => entry.network?.name === network))
       await this.tolerateMissing(
         this.request('release router address', 'DELETE', `${addresses}/${encodeURIComponent(ip)}`),
       );

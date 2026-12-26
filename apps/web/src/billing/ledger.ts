@@ -219,6 +219,29 @@ export function quoteState(state: BillingState, usage = peakUsage(state)) {
   return { ...quote, overageCents, totalCents: BigInt(state.period.base_cents) + overageCents };
 }
 
+/**
+ * True for an upload by a sandbox that is stopping, during the 3 minutes it has to flush. Reaching
+ * the spend cap is what stops it, so the cap must not also discard its last files. A reservation
+ * does not say whose it is; it stores nothing, and the commit checks the key that made it.
+ */
+async function sandboxFlush(
+  client: PoolClient,
+  accountId: string,
+  options: { excludeIntentId?: string; reserveOnly?: boolean },
+) {
+  if (!options.excludeIntentId && !options.reserveOnly) return false;
+  const { rowCount } = await client.query(
+    `SELECT 1 FROM sandboxes s
+      WHERE s.account_id = $1 AND s.status = 'stopping'
+        AND s.last_active_at > now() - interval '3 minutes'
+        AND ($2::uuid IS NULL
+             OR s.api_key_id = (SELECT u.api_key_id FROM upload_intents u WHERE u.id = $2::uuid))
+      LIMIT 1`,
+    [accountId, options.excludeIntentId ?? null],
+  );
+  return !!rowCount;
+}
+
 // Call while holding the account lock, before any intent/drive/file locks; the caller's
 // transaction must also contain the mutation so concurrent drives cannot overspend.
 export async function enforceWriteBudget(
@@ -292,10 +315,13 @@ export async function enforceWriteBudget(
   ) {
     paymentRequired('Your subscription needs attention before new writes can be accepted.');
   }
+  // The quote bills recorded sandbox time; time since the last checkpoint counts here too.
+  const liveCents = state.sandbox.liveCents - state.sandbox.cents;
   if (
     state.account.spend_cap_cents !== null &&
-    (quoteState(state).totalCents >= BigInt(state.account.spend_cap_cents) ||
-      quote.totalCents > BigInt(state.account.spend_cap_cents))
+    (quoteState(state).totalCents + liveCents >= BigInt(state.account.spend_cap_cents) ||
+      quote.totalCents + liveCents > BigInt(state.account.spend_cap_cents)) &&
+    !(await sandboxFlush(client, accountId, options))
   ) {
     paymentRequired(
       'Your monthly write spend cap has been reached. Existing files remain readable.',

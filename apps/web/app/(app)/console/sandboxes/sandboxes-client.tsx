@@ -7,6 +7,7 @@ import {
   canStop,
   canWake,
   isChanging,
+  keyModel,
   ledTone,
   MOUNT_TEXT,
   sessionHours,
@@ -193,8 +194,8 @@ export default function SandboxesClient({
               </div>
               <div className="billing-card">
                 <p className="eyebrow">Key security model</p>
-                <strong className="sbx-number">Device Seal (ZK)</strong>
-                <small>Your browser seals the Drive key to each boot.</small>
+                <strong className="sbx-number">{keyModel(sandboxes).title}</strong>
+                <small>{keyModel(sandboxes).text}</small>
               </div>
             </section>
           </>
@@ -227,7 +228,7 @@ export default function SandboxesClient({
             <h2>Give your agent its own machine.</h2>
             <p>
               Start a sandbox, open its terminal here, and find everything it saves in your Drive.
-              Your browser hands over the key, so our servers never see it.
+              Your browser seals the Drive key to each boot.
             </p>
             {newSandbox}
             <p className="sbx-cli">

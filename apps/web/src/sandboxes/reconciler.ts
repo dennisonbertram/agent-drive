@@ -18,7 +18,7 @@ import {
   stopRevoked,
   type SandboxRow,
 } from './lifecycle';
-import { assertSandboxAllowed } from './policy';
+import { assertSandboxAllowed, CONCURRENT_STATUSES } from './policy';
 import type { SandboxStatus } from './provider';
 
 /** From create or wake until the drive is mounted. Waiting for a seal is not billed, so it is short. */
@@ -44,6 +44,8 @@ export function sandboxStep(row: SandboxRow, now = Date.now()): Step | undefined
   const { status } = row;
   if (status === 'deleting') return 'delete';
   if (maybeProvisioning(row) && status !== 'error' && status !== 'stopped') return undefined;
+  // The create request died before it recorded the machine, even if the daemon got as far as running.
+  if (!row.provider_machine_id && CONCURRENT_STATUSES.includes(status)) return 'boot_timeout';
   if (row.expires_at && row.expires_at.getTime() <= now && status !== 'stopping') return 'expire';
   if (status === 'revoked') return row.error_code === 'stop_pending' ? 'revoke' : undefined;
   if (status === 'creating')
@@ -104,8 +106,9 @@ async function reconcile(row: SandboxRow, step: Step) {
     }
     case 'boot_timeout': {
       if (!row.provider_machine_id) {
-        // The create request died: nobody has the row's ID, and its app may or may not exist.
+        // Nothing can stop or wake it, and its app may or may not exist. This also closes its usage.
         const marked = await whileStill(row, [row.status], async (client, current) => {
+          if (current.provider_machine_id) return false;
           await beginDelete(client, current);
           return true;
         });
@@ -115,7 +118,9 @@ async function reconcile(row: SandboxRow, step: Step) {
       const expired = await whileStill(row, [row.status], async (client, current) => {
         // `stopping` until the provider confirms, so a failed stop is tried again.
         await client.query(
-          `UPDATE sandboxes SET status = 'stopping', error_code = 'boot_timeout',
+          `UPDATE sandboxes SET status = 'stopping',
+              error_code = CASE WHEN error_code = 'unsaved_uploads' THEN error_code
+                                ELSE 'boot_timeout' END,
               boot_token_hash = NULL, boot_public_key = NULL, pending_seal_json = NULL
             WHERE id = $1`,
           [current.id],
@@ -164,7 +169,24 @@ async function reconcile(row: SandboxRow, step: Step) {
 /** Stops the machine if it still runs, then records the stop that the daemon never reported. */
 async function finishStop(row: SandboxRow) {
   if (!(await machineHalted(row))) {
-    await haltMachine(row);
+    // The daemon may have reported its stop, and the owner woken it, since the row was listed. The
+    // row lock is held during the call, so that a wake waits and its start comes after this stop.
+    // Only this row: an account lock would hold up every write of the account.
+    const asked = await withTransaction(async (client) => {
+      const { rows } = await client.query<SandboxRow>(
+        'SELECT * FROM sandboxes WHERE id = $1 FOR UPDATE',
+        [row.id],
+      );
+      const current = rows[0];
+      if (
+        current?.status !== 'stopping' ||
+        current.last_active_at.getTime() !== row.last_active_at.getTime()
+      )
+        return false;
+      await haltMachine(current);
+      return true;
+    });
+    if (!asked) return;
     if (!(await machineHalted(row))) return; // Still flushing; the next run looks again.
   }
   const deleted = await whileStill(row, ['stopping'], (client, current) =>
@@ -257,7 +279,8 @@ export async function runSandboxMaintenance() {
          OR (status = 'revoked' AND error_code = 'stop_pending')
          OR expires_at <= now()
          OR (status = 'running' AND (
-              mount_health_updated_at IS NULL
+              provider_machine_id IS NULL
+              OR mount_health_updated_at IS NULL
               OR mount_health_updated_at < now() - interval '5 minutes'
               OR EXISTS (SELECT 1 FROM sandbox_usage_events u
                           WHERE u.sandbox_id = sandboxes.id AND u.ended_at IS NULL

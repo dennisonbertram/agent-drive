@@ -82,6 +82,26 @@ export function ledTone(sandbox: Sandbox): 'ok' | 'sig' | 'muted' | 'danger' {
 export const writeScope = (sandbox: Sandbox) =>
   sandbox.readOnly ? 'Read-only' : (sandbox.writePaths ?? []).join(', ') || 'None';
 
+/** `/` is only ever granted on a dedicated Drive. */
+export const wholeDriveWritable = (sandbox: Pick<Sandbox, 'readOnly' | 'writePaths'>) =>
+  !sandbox.readOnly && (sandbox.writePaths ?? []).includes('/');
+
+/** Who opens the Drive key at boot, over all the sandboxes on the page. */
+export function keyModel(sandboxes: Pick<Sandbox, 'keyMode'>[]): { title: string; text: string } {
+  const unattended = sandboxes.filter(isUnattended).length;
+  if (!unattended)
+    return { title: 'Device Seal', text: 'Your browser seals the Drive key to each boot.' };
+  if (unattended === sandboxes.length)
+    return {
+      title: 'Unattended (KMS)',
+      text: 'Agent Drive stores the Drive key, encrypted with AWS KMS, and opens it at each boot.',
+    };
+  return {
+    title: 'Mixed',
+    text: `${unattended} of ${sandboxes.length} wake unattended with a key stored under AWS KMS. Your browser seals the Drive key to each boot of the others.`,
+  };
+}
+
 export const conflictPath = (conflict: unknown) =>
   typeof conflict === 'string' ? conflict : JSON.stringify(conflict);
 

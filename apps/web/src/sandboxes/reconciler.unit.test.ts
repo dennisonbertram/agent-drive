@@ -88,6 +88,16 @@ describe('sandboxStep', () => {
       { status: 'creating', provider_machine_id: null, created_at: minutesAgo(2) },
       undefined,
     ],
+    [
+      'running, but its machine was never recorded',
+      { provider_machine_id: null, expires_at: minutesAgo(1) },
+      'boot_timeout',
+    ],
+    [
+      'running, and its machine may still be recorded',
+      { provider_machine_id: null, created_at: minutesAgo(2) },
+      undefined,
+    ],
     ['abandoned while created', { status: 'creating', provider_machine_id: null }, 'boot_timeout'],
   ])('%s', (_label, change, step) => expect(sandboxStep(sandbox(change))).toBe(step));
 });
@@ -311,6 +321,55 @@ describe('runSandboxMaintenance', () => {
     await runSandboxMaintenance();
     expect(run.row).toMatchObject({ status: 'stopped', error_code: 'unsaved_uploads' });
     expect(run.machine()).toBe('stopped');
+  });
+
+  it('never stops a sandbox that was woken after it was listed', async () => {
+    const run = await live({ status: 'stopping', last_active_at: minutesAgo(4) });
+    const inspect = run.fly.inspect.bind(run.fly);
+    vi.spyOn(run.fly, 'inspect').mockImplementationOnce(async (ref) => {
+      const state = await inspect(ref);
+      run.row.status = 'starting';
+      run.row.last_active_at = new Date();
+      return state;
+    });
+    const stop = vi.spyOn(run.fly, 'stop');
+    await runSandboxMaintenance();
+    expect(stop).not.toHaveBeenCalled();
+    expect(run.machine()).toBe('started');
+    expect(run.row.status).toBe('starting');
+  });
+
+  it('destroys a running sandbox whose machine was never recorded, and closes its usage', async () => {
+    const run = await live({ provider_machine_id: null });
+    await runSandboxMaintenance();
+    expect(run.row.status).toBe('deleting');
+    expect(run.machine()).toBeUndefined();
+    expect(run.usage).toEqual([expect.objectContaining({ endedAt: expect.any(Date) })]);
+  });
+
+  it('marks unsaved files after any unconfirmed stop of a mounted sandbox', async () => {
+    const clean = { pendingUploads: 0, conflicts: [] };
+    const client = { query } as unknown as PoolClient;
+    const unmounted = { mount_health: 'unmounted' } as const;
+    const marked = { ...unmounted, error_code: 'unsaved_uploads' };
+    const cases: [
+      Partial<SandboxRow>,
+      Parameters<typeof recordStopped>[2],
+      Pick<SandboxRow, 'status' | 'error_code'>,
+    ][] = [
+      [{}, clean, { status: 'stopped', error_code: null }],
+      [{}, {}, { status: 'stopped', error_code: 'unsaved_uploads' }],
+      [{ mount_health: 'degraded' }, {}, { status: 'stopped', error_code: 'unsaved_uploads' }],
+      [{}, { errorCode: 'machine_lost' }, { status: 'error', error_code: 'unsaved_uploads' }],
+      [unmounted, { errorCode: 'boot_timeout' }, { status: 'error', error_code: 'boot_timeout' }],
+      // Woken after an unconfirmed stop, and stopped again before it mounted.
+      [marked, clean, { status: 'stopped', error_code: 'unsaved_uploads' }],
+    ];
+    for (const [change, outcome, expected] of cases) {
+      const run = await live({ status: 'stopping', ...change });
+      expect(await recordStopped(client, { ...run.row }, outcome)).toBe(false);
+      expect(run.row).toMatchObject(expected);
+    }
   });
 
   it('deletes only after a clean final report', async () => {

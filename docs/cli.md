@@ -402,7 +402,9 @@ agent-drive sandbox shell pr-bot
 | Folder       | What it is for                                                                                                |
 | ------------ | ------------------------------------------------------------------------------------------------------------- |
 | `/drive`     | Your encrypted drive. Files persist, and appear in the console and on your other machines. Save results here. |
-| `/workspace` | Fast local disk for clones, installs and builds. Commands start here. It is lost when the sandbox stops.      |
+| `/workspace` | Fast local disk for clones, installs and builds. Commands start here. It is never saved to your drive.        |
+
+The machine's disk (`persist_rootfs: 'always'`) is kept while a sandbox is stopped, so that `/drive` files still waiting to upload survive until the next wake. Files in `/workspace` can therefore still be there after a wake, but they are deleted with the sandbox, including when its `--ttl` ends. Copy anything you need to `/drive`.
 
 Sandboxes need a Developer or Team plan, and an API key with the `delegate` or `manage` scope. A `delegate` key must hold all the access the sandbox gets, must set `--ttl`, and can revoke or delete only sandboxes it created.
 
@@ -412,7 +414,7 @@ Sandboxes need a Developer or Team plan, and an API key with the `delegate` or `
 agent-drive sandbox create NAME [--drive ID | --new-drive] [--write-path PATH | --read-only] [--ttl DURATION] [--idle-timeout SECONDS] [--unattended] [--json]
 ```
 
-The command waits until the drive is mounted. This machine seals the drive key to a key pair that exists only in the new sandbox's memory, so the service sees the drive key only if you pass `--unattended`. If this machine has no key for the drive, nothing is created.
+The command waits until the drive is mounted. This machine seals the drive key to a key pair that exists only in the new sandbox's memory, so the service receives the drive key itself only if you pass `--unattended`. The service relays the sandbox's public key to this machine; see [Cloud sandboxes in the threat model](threat-model.md#cloud-sandboxes). If this machine has no key for the drive, nothing is created. If the drive is still empty, nothing in it can confirm the key, so the key must be the one saved for that drive, or `AGENT_DRIVE_KEY_<DRIVE_ID>` when none is saved. `AGENT_DRIVE_KEY` and `--key-file` are accepted once the drive has files.
 
 | Option                   | Meaning                                                                                                           |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------- |
@@ -428,7 +430,7 @@ The command waits until the drive is mounted. This machine seals the drive key t
 
 ### Run commands
 
-`sandbox exec NAME [--timeout SECONDS] [--json] -- COMMAND [ARGS...]` runs a command as the `agent` user and streams its output, with stdout and stderr together. One argument after `--` is a shell command line, such as `'cd app && npm test'`; several arguments reach the program exactly as given. Standard input is empty. The timeout defaults to 300 seconds and can be up to 900. The exit code is the command's own, `124` after a timeout, or 128 plus the signal number. With `--json` it prints `{ exitCode, signal, timedOut, output, truncated }` at the end, with the last 1 MiB of output.
+`sandbox exec NAME [--timeout SECONDS] [--json] -- COMMAND [ARGS...]` runs a command as the `agent` user and streams its output, with stdout and stderr together. One argument after `--` is a shell command line, such as `'cd app && npm test'`; several arguments reach the program exactly as given. Standard input is empty. The timeout defaults to 300 seconds and can be up to 900. The exit code is the command's own, `124` after a timeout, or 128 plus the signal number. If the program that reads the output exits first, as in `sandbox exec NAME -- COMMAND | head`, the command ends quietly with `141`. With `--json` it prints `{ exitCode, signal, timedOut, output, truncated }` at the end, with the last 1 MiB of output.
 
 `sandbox shell NAME` opens an interactive terminal. If the connection drops, run it again to return to the same session with its programs still running.
 

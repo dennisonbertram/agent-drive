@@ -86,7 +86,13 @@ describe('FlyMachinesProvider', () => {
       API_ORIGIN: 'https://agentdrive.xyz',
       IDLE_TIMEOUT_SEC: '1800',
     });
-    expect(config.guest).toEqual({ cpu_kind: 'shared', cpus: 2, memory_mb: 4096 });
+    expect(config.guest).toEqual({
+      cpu_kind: 'shared',
+      cpus: 2,
+      memory_mb: 4096,
+      // Edits that are not uploaded yet must survive a stop.
+      persist_rootfs: 'always',
+    });
     // Either would boot the machine again with a used boot token.
     expect(config.restart).toEqual({ policy: 'no' });
     expect(config.services[0].autostart).toBe(false);
@@ -201,6 +207,26 @@ describe('FlyMachinesProvider', () => {
     await gone.provider.destroy(ref);
     expect(await gone.provider.inspect(ref)).toEqual({ state: 'destroyed' });
     const broken = fakeFly({ [`DELETE /apps/${app}?force=true`]: { status: 500 } });
+    await expect(broken.provider.destroy(ref)).rejects.toMatchObject({ status: 500 });
+  });
+
+  it('does not call a machine destroyed when the reply has no state', async () => {
+    const route = `GET /apps/${app}/machines/m1`;
+    for (const body of [{}, { state: '' }, { state: null }, { state: 1 }]) {
+      const fly = fakeFly({ [route]: { body } });
+      await expect(fly.provider.inspect(ref)).rejects.toMatchObject({
+        name: 'FlyApiError',
+        status: 200,
+      });
+    }
+  });
+
+  it('deletes the sandbox when the router app is missing, but not when listing fails', async () => {
+    const list = 'GET /apps/ad-router/ip_assignments';
+    const missing = fakeFly({ [list]: { status: 404 } });
+    await missing.provider.destroy(ref);
+    expect(missing.routes()).toContain(`DELETE /apps/${app}?force=true`);
+    const broken = fakeFly({ [list]: { status: 500 } });
     await expect(broken.provider.destroy(ref)).rejects.toMatchObject({ status: 500 });
   });
 

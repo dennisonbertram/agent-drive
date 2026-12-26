@@ -482,11 +482,15 @@ export class SandboxClient {
   /**
    * Hands the drive key to a booting sandbox, sealed to the key pair of that boot, and waits until
    * /drive is mounted. Without a key it only waits, for a sandbox that unlocks itself.
+   *
+   * It seals to the first boot key only: a second one is a boot nobody here asked for, or a key
+   * that was swapped on the way. Same rule as sealWhenReady() in apps/web/src/console/sandboxes.ts.
    */
   async unlock(sandbox: Sandbox, driveKey: string | null): Promise<Sandbox> {
     const { id, name } = sandbox;
     const deadline = Date.now() + this.waitMs;
-    let sealedTo: string | undefined;
+    let pinned: string | undefined;
+    let delivered = false;
     for (let current = sandbox; ; ) {
       const { status, bootPublicKey } = current;
       if (status === 'running') return current;
@@ -499,16 +503,20 @@ export class SandboxClient {
         );
       if (!current.drive)
         throw new SandboxError('sandbox_failed', `The drive of sandbox "${name}" was deleted.`);
-      if (
-        driveKey !== null &&
-        status === 'awaiting_seal' &&
-        bootPublicKey &&
-        bootPublicKey !== sealedTo
-      ) {
-        const sealed = await sealDriveKey(bootPublicKey, current.drive.id, driveKey);
+      if (driveKey !== null && status === 'awaiting_seal' && bootPublicKey) {
+        // Pinned before the first try, because a seal whose reply was lost may have arrived.
+        pinned ??= bootPublicKey;
+        if (bootPublicKey !== pinned)
+          throw new SandboxError(
+            'sandbox_failed',
+            `Sandbox "${name}" restarted while it was starting, so its drive key was not sent again. Run \`agent-drive sandbox wake ${name}\` to try again.`,
+          );
+      }
+      if (driveKey !== null && pinned && status === 'awaiting_seal' && !delivered) {
+        const sealed = await sealDriveKey(pinned, current.drive.id, driveKey);
         try {
           await this.seal(id, sealed);
-          sealedTo = bootPublicKey;
+          delivered = true;
         } catch (error) {
           // A conflict means it booted again or another client was faster; the next poll tells.
           if (!transient(error) && !(error instanceof AgentDriveApiError && error.status === 409))

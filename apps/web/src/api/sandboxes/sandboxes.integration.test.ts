@@ -22,7 +22,8 @@ vi.mock('../../sandboxes/runtime', () => ({
 }));
 
 import { verifyTicket } from '../../../../../infra/sandbox-router/server.mjs';
-import { billingSummary } from '../../billing/ledger';
+import { billingSummary, enforceWriteBudget } from '../../billing/ledger';
+import { getPool, withTransaction } from '../../db/client';
 import { InMemorySandboxCipher } from '../../sandboxes/kms';
 import { InMemorySandboxProvider, sandboxAppName } from '../../sandboxes/provider';
 import { runSandboxMaintenance } from '../../sandboxes/reconciler';
@@ -236,8 +237,13 @@ describe('create', () => {
     expect(agent.rows[0].name).toBe('sandbox:pr-bot');
     const mkdir = (key: string, path: string) =>
       api(key, 'POST', `drives/${owner.driveId}/mkdir`, { path });
-    expect((await mkdir(owner.key, '/sandboxes')).ok).toBe(true);
-    expect((await mkdir(owner.key, '/sandboxes/pr-bot')).ok).toBe(true);
+    // Its folder is there already: its own key could not create `/sandboxes`.
+    const folders = await pool.query(
+      'SELECT path FROM drive_directories WHERE drive_id = $1 ORDER BY path',
+      [owner.driveId],
+    );
+    expect(folders.rows).toEqual([{ path: '/sandboxes' }, { path: '/sandboxes/pr-bot' }]);
+    await create(owner, 'second-bot');
     expect((await mkdir(apiKey, '/sandboxes/pr-bot/out')).ok).toBe(true);
     expect((await mkdir(apiKey, '/other')).status).toBe(403);
 
@@ -247,6 +253,46 @@ describe('create', () => {
     const stored = JSON.stringify([await row(sandbox.id), machine(sandbox.id)]);
     for (const secret of [driveSecret, apiKey, daemonToken]) expect(stored).not.toContain(secret);
     expect((await row(sandbox.id))!.boot_token_hash).toBe(hash(daemonToken));
+  });
+
+  it('refuses a write folder where a file is', async () => {
+    const owner = await fixture();
+    await pool.query(`INSERT INTO files (drive_id, path) VALUES ($1, '/sandboxes')`, [
+      owner.driveId,
+    ]);
+    const body = { name: 'blocked', driveId: owner.driveId };
+    expect((await api(owner.key, 'POST', 'sandboxes', body)).status).toBe(409);
+    expect(fly.machines.size).toBe(0);
+  });
+
+  it('leaves nothing running when the machine cannot be recorded', async () => {
+    const owner = await fixture();
+    const shared = getPool();
+    const query = shared.query.bind(shared) as (...args: unknown[]) => unknown;
+    let failures = 0;
+    let failing = 3;
+    const spy = vi.spyOn(shared, 'query').mockImplementation(((...args: unknown[]) => {
+      if (failing > 0 && String(args[0]).includes('SET provider_app_name')) {
+        failing -= 1;
+        failures += 1;
+        return Promise.reject(new Error('The connection was lost.'));
+      }
+      return query(...args);
+    }) as never);
+    try {
+      const body = { name: 'unrecorded', driveId: owner.driveId };
+      expect((await api(owner.key, 'POST', 'sandboxes', body)).status).toBe(503);
+      expect(failures).toBe(3);
+      expect(fly.machines.size).toBe(0);
+      const left = await pool.query('SELECT 1 FROM sandboxes WHERE account_id = $1', [
+        owner.accountId,
+      ]);
+      expect(left.rowCount).toBe(0);
+      failing = 1; // One failure is only retried.
+      expect((await create(owner, 'unrecorded')).status).toBe('starting');
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('gives a read-only sandbox a key that cannot write', async () => {
@@ -287,6 +333,28 @@ describe('create', () => {
       503,
     );
     expect((await pool.query('SELECT 1 FROM drives WHERE id = $1', [newDriveId])).rowCount).toBe(0);
+
+    // Unless something is already in the new drive.
+    const usedId = randomUUID();
+    const used = {
+      ...newDrive,
+      driveId: usedId,
+      name: 'sandbox-used',
+      sealedAccountSlot: await sealDriveKey(account.publicKey, usedId, driveSecret, {
+        ...context,
+        label: `${accountKeyId}:${usedId}`,
+      }),
+    };
+    vi.spyOn(fly, 'create').mockImplementationOnce(async () => {
+      await pool.query(`INSERT INTO drive_directories (drive_id, path) VALUES ($1, '/kept')`, [
+        usedId,
+      ]);
+      throw new Error('The provider refused.');
+    });
+    expect(
+      (await api(owner.key, 'POST', 'sandboxes', { name: 'used', newDrive: used })).status,
+    ).toBe(503);
+    expect((await pool.query('SELECT 1 FROM drives WHERE id = $1', [usedId])).rowCount).toBe(1);
 
     const sandbox = await create(owner, 'audit', { newDrive });
     expect(sandbox).toMatchObject({ dedicatedDrive: true, writePaths: ['/'] });
@@ -338,12 +406,12 @@ describe('create', () => {
 
   it('returns the first sandbox when a create is repeated', async () => {
     const owner = await fixture();
-    const send = (name: string) =>
+    const send = (name: string, extra: Json = {}) =>
       api(
         owner.key,
         'POST',
         'sandboxes',
-        { name, driveId: owner.driveId },
+        { name, driveId: owner.driveId, ...extra },
         { 'idempotency-key': 'k1' },
       );
     const first = await expectStatus(await send('once'), 201);
@@ -351,6 +419,8 @@ describe('create', () => {
     expect(second.sandbox.id).toBe(first.sandbox.id);
     expect(fly.machines.size).toBe(1);
     expect((await send('other')).status).toBe(409);
+    for (const change of [{ readOnly: true }, { writePath: '/other' }, { idleTimeoutSec: 600 }])
+      expect((await send('once', change)).status, JSON.stringify(change)).toBe(409);
   });
 
   it('limits a delegate key to its own drives and sandboxes', async () => {
@@ -367,6 +437,15 @@ describe('create', () => {
     const owned = await create(owner, 'owned');
     expect((await api(stranger, 'GET', `sandboxes/${sandbox.id}`)).status).toBe(404);
     expect((await api(delegate, 'DELETE', `sandboxes/${owned.id}?force=true`)).status).toBe(403);
+    await boot(owner, owned.id);
+    for (const action of ['connect', 'stop', 'wake', 'seal'])
+      expect((await api(delegate, 'POST', `sandboxes/${owned.id}/${action}`, {})).status).toBe(403);
+    expect(await row(owned.id)).toMatchObject({ status: 'running' });
+    const unattended = `sandboxes/${sandbox.id}/unattended`;
+    expect((await api(delegate, 'POST', unattended, { driveKey: driveSecret })).status).toBe(403);
+    expect((await api(delegate, 'DELETE', unattended)).status).toBe(403);
+    await boot(owner, sandbox.id);
+    await expectStatus(await api(delegate, 'POST', `sandboxes/${sandbox.id}/connect`), 200);
     await expectStatus(await api(delegate, 'DELETE', `sandboxes/${sandbox.id}?force=true`), 200);
   });
 });
@@ -594,6 +673,59 @@ describe('overage (TEST-014)', () => {
   });
 });
 
+describe('spend cap', () => {
+  it('counts running time, but lets a stopping sandbox save its last files', async () => {
+    const owner = await fixture('developer', 2010);
+    const { id } = await create(owner, 'flusher');
+    // 100 hours recorded and 2 more since the last checkpoint: 10 cents that no report shows yet.
+    await pool.query(
+      `INSERT INTO sandbox_usage_events (account_id, sandbox_id, period_month, started_at,
+          checkpointed_at, billable_seconds)
+       VALUES ($1, gen_random_uuid(), to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM'),
+          now() - interval '102 hours', now() - interval '2 hours', 360000)`,
+      [owner.accountId],
+    );
+    const intent = async (key: Json) =>
+      (
+        await pool.query<{ id: string }>(
+          `INSERT INTO upload_intents (api_key_id, account_id, agent_id, drive_id, path, staging_key,
+              ciphertext_size, wrapped_key, conditional_mode, expires_at)
+           VALUES ($1, $2, $3, $4, '/f', $5, 1, 'wrapped', 'unconditional', now() + interval '1 hour')
+           RETURNING id`,
+          [key.id, owner.accountId, key.agent_id, owner.driveId, randomUUID()],
+        )
+      ).rows[0]!.id;
+    const keyOf = async (where: string, value: string) =>
+      (await pool.query<Json>(`SELECT id, agent_id FROM api_keys WHERE ${where} = $1`, [value]))
+        .rows[0]!;
+    const flush = await intent(await keyOf('id', (await row(id))!.api_key_id));
+    const other = await intent(await keyOf('token_hash', hash(owner.key)));
+    const commit = (excludeIntentId?: string) =>
+      withTransaction((client) =>
+        enforceWriteBudget(client, owner.accountId, {
+          bytes: 1n,
+          ...(excludeIntentId ? { excludeIntentId } : {}),
+        }),
+      );
+    const refused = { code: 'payment_required' };
+    await expect(commit(flush)).rejects.toMatchObject(refused);
+
+    await pool.query(
+      `UPDATE sandboxes SET status = 'stopping', last_active_at = now() WHERE id = $1`,
+      [id],
+    );
+    await expect(commit(flush)).resolves.toBeDefined();
+    await expect(commit(other)).rejects.toMatchObject(refused);
+    await expect(commit()).rejects.toMatchObject(refused);
+
+    await pool.query(
+      `UPDATE sandboxes SET last_active_at = now() - interval '4 minutes' WHERE id = $1`,
+      [id],
+    );
+    await expect(commit(flush)).rejects.toMatchObject(refused);
+  });
+});
+
 describe('ending access', () => {
   it('revokes at once when the provider fails, and stops the machine later (TEST-010)', async () => {
     const owner = await fixture();
@@ -688,6 +820,34 @@ describe('ending access', () => {
     expect(machine(id)).toBeDefined();
     await expectStatus(await api(owner.key, 'DELETE', `sandboxes/${id}?force=true`), 200);
     expect(machine(id)).toBeUndefined();
+  });
+
+  it('remembers an unconfirmed stop through a failed wake, until it is mounted again', async () => {
+    const owner = await fixture();
+    const { id } = await create(owner, 'crashed');
+    await boot(owner, id);
+    await expectStatus(await api(owner.key, 'POST', `sandboxes/${id}/stop`), 202);
+    await pool.query(
+      `UPDATE sandboxes SET last_active_at = now() - interval '4 minutes' WHERE id = $1`,
+      [id],
+    );
+    await runSandboxMaintenance();
+    const unsaved = { status: 'stopped', error_code: 'unsaved_uploads' };
+    expect(await row(id)).toMatchObject(unsaved);
+
+    fly.failNext('start');
+    expect((await api(owner.key, 'POST', `sandboxes/${id}/wake`)).status).toBe(503);
+    expect(await row(id)).toMatchObject(unsaved);
+    expect((await api(owner.key, 'DELETE', `sandboxes/${id}`)).status).toBe(409);
+
+    await expectStatus(await api(owner.key, 'POST', `sandboxes/${id}/wake`), 202);
+    expect(await row(id)).toMatchObject({ status: 'starting', error_code: 'unsaved_uploads' });
+    await boot(owner, id);
+    expect(await row(id)).toMatchObject({
+      status: 'running',
+      error_code: null,
+      error_message: null,
+    });
   });
 
   it('stops running sandboxes when the plan ends', async () => {
