@@ -457,7 +457,7 @@ exports[`MCP tool contract > keeps the sorted tool names, descriptions, schemas,
       "openWorldHint": true,
       "readOnlyHint": false,
     },
-    "description": "Create a cloud sandbox (a Linux machine with git, node, python, claude and codex) attached to a drive, and wait until it runs. /drive is the encrypted drive and persists; the sandbox can write under writePath (default /sandboxes/<name>). /workspace is fast local disk that is lost when the sandbox stops. The sandbox is deleted after ttlSec (default 2 hours); the drive is kept. Needs this drive's key on this machine and an API key with the delegate or manage scope.",
+    "description": "Create a cloud sandbox (a Linux machine with git, node, python, claude and codex) attached to a drive, and wait until it runs. /drive is the encrypted drive and persists; the sandbox can write under writePath (default /sandboxes/<name>). /workspace is fast local disk that is never saved to the drive. The sandbox is deleted after ttlSec (default 2 hours); the drive is kept. Needs this drive's key on this machine and an API key with the delegate or manage scope.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
@@ -594,7 +594,7 @@ exports[`MCP tool contract > keeps the sorted tool names, descriptions, schemas,
       "openWorldHint": true,
       "readOnlyHint": false,
     },
-    "description": "Stop a sandbox. Files in /drive finish uploading first; /workspace and running processes are lost. sandbox_exec wakes it again.",
+    "description": "Stop a sandbox. Files in /drive finish uploading first; running processes are lost, and /workspace is never saved to the drive. sandbox_exec wakes it again.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
