@@ -10,15 +10,11 @@ export type TargetDeps = {
   env: Record<string, string | undefined>;
 };
 
-/** The environment for helper programs, without the Agent Drive secrets. */
+/** The environment for helper programs, without Agent Drive's own variables: several are secrets. */
 export function helperEnv(env: Record<string, string | undefined>) {
   return Object.fromEntries(
-    Object.entries(env).filter(
-      ([name]) =>
-        name !== 'AGENT_DRIVE_CREDENTIALS' &&
-        name !== 'AGENT_DRIVE_API_KEY' &&
-        !name.startsWith('AGENT_DRIVE_KEY'),
-    ),
+    // Windows variable names ignore case.
+    Object.entries(env).filter(([name]) => !/^AGENT_DRIVE_/iu.test(name)),
   );
 }
 

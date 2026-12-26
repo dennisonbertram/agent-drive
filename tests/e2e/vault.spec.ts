@@ -1235,3 +1235,44 @@ test('device unlock opens a file and downloads a fresh recovery copy from a lock
     );
   });
 });
+
+// GitHub issue 47: a wrong key loaded into the console must never let "Download recovery file"
+// record the drive as backed up. The drive here has a real file, so the key can be checked.
+test('issue 47: a wrong pasted key is refused before the drive is marked backed up', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  test.setTimeout(180_000);
+  await withSeed(context, baseURL!, async (seeded) => {
+    const backups: string[] = [];
+    let downloads = 0;
+    page.on('request', (request) => {
+      if (request.method() === 'POST' && request.url().endsWith('/key-backup'))
+        backups.push(request.postData() ?? '');
+    });
+    page.on('download', () => {
+      downloads += 1;
+    });
+    await page.goto(`/console?drive=${seeded.a.id}`);
+    const row = page.getByRole('row').filter({ hasText: 'note.txt' });
+    await row.getByRole('button', { name: /More actions/ }).click();
+    await page.getByRole('button', { name: 'Share', exact: true }).click();
+    const unlock = page.getByRole('dialog');
+    // A well-formed 32-byte key that is not this drive's: the console caches it for the pending
+    // action (the share then fails to decrypt), which is exactly the state issue 47 described.
+    await unlock.getByLabel('Paste the key here').fill(randomBytes(32).toString('base64url'));
+    await unlock.getByRole('button', { name: 'Unlock', exact: true }).click();
+    await expect(page.getByRole('dialog', { name: 'Share note.txt' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    // Download recovery file now: it must verify the cached key against a real file and refuse.
+    await (await openMenu(page))
+      .getByRole('button', { name: /^Download recovery file(?: again)?$/ })
+      .click();
+    await expect(page.getByRole('dialog')).toContainText('This drive’s account copy is invalid');
+    expect(downloads).toBe(0);
+    expect(backups).toEqual([]);
+    await expect(chip(page)).not.toContainText('Key backed up');
+  });
+});

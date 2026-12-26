@@ -1,4 +1,5 @@
 import {
+  chmod,
   mkdtemp,
   mkdir,
   readFile,
@@ -194,6 +195,61 @@ describe('live workspace embedded helper', () => {
     expect((await readdir(root)).filter((name) => name.startsWith('commit-'))).toEqual([]);
   });
 
+  it('closes an uncommitted stage without flushing and leaves its bytes at the recovery path', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agent-drive-live-close-'));
+    roots.push(root);
+    const helper = await startHelper(root);
+    try {
+      // A new file with staged edits, closed without a flush.
+      const opened = await helper.send({
+        id: 1,
+        op: 'openWrite',
+        path: '/draft.txt',
+        baseVersionId: null,
+      });
+      expect(opened.ok).toBe(true);
+      const handleId = opened.handleId as string;
+      await helper.send({
+        id: 2,
+        op: 'write',
+        handleId,
+        offset: 0,
+        data: Buffer.from('unpublished draft').toString('base64'),
+      });
+      const closed = await helper.send({ id: 3, op: 'closeWrite', handleId });
+      expect(closed).toMatchObject({ ok: true });
+      expect(typeof closed.recoveryPath).toBe('string');
+      const recoveryPath = closed.recoveryPath as string;
+      expect(recoveryPath.startsWith(`${helper.root}/`)).toBe(true);
+      expect(await readFile(recoveryPath, 'utf8')).toBe('unpublished draft');
+      // The committed-target file must not exist: a no-flush close never publishes.
+      await expect(stat(join(root, 'draft.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+      // An unmodified open of an existing file closes cleanly too.
+      await writeFile(join(root, 'kept.txt'), 'original', { mode: 0o600 });
+      const statBefore = await stat(join(root, 'kept.txt'));
+      const staged = await helper.send({ id: 4, op: 'stat', path: '/kept.txt' });
+      expect(staged.ok).toBe(true);
+      const reopenedExisting = await helper.send({
+        id: 5,
+        op: 'openWrite',
+        path: '/kept.txt',
+        baseVersionId: (staged.entry as { versionId: string }).versionId,
+      });
+      expect(reopenedExisting.ok).toBe(true);
+      const closedExisting = await helper.send({
+        id: 6,
+        op: 'closeWrite',
+        handleId: reopenedExisting.handleId as string,
+      });
+      expect(closedExisting).toMatchObject({ ok: true });
+      expect(typeof closedExisting.recoveryPath).toBe('string');
+      expect((await stat(join(root, 'kept.txt'))).ino).toBe(statBefore.ino);
+    } finally {
+      await helper.stop();
+    }
+  });
+
   it('keeps private stages invisible to an overlapping parent mount', async () => {
     const root = await mkdtemp(join(tmpdir(), 'agent-drive-live-overlap-'));
     roots.push(root);
@@ -348,6 +404,61 @@ describe('live workspace embedded helper', () => {
         (opened.recoveryPath as string).lastIndexOf('/'),
       );
       expect(await readFile(join(stageDir, '.gitignore'), 'utf8')).toBe('*\n');
+    } finally {
+      await helper.stop();
+    }
+  });
+
+  it('closes a committed 0644 stage without rejecting or leaking its descriptor', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agent-drive-live-close-'));
+    roots.push(root);
+    await writeFile(join(root, 'x.txt'), 'AAAA', { mode: 0o644 });
+    await chmod(join(root, 'x.txt'), 0o644);
+    const helper = await startHelper(root);
+    try {
+      const statResult = await helper.send({ id: 1, op: 'stat', path: '/x.txt' });
+      const opened = await helper.send({
+        id: 2,
+        op: 'openWrite',
+        path: '/x.txt',
+        baseVersionId: (statResult.entry as { versionId: string }).versionId,
+      });
+      const handleId = opened.handleId as string;
+      await helper.send({
+        id: 3,
+        op: 'write',
+        handleId,
+        offset: 0,
+        data: Buffer.from('BBBB').toString('base64'),
+      });
+      expect(await helper.send({ id: 4, op: 'flush', handleId })).toMatchObject({ ok: true });
+      // A committed stage refuses later writes rather than mutating the
+      // published file through the retained descriptor.
+      expect(
+        await helper.send({
+          id: 5,
+          op: 'write',
+          handleId,
+          offset: 4,
+          data: Buffer.from('CCCC').toString('base64'),
+        }),
+      ).toMatchObject({ ok: false, errno: 'EROFS' });
+      // Only Linux exposes a process's open descriptors through /proc; the
+      // leak assertion is skipped elsewhere (macOS has no /proc).
+      const fdCount =
+        process.platform === 'linux'
+          ? async () => (await readdir(`/proc/${helper.child.pid}/fd`)).length
+          : undefined;
+      const before = await fdCount?.();
+      expect(await helper.send({ id: 6, op: 'closeWrite', handleId })).toMatchObject({ ok: true });
+      if (fdCount) expect(await fdCount()).toBe(before! - 1);
+      // The handle is gone: a later flush must not resurrect it.
+      expect(await helper.send({ id: 7, op: 'flush', handleId })).toMatchObject({
+        ok: false,
+        errno: 'EBADF',
+      });
+      expect(await readFile(join(root, 'x.txt'), 'utf8')).toBe('BBBB');
+      expect((await stat(join(root, 'x.txt'))).mode & 0o777).toBe(0o644);
     } finally {
       await helper.stop();
     }

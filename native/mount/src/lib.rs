@@ -18,6 +18,13 @@ pub use status::{MountStatus, StatusSocketFile, bind_status_socket, serve_status
 const TTL: Duration = Duration::from_secs(1);
 pub const MAX_READ: usize = 1024 * 1024;
 pub const MAX_WRITE: usize = 1024 * 1024;
+/// The bridge's staged-file size cap (`MOUNT_FILE_MAX_BYTES` in
+/// packages/agent-drive/src/mount-writeback.ts). A write whose end offset
+/// stays inside it passes the bridge's own pre-apply check, so an EFBIG for
+/// such a chunk can only come from the staging filesystem after part of the
+/// chunk was applied; one that crosses it is the bridge's rejection before
+/// anything was staged.
+const MAX_STAGED_FILE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
 const MAX_DATA_LINE_BYTES: usize = 1536 * 1024;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
@@ -664,10 +671,14 @@ impl<R: BufRead, W: Write> Bridge<R, W> {
     /// eligible for automatic recovery instead, which the writeback honors
     /// only when its durable journal proves the acknowledgement. Bridges
     /// that predate the field ignore it and quarantine.
+    /// `detached_close` marks the normal last close of a detached stage,
+    /// whose confirmed-deleted bytes POSIX discards; older bridges ignore
+    /// the value and keep the recovery copy.
     pub fn close_write(
         &mut self,
         handle_id: &str,
         automatic_recovery: bool,
+        detached_close: bool,
     ) -> Result<Option<String>, MountError> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -676,11 +687,16 @@ impl<R: BufRead, W: Write> Bridge<R, W> {
             #[serde(skip_serializing_if = "Option::is_none")]
             recovery: Option<&'static str>,
         }
+        let recovery = if detached_close {
+            Some("detached")
+        } else {
+            automatic_recovery.then_some("automatic")
+        };
         let response = self.request(
             "closeWrite",
             Args {
                 handle_id,
-                recovery: automatic_recovery.then_some("automatic"),
+                recovery,
             },
         )?;
         Ok(response.recovery_path)
@@ -946,8 +962,20 @@ struct FileHandleState {
 struct StagedFile {
     handle_id: String,
     recovery_path: Option<String>,
+    /// Whether `recovery_path` was recorded by a failed staged mutation (as
+    /// opposed to the location returned by the open). A no-flush close that
+    /// reports nothing retained discards the stage, but a path a failure
+    /// already recorded names a stage the writeback kept, so it must still
+    /// be reported.
+    recovery_path_recorded: bool,
     current_version_id: Option<String>,
     dirty: bool,
+    /// Set when the file's name was removed while this handle stayed open
+    /// (an `unlink`, or a rename that overwrote the path). POSIX keeps
+    /// such writes invisible: the bytes must never be published back to
+    /// the removed path, so every publish path refuses and the close
+    /// quarantines them for manual recovery instead.
+    detached: bool,
 }
 struct State {
     nodes: HashMap<u64, Node>,
@@ -1564,6 +1592,11 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             Some(entry) => entry,
             None => return Ok(None),
         };
+        // A detached stage's dirty journal record still answers the bridge
+        // stat; the removed name must not resolve through it.
+        if Self::staged_version_detached(&self.state.read().unwrap().handles, &entry.version_id) {
+            return Ok(None);
+        }
         Ok(self
             .stat_node(full_path, name, entry)
             .map(|node| self.insert_node(node)))
@@ -1611,16 +1644,20 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 .get(full_path)
                 .and_then(|ino| state.nodes.get(ino));
             if let Some(node) = cached {
+                // A detached stage (its name was removed) is not local
+                // namespace state even though its handle is live.
+                let detached = Self::staged_version_detached(&state.handles, &node.version_id);
                 let fresh =
                     node.observed_at.elapsed() < TTL && !state.unsettled.contains(&node.ino);
-                let local = Self::staged_version_live(&state.handles, &node.version_id)
-                    || state.handles.values().any(|handle| {
-                        handle.node.ino == node.ino
-                            && handle
-                                .staged
-                                .as_ref()
-                                .is_some_and(|stage| stage.dirty || node.version_id.is_none())
-                    });
+                let local = !detached
+                    && (Self::staged_version_live(&state.handles, &node.version_id)
+                        || state.handles.values().any(|handle| {
+                            handle.node.ino == node.ino
+                                && handle
+                                    .staged
+                                    .as_ref()
+                                    .is_some_and(|stage| stage.dirty || node.version_id.is_none())
+                        }));
                 if fresh || local {
                     return Ok(Some(node.clone()));
                 }
@@ -1635,6 +1672,12 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             Err(MountError::Remote { ref errno, .. }) if errno == "EINVAL" => return Ok(None),
             Err(error) => return Err(Self::errno(error)),
         };
+        // The writeback still reports a dirty staged record for a detached
+        // stage (writes through the surviving descriptor); the removed name
+        // must not resolve through it.
+        if Self::staged_version_detached(&self.state.read().unwrap().handles, &entry.version_id) {
+            return Ok(None);
+        }
         let Some(node) = self.stat_node(full_path, name, entry) else {
             return Ok(None);
         };
@@ -1698,6 +1741,25 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         .staged
                         .as_ref()
                         .is_some_and(|staged| staged.handle_id == handle_id)
+                })
+            })
+    }
+    /// Whether a `staged:<handleId>` version belongs to a detached stage:
+    /// the writeback still reports the file (post-detachment writes keep
+    /// the journal record dirty), but its name was removed, so the entry
+    /// is not part of the namespace and must never resolve by name.
+    fn staged_version_detached(
+        handles: &HashMap<u64, FileHandleState>,
+        version: &Option<String>,
+    ) -> bool {
+        version
+            .as_deref()
+            .and_then(|id| id.strip_prefix(STAGED_VERSION_PREFIX))
+            .is_some_and(|handle_id| {
+                handles.values().any(|handle| {
+                    handle.staged.as_ref().is_some_and(|staged| {
+                        staged.handle_id == handle_id && staged.detached
+                    })
                 })
             })
     }
@@ -1825,6 +1887,17 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 "directory" => FileType::Directory,
                 _ => continue,
             };
+            // A staged entry whose write handle was detached from its path
+            // (the name was removed while the handle stayed open) is not part
+            // of the namespace: the writeback still reports the dirty journal
+            // record, but publishing it is forbidden and the name must stay
+            // gone. Skip it before the duplicate fold so a same-named
+            // committed entry on the page still interns normally.
+            if kind == FileType::RegularFile
+                && Self::staged_version_detached(&state.handles, &entry.version_id)
+            {
+                continue;
+            }
             // Entries are sorted by name then kind, so duplicates of one legacy
             // flat-path name are adjacent; the first valid entry wins.
             if last_name.as_deref() == Some(entry.name.as_str()) {
@@ -2330,8 +2403,10 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 staged: Some(StagedFile {
                     handle_id: opened.handle_id,
                     recovery_path: opened.recovery_path,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: initially_dirty,
+                    detached: false,
                 }),
             },
         );
@@ -2354,6 +2429,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             {
                 if let Some(path) = recovery_path {
                     stage.recovery_path = Some(path.clone());
+                    stage.recovery_path_recorded = true;
                 }
                 stage.current_version_id = current_version_id.clone();
             }
@@ -2464,6 +2540,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let mut position = offset;
         let mut rest = data;
         let mut bridge_error = None;
+        // End offset of the chunk that failed, for the EFBIG classification:
+        // only a chunk crossing the bridge's cap is rejected before staging.
+        let mut failed_end = position;
         {
             let mut bridge = self.bridge.lock().unwrap();
             while !rest.is_empty() {
@@ -2493,6 +2572,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         }
                     }
                     Err(error) => {
+                        failed_end = position.saturating_add(want as u64);
                         bridge_error = Some(error);
                         break;
                     }
@@ -2500,15 +2580,37 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             }
         }
         if let Some(error) = bridge_error {
-            self.update_recovery_path(fh, &error);
-            // The failed chunk's outcome is unknown and the staged file may
-            // hold bytes FUSE never acknowledged, including a preexisting
-            // suffix beyond the write. Whether or not earlier chunks were
-            // accepted, retire the handle without flushing so the stage is
-            // marked for manual recovery and no later flush, release, or
-            // remount can publish uncertain bytes; every local byte,
-            // including the suffix, stays available at the recovery path.
-            self.close_handle_without_flush(fh);
+            // A chunk the bridge refused before applying it (an invalid
+            // request, an unknown handle, or an over-limit write) or that a
+            // poisoned bridge refused before sending leaves the staged file
+            // exactly as the earlier acknowledged mutations left it: nothing
+            // is ambiguous, so the handle stays publishable and only this
+            // write fails — matching truncate_stage's definitive rejections.
+            // Any other failure may have applied the failed chunk, and the
+            // staged file may hold bytes FUSE never acknowledged, including
+            // a preexisting suffix beyond the write: retire the handle
+            // without flushing so no later flush, release, or remount can
+            // publish uncertain bytes; every local byte, including the
+            // suffix, stays available at the recovery path.
+            let definitive = match &error {
+                MountError::Poisoned => true,
+                MountError::Remote { errno, .. } => {
+                    errno == "EINVAL"
+                        || errno == "EBADF"
+                        // EFBIG is only the bridge's pre-apply cap check when
+                        // this chunk crosses MOUNT_FILE_MAX_BYTES. Inside the
+                        // cap the staging filesystem can raise EFBIG after a
+                        // partial write (a file-size limit truncates the
+                        // chunk), leaving ambiguous bytes in the stage; that
+                        // must retire the handle like any other I/O failure.
+                        || (errno == "EFBIG" && failed_end > MAX_STAGED_FILE_BYTES)
+                }
+                _ => false,
+            };
+            if !definitive {
+                self.update_recovery_path(fh, &error);
+                self.close_handle_without_flush(fh);
+            }
             if written == 0 {
                 return Err(Self::errno(error));
             }
@@ -2640,6 +2742,13 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let Some(stage) = handle.staged else {
             return Ok(());
         };
+        if stage.detached {
+            // The name was removed while the handle stayed open: POSIX keeps
+            // such writes invisible, so they are never published back to the
+            // removed path. The edits stay staged until the close quarantines
+            // them for manual recovery.
+            return Ok(());
+        }
         if !stage.dirty {
             return Ok(());
         }
@@ -2721,7 +2830,14 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     /// which publish staged data first. The writeback quarantines the
     /// handle's uncommitted edits for manual recovery.
     fn close_handle_without_flush(&self, fh: u64) -> Option<String> {
-        self.close_handle_unpublished(fh, false, true)
+        self.close_handle_unpublished(fh, false, true, false)
+    }
+    /// Close a detached stage on its normal last close: the file's name is
+    /// confirmed gone, so the writeback may discard its bytes. Every other
+    /// no-flush close (a handle retired after a failed kernel reply, a
+    /// cancellation, a lost reply) keeps the recovery copy.
+    fn close_detached_handle(&self, fh: u64) -> Option<String> {
+        self.close_handle_unpublished(fh, false, true, true)
     }
     /// Retire a staged handle whose mutations the kernel saw acknowledged
     /// but whose publish failed, without another publish attempt. The
@@ -2730,7 +2846,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     /// quarantines it like any no-flush close. `publish_refused` says the
     /// failed publish proved nothing went live.
     fn close_handle_for_recovery(&self, fh: u64, publish_refused: bool) -> Option<String> {
-        self.close_handle_unpublished(fh, true, publish_refused)
+        self.close_handle_unpublished(fh, true, publish_refused, false)
     }
     /// Return the cached inode to the handle's last committed attributes
     /// once its unpublished edits leave the mount. Another observation of
@@ -2809,6 +2925,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         fh: u64,
         automatic_recovery: bool,
         publish_refused: bool,
+        detached_close: bool,
     ) -> Option<String> {
         let staged = self
             .state
@@ -2817,11 +2934,18 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             .handles
             .get(&fh)
             .and_then(|handle| handle.staged.as_ref())
-            .map(|stage| (stage.handle_id.clone(), stage.recovery_path.clone(), stage.dirty));
+            .map(|stage| {
+                (
+                    stage.handle_id.clone(),
+                    stage.recovery_path.clone(),
+                    stage.recovery_path_recorded,
+                    stage.dirty,
+                )
+            });
         // A recovery path reported by an earlier failed staged mutation must
         // survive cleanup even when the close itself reports none.
         let mut recovery_path = staged.as_ref().and_then(|stage| stage.1.clone());
-        if let Some((handle_id, _, dirty)) = staged {
+        if let Some((handle_id, _, recorded, dirty)) = staged {
             // Only a clean close that reports no recovery file proves that
             // no edits were left behind.
             let mut retained = true;
@@ -2830,12 +2954,26 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     .bridge
                     .lock()
                     .unwrap()
-                    .close_write(&handle_id, automatic_recovery);
+                    .close_write(&handle_id, automatic_recovery, detached_close);
                 match closed {
                     Ok(path) => {
-                        retained = dirty || path.is_some();
-                        if path.is_some() {
-                            recovery_path = path;
+                        // The writeback's answer is authoritative: it names a
+                        // recovery file only when it actually retained the
+                        // stage. A close that reports none discarded the
+                        // stage, so the recovery location returned by the
+                        // open must not be reported as retained — that would
+                        // warn about a recovery file for every unlinked temp
+                        // file. A path an earlier failed mutation recorded
+                        // still names a stage the writeback kept, so it
+                        // survives a close whose session was already gone.
+                        if let Some(path) = path {
+                            recovery_path = Some(path);
+                        } else if detached_close || !recorded {
+                            // A detached close that names no path deleted the
+                            // stage, so an earlier recorded path is stale too.
+                            recovery_path = None;
+                        }
+                        retained = (!detached_close && dirty) || recovery_path.is_some();
                         }
                     }
                     Err(error) => {
@@ -2881,6 +3019,16 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let handle = self.state.read().unwrap().handles.get(&fh).cloned();
         let mut release_error = None;
         if let Some(stage) = handle.as_ref().and_then(|handle| handle.staged.as_ref()) {
+            if stage.detached {
+                // The file's name was removed while this handle stayed open,
+                // so the staged bytes belong to an unlinked file: publishing
+                // them would recreate the removed path (a plain bridge
+                // release flushes first). Close without flushing — a clean
+                // stage tears down normally, uncommitted edits are
+                // quarantined for manual recovery — and the name stays gone.
+                self.close_detached_handle(fh);
+                return Ok(());
+            }
             let mut flush_failure = None;
             if stage.dirty {
                 if let Err(failure) = self.flush_stage_outcome(fh) {
@@ -3007,6 +3155,23 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let node = current.node.clone();
         Self::publish_handle_view(&mut state, fh, node.clone());
         Ok(node)
+    }
+    /// Mark the staged session `stage_id` detached: the bridge resolved the
+    /// mutation guard by flushing its staged edits before the file's name was
+    /// removed, so a plain close must not publish again — and writes the app
+    /// still makes through the open descriptor belong to an unlinked file
+    /// that must never be recreated at the removed path.
+    fn detach_staged_stage(&self, stage_id: &str) {
+        for handle in self.state.write().unwrap().handles.values_mut() {
+            if let Some(stage) = handle
+                .staged
+                .as_mut()
+                .filter(|stage| stage.handle_id == stage_id)
+            {
+                stage.dirty = false;
+                stage.detached = true;
+            }
+        }
     }
     fn refresh_parent(&self, path: &str) {
         let Some((parent, _)) = path.rsplit_once('/') else {
@@ -3439,18 +3604,26 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     /// A failed release keeps its recovery reference on the staged state
     /// before the handle is dropped.
     fn release_staged_handle(&self, fh: u64) {
-        let handle_id = self
+        let stage_state = self
             .state
             .read()
             .unwrap()
             .handles
             .get(&fh)
             .and_then(|handle| handle.staged.as_ref())
-            .map(|stage| stage.handle_id.clone());
-        let Some(handle_id) = handle_id else {
+            .map(|stage| (stage.handle_id.clone(), stage.detached));
+        let Some((handle_id, detached)) = stage_state else {
             self.remove_handle(fh);
             return;
         };
+        if detached {
+            // A detached stage must never reach the bridge release: it
+            // flushes first and would republish the unlinked file's bytes.
+            // This is the handle's normal last close, so the writeback may
+            // discard the confirmed-deleted stage.
+            self.close_detached_handle(fh);
+            return;
+        }
         if let Err(error) = self.bridge.lock().unwrap().release(&handle_id) {
             self.update_recovery_path(fh, &error);
             // update_recovery_path merges the release error's path into the
@@ -4132,17 +4305,8 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         match self.bridge.lock().unwrap().unlink(&path, &version_id) {
             Ok(()) => {
                 if let Some(stage_id) = version_id.strip_prefix("staged:") {
-                    let mut state = self.state.write().unwrap();
-                    state.unsaved.remove(&path);
-                    for handle in state.handles.values_mut() {
-                        if let Some(stage) = handle
-                            .staged
-                            .as_mut()
-                            .filter(|stage| stage.handle_id == stage_id)
-                        {
-                            stage.dirty = false;
-                        }
-                    }
+                    self.state.write().unwrap().unsaved.remove(&path);
+                    self.detach_staged_stage(stage_id);
                 }
                 self.remove_node_path(&path);
                 reply.ok();
@@ -4335,7 +4499,11 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
                     if let Some(stage) = handle.staged.as_mut().filter(|stage| {
                         destination_stage_id.as_deref() == Some(stage.handle_id.as_str())
                     }) {
+                        // The destination's staged session was overwritten;
+                        // its bytes belong to the replaced file and must never
+                        // be published back to the destination path.
                         stage.dirty = false;
+                        stage.detached = true;
                     }
                 }
             }
@@ -4659,8 +4827,10 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "stage-1".into(),
                     recovery_path: Some("/tmp/agent-drive-stage-1".into()),
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -6444,8 +6614,10 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: handle_id.into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -6651,7 +6823,7 @@ mod tests {
         let input = "{\"id\":1,\"ok\":true,\"recoveryPath\":\"/tmp/stage-9\"}\n";
         let mut bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
         assert_eq!(
-            bridge.close_write("stage-9", false).unwrap().as_deref(),
+            bridge.close_write("stage-9", false, false).unwrap().as_deref(),
             Some("/tmp/stage-9")
         );
         let sent = String::from_utf8(bridge.writer).unwrap();
@@ -6667,7 +6839,7 @@ mod tests {
     fn close_write_for_automatic_recovery_names_the_disposition() {
         let input = "{\"id\":1,\"ok\":true}\n";
         let mut bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
-        bridge.close_write("stage-9", true).unwrap();
+        bridge.close_write("stage-9", true, false).unwrap();
         let sent = String::from_utf8(bridge.writer).unwrap();
         let request: serde_json::Value = serde_json::from_str(sent.trim()).unwrap();
         assert_eq!(request["op"], "closeWrite");
@@ -7036,8 +7208,10 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "stage-9".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -7074,8 +7248,10 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "stage-9".into(),
                     recovery_path: Some("/tmp/stage-prior".into()),
+                    recovery_path_recorded: true,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -7084,6 +7260,39 @@ mod tests {
             fs.close_handle_without_flush(5).as_deref(),
             Some("/tmp/stage-prior")
         );
+        assert!(fs.state.read().unwrap().handles.is_empty());
+        assert!(fs.mount_activity().is_idle());
+    }
+
+    #[test]
+    fn a_detached_close_that_keeps_nothing_clears_a_prior_recovery_path() {
+        // closeWrite succeeds without reporting a path, so the writeback
+        // discarded the stage. A path an earlier failed staged mutation
+        // recorded no longer names a recovery file and must be cleared.
+        let input = "{\"id\":1,\"ok\":true}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(MAX_WRITE, &["closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        let node = staged_file_node(2, "/docs/report.txt");
+        insert_file_node(&fs, &node);
+        fs.state.write().unwrap().handles.insert(
+            5,
+            FileHandleState {
+                node,
+                writable: true,
+                readable: true,
+                staged: Some(StagedFile {
+                    handle_id: "stage-9".into(),
+                    recovery_path: Some("/tmp/stage-prior".into()),
+                    recovery_path_recorded: true,
+                    current_version_id: None,
+                    dirty: true,
+                    detached: true,
+                }),
+            },
+        );
+
+        assert_eq!(fs.close_detached_handle(5), None);
         assert!(fs.state.read().unwrap().handles.is_empty());
         assert!(fs.mount_activity().is_idle());
     }
@@ -7356,8 +7565,10 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "stage-new".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -7377,8 +7588,10 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "stage-edit".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -7460,8 +7673,10 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "stage-9".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -7495,8 +7710,10 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "stage-9".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );
@@ -7707,8 +7924,10 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "s1".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: false,
+                    detached: false,
                 }),
             },
         );
@@ -7750,8 +7969,10 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "s1".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: false,
+                    detached: false,
                 }),
             },
         );
@@ -7786,8 +8007,10 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "s1".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: false,
+                    detached: false,
                 }),
             },
         );
@@ -7833,8 +8056,10 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "s1".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: false,
+                    detached: false,
                 }),
             },
         );
@@ -7888,8 +8113,10 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "s1".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: false,
+                    detached: false,
                 }),
             },
         );
@@ -7929,8 +8156,10 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "s1".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: false,
+                    detached: false,
                 }),
             },
         );
@@ -7944,6 +8173,335 @@ mod tests {
         assert_eq!(ops, ["write", "closeWrite"]);
         assert_eq!(requests[1]["handleId"], "s1");
         assert!(fs.state.read().unwrap().handles.is_empty());
+    }
+
+    #[test]
+    fn unlinked_staged_edits_are_never_republished_on_release() {
+        // The file's name was removed while its write handle stayed open
+        // (the bridge flushed the staged edits as part of resolving the
+        // unlink guard), and the app kept writing through the descriptor.
+        // POSIX keeps those writes invisible: the close must never flush or
+        // release-publish them back to the removed path, which would
+        // recreate the deleted file. The bytes stay in manual recovery.
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":2,\"ok\":true}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(MAX_WRITE, &["write", "flush", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        fs.detach_staged_stage("s1");
+        {
+            let state = fs.state.read().unwrap();
+            let stage = state.handles[&5].staged.as_ref().unwrap();
+            assert!(!stage.dirty, "the unlink already published the edits");
+            assert!(stage.detached);
+        }
+        // Writes the app still makes through the open descriptor.
+        assert_eq!(fs.write_data(5, 0, &[7u8; 4]).unwrap(), 4);
+
+        assert_eq!(fs.finish_release(5), Ok(()));
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            ops,
+            ["write", "closeWrite"],
+            "a detached stage is closed without flushing or releasing"
+        );
+        assert!(fs.state.read().unwrap().handles.is_empty());
+    }
+
+    #[test]
+    fn flush_stage_never_publishes_a_detached_stage() {
+        // fsync on a handle whose file was unlinked must succeed without
+        // publishing: the staged bytes belong to an unlinked file.
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(Vec::<u8>::new())),
+            Vec::new(),
+        );
+        let capabilities = write_capabilities(MAX_WRITE, &["write", "flush", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        fs.detach_staged_stage("s1");
+        {
+            // A real post-detachment write leaves the stage dirty, so only
+            // the detached check — not the cleared dirty flag — can stop
+            // the flush from publishing.
+            let mut state = fs.state.write().unwrap();
+            let stage = state.handles.get_mut(&5).unwrap().staged.as_mut().unwrap();
+            stage.dirty = true;
+        }
+        assert_eq!(fs.flush_stage(5), Ok(()));
+        assert!(
+            fs.bridge.lock().unwrap().writer.is_empty(),
+            "a detached stage must not reach the bridge through flush"
+        );
+        assert!(fs.state.read().unwrap().handles.contains_key(&5));
+    }
+
+    #[test]
+    fn a_detached_stage_is_released_without_publishing_after_a_truncate() {
+        // The temporary-handle truncate path settles through
+        // release_staged_handle; a detached stage must route to the
+        // no-flush close there too, never through the flushing bridge
+        // release.
+        let input = "{\"id\":1,\"ok\":true,\"size\":2}\n{\"id\":2,\"ok\":true}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(
+            MAX_WRITE,
+            &["write", "truncate", "flush", "release", "closeWrite"],
+        );
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        fs.detach_staged_stage("s1");
+        // A real post-detachment truncate: without the detached check the
+        // truncate would reach the bridge and be flushed on release.
+        fs.truncate_stage(5, 2).unwrap();
+        fs.release_staged_handle(5);
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["truncate", "closeWrite"]);
+        // The close is the handle's normal last close of a confirmed-deleted
+        // file, so it tells the writeback the bytes may be discarded.
+        assert_eq!(sent_requests(&fs)[1]["recovery"], "detached");
+        assert!(fs.state.read().unwrap().handles.is_empty());
+    }
+
+    #[test]
+    fn a_detached_stage_retired_by_a_failed_reply_keeps_its_recovery_copy() {
+        // A failed kernel reply never proved the write was accepted, so the
+        // handle is retired without naming the normal-close disposition and
+        // the writeback keeps the recovery copy.
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(Vec::<u8>::new())),
+            Vec::new(),
+        );
+        let capabilities = write_capabilities(MAX_WRITE, &["write", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        fs.detach_staged_stage("s1");
+        fs.staged_mutation_reply_with_outcome(5, ReplyOutcome::Failed);
+        let requests = sent_requests(&fs);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["op"], "closeWrite");
+        assert!(
+            requests[0].get("recovery").is_none(),
+            "a retirement after a failed reply must not discard the stage"
+        );
+    }
+
+    #[test]
+    fn close_write_names_the_detached_disposition() {
+        let input = "{\"id\":1,\"ok\":true}\n";
+        let mut bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        bridge.close_write("stage-9", false, true).unwrap();
+        let sent = String::from_utf8(bridge.writer).unwrap();
+        let request: serde_json::Value = serde_json::from_str(sent.trim()).unwrap();
+        assert_eq!(request["op"], "closeWrite");
+        assert_eq!(request["recovery"], "detached");
+    }
+
+    #[test]
+    fn a_clean_no_flush_close_reports_nothing_retained() {
+        // The handle records its open's recovery location before any
+        // failure. A no-flush close that the writeback answers without a
+        // recovery path discarded the stage, so the helper must not report
+        // that location as retained — every unlinked temp file's close
+        // would otherwise print a false recovery warning.
+        let input = "{\"id\":1,\"ok\":true}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(MAX_WRITE, &["write", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        {
+            let mut state = fs.state.write().unwrap();
+            let stage = state.handles.get_mut(&5).unwrap().staged.as_mut().unwrap();
+            stage.recovery_path = Some("/tmp/agent-drive-stage-1".into());
+            stage.dirty = false;
+            stage.detached = true;
+        }
+
+        assert_eq!(fs.close_handle_without_flush(5), None);
+        assert!(fs.state.read().unwrap().handles.is_empty());
+    }
+
+    #[test]
+    fn a_failed_no_flush_close_still_reports_the_recovery_location() {
+        // When the writeback cannot confirm the close, the recovery
+        // location recorded at open is all that is known; it must still be
+        // reported so a retained stage is not silently lost.
+        let input = "{\"id\":1,\"ok\":false,\"errno\":\"EIO\"}\n";
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(MAX_WRITE, &["write", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        fs.state
+            .write()
+            .unwrap()
+            .handles
+            .get_mut(&5)
+            .unwrap()
+            .staged
+            .as_mut()
+            .unwrap()
+            .recovery_path = Some("/tmp/agent-drive-stage-1".into());
+
+        assert_eq!(
+            fs.close_handle_without_flush(5).as_deref(),
+            Some("/tmp/agent-drive-stage-1")
+        );
+        assert!(fs.state.read().unwrap().handles.is_empty());
+    }
+
+    #[test]
+    fn write_data_keeps_the_handle_when_the_bridge_definitively_rejects() {
+        // DEMONSTRATION of the bug: EFBIG is a pre-apply rejection — the
+        // bridge refused the chunk before staging anything, so nothing is
+        // ambiguous. The handle must stay publishable and only this write
+        // fails. Quarantining on a definitive refusal strands every earlier
+        // acknowledged edit in manual recovery and kills the descriptor.
+        // This chunk crosses the bridge's staged-file cap, so the EFBIG is
+        // its own pre-apply check rather than a staging-filesystem failure.
+        let input = concat!(
+            "{\"id\":1,\"ok\":false,\"errno\":\"EFBIG\"}\n",
+            "{\"id\":2,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":3,\"ok\":true,\"version\":{\"id\":\"v2\",\"path\":\"/staged-target\"}}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(4, &["write", "flush"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+
+        assert_eq!(
+            fs.write_data(5, MAX_STAGED_FILE_BYTES, &[7u8; 10])
+                .unwrap_err(),
+            libc::EFBIG
+        );
+        assert!(
+            fs.state.read().unwrap().handles.contains_key(&5),
+            "a definitively refused write must not retire the handle"
+        );
+        assert_eq!(fs.write_data(5, 0, &[7u8; 4]).unwrap(), 4);
+        fs.flush_stage(5).unwrap();
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ops, ["write", "write", "flush"]);
+    }
+
+    #[test]
+    fn write_data_retires_the_handle_when_efbig_may_follow_partial_staging() {
+        // An EFBIG for a chunk that ends inside the bridge's cap is not the
+        // bridge's pre-apply rejection: the local staging filesystem can hit
+        // its own file-size limit after a short write, leaving part of the
+        // failed chunk in the stage. The handle must be retired without
+        // flushing so those ambiguous bytes are quarantined instead of being
+        // published by a later close. Regression: EFBIG was classified
+        // definitively for every offset, so this partial chunk stayed
+        // publishable.
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"bytesWritten\":4}\n",
+            "{\"id\":2,\"ok\":false,\"errno\":\"EFBIG\"}\n",
+            "{\"id\":3,\"ok\":true}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = write_capabilities(4, &["write", "closeWrite"]);
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+
+        assert_eq!(fs.write_data(5, 0, &[7u8; 4]).unwrap(), 4);
+        assert_eq!(fs.write_data(5, 4, &[8u8; 8]).unwrap_err(), libc::EFBIG);
+        assert!(
+            !fs.state.read().unwrap().handles.contains_key(&5),
+            "an EFBIG that may follow a partial staging write must retire the handle"
+        );
+        let ops: Vec<_> = sent_requests(&fs)
+            .into_iter()
+            .map(|request| request["op"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            ops,
+            ["write", "write", "closeWrite"],
+            "the ambiguous stage is closed without flushing"
+        );
+    }
+
+
+    #[test]
+    fn a_detached_staged_entry_no_longer_resolves_by_name() {
+        // After unlink removed the name while the write handle stayed open,
+        // the post-unlink writes keep the writeback's journal record dirty,
+        // so the bridge stat still reports the staged file at the removed
+        // path. The lookup must answer ENOENT anyway: otherwise the deleted
+        // name could be reopened or unlinked again, and the second unlink's
+        // guard flush would publish the post-unlink bytes.
+        let input = concat!(
+            "{\"id\":1,\"ok\":true,\"entry\":{\"name\":\"gone.txt\",\"kind\":\"file\",",
+            "\"size\":9,\"mtimeMs\":1,\"versionId\":\"staged:s1\"}}\n"
+        );
+        let bridge = Bridge::new(BufReader::new(input.as_bytes()), Vec::new());
+        let capabilities = MountCapabilities {
+            read_only: false,
+            write: true,
+            delete: true,
+            write_paths: vec!["/".into()],
+            max_read_bytes: MAX_READ,
+            max_write_bytes: MAX_WRITE,
+            ops: vec!["stat".into()],
+            lookup_by_stat: true,
+        };
+        let fs = DriveFs::with_capabilities(bridge, 1000, 1000, capabilities, true);
+        insert_staged_handle(&fs, 5, "s1");
+        fs.detach_staged_stage("s1");
+
+        assert!(matches!(fs.ensure_child("/", "gone.txt"), Ok(None)));
+        let state = fs.state.read().unwrap();
+        assert!(
+            !state.paths.contains_key("/gone.txt"),
+            "a detached staged entry must not claim its removed path"
+        );
+        assert!(
+            state.handles.contains_key(&5),
+            "the surviving descriptor keeps its staged handle"
+        );
+    }
+
+    #[test]
+    fn detached_staged_entries_are_skipped_in_listings() {
+        let bridge = Bridge::new(
+            BufReader::new(std::io::Cursor::new(Vec::<u8>::new())),
+            Vec::new(),
+        );
+        let fs = DriveFs::new(bridge, 1000, 1000);
+        insert_staged_handle(&fs, 5, "s1");
+        fs.detach_staged_stage("s1");
+
+        let children = fs
+            .intern_entries(
+                "/",
+                vec![
+                    serde_json::from_value(serde_json::json!({
+                        "name": "gone.txt", "kind": "file", "size": 9, "mtimeMs": 1,
+                        "versionId": "staged:s1"
+                    }))
+                    .unwrap(),
+                ],
+                None,
+                true,
+            )
+            .0;
+        assert!(children.is_empty());
+        let state = fs.state.read().unwrap();
+        assert!(
+            !state.paths.contains_key("/gone.txt"),
+            "a detached staged entry must not claim its removed path"
+        );
     }
 
     #[test]
@@ -8160,8 +8718,10 @@ mod tests {
                 staged: Some(StagedFile {
                     handle_id: "s1".into(),
                     recovery_path: None,
+                    recovery_path_recorded: false,
                     current_version_id: None,
                     dirty: true,
+                    detached: false,
                 }),
             },
         );

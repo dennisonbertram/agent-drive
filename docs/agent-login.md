@@ -476,10 +476,21 @@ that the human's browser already holds, but it cannot recover an agent's key.
 - A human grants it explicitly: the unchecked box "Let this agent add other agents to its drives"
   on `/connect`, or `key create --scope delegate` / `POST /keys` from a `manage` key.
 - The approve body may be a defaults body: its keys must be a subset of `{ delegate: boolean,
-offerRevision: number }`. It applies the defaults (reconnect with preserved permissions, or a new
+offerRevision: number, shownDrives: uuid[], shownScopes: string[], shownWritePaths: string[] }`. It applies the defaults (reconnect with preserved permissions, or a new
   drive) and, with `delegate: true`, adds `delegate` to the resulting scopes. Any other key makes
   the body explicit, and the explicit rules apply (`scopes` required). `/connect` sends `{ "offerRevision": n }`, plus
   `"delegate": true` when ticked (§14).
+- The three `shown…` fields carry what `/connect` displayed, taken from its GET response: for a
+  reconnect or the defaults, `drives`, `scopes` plus `delegate` when ticked, and `write_paths`;
+  for a displayed offer, the offer's `drive`, `scopes` plus `delegate` when ticked, and
+  `writePaths`. At a defaults approval — whether it approves an offer or the reconnect/defaults —
+  the server grants only when the drives, scopes and write paths it is about to grant are exactly
+  those values; otherwise 409 `conflict` `The request changed; reload the page.` — a previous key
+  revoked or narrowed since the page loaded must not turn a reviewed read-only reconnect into a
+  new drive with the defaults, and an offer from another account that happens to share the
+  revision must not be approved for an offer the browser never showed. A defaults body that omits
+  them (a page from before this check) still approves an ordinary offer or reconnect, and fails
+  closed when the request names a previous key of the same agent that has since been revoked.
 - `assertDelegation(auth, { driveIds, scopes, writePaths })` (`validation.ts`) is the single check
   for handing out access: the caller must hold `delegate`; the drives must be among its own; the
   scopes must be among its own and within `read write delete share` (never `manage`, never
@@ -554,7 +565,20 @@ offered_by_agent_id, drive_id, scopes, write_paths, sealed_key, revision, create
   from the account's current offer revision, the server returns 409 `conflict` `The request
 changed; reload the page.`, and the page reloads the request ("The request changed; review it
   again."). A defaults body with a matching offer approves exactly the offer: its drive, scopes,
-  write paths and sealed key (copied into `sealed_drive_keys`), plus `delegate` if ticked.
+  write paths and sealed key (copied into `sealed_drive_keys`), plus `delegate` if ticked. When it
+  displayed an offer the page also sends `shownDrives`, `shownScopes` (plus `delegate` when
+  ticked) and `shownWritePaths`; because offers are stored per `(request, account)`, two accounts
+  can both hold revision 1, so the server compares those values with the offer it is about to
+  grant and returns the same 409 on a mismatch. An offer whose drive is being deleted
+  (`deleting_at` set) is absent from GET (revision 0) and ignored by approval, so a page that
+  loaded after the deletion approves the defaults and one that reviewed the offer before it gets
+  one 409 and recovers after the refetch.
+- Revoked reconnect proof: when the request names a previous key of this agent that has since
+  been revoked, GET returns `previous_key_revoked: true` and no `held_drives`. The page shows
+  "Start the login again" and offers only Deny, because the token exchange refuses any approval
+  of that request that does not create a new drive. A stale page that still submits the held or
+  existing drive gets 409 `conflict` `The previous key was revoked; start the login again from the
+agent.` The exchange check itself is unchanged.
 - Revalidation: at approval and again in the token exchange, the server locks the offering
   `api_keys` row `FOR UPDATE` and requires it unrevoked, in the same account, still holding
   `delegate`, the offered drive, the offered scopes and write paths (`assertDelegation`). At

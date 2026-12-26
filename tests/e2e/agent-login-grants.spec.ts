@@ -412,6 +412,46 @@ test.describe('agent device login: grants and UI', () => {
     );
   });
 
+  test('grant: an offer approval with the delegate box ticked grants delegate', async ({
+    page,
+    context,
+    baseURL,
+  }) => {
+    test.setTimeout(240_000);
+    await newUser(context);
+    const granter = `granter-del-${Date.now().toString(36)}`;
+    const envA = cliEnv(baseURL!, root, 'granter-delegate', `m-${randomBytes(3).toString('hex')}`);
+    const a = await startLogin(envA, granter);
+    await approve(page, a.path, granter, a.code, a.verify, true);
+    expect((await a.login.done).status).toBe(0);
+
+    const envB = cliEnv(baseURL!, root, 'grantee-delegate', 'm-grantee-delegate');
+    const b = await startLogin(envB, 'grantee-delegate-bot');
+    const granted = await cli(
+      ['grant', b.code, '--write-path', '/inbox/b', '--verify', b.verify],
+      envA,
+    );
+    expect(granted.status, granted.stderr).toBe(0);
+
+    // The offer itself never carries delegate; the human's tick adds it at approval.
+    await page.goto(b.path);
+    await expect(page.locator('.connect-summary')).toContainText(`offered by ${granter}`);
+    await expect(page.locator('.connect-summary')).not.toContainText('can add other agents');
+    await openDetails(page);
+    await page.getByLabel('Let this agent add other agents to its drives').check();
+    await expect(page.locator('.connect-summary')).toContainText('can add other agents');
+    await page.locator('#connect-verify').fill(b.verify);
+    await page.getByRole('button', { name: 'Approve agent' }).click();
+    await expect(page.getByRole('status')).toContainText('Approval saved');
+    await expect(page.getByText('Can add other agents')).toBeVisible();
+
+    const resultB = await b.login.done;
+    expect(resultB.status, resultB.stderr).toBe(0);
+    const who = await cli(['whoami'], envB);
+    expect(who.status, who.stderr).toBe(0);
+    expect(who.stdout).toContain('delegate');
+  });
+
   test('grant: a page loaded before the offer gets a 409 notice, reloads, and approves the offer', async ({
     page,
     context,

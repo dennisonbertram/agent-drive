@@ -397,7 +397,11 @@ def respond(request):
             finally: os.close(stagefd)
         try:
             info=os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o077: fail('EACCES')
+            # A committed stage has already been published with the file's
+            # original mode (e.g. 0644), so the private-mode requirement only
+            # applies to an unpublished stage. Checking it here rejected
+            # closeWrite after any commit and leaked the retained descriptor.
+            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or (not record['committed'] and info.st_mode&0o077): fail('EACCES')
             if (not record['committed'] and info.st_nlink!=1) or (record['committed'] and info.st_nlink>1): fail('EACCES')
             if op=='write':
                 off=request.get('offset'); raw=request.get('data')
@@ -432,8 +436,12 @@ def respond(request):
                 return {'version':result}
             if op=='closeWrite':
                 record['retained']=True; HANDLES.pop(handle,None)
-                fd=record.pop('fd',None)
-                if fd is not None: os.close(fd)
+                # The local fd may hold the descriptor this request opened for the
+                # stage; closing the record's own fd must not clobber it, or the
+                # finally below calls os.close(None), the reply is lost to EIO,
+                # and the opened descriptor leaks.
+                held=record.pop('fd',None)
+                if held is not None: os.close(held)
                 return {'recoveryPath':recovery(record)}
         finally:
             if opened_fd: os.close(fd)

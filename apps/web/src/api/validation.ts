@@ -169,7 +169,13 @@ export function tags(body: Record<string, unknown>): string[] {
   if (
     !Array.isArray(value) ||
     value.length > 32 ||
-    value.some((item) => typeof item !== 'string' || item.length === 0 || item.length > 64)
+    value.some(
+      (item) =>
+        typeof item !== 'string' ||
+        item.length === 0 ||
+        item.length > 64 ||
+        item.includes('\u0000'),
+    )
   ) {
     throw new ApiError('validation_error', 'tags must contain at most 32 short strings.');
   }
@@ -259,6 +265,8 @@ export function decodeCursor(
       typeof record.value !== 'string' ||
       record.value.length === 0 ||
       record.value.length > (kind === 'path' ? 1024 : 128) ||
+      // Postgres text parameters cannot hold NUL; a forged cursor must not reach one as a 500.
+      record.value.includes('\u0000') ||
       typeof record.id !== 'string' ||
       !(kind === 'share'
         ? /^[A-Za-z0-9_-]{22}$/u.test(record.id)

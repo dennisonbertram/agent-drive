@@ -18,6 +18,7 @@ import { promisify } from 'node:util';
 import { configPath } from './config.js';
 import type { AgentDriveClient } from './client.js';
 import { DriveKeyMismatchError } from './drive-key-check.js';
+import { helperEnv } from './backup-targets.js';
 import { ensurePrivateStateDirectory, putStreamAfterPriming } from './sync.js';
 
 const execFileAsync = promisify(execFile);
@@ -80,7 +81,12 @@ async function gitIgnored(root: string): Promise<IgnoreRules> {
     const { stdout } = await execFileAsync(
       'git',
       ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'],
-      { cwd: root, maxBuffer: 512 * 1024 ** 2 },
+      {
+        cwd: root,
+        maxBuffer: 512 * 1024 ** 2,
+        // An external binary never needs the Agent Drive secrets in its environment.
+        env: helperEnv(process.env) as NodeJS.ProcessEnv,
+      },
     );
     for (const entry of stdout.split('\0')) {
       if (entry.endsWith('/')) rules.directories.add(entry.slice(0, -1));

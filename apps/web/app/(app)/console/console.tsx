@@ -66,7 +66,7 @@ import {
 } from './use-vault';
 import { RevokeControl, STATUS_LABEL, ShareDialog, type SharesState } from './share-dialog';
 import { suspendNativeDialog } from '@/src/console/native-dialog-suspension';
-import { addShareRow, type ShareRow } from '@/src/console/share-link';
+import { addShareRow, mergeSharePage, type ShareRow } from '@/src/console/share-link';
 import { versionWhen } from '@/src/console/when';
 import { formatBytes, formatMetered } from '@/src/format/bytes';
 import {
@@ -709,6 +709,9 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
   const [shares, setShares] = useState<SharesState | null>(null);
   const sharesNow = useRef<SharesState | null>(null);
   const sharesSeq = useRef(0);
+  // Revocations this session saw succeed (id → revokedAt), across every list scope: a list whose
+  // snapshot predates the DELETE must not add the link back as active.
+  const revokedShares = useRef(new Map<string, string>());
   const [selectedPath, setSelectedPath] = useState('');
   const [versions, setVersions] = useState<Version[]>([]);
   const [fileRefresh, setFileRefresh] = useState(0);
@@ -2410,6 +2413,14 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
   }
   async function loadShares(driveId: string, path?: string) {
     const mine = ++sharesSeq.current;
+    // The ids this list already held when the load began: a row that appears later — a link
+    // created while the page was in flight — is exactly one the answer cannot contain.
+    const began = sharesNow.current;
+    const beganIds = new Set(
+      began && began.driveId === driveId && began.path === path
+        ? began.items.map((row) => row.id)
+        : [],
+    );
     const put = (next: (current: SharesState | null) => SharesState) => {
       if (mine !== sharesSeq.current) return;
       const value = next(sharesNow.current);
@@ -2428,16 +2439,17 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
     }));
     try {
       const result = await fetchSharePage(driveId, null, path);
-      // A link created while this load was running is not in its answer yet (it has no versionId here).
       put((current) => {
-        const known = new Set(result.items.map((row) => row.id));
-        const fresh = (same(current)?.items ?? []).filter(
-          (row) => row.versionId === '' && !known.has(row.id),
+        const items = mergeSharePage(
+          same(current)?.items ?? [],
+          beganIds,
+          result.items,
+          revokedShares.current,
         );
         return {
           driveId,
           ...(path ? { path } : {}),
-          items: [...fresh, ...result.items],
+          items,
           capped: false,
           nextCursor: result.nextCursor,
           status: 'ready',
@@ -2471,7 +2483,11 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
       const result = await fetchSharePage(driveId, cursor, current.path);
       put((state) => ({
         ...state,
-        items: mergePage(state.items, result.items),
+        items: mergePage(state.items, result.items).map((row) => {
+          const revokedAt = revokedShares.current.get(row.id);
+          // A remembered revocation is newer than any page snapshot still showing the link active.
+          return revokedAt && !row.revokedAt ? { ...row, revokedAt, status: 'revoked' } : row;
+        }),
         nextCursor: result.nextCursor,
         loadingMore: false,
       }));
@@ -2497,6 +2513,9 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
       `drives/${encodeURIComponent(driveId)}/shares/${encodeURIComponent(id)}`,
       'DELETE',
     );
+    // Remember it across list scopes: a drive-wide list already in flight read the old status,
+    // and its late answer must not add the link back as active.
+    revokedShares.current.set(id, result.revokedAt);
     updateShares(driveId, (items) =>
       items.map((row) =>
         row.id === id ? { ...row, revokedAt: result.revokedAt, status: 'revoked' } : row,

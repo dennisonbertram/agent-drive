@@ -158,6 +158,11 @@ type MountWriteback = {
     size: number;
   }>;
   write(handleId: string, offset: number, data: Uint8Array): Promise<{ bytesWritten: number }>;
+  detach?(handleId: string): Promise<void>;
+  detachIntent?(handleId: string): Promise<boolean>;
+  cancelDetachIntent?(handleId: string): Promise<void>;
+  resolveUnlinkVersion?(handleId: string): Promise<{ versionId: string } | undefined>;
+  retainDetached?(handleId: string): Promise<boolean>;
   truncate(handleId: string, size: number): Promise<{ size: number }>;
   completeWrite?(handleId: string): Promise<void>;
   readStaged(
@@ -170,7 +175,7 @@ type MountWriteback = {
   release(handleId: string): Promise<{ recoveryPath?: string }>;
   closeWithoutFlush?(
     handleId: string,
-    recovery?: 'manual' | 'automatic',
+    recovery?: 'manual' | 'automatic' | 'detached',
   ): Promise<{ recoveryPath?: string }>;
   ackWrite?(handleId: string): Promise<void>;
   listStaged(prefix?: string): Promise<MountStagedEntry[]>;
@@ -496,6 +501,92 @@ export async function createMountBridge(
     return values.find((entry) => entry.path === path);
   }
 
+  /**
+   * Look a path up on the server with a fresh listing. Unlike stat() this
+   * never answers from the bridge's metadata cache or stage overlay, and it
+   * never populates them: the unlink outcome must come from the server.
+   */
+  async function lookupRemote(path: string): Promise<MountEntry | undefined> {
+    const parent = parentPath(path);
+    let cursor: string | undefined;
+    const seen = new Set<string>();
+    for (let pages = 0; ; ) {
+      if (++pages > MAX_STAT_LIST_PAGES)
+        throw Object.assign(new Error('Directory listing exceeded the page limit.'), {
+          code: 'EIO',
+        });
+      const page = await client.browse(driveId, {
+        folder: parent,
+        ...(cursor ? { cursor } : {}),
+      });
+      const item = page.items.find((candidate) => candidate.path === path);
+      if (item)
+        return 'kind' in item && item.kind === 'folder'
+          ? folderMountEntry(item as FolderEntry, parent)
+          : fileMountEntry(item as FileEntry, parent);
+      if (!page.nextCursor) return undefined;
+      if (seen.has(page.nextCursor))
+        throw Object.assign(new Error('Repeated list cursor.'), { code: 'EIO' });
+      seen.add(page.nextCursor);
+      cursor = page.nextCursor;
+    }
+  }
+
+  // Unlinks whose request failed without evidence, keyed by staged handle.
+  // The durable intent is in the writeback journal; this map remembers the
+  // exact path/version the caller tried so a later flush, release or retry
+  // can ask the server what really happened. Entries exist only while the
+  // outcome is unresolved, so no lookup runs for an ordinary save.
+  const unresolvedUnlinkIntents = new Map<string, { path: string; versionId: string }>();
+
+  /**
+   * Settle an unlink whose outcome was unknown. A fresh server lookup is the
+   * only evidence allowed: absent means the delete landed, so detach the
+   * stage (its bytes must never be published); present with the version we
+   * tried to delete means the delete did not land, so clear the intent and
+   * let the caller carry on; a different version or no answer keeps the
+   * intent and every publishing path refusing, with the bytes local.
+   * Shared by the unlink error path and every flush/finalize/release.
+   */
+  async function reconcileUnlinkIntent(
+    handleId: string,
+    fromFailedUnlink = false,
+  ): Promise<'absent' | 'same' | 'other' | 'unknown' | 'none'> {
+    const intent = unresolvedUnlinkIntents.get(handleId);
+    if (!intent) return 'none';
+    let found: MountEntry | undefined;
+    try {
+      found = await lookupRemote(intent.path);
+    } catch {
+      return 'unknown';
+    }
+    if (!found) {
+      unresolvedUnlinkIntents.delete(handleId);
+      activeWriteHandles.delete(handleId);
+      await requireWriteback()
+        .detach?.(handleId)
+        .catch(() => undefined);
+      if (!fromFailedUnlink) {
+        // The program was told the unlink failed and may have kept writing.
+        // Those bytes exist only locally now, so a later confirmation of
+        // absence must keep them as a manual recovery copy at the close.
+        // A session with nothing uncommitted stays disposable.
+        await requireWriteback()
+          .retainDetached?.(handleId)
+          .catch(() => undefined);
+      }
+      return 'absent';
+    }
+    if (found.versionId !== intent.versionId) return 'other';
+    // The delete did not land: clear the durable intent before anything may
+    // publish again. A failed clear keeps refusing (the error propagates and
+    // the map entry stays) rather than risking a publish over a copy the
+    // server may later restore.
+    await requireWriteback().cancelDetachIntent?.(handleId);
+    unresolvedUnlinkIntents.delete(handleId);
+    return 'same';
+  }
+
   async function resolveMutationVersion(
     path: string,
     requestedVersion: unknown,
@@ -506,6 +597,14 @@ export async function createMountBridge(
     const requestedHandleId = requestedVersion.startsWith(STAGED_VERSION_PREFIX)
       ? requestedVersion.slice(STAGED_VERSION_PREFIX.length)
       : undefined;
+    if (requestedHandleId) {
+      const settled = await reconcileUnlinkIntent(requestedHandleId);
+      if (settled === 'other' || settled === 'unknown')
+        throw Object.assign(
+          new Error('The unlink outcome is still unknown; the file was not changed.'),
+          { code: 'EIO' },
+        );
+    }
     const staged = await stagedForPath(path);
     if (staged) {
       if (!requestedHandleId || !staged.handleId || staged.handleId !== requestedHandleId)
@@ -530,6 +629,21 @@ export async function createMountBridge(
         throw Object.assign(new Error('The pinned file version is invalid.'), { code: 'EINVAL' });
       return requestedVersion;
     }
+    const known = stagedHandles.get(requestedHandleId);
+    if (known && known.path !== path)
+      throw Object.assign(new Error('The staged file path changed.'), { code: 'ESTALE' });
+    // listStaged skips a journal it cannot read, so a live session must
+    // resolve through itself: its edits are flushed (or proven clean) before
+    // the unlink pins a version. A flush failure fails the unlink.
+    const live = await requireWriteback().resolveUnlinkVersion?.(requestedHandleId);
+    if (live) {
+      if (!validUuid(live.versionId))
+        throw Object.assign(new Error('The committed file version is invalid.'), { code: 'EIO' });
+      return live.versionId;
+    }
+    // No session is live. Only a version a commit already published may be
+    // used; the base version cached at open is not a record of published
+    // bytes and must never be deleted over local edits.
     const committed = stagedTokenVersions.get(requestedHandleId);
     if (!committed || committed.path !== path || !validUuid(committed.versionId))
       throw Object.assign(new Error('The staged file path changed.'), { code: 'ESTALE' });
@@ -1029,6 +1143,10 @@ export async function createMountBridge(
             throw Object.assign(new Error('Finder finalization is unavailable.'), { code: 'EIO' });
           let version: { id: string; path: string };
           try {
+            // Settle a pending unlink before publishing. If that fails the
+            // intent stays set, so finalize refuses to publish but still
+            // keeps the bytes and releases the session and its path lock.
+            await reconcileUnlinkIntent(request.handleId).catch(() => undefined);
             version = await writer.finalize(request.handleId);
           } finally {
             activeWriteHandles.delete(request.handleId);
@@ -1051,6 +1169,9 @@ export async function createMountBridge(
           if (typeof request.handleId !== 'string')
             throw Object.assign(new Error('Invalid flush request.'), { code: 'EINVAL' });
           const stage = requireStagedHandle(request.handleId);
+          // A save after a dropped unlink reply must not stay wedged: settle
+          // the intent (absent detaches, same clears) before flushing.
+          await reconcileUnlinkIntent(request.handleId);
           const version = await requireWriteback().flush(request.handleId);
           if (!validUuid(version.id))
             throw Object.assign(new Error('The committed file version is invalid.'), {
@@ -1069,6 +1190,12 @@ export async function createMountBridge(
           const stage = requireStagedHandle(request.handleId);
           let failure: unknown;
           try {
+            // The last close also settles an unresolved unlink: if the file
+            // is still there the save publishes, otherwise the stage detaches
+            // and the close publishes nothing. A settle failure must fall
+            // through to release so the session, path lock and active handle
+            // do not leak.
+            await reconcileUnlinkIntent(request.handleId);
             const version = await requireWriteback().flush(request.handleId);
             if (!validUuid(version.id))
               throw Object.assign(new Error('The committed file version is invalid.'), {
@@ -1143,8 +1270,8 @@ export async function createMountBridge(
               // recovery; the writeback still requires a durable
               // acknowledgement before honoring it.
               result =
-                request.recovery === 'automatic'
-                  ? await writer.closeWithoutFlush(request.handleId, 'automatic')
+                request.recovery === 'automatic' || request.recovery === 'detached'
+                  ? await writer.closeWithoutFlush(request.handleId, request.recovery)
                   : await writer.closeWithoutFlush(request.handleId);
             } catch (error) {
               if (mountErrno(error) !== 'EBADF') throw error;
@@ -1264,15 +1391,116 @@ export async function createMountBridge(
             });
           if (!client.unlink)
             throw Object.assign(new Error('File deletion is unavailable.'), { code: 'EIO' });
+          const stagedHandleId = request.ifVersionId.startsWith(STAGED_VERSION_PREFIX)
+            ? request.ifVersionId.slice(STAGED_VERSION_PREFIX.length)
+            : undefined;
+          if (stagedHandleId) {
+            // A previous attempt may have landed without a reply. Settle it
+            // from fresh server evidence before flushing anything: an absent
+            // file makes the retry a success, an unchanged version lets the
+            // save proceed.
+            const settled = await reconcileUnlinkIntent(stagedHandleId);
+            if (settled === 'absent') {
+              invalidateMetadata(target);
+              activeWriteHandles.delete(stagedHandleId);
+              return { id: request.id, ok: true } as MountResponse;
+            }
+          }
           const ifVersionId = await resolveMutationVersion(
             target,
             request.ifVersionId,
             ensureRequestActive,
           );
           ensureRequestActive();
+          // Record the intent before the unlink is submitted. A crash between
+          // the server-side delete and the detached marker would otherwise
+          // leave a journal that republishes post-unlink writes over a copy
+          // restored from trash. A failed persist fails the unlink closed.
+          let intentCreated = false;
+          let liveIntent = true;
+          if (stagedHandleId) {
+            try {
+              intentCreated = (await requireWriteback().detachIntent?.(stagedHandleId)) === true;
+            } catch (error) {
+              // A staged version can outlive its session: the handle was
+              // released but `stagedTokenVersions` still resolves the token.
+              // With no live session there are no later writes to protect, so
+              // a missing session must not block the unlink. A live session
+              // whose intent cannot be persisted still fails closed.
+              if (mountErrno(error) !== 'EBADF') throw error;
+              liveIntent = false;
+            }
+          }
+          try {
+            // The intent persist awaited: a cancellation may have arrived
+            // after it landed and before anything was sent. Nothing has been
+            // mutated, so undo only an intent this attempt created.
+            ensureRequestActive();
+          } catch (error) {
+            if (intentCreated && stagedHandleId) {
+              await requireWriteback()
+                .cancelDetachIntent?.(stagedHandleId)
+                .catch(() => {
+                  // The durable intent survived the cancellation. Remember
+                  // the attempt so the next operation settles it instead of
+                  // refusing every save forever.
+                  unresolvedUnlinkIntents.set(stagedHandleId, {
+                    path: target,
+                    versionId: ifVersionId,
+                  });
+                });
+            }
+            throw error;
+          }
           progress.mutationSubmitted = true;
-          const entry = await client.unlink(driveId, target, ifVersionId);
+          let entry;
+          try {
+            entry = await client.unlink(driveId, target, ifVersionId);
+          } catch (error) {
+            // The request was sent, so only evidence about the file decides
+            // whether the delete landed — never a successful upload. A fresh
+            // server lookup (never the metadata cache) says which:
+            // absent -> it landed; present with the version we tried to
+            // delete -> it did not; present with another version or no
+            // answer -> unknown, so the intent stays and publishing keeps
+            // failing closed. This also covers a 404 on a retry after a lost
+            // reply and a 429.
+            let state: 'absent' | 'same' | 'other' | 'unknown' | 'none' = 'unknown';
+            if (stagedHandleId && liveIntent) {
+              // Remember the exact attempt before asking the server, so a
+              // lookup failure leaves a live session able to settle it later.
+              unresolvedUnlinkIntents.set(stagedHandleId, {
+                path: target,
+                versionId: ifVersionId,
+              });
+              // This lookup belongs to the failing unlink itself: absence
+              // here does not yet prove the caller's late writes are local.
+              state = await reconcileUnlinkIntent(stagedHandleId, true);
+              if (state === 'absent') {
+                // The delete happened; finish exactly like a normal unlink.
+                invalidateMetadata(target);
+                return { id: request.id, ok: true } as MountResponse;
+              }
+              // 'same' already cleared the intent; report the original error
+              // so the caller can retry. 'other'/'unknown' keep the intent.
+            }
+            throw error;
+          }
           invalidateMetadata(target);
+          // The staged session's name was removed: detach it so its journal
+          // record never republishes the unlinked file's bytes and the path
+          // is free again while the descriptor stays open. A failure here is
+          // swallowed deliberately: the unlink already succeeded, so the
+          // helper must learn the stage is detached; the durable intent keeps
+          // recovery from publishing, and detach() has freed the path lock.
+          // A detached handle no longer holds the name, so rename must not
+          // treat it as an open writer.
+          if (stagedHandleId) {
+            activeWriteHandles.delete(stagedHandleId);
+            await requireWriteback()
+              .detach?.(stagedHandleId)
+              .catch(() => undefined);
+          }
           return { id: request.id, ok: true, entry } as MountResponse;
         }
         if (request.op === 'rename') {

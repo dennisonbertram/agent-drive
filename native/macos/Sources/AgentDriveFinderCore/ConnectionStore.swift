@@ -63,6 +63,10 @@ public struct ConnectionStore: Sendable {
             throw BridgeClientError.rejected
         }
         do {
+            // This session holds the drive's lock, so no other process is writing this drive's
+            // descriptor: any leftover temporary file is from a write that died before its
+            // rename and still holds the bearer token. Remove it.
+            removeStaleTemporaryDescriptors(driveId: descriptor.driveId)
             try writeDescriptor(descriptor)
             return MountSession(store: self, descriptor: descriptor, lockFD: lockFD)
         } catch {
@@ -105,11 +109,23 @@ public struct ConnectionStore: Sendable {
         return descriptor
     }
 
+    /// Removes `.<driveId>.<sessionId>.tmp` files left by writes that died before
+    /// their rename. Only safe while this drive's lock is held, which `startSession` does.
+    private func removeStaleTemporaryDescriptors(driveId: String) {
+        let prefix = temporaryPrefix(driveId)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
+            return
+        }
+        for name in names where name.hasPrefix(prefix) && name.hasSuffix(".tmp") {
+            _ = unlink(directory.appendingPathComponent(name).path)
+        }
+    }
+
     fileprivate func writeDescriptor(_ descriptor: MountDescriptor) throws {
         let bytes = try JSONEncoder().encode(descriptor)
         let target = descriptorURL(descriptor.driveId)
         let temporary = directory.appendingPathComponent(
-            ".\(descriptor.driveId).\(descriptor.sessionId).tmp"
+            "\(temporaryPrefix(descriptor.driveId))\(descriptor.sessionId).tmp"
         )
         let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw BridgeClientError.rejected }
@@ -163,6 +179,8 @@ public struct ConnectionStore: Sendable {
     private func descriptorURL(_ driveId: String) -> URL {
         directory.appendingPathComponent("connection-\(driveId).json", isDirectory: false)
     }
+
+    private func temporaryPrefix(_ driveId: String) -> String { ".\(driveId)." }
 
     private func lockURL(_ driveId: String) -> URL {
         directory.appendingPathComponent("lock-\(driveId)", isDirectory: false)
