@@ -19,6 +19,7 @@
 //   server text    { type: 'exit', code, signal } | { type: 'flush', ...status }
 //                  | { type: 'error', code }
 //   server binary  raw output
+import { isUtf8 } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import { createDecipheriv, createECDH, createHash, hkdfSync, timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
@@ -328,8 +329,9 @@ function acceptWebSocket(req, socket, { onText, onBinary, onClose }) {
 
   const onFrame = (fin, opcode, data) => {
     if (opcode >= 8) {
-      if (!fin || data.length > 125) close(1002);
-      else if (opcode === 8) close(1000);
+      if (!fin || data.length > 125 || opcode > 10) close(1002);
+      // A close payload is empty or starts with a 2-byte code.
+      else if (opcode === 8) close(data.length === 1 ? 1002 : 1000);
       else if (opcode === 9) send(10, data);
       return;
     }
@@ -347,8 +349,9 @@ function acceptWebSocket(req, socket, { onText, onBinary, onClose }) {
     fragments = 0;
     messageBytes = 0;
     messageOpcode = 0;
-    if (isText) onText(whole.toString());
-    else onBinary(whole);
+    if (!isText) return onBinary(whole);
+    if (!isUtf8(whole)) return close(1007);
+    onText(whole.toString());
   };
   socket.on('data', (chunk) => {
     alive = true;
@@ -383,6 +386,8 @@ function acceptWebSocket(req, socket, { onText, onBinary, onClose }) {
     if (missed >= 3) socket.destroy();
     else if (!closing) send(9, '');
   }, PING_MS);
+  // The HTTP server leaves sockets half-open, so a client's FIN alone would not end the session.
+  socket.on('end', () => socket.destroy());
   socket.on('close', () => {
     clearInterval(pinger);
     closing = true;

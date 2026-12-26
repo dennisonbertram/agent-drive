@@ -217,13 +217,20 @@ export async function revokeSandboxes(
     [accountId, value],
   );
   for (const row of rows) {
+    // A stopped machine needs no `stop_pending`, so a warning about unsaved files can stay.
+    const stopped = row.status === 'stopped';
+    const unsaved = stopped && row.error_code === 'unsaved_uploads';
     await closeAccess(client, row);
     await client.query(
-      `UPDATE sandboxes SET status = 'revoked', error_code = $2, error_message = NULL,
+      `UPDATE sandboxes SET status = 'revoked', error_code = $2, error_message = $3,
           mount_health = 'unmounted', boot_token_hash = NULL, daemon_token_hash = NULL,
           boot_public_key = NULL, pending_seal_json = NULL
         WHERE id = $1`,
-      [row.id, row.status === 'stopped' ? null : 'stop_pending'],
+      [
+        row.id,
+        unsaved ? row.error_code : stopped ? null : 'stop_pending',
+        unsaved ? row.error_message : null,
+      ],
     );
   }
   return rows;
@@ -252,8 +259,16 @@ export async function recordStopped(
     at?: Date;
   } = {},
 ): Promise<boolean> {
-  const pendingUploads = outcome.pendingUploads ?? row.pending_uploads;
-  const conflicts = outcome.conflicts ?? row.conflicts_json;
+  // A boot that never mounted cannot see what an earlier one left, so its report of nothing must not
+  // replace those counts. The first heartbeat of a mounted drive does.
+  const neverMounted = row.mount_health === 'unmounted';
+  const leftBefore = neverMounted && (row.pending_uploads > 0 || row.conflicts_json.length > 0);
+  const pendingUploads =
+    (neverMounted && row.pending_uploads) || (outcome.pendingUploads ?? row.pending_uploads);
+  const conflicts =
+    neverMounted && row.conflicts_json.length
+      ? row.conflicts_json
+      : (outcome.conflicts ?? row.conflicts_json);
   const seconds = await checkpointUsage(client, row.id, outcome.at ?? new Date(), true);
   // Only the daemon's own final report shows that nothing is left. Without one, or when the mount
   // failed, the last counts can be older than the last write.
@@ -261,10 +276,10 @@ export async function recordStopped(
     outcome.pendingUploads !== undefined && outcome.conflicts !== undefined && !outcome.errorCode;
   const unsaved = !confirmed || pendingUploads > 0 || conflicts.length > 0;
   const deleteAsked = row.error_code === 'delete_pending';
-  // Set when it was mounted, or when an earlier stop left the mark and no mount has cleared it. A
-  // clean report from a boot that never mounted says nothing about those older files.
+  // Set when it was mounted, or when an earlier stop left the mark or counts and no mount has cleared
+  // them. A clean report from a boot that never mounted says nothing about those older files.
   const mayHaveUnsaved =
-    row.error_code === 'unsaved_uploads' || (row.mount_health !== 'unmounted' && !confirmed);
+    row.error_code === 'unsaved_uploads' || leftBefore || (!neverMounted && !confirmed);
   emitSandboxEvent('sandbox.stopped', { ...eventIds(row), durationSec: seconds });
   if ((row.expires_at && row.expires_at.getTime() <= Date.now()) || (deleteAsked && !unsaved)) {
     await beginDelete(client, row);

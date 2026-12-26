@@ -83,10 +83,10 @@ function parseReport(body: Record<string, unknown>, stopped: boolean): Report {
   return {
     mountHealth,
     pendingUploads,
-    // Postgres JSON cannot hold a NUL.
+    // Postgres JSON cannot hold a NUL or an unpaired surrogate.
     conflicts: conflicts
       .slice(0, MAX_CONFLICTS)
-      .map((path: string) => path.replaceAll('\0', '\ufffd')),
+      .map((path: string) => path.replace(/[\0\p{Surrogate}]/gu, '\ufffd')),
     ...(errorCode === undefined ? {} : { errorCode }),
   };
 }

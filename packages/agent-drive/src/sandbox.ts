@@ -130,12 +130,17 @@ export function sandboxView(sandbox: Sandbox): Omit<Sandbox, 'bootPublicKey'> {
   return view;
 }
 
-/** URLs, then anything long enough to be a token or UUID, then Fly machine IDs. */
-function redactText(value: string): string {
+/**
+ * URLs, then Agent Drive keys and bundles of any length, then anything long enough to be a token or
+ * UUID, then Fly machine IDs. No pattern needs a word boundary: a secret can follow `_`, a digit or
+ * the `m` of a terminal color code. The scheme length is capped so long input stays linear.
+ */
+export function redactText(value: string): string {
   return value
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/giu, '[redacted]')
+    .replace(/[a-z][a-z0-9+.-]{0,31}:\/\/\S+/giu, '[redacted]')
+    .replace(/adk_[\w-]+|adcred1\.\S+/gu, '[redacted]')
     .replace(/[\w.-]{32,}/gu, '[redacted]')
-    .replace(/\b[0-9a-f]{14}\b/giu, '[redacted]');
+    .replace(/[0-9a-f]{14,}/giu, '[redacted]');
 }
 
 /**
@@ -143,25 +148,27 @@ function redactText(value: string): string {
  * field added to the API later stays out until it is listed here.
  */
 export function redactSandbox(sandbox: Sandbox, usage?: SandboxUsage): Record<string, unknown> {
-  const text = (value: string | null) => (value === null ? null : redactText(value));
+  // The service may leave out a field or send another type than declared.
+  const text = (value: string | null | undefined) =>
+    value == null ? null : redactText(String(value));
   return {
     name: text(sandbox.name),
-    status: sandbox.status,
+    status: text(sandbox.status),
     errorCode: text(sandbox.errorCode),
     errorMessage: text(sandbox.errorMessage),
     readOnly: sandbox.readOnly,
     dedicatedDrive: sandbox.dedicatedDrive,
-    keyMode: sandbox.keyMode,
-    size: sandbox.size,
-    mountHealth: sandbox.mountHealth,
-    mountHealthUpdatedAt: sandbox.mountHealthUpdatedAt,
+    keyMode: text(sandbox.keyMode),
+    size: text(sandbox.size),
+    mountHealth: text(sandbox.mountHealth),
+    mountHealthUpdatedAt: text(sandbox.mountHealthUpdatedAt),
     pendingUploads: sandbox.pendingUploads,
     conflictCount: sandbox.conflicts.length,
     idleTimeoutSec: sandbox.idleTimeoutSec,
-    expiresAt: sandbox.expiresAt,
-    runningSince: sandbox.runningSince,
-    lastActiveAt: sandbox.lastActiveAt,
-    createdAt: sandbox.createdAt,
+    expiresAt: text(sandbox.expiresAt),
+    runningSince: text(sandbox.runningSince),
+    lastActiveAt: text(sandbox.lastActiveAt),
+    createdAt: text(sandbox.createdAt),
     ...(usage
       ? { hoursUsed: usage.hoursUsed, hoursLimit: usage.hoursLimit, concurrent: usage.concurrent }
       : {}),
@@ -220,18 +227,20 @@ export function formatSandbox(sandbox: Sandbox, usage?: SandboxUsage): string {
 
 export function formatSandboxList(items: Sandbox[], usage: SandboxUsage): string {
   if (!items.length)
-    return `No sandboxes. Create one with \`agent-drive sandbox create NAME\`.\n${usageLine(usage)}\n`;
+    return `No sandboxes. Create one with \`agent-drive sandbox create NAME\`.\n${printable(usageLine(usage))}\n`;
   return `${columns([
     ['NAME', 'STATUS', 'DRIVE', 'MOUNT', 'PENDING', 'EXPIRES'],
-    ...items.map((item) => [
-      item.name,
-      item.status,
-      printable(item.drive?.name ?? '-'),
-      item.mountHealth,
-      String(item.pendingUploads),
-      item.expiresAt ?? 'never',
-    ]),
-  ])}${usageLine(usage)}\n`;
+    ...items.map((item) =>
+      [
+        item.name,
+        item.status,
+        item.drive?.name ?? '-',
+        item.mountHealth,
+        item.pendingUploads,
+        item.expiresAt ?? 'never',
+      ].map(printable),
+    ),
+  ])}${printable(usageLine(usage))}\n`;
 }
 
 /** The next step for an API refusal, or undefined when the server's message already says it. */
@@ -418,12 +427,15 @@ export class SandboxClient {
   /** All sandboxes this key can see. */
   async list(): Promise<{ items: Sandbox[]; usage: SandboxUsage }> {
     const items: Sandbox[] = [];
+    const seen = new Set<string>();
     for (let cursor: string | null = null; ; ) {
       const query = new URLSearchParams({ limit: '100', ...(cursor ? { cursor } : {}) });
       const page: { items: Sandbox[]; nextCursor: string | null; usage: SandboxUsage } =
         await this.request(`sandboxes?${query}`);
       items.push(...page.items);
-      if (!page.nextCursor || page.nextCursor === cursor) return { items, usage: page.usage };
+      // A cursor that comes back would repeat its pages forever.
+      if (!page.nextCursor || seen.has(page.nextCursor)) return { items, usage: page.usage };
+      seen.add(page.nextCursor);
       cursor = page.nextCursor;
     }
   }

@@ -74,6 +74,7 @@ import {
   outputTail,
   parseTtl,
   redactSandbox,
+  redactText,
   SANDBOX_NAME,
   SandboxClient,
   sandboxErrorHint,
@@ -880,14 +881,19 @@ async function runSandbox(raw: string[]) {
     }
     // 128 + SIGPIPE, as a shell reports a local command that lost its reader.
     if (pipeClosed) return;
-    if (!(error instanceof AgentDriveApiError)) throw error;
+    // Any error can quote the service's reply: a JSON parse error does too.
+    const safe = (text: string) => (args.values.redact ? redactText(text) : text);
+    if (!(error instanceof AgentDriveApiError)) {
+      if (args.values.redact && error instanceof Error) throw new Error(safe(error.message));
+      throw error;
+    }
     const lines = [
       error.message,
       sandboxErrorHint(error),
       error.upgradeUrl && `Upgrade: ${error.upgradeUrl}`,
       error.retryAfter !== undefined && `Retry after: ${error.retryAfter} seconds`,
     ];
-    throw new Error(lines.filter(Boolean).join('\n'));
+    throw new Error(safe(lines.filter(Boolean).join('\n')));
   } finally {
     for (const signal of signals) process.off(signal, onSignal);
   }
