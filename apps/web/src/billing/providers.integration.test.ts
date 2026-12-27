@@ -5,7 +5,7 @@ import { DeleteObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import Stripe from 'stripe';
 import { handleApiRequest } from '../api/handler';
 
@@ -991,4 +991,406 @@ it('leaves remaining cancellation work pending at the mutation budget and retrie
   stripeMocks.checkoutRetrieve.mockReset();
   stripeMocks.subscriptionList.mockReset();
   stripeMocks.subscriptionCancel.mockReset();
+});
+
+describe('subscription events while a replacement checkout is open', () => {
+  const createdAccounts: string[] = [];
+  const createdEvents: string[] = [];
+  let sessions = new Map<
+    string,
+    { status: 'open' | 'complete' | 'expired'; subscription: string | null; customer: string }
+  >();
+  let subscriptions = new Map<string, Record<string, unknown>>();
+  let sessionCounter = 0;
+  let afterSubscriptionRetrieve: (() => Promise<void>) | undefined;
+
+  const subObject = (customer: string, plan: 'developer' | 'team', status: string) => ({
+    customer,
+    metadata: {},
+    status,
+    items: {
+      data: [
+        {
+          id: 'si_base',
+          price: { id: plan === 'team' ? 'price_team_fixture' : 'price_developer_fixture' },
+          quantity: 1,
+        },
+        { id: 'si_usage', price: { id: 'price_usage_fixture' }, quantity: 1 },
+      ],
+    },
+  });
+
+  async function newAccount() {
+    const id = randomUUID();
+    const customer = `cus_${randomUUID().replaceAll('-', '')}`;
+    await pool.query('INSERT INTO accounts (id,name) VALUES ($1,$2)', [
+      id,
+      `stripe-replacement-${randomUUID()}`,
+    ]);
+    await pool.query(
+      'INSERT INTO billing_accounts (account_id,stripe_customer_id) VALUES ($1,$2)',
+      [id, customer],
+    );
+    createdAccounts.push(id);
+    return { accountId: id, customer };
+  }
+
+  async function deliver(type: string, object: Record<string, unknown>, created: number) {
+    const id = `evt_replacement_${randomUUID().replaceAll('-', '')}`;
+    createdEvents.push(id);
+    await processStripeWebhook(
+      JSON.stringify({ id, created, livemode: false, type, data: { object } }),
+      'valid-fixture-signature',
+    );
+    return id;
+  }
+
+  const checkoutRow = async (id: string) =>
+    (
+      await pool.query<{
+        checkout_idempotency_key: string | null;
+        checkout_session_id: string | null;
+      }>(
+        'SELECT checkout_idempotency_key,checkout_session_id FROM billing_accounts WHERE account_id=$1',
+        [id],
+      )
+    ).rows[0]!;
+
+  const billingRow = async (id: string) =>
+    (
+      await pool.query<{
+        plan: string;
+        subscription_status: string | null;
+        stripe_subscription_id: string | null;
+        checkout_idempotency_key: string | null;
+        checkout_session_id: string | null;
+      }>(
+        `SELECT plan,subscription_status,stripe_subscription_id,
+                checkout_idempotency_key,checkout_session_id
+           FROM billing_accounts WHERE account_id=$1`,
+        [id],
+      )
+    ).rows[0]!;
+
+  async function startCheckout(id: string) {
+    const result = await createCheckout(id, 'developer');
+    return { result, sessionId: (await checkoutRow(id)).checkout_session_id! };
+  }
+
+  // Starts on a paid Developer subscription, checks it out, and then cancels it, so the account
+  // is Free with the canceled subscription as its last known Stripe state.
+  async function canceledOriginal(id: string, customer: string, base: number) {
+    subscriptions.set('sub_original', subObject(customer, 'developer', 'active'));
+    const first = await startCheckout(id);
+    await deliver(
+      'checkout.session.completed',
+      {
+        id: first.sessionId,
+        customer,
+        subscription: 'sub_original',
+        mode: 'subscription',
+        client_reference_id: id,
+      },
+      base + 10,
+    );
+    sessions.set(first.sessionId, {
+      status: 'complete',
+      subscription: 'sub_original',
+      customer,
+    });
+    subscriptions.set('sub_original', subObject(customer, 'developer', 'canceled'));
+    await deliver('customer.subscription.deleted', { id: 'sub_original', customer }, base + 20);
+  }
+
+  beforeEach(() => {
+    sessions = new Map();
+    subscriptions = new Map();
+    sessionCounter = 0;
+    afterSubscriptionRetrieve = undefined;
+    stripeMocks.constructEvent.mockImplementation((rawBody: string) => JSON.parse(rawBody));
+    stripeMocks.customerRetrieve.mockReset();
+    stripeMocks.customerRetrieve.mockImplementation(async (id: string) => ({
+      id,
+      deleted: false,
+      livemode: false,
+      metadata: {},
+    }));
+    stripeMocks.checkoutCreate.mockReset();
+    stripeMocks.checkoutCreate.mockImplementation(
+      async (params: { customer: string; subscription_data: { metadata: { plan: string } } }) => {
+        sessionCounter += 1;
+        const id = `cs_replacement_${sessionCounter}`;
+        sessions.set(id, { status: 'open', subscription: null, customer: params.customer });
+        return {
+          id,
+          url: `https://checkout.example.test/${id}`,
+          customer: params.customer,
+          livemode: false,
+        };
+      },
+    );
+    stripeMocks.checkoutRetrieve.mockReset();
+    stripeMocks.checkoutRetrieve.mockImplementation(async (id: string) => {
+      const session = sessions.get(id);
+      return {
+        id,
+        status: session?.status ?? 'expired',
+        url: `https://checkout.example.test/${id}`,
+        subscription: session?.subscription ?? null,
+        customer: session?.customer ?? 'unused',
+        livemode: false,
+      };
+    });
+    stripeMocks.checkoutExpire.mockReset();
+    stripeMocks.subscriptionRetrieve.mockReset();
+    stripeMocks.subscriptionRetrieve.mockImplementation(async (id: string) => {
+      const snapshot = {
+        id,
+        ...(subscriptions.get(id) ?? subObject('unused', 'developer', 'active')),
+      };
+      const hook = afterSubscriptionRetrieve;
+      afterSubscriptionRetrieve = undefined;
+      if (hook) await hook();
+      return snapshot;
+    });
+  });
+
+  afterEach(async () => {
+    if (createdEvents.length)
+      await pool.query('DELETE FROM stripe_events WHERE id = ANY($1::text[])', [createdEvents]);
+    createdEvents.length = 0;
+    if (createdAccounts.length)
+      await pool.query('DELETE FROM accounts WHERE id = ANY($1::uuid[])', [createdAccounts]);
+    createdAccounts.length = 0;
+  });
+
+  it('keeps an open replacement checkout when a late event for the canceled subscription arrives', async () => {
+    const { accountId: id, customer } = await newAccount();
+    const base = Math.floor(Date.now() / 1000);
+    await canceledOriginal(id, customer, base);
+    expect(await checkoutRow(id)).toEqual({
+      checkout_idempotency_key: null,
+      checkout_session_id: null,
+    });
+
+    // The customer starts a replacement checkout; its session is stored and open.
+    const replacement = await startCheckout(id);
+    expect(sessions.get(replacement.sessionId)?.status).toBe('open');
+
+    // A final-invoice event for the OLD canceled subscription is delivered later.
+    await deliver(
+      'invoice.payment_succeeded',
+      {
+        id: 'in_final_original',
+        customer,
+        parent: {
+          type: 'subscription_details',
+          subscription_details: { subscription: 'sub_original' },
+        },
+      },
+      base + 30,
+    );
+
+    // It must not forget the checkout the customer can still pay.
+    expect(await checkoutRow(id)).toEqual({
+      checkout_idempotency_key: expect.stringMatching(/^checkout\//u),
+      checkout_session_id: replacement.sessionId,
+    });
+    expect(await createCheckout(id, 'developer')).toEqual({
+      url: `https://checkout.example.test/${replacement.sessionId}`,
+    });
+    expect(stripeMocks.checkoutCreate).toHaveBeenCalledTimes(2);
+  });
+
+  it('applies an earlier-created completion after a later-created event for the old subscription', async () => {
+    const { accountId: id, customer } = await newAccount();
+    const base = Math.floor(Date.now() / 1000);
+    await canceledOriginal(id, customer, base);
+    const replacement = await startCheckout(id);
+
+    // The customer pays the replacement (creating sub_new) at base+25.
+    sessions.set(replacement.sessionId, {
+      status: 'complete',
+      subscription: 'sub_new',
+      customer,
+    });
+    subscriptions.set('sub_new', subObject(customer, 'developer', 'active'));
+
+    // The late event for the old canceled subscription was created at base+30 and arrives first.
+    await deliver(
+      'invoice.payment_succeeded',
+      {
+        id: 'in_final_original',
+        customer,
+        parent: {
+          type: 'subscription_details',
+          subscription_details: { subscription: 'sub_original' },
+        },
+      },
+      base + 30,
+    );
+
+    // The completion's created (base+25) is earlier than that event, but it still applies the plan.
+    await deliver(
+      'checkout.session.completed',
+      {
+        id: replacement.sessionId,
+        customer,
+        subscription: 'sub_new',
+        mode: 'subscription',
+        client_reference_id: id,
+      },
+      base + 25,
+    );
+
+    expect(await billingRow(id)).toEqual({
+      plan: 'developer',
+      subscription_status: 'active',
+      stripe_subscription_id: 'sub_new',
+      checkout_idempotency_key: null,
+      checkout_session_id: null,
+    });
+  });
+
+  it('keeps a replacement checkout when its release races the original activation webhook', async () => {
+    const { accountId: id, customer } = await newAccount();
+    const base = Math.floor(Date.now() / 1000);
+    const first = await startCheckout(id);
+    sessions.set(first.sessionId, {
+      status: 'complete',
+      subscription: 'sub_race',
+      customer,
+    });
+    subscriptions.set('sub_race', subObject(customer, 'developer', 'active'));
+    let replacementSessionId: string | undefined;
+
+    // The activation webhook fetches `active` and pauses; meanwhile the customer cancels, and a
+    // checkout releases the finished session and stores a replacement.
+    afterSubscriptionRetrieve = async () => {
+      subscriptions.set('sub_race', subObject(customer, 'developer', 'canceled'));
+      replacementSessionId = (await startCheckout(id)).sessionId;
+    };
+
+    await deliver(
+      'checkout.session.completed',
+      {
+        id: first.sessionId,
+        customer,
+        subscription: 'sub_race',
+        mode: 'subscription',
+        client_reference_id: id,
+      },
+      base + 10,
+    );
+
+    expect(replacementSessionId).toBeDefined();
+    expect(replacementSessionId).not.toBe(first.sessionId);
+    // The stale activation must not clear the replacement the customer can still pay.
+    expect(await checkoutRow(id)).toEqual({
+      checkout_idempotency_key: expect.stringMatching(/^checkout\//u),
+      checkout_session_id: replacementSessionId,
+    });
+    expect(stripeMocks.checkoutCreate).toHaveBeenCalledTimes(2);
+    expect(await createCheckout(id, 'developer')).toEqual({
+      url: `https://checkout.example.test/${replacementSessionId}`,
+    });
+    // No second payable session was opened.
+    expect(stripeMocks.checkoutCreate).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the plan free when a terminal event lands during the activation webhook fetch', async () => {
+    const { accountId: id, customer } = await newAccount();
+    const base = Math.floor(Date.now() / 1000);
+    subscriptions.set('sub_race', subObject(customer, 'developer', 'active'));
+
+    // The activation webhook fetches `active` while the stored status is still NULL; the deletion
+    // is delivered and processed first.
+    afterSubscriptionRetrieve = async () => {
+      subscriptions.set('sub_race', subObject(customer, 'developer', 'canceled'));
+      await deliver('customer.subscription.deleted', { id: 'sub_race', customer }, base + 20);
+    };
+
+    await deliver('customer.subscription.created', { id: 'sub_race', customer }, base + 10);
+
+    // The stale activation must not resurrect the canceled subscription.
+    expect(await billingRow(id)).toEqual({
+      plan: 'free',
+      subscription_status: null,
+      stripe_subscription_id: null,
+      checkout_idempotency_key: null,
+      checkout_session_id: null,
+    });
+  });
+
+  for (const order of [
+    ['completed', 'deleted'],
+    ['deleted', 'completed'],
+  ] as const) {
+    it(`does not block a new checkout when the replacement is paid and canceled at once (${order.join(' then ')})`, async () => {
+      const { accountId: id, customer } = await newAccount();
+      const base = Math.floor(Date.now() / 1000);
+      const first = await startCheckout(id);
+
+      // The customer completed this session and the subscription was canceled immediately after.
+      sessions.set(first.sessionId, {
+        status: 'complete',
+        subscription: 'sub_canceled',
+        customer,
+      });
+      subscriptions.set('sub_canceled', subObject(customer, 'developer', 'canceled'));
+
+      const events = {
+        completed: () =>
+          deliver(
+            'checkout.session.completed',
+            {
+              id: first.sessionId,
+              customer,
+              subscription: 'sub_canceled',
+              mode: 'subscription',
+              client_reference_id: id,
+            },
+            base + 10,
+          ),
+        deleted: () =>
+          deliver('customer.subscription.deleted', { id: 'sub_canceled', customer }, base + 11),
+      };
+      for (const name of order) await events[name]();
+
+      // The dead subscription must not leave the customer stuck on "Checkout completed".
+      // The original reservation is still stored, so the release path retrieves its subscription.
+      expect(await checkoutRow(id)).toEqual({
+        checkout_idempotency_key: expect.stringMatching(/^checkout\//u),
+        checkout_session_id: first.sessionId,
+      });
+      const retrievesBefore = stripeMocks.subscriptionRetrieve.mock.calls.length;
+      const fresh = await startCheckout(id);
+      expect(stripeMocks.subscriptionRetrieve.mock.calls.slice(retrievesBefore)).toContainEqual([
+        'sub_canceled',
+      ]);
+      expect(fresh.sessionId).not.toBe(first.sessionId);
+      expect(fresh.result).toEqual({ url: `https://checkout.example.test/${fresh.sessionId}` });
+      expect(stripeMocks.checkoutCreate).toHaveBeenCalledTimes(2);
+    });
+  }
+
+  it('does not clear a newer checkout when an incomplete subscription snapshot arrives during its fetch', async () => {
+    const { accountId: id, customer } = await newAccount();
+    const base = Math.floor(Date.now() / 1000);
+    subscriptions.set('sub_pending', subObject(customer, 'developer', 'incomplete'));
+    let checkoutCreatedDuringFetch: string | undefined;
+
+    // While the webhook is fetching the incomplete subscription, the customer opens a checkout.
+    afterSubscriptionRetrieve = async () => {
+      checkoutCreatedDuringFetch = (await startCheckout(id)).sessionId;
+    };
+
+    await deliver('customer.subscription.created', { id: 'sub_pending', customer }, base + 10);
+
+    expect(checkoutCreatedDuringFetch).toBeDefined();
+    expect(await checkoutRow(id)).toEqual({
+      checkout_idempotency_key: expect.stringMatching(/^checkout\//u),
+      checkout_session_id: checkoutCreatedDuringFetch,
+    });
+  });
 });
