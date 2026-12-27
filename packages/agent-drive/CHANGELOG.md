@@ -6,7 +6,7 @@
 - **Sandbox tools in the local MCP server**: `sandbox_create`, `sandbox_list`, `sandbox_status`, `sandbox_exec`, `sandbox_stop` and `sandbox_delete`, for 27 tools in total.
 - **Linux mounts no longer overwrite a restored file with deleted data**: when a file was deleted while a program still had it open, later writes or crash recovery could upload the old program's bytes to the deleted path, bringing the file back or replacing a copy restored from Trash. A deleted file now stays deleted. If a delete fails without a clear answer, the mount checks the server before the next save, and unsaved edits it cannot publish are kept in a recovery file.
 - **Fewer interrupted saves on Linux mounts**: a write that is refused before anything is stored, such as one over the size limit, now fails alone and the file stays open and can still be saved.
-- **Live workspaces**: closing an edited file that was not saved returns its recovery file instead of an I/O error, closing a file after a save no longer fails, and the helper removes its temporary folder from the remote machine. On Linux, `connect --persist` can reach the user's systemd service manager again.
+- **Live workspaces**: closing an edited file that was not saved returns its recovery file instead of an I/O error, closing a file after a save no longer fails, and the helper removes its temporary folder from the remote machine.
 - **Uploads refuse the wrong drive key**: before the first encrypted write to a drive, the CLI, SDK and MCP server check that the key opens what is already stored there. With a key from another drive the write stops with "The drive key does not match drive ID. Nothing was uploaded." An empty drive, or an API key without the `read` scope, cannot be checked and works as before. Captured traces that cannot be uploaded because of a wrong key are kept on this machine.
 - **`credentials import` never replaces a different saved drive key**: importing a bundle now stops without changing anything, as importing a recovery file already did, and says how to replace the key.
 - **Secrets stay out of helper programs**: the browser opener, `git`, `launchctl`, `systemctl` and backup tools no longer receive any `AGENT_DRIVE_*` variable.
@@ -14,6 +14,10 @@
 - `mount` accepts a relative mountpoint again on macOS when it runs in the foreground.
 - `sync` names a local file whose name cannot be stored in a drive, before uploading anything, and shows control characters in file names as text.
 - Linux `mount` adds `--allow-other`, `--uid`, `--gid` and `--status-socket` for mounts that root makes for another user.
+
+### Downgrading to 0.7.1
+
+- If a Linux mount on 0.8.0 kept a recovery file for a deleted file, or crashed while a deleted file was still open, 0.7.1 cannot read that record and refuses to open any file on that drive's mount for editing. Recover the file with 0.8.0 before you downgrade.
 
 ## 0.7.1 (2026-12-15)
 
