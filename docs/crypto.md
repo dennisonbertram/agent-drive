@@ -2,7 +2,7 @@
 
 This page gives the byte-level formats Agent Drive uses to encrypt files and keys. Use it to write a compatible client, to audit the design, or to check what the service stores. For what each key is for and what losing it means, see [Keys and recovery](keys-and-recovery.md). For what the service can and cannot see, see [Threat model](threat-model.md).
 
-All encryption happens on the client (the CLI, the MCP server or the browser). The service receives ciphertext and opaque key records only. It never receives a drive key, a passphrase or plaintext, with three exceptions: the [Trace inbox](#trace-inbox-v1-and-envelope-v2) webhook, drives the owner connects to a hosted assistant ([Remote MCP key escrow](#remote-mcp-key-escrow)), and drives used by a cloud sandbox for which the owner turns on unattended wake. For those sandboxes the service stores the drive key encrypted with AWS KMS and opens it in memory at each boot ([Sandboxes that wake unattended](threat-model.md#sandboxes-that-wake-unattended)).
+All encryption happens on the client (the CLI, the MCP server or the browser). The service receives ciphertext and opaque key records only. It never receives a drive key, a passphrase or plaintext, with two exceptions: the [Trace inbox](#trace-inbox-v1-and-envelope-v2) webhook, and drives the owner connects to a hosted assistant ([Remote MCP key escrow](#remote-mcp-key-escrow)).
 
 ## Overview
 
