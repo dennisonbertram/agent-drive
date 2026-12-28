@@ -113,6 +113,24 @@ export function stringField(
   return value;
 }
 
+// The internal agent behind the web console. No client may choose this name or receive a key for it.
+export const CONSOLE_AGENT_NAME = '__console__';
+
+// Names starting with '__' are reserved for internal agents and may not be chosen by clients.
+export function isReservedAgentName(name: string) {
+  return name.trim().startsWith('__');
+}
+
+export const RESERVED_AGENT_NAME_MESSAGE = 'Names starting with two underscores are reserved.';
+
+// Control characters, and format characters such as bidi overrides, that can disguise a name
+// on the approval page. A zero-width joiner between two emoji is allowed: it makes one emoji.
+export function hasDisguisingCharacters(name: string) {
+  const joinedEmoji =
+    /(?<=\p{Extended_Pictographic}[\p{Emoji_Modifier}\uFE0F]?)\u200D(?=\p{Extended_Pictographic})/gu;
+  return /[\p{Cc}\p{Cf}]/u.test(name.replace(joinedEmoji, ''));
+}
+
 export function optionalString(body: Record<string, unknown>, name: string, max = 256) {
   const value = body[name];
   if (value === undefined || value === null) return undefined;

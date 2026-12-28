@@ -27,12 +27,12 @@ curl -sS -X POST https://agentdrive.xyz/api/oauth/device_authorization \
   -d '{"client_name":"<your agent name>","machine":"<machine name>","public_key":"<P-256 public key>"}'
 ```
 
-| Field             | Rule                                                                                                                        |
-| ----------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `client_name`     | Required. Up to 64 characters. The agent name. Also the default name of a new drive.                                        |
-| `machine`         | Optional. Up to 128 characters.                                                                                             |
-| `public_key`      | Required. The raw uncompressed P-256 point (65 bytes) as 87 base64url characters.                                           |
-| `known_drive_ids` | Optional. Up to 20 drive UUIDs the agent already holds keys for. A JSON array, or a repeated or comma-separated form field. |
+| Field             | Rule                                                                                                                                                                       |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `client_name`     | Required. Up to 64 characters, no control or invisible formatting characters, and not starting with `__` (reserved). The agent name. Also the default name of a new drive. |
+| `machine`         | Optional. Up to 128 characters.                                                                                                                                            |
+| `public_key`      | Required. The raw uncompressed P-256 point (65 bytes) as 87 base64url characters.                                                                                          |
+| `known_drive_ids` | Optional. Up to 20 drive UUIDs the agent already holds keys for. A JSON array, or a repeated or comma-separated form field.                                                |
 
 Invalid input returns 400 `{ "error": "invalid_request" }`, with an `error_description` when there is one.
 

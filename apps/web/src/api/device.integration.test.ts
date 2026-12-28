@@ -280,6 +280,78 @@ describe('device authorization', () => {
     expect((await json(unknown)).error).toBe('invalid_grant');
   });
 
+  it('rejects reserved and disguised client names but accepts a normal one', async () => {
+    for (const client_name of ['__console__', ' __x', 'a\u202eb', 'a\u200bb', '   ']) {
+      const bad = await oauth('device_authorization', { client_name, public_key: publicKey });
+      expect(bad.status).toBe(400);
+      const body = await json(bad);
+      expect(body.error).toBe('invalid_request');
+      // RFC 6749 section 5.2 excludes double quotes and backslashes.
+      expect(body.error_description).toMatch(/^[\x20-\x21\x23-\x5B\x5D-\x7E]+$/);
+    }
+    for (const client_name of ['a__b agent', 'Build \u{1F469}\u200D\u{1F4BB}'])
+      expect(
+        (await oauth('device_authorization', { client_name, public_key: publicKey })).status,
+      ).toBe(200);
+  });
+
+  it('refuses to approve an old pending request with a reserved name', async () => {
+    for (const name of ['__console__', ' __other']) {
+      const started = await start({ client_name: `legacy-${suffix}` });
+      await pool.query('UPDATE device_authorizations SET client_name = $1 WHERE user_code = $2', [
+        name,
+        started.user_code,
+      ]);
+      const approve = await consoleCall(ownerUser, `/device/${started.user_code}/approve`, 'POST', {
+        driveIds: [driveId],
+        scopes: ['read', 'write'],
+      });
+      expect(approve.status).toBe(400);
+      expect((await json(approve)).error.message).toContain('reserved');
+      const row = await pool.query(
+        'SELECT status FROM device_authorizations WHERE user_code = $1',
+        [started.user_code],
+      );
+      expect(row.rows[0].status).toBe('pending');
+    }
+  });
+
+  it('never issues a key for the console agent, by id or from an earlier approval', async () => {
+    const started = await start({ client_name: `console-key-${suffix}` });
+    const consoleAgent = (
+      await pool.query(
+        `INSERT INTO agents (account_id, name)
+         SELECT account_id, '__console__' FROM drives WHERE id = $1
+         ON CONFLICT (account_id, name) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
+        [driveId],
+      )
+    ).rows[0].id as string;
+    const keys = async () =>
+      (
+        await pool.query('SELECT count(*)::int AS n FROM api_keys WHERE agent_id = $1', [
+          consoleAgent,
+        ])
+      ).rows[0].n as number;
+    const before = await keys();
+    const grant = { driveIds: [driveId], scopes: ['read'] };
+    const path = `/device/${started.user_code}/approve`;
+    const byId = await consoleCall(ownerUser, path, 'POST', { ...grant, agentId: consoleAgent });
+    expect(byId.status).toBe(400);
+    expect((await json(byId)).error.message).toContain('reserved');
+    // The state an approval made before this rule would have left behind.
+    expect((await consoleCall(ownerUser, path, 'POST', grant)).status).toBe(200);
+    await pool.query('UPDATE device_authorizations SET agent_id = $1 WHERE user_code = $2', [
+      consoleAgent,
+      started.user_code,
+    ]);
+    await allowPoll(started.device_code);
+    const exchanged = await poll(started.device_code);
+    expect((await json(exchanged)).error).toBe('access_denied');
+    expect(await keys()).toBe(before);
+    // Later tests share this account's budget of device calls.
+    await pool.query('DELETE FROM device_console_limits WHERE account_id = $1', [ownerAccountId]);
+  });
+
   it('reports access_denied after a deny', async () => {
     const started = await start();
     const denied = await consoleCall(ownerUser, `/device/${started.user_code}/deny`, 'POST', {});

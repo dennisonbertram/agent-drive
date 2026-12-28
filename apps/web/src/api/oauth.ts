@@ -13,7 +13,15 @@ import { getPool, withTransaction } from '../db/client';
 import { billingOrigin } from '../billing/policy';
 import { enforceKeyRateLimit, enforceWriteBudget, lockBillingAccount } from '../billing/ledger';
 import { ApiError } from './errors';
-import { addressBudget, jsonBody, objectBody, stringField, uuid } from './validation';
+import {
+  addressBudget,
+  hasDisguisingCharacters,
+  isReservedAgentName,
+  jsonBody,
+  objectBody,
+  stringField,
+  uuid,
+} from './validation';
 
 // Remote MCP over OAuth 2.1 (docs/remote-mcp.md): dynamic client registration, the authorization
 // code grant with PKCE S256, and server-side escrow of the drive keys the owner connects.
@@ -257,8 +265,8 @@ export async function registerClient(body: Record<string, unknown>, ip: string) 
       !body.client_name.trim() ||
       body.client_name.length > 64 ||
       // Control characters, and format characters such as bidi overrides that disguise the name.
-      /[\p{Cc}\p{Cf}]/u.test(body.client_name) ||
-      body.client_name.trim().startsWith('__')
+      hasDisguisingCharacters(body.client_name) ||
+      isReservedAgentName(body.client_name)
     )
       throw new OAuthError('invalid_client_metadata', 'client_name is invalid.');
     clientName = body.client_name.trim();

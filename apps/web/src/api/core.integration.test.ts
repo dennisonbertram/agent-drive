@@ -1985,6 +1985,31 @@ describe('Phase 1 core API', () => {
     expect((await request('/whoami', key.token)).status).toBe(401);
   });
 
+  it('refuses reserved agent names on POST /agents', async () => {
+    for (const name of ['__console__', ' __x']) {
+      const created = await request('/agents', manageToken, 'POST', { name });
+      expect(created.status).toBe(400);
+      expect((await json(created)).error.code).toBe('validation_error');
+    }
+  });
+
+  it('refuses a key for the console agent', async () => {
+    const consoleAgent = await pool.query(
+      `INSERT INTO agents (account_id, name)
+       SELECT account_id, '__console__' FROM api_keys WHERE token_hash = $1
+       ON CONFLICT (account_id, name) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
+      [tokenHash(manageToken)],
+    );
+    const issued = await request('/keys', manageToken, 'POST', {
+      agentId: consoleAgent.rows[0].id,
+      label: 'console',
+      driveIds: [],
+      scopes: ['read'],
+    });
+    expect(issued.status).toBe(400);
+    expect((await json(issued)).error.message).toContain('reserved');
+  });
+
   it('lets a delegate key issue a narrower key for a new agent and refuses wider grants, existing names, and agentId', async () => {
     const agentId = (
       await json(await request('/agents', manageToken, 'POST', { name: `issuer-${randomUUID()}` }))
@@ -2015,6 +2040,11 @@ describe('Phase 1 core API', () => {
         writePaths: ['/outputs'],
         ...extra,
       });
+    for (const reserved of ['__console__', ' __x']) {
+      const refused = await issue(issuer, { agentName: reserved });
+      expect(refused.status).toBe(400);
+      expect((await json(refused)).error.code).toBe('validation_error');
+    }
     const issued = await issue(issuer);
     expect(issued.status).toBe(201);
     const body = await json(issued);
