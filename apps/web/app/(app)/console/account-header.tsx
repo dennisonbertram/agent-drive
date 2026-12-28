@@ -8,17 +8,24 @@ import { BrandMark } from '../../brand-mark';
 export function AccountHeader({
   current,
   clerkEnabled,
+  sandboxesEnabled,
 }: {
   current: 'sandboxes' | 'billing' | 'settings';
   clerkEnabled: boolean;
+  sandboxesEnabled: boolean;
 }) {
   return (
     <header className="billing-header">
       <BrandMark href="/console" />
       <nav className="billing-links" aria-label="Account">
-        <Link href="/console/sandboxes" aria-current={current === 'sandboxes' ? 'page' : undefined}>
-          Sandboxes
-        </Link>
+        {sandboxesEnabled && (
+          <Link
+            href="/console/sandboxes"
+            aria-current={current === 'sandboxes' ? 'page' : undefined}
+          >
+            Sandboxes
+          </Link>
+        )}
         <Link
           href="/console/billing"
           aria-label="Billing &amp; limits"

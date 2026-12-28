@@ -144,7 +144,13 @@ function PassphraseStatus() {
   );
 }
 
-export default function SettingsClient({ clerkEnabled }: { clerkEnabled: boolean }) {
+export default function SettingsClient({
+  clerkEnabled,
+  sandboxesEnabled,
+}: {
+  clerkEnabled: boolean;
+  sandboxesEnabled: boolean;
+}) {
   // clerkEnabled is constant for the life of the deployment, so the hook order never changes.
   const useWrap = (clerkEnabled ? useReverification : passThrough) as typeof passThrough;
   const reverifiable = useWrap(apiReverifiable);
@@ -309,7 +315,11 @@ export default function SettingsClient({ clerkEnabled }: { clerkEnabled: boolean
 
   return (
     <div className="billing-page settings-page">
-      <AccountHeader current="settings" clerkEnabled={clerkEnabled} />
+      <AccountHeader
+        current="settings"
+        clerkEnabled={clerkEnabled}
+        sandboxesEnabled={sandboxesEnabled}
+      />
       <main>
         <div className="billing-heading">
           <div>

@@ -470,7 +470,13 @@ function subscribeUrl(onChange: () => void) {
 }
 const urlChanged = () => window.dispatchEvent(new Event(URL_CHANGE));
 
-export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
+export default function Console({
+  clerkEnabled,
+  sandboxesEnabled,
+}: {
+  clerkEnabled: boolean;
+  sandboxesEnabled: boolean;
+}) {
   // clerkEnabled is constant for the life of the deployment, so the hook order never changes.
   const useIdentity = clerkEnabled ? useClerkIdentity : useNoIdentity;
   const identity = useIdentity();
@@ -2832,7 +2838,9 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
       {error}
     </div>
   );
-  const launchHref = `/console/sandboxes?new=1&drive=${encodeURIComponent(selected)}`;
+  const launchHref = sandboxesEnabled
+    ? `/console/sandboxes?new=1&drive=${encodeURIComponent(selected)}`
+    : undefined;
   const unlockStep = unlockMode === 'recovery' ? 'the key loads' : 'you unlock';
   return (
     <div className="console-shell">
@@ -2874,12 +2882,14 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
               {item}
             </button>
           ))}
-          <Link className="nav-item" href="/console/sandboxes">
-            <span className="nav-icon" aria-hidden>
-              ▣
-            </span>
-            Sandboxes
-          </Link>
+          {sandboxesEnabled && (
+            <Link className="nav-item" href="/console/sandboxes">
+              <span className="nav-icon" aria-hidden>
+                ▣
+              </span>
+              Sandboxes
+            </Link>
+          )}
           <Link className="nav-item" href="/console/billing">
             <span className="nav-icon" aria-hidden>
               $
@@ -3017,7 +3027,7 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
               >
                 Refresh
               </button>
-              {tab === 'Files' && selected && (
+              {tab === 'Files' && selected && launchHref && (
                 <Link className="button secondary launch-sandbox" href={launchHref}>
                   Launch sandbox
                 </Link>
@@ -3148,7 +3158,7 @@ export default function Console({ clerkEnabled }: { clerkEnabled: boolean }) {
                               onNewDrive={() => open('drive')}
                               onTraces={showTraces}
                               onCapture={() => openTraces()}
-                              launchHref={launchHref}
+                              {...(launchHref ? { launchHref } : {})}
                               onOpen={loadUsage}
                               hasMore={Boolean(collectionPages.drives.cursor)}
                               loadingMore={collectionPages.drives.loading}

@@ -8,7 +8,7 @@ vi.mock('../../db/client', () => ({
 }));
 
 import { sandboxKeyGrant } from '../../sandboxes/policy';
-import { sandboxRouter } from '../../sandboxes/runtime';
+import { sandboxesConfigured, sandboxRouter } from '../../sandboxes/runtime';
 import { handleInternalSandboxRequest, sandboxTokenMatches } from './internal';
 import { sandboxEndpoint } from './routes';
 
@@ -195,6 +195,25 @@ describe('daemon callbacks', () => {
     ] as const)
       expect((await callback(path, 'token', method)).status).toBe(404);
     expect(query).not.toHaveBeenCalled();
+  });
+});
+
+describe('sandboxesConfigured', () => {
+  it('is on only when every required setting is present', () => {
+    const names = [
+      'FLY_API_TOKEN',
+      'FLY_ORG_SLUG',
+      'FLY_SANDBOX_IMAGE',
+      'FLY_ROUTER_BASE_URL',
+      'FLY_ROUTER_SIGNING_SECRET',
+    ];
+    for (const name of names) vi.stubEnv(name, 'set');
+    expect(sandboxesConfigured()).toBe(true);
+    for (const name of names) {
+      vi.stubEnv(name, '');
+      expect(sandboxesConfigured(), name).toBe(false);
+      vi.stubEnv(name, 'set');
+    }
   });
 });
 

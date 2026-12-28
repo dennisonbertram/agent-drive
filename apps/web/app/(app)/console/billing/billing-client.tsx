@@ -143,9 +143,11 @@ function downloadBreakdown(statement: Billing) {
 export default function BillingClient({
   plans,
   clerkEnabled,
+  sandboxesEnabled,
 }: {
   plans: Plan[];
   clerkEnabled: boolean;
+  sandboxesEnabled: boolean;
 }) {
   const [billing, setBilling] = useState<Billing | null>(null);
   const [statements, setStatements] = useState<Statement[]>([]);
@@ -250,7 +252,11 @@ export default function BillingClient({
   const chosen = statements.find((item) => item.periodStart === period)?.statement ?? billing;
   return (
     <div className="billing-page">
-      <AccountHeader current="billing" clerkEnabled={clerkEnabled} />
+      <AccountHeader
+        current="billing"
+        clerkEnabled={clerkEnabled}
+        sandboxesEnabled={sandboxesEnabled}
+      />
       <main>
         <div className="billing-heading">
           <div>

@@ -115,7 +115,7 @@ export default function SandboxDetailClient({
   };
   const frame = (content: ReactNode) => (
     <div className="billing-page sbx-page">
-      <AccountHeader current="sandboxes" clerkEnabled={clerkEnabled} />
+      <AccountHeader current="sandboxes" clerkEnabled={clerkEnabled} sandboxesEnabled />
       <main>
         <Link className="sbx-back" href="/console/sandboxes">
           ← All sandboxes
