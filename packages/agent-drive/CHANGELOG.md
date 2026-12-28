@@ -2,8 +2,6 @@
 
 ## 0.8.0 (2026-12-27)
 
-- **Cloud sandboxes**: `agent-drive sandbox create NAME` starts a cloud Linux machine with your encrypted drive mounted at `/drive` and fast local disk at `/workspace`. Run commands with `sandbox exec NAME -- COMMAND`, open a terminal with `sandbox shell NAME`, and manage it with `sandbox ls`, `status`, `stop`, `wake`, `revoke` and `rm`. The drive key is sealed on your machine to that sandbox. `--unattended` (or `sandbox unattended NAME on`) stores it with the service, encrypted with AWS KMS, so the sandbox can wake with no client online. Needs a Developer or Team plan and an API key with the `delegate` or `manage` scope.
-- **Sandbox tools in the local MCP server**: `sandbox_create`, `sandbox_list`, `sandbox_status`, `sandbox_exec`, `sandbox_stop` and `sandbox_delete`, for 27 tools in total.
 - **Linux mounts no longer overwrite a restored file with deleted data**: when a file was deleted while a program still had it open, later writes or crash recovery could upload the old program's bytes to the deleted path, bringing the file back or replacing a copy restored from Trash. A deleted file now stays deleted. If a delete fails without a clear answer, the mount checks the server before the next save, and unsaved edits it cannot publish are kept in a recovery file.
 - **Fewer interrupted saves on Linux mounts**: a write that is refused before anything is stored, such as one over the size limit, now fails alone and the file stays open and can still be saved.
 - **Live workspaces**: closing an edited file that was not saved returns its recovery file instead of an I/O error, closing a file after a save no longer fails, and the helper removes its temporary folder from the remote machine.
