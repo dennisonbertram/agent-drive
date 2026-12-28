@@ -4,7 +4,7 @@ import { cleanupUser } from './console-helpers';
 
 test('sandboxes are hidden when Fly is not configured', async ({ page, context, baseURL }) => {
   test.setTimeout(180_000);
-  const userId = `hidden-${randomUUID()}`;
+  const userId = `e2e_${randomUUID().replaceAll('-', '')}`;
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('console', (message) => {
