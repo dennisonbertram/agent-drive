@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.0 (2026-12-27)
+
+- **Linux mounts no longer overwrite a restored file with deleted data**: when a file was deleted while a program still had it open, later writes or crash recovery could upload the old program's bytes to the deleted path, bringing the file back or replacing a copy restored from Trash. A deleted file now stays deleted. If a delete fails without a clear answer, the mount checks the server before the next save, and unsaved edits it cannot publish are kept in a recovery file.
+- **Fewer interrupted saves on Linux mounts**: a write that is refused before anything is stored, such as one over the size limit, now fails alone and the file stays open and can still be saved.
+- **Live workspaces**: closing an edited file that was not saved returns its recovery file instead of an I/O error, closing a file after a save no longer fails, and the helper removes its temporary folder from the remote machine.
+- **Uploads refuse the wrong drive key**: before the first encrypted write to a drive, the CLI, SDK and MCP server check that the key opens what is already stored there. With a key from another drive the write stops with "The drive key does not match drive ID. Nothing was uploaded." An empty drive, or an API key without the `read` scope, cannot be checked and works as before. Captured traces that cannot be uploaded because of a wrong key are kept on this machine.
+- **`credentials import` never replaces a different saved drive key**: importing a bundle now stops without changing anything, as importing a recovery file already did, and says how to replace the key.
+- **Secrets stay out of helper programs**: the browser opener, `git`, `launchctl`, `systemctl` and backup tools no longer receive any `AGENT_DRIVE_*` variable.
+- `mounts forget NAME` also removes saved drive mounts, not only live workspaces.
+- `mount` accepts a relative mountpoint again on macOS when it runs in the foreground.
+- `sync` names a local file whose name cannot be stored in a drive, before uploading anything, and shows control characters in file names as text.
+- Linux `mount` adds `--allow-other`, `--uid`, `--gid` and `--status-socket` for mounts that root makes for another user.
+
+### Downgrading to 0.7.1
+
+- If a Linux mount on 0.8.0 kept a recovery file for a deleted file, or crashed while a deleted file was still open, 0.7.1 cannot read that record and refuses to open any file on that drive's mount for editing. Recover the file with 0.8.0 before you downgrade.
+
 ## 0.7.1 (2026-12-15)
 
 - **`login` no longer gets stuck on a revoked saved key**: when the API key saved on this machine was revoked or belongs to a different agent or account, `agent-drive login` failed every time with "The previous key was revoked; run agent-drive login again." It now prints "Your saved key no longer matches this account, so signing in fresh." and starts one new login with a new code and link. If that login is denied again, the error is shown and the saved config is left as it was. Drive keys already saved for the server are kept.
