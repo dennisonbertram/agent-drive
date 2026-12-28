@@ -26,7 +26,9 @@ describe('embedded public docs', () => {
     const reference = readFileSync(path.join(docsDir, 'mcp-tools.md'), 'utf8');
     const remote = readFileSync(path.join(docsDir, 'remote-mcp.md'), 'utf8');
     const hostedOnly = new Set(['recovery_code', 'recovery_kit', 'unlock']);
-    const missing = tools.filter((tool) =>
+    // Cloud sandboxes are not in production yet, so their tools stay out of the public docs.
+    const documented = tools.filter((tool) => !tool.startsWith('sandbox_'));
+    const missing = documented.filter((tool) =>
       hostedOnly.has(tool)
         ? !remote.includes(`\`${tool}\``)
         : !new RegExp(`^### ${tool}$`, 'm').test(reference),
