@@ -11,6 +11,17 @@ function required(name: string) {
   return value;
 }
 
+/** Whether this deployment can start sandboxes. The console hides them until it can. */
+export function sandboxesConfigured() {
+  return [
+    'FLY_API_TOKEN',
+    'FLY_ORG_SLUG',
+    'FLY_SANDBOX_IMAGE',
+    'FLY_ROUTER_BASE_URL',
+    'FLY_ROUTER_SIGNING_SECRET',
+  ].every((name) => Boolean(process.env[name]));
+}
+
 export function sandboxProvider(): SandboxProvider {
   const router = process.env.FLY_ROUTER_APP_NAME;
   return new FlyMachinesProvider({

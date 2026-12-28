@@ -44,6 +44,12 @@ export default defineConfig({
       S3_SECRET_ACCESS_KEY: process.env.S3_SECRET_ACCESS_KEY,
       NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: '',
       CLERK_SECRET_KEY: '',
+      // The console shows sandboxes only when all five are set. No test reaches Fly.
+      FLY_API_TOKEN: 'e2e-placeholder',
+      FLY_ORG_SLUG: 'e2e-placeholder',
+      FLY_SANDBOX_IMAGE: 'e2e-placeholder',
+      FLY_ROUTER_BASE_URL: 'http://127.0.0.1:9',
+      FLY_ROUTER_SIGNING_SECRET: 'e2e-placeholder-signing-secret-32-chars',
     },
     timeout: 120_000,
   },

@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import { redirect } from 'next/navigation';
 import { clerkConfigured, consoleUserId } from '@/src/console/auth';
+import { sandboxesConfigured } from '@/src/sandboxes/runtime';
 import { PLANS } from '@/src/billing/policy';
 import BillingClient from './billing-client';
 import '../../../styles/account.css';
@@ -20,5 +21,12 @@ export default async function BillingPage() {
     egressBytes: String(plan.egressBytes),
     operations: String(plan.operations),
   }));
-  return <BillingClient key={userId} plans={plans} clerkEnabled={clerkConfigured()} />;
+  return (
+    <BillingClient
+      key={userId}
+      plans={plans}
+      clerkEnabled={clerkConfigured()}
+      sandboxesEnabled={sandboxesConfigured()}
+    />
+  );
 }

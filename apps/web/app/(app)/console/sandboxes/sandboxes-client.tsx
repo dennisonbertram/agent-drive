@@ -110,7 +110,7 @@ export default function SandboxesClient({
 
   return (
     <div className="billing-page sbx-page">
-      <AccountHeader current="sandboxes" clerkEnabled={clerkEnabled} />
+      <AccountHeader current="sandboxes" clerkEnabled={clerkEnabled} sandboxesEnabled />
       <main>
         <div className="billing-heading">
           <div>

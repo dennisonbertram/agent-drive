@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import { redirect } from 'next/navigation';
 import { clerkConfigured, consoleUserId } from '@/src/console/auth';
+import { sandboxesConfigured } from '@/src/sandboxes/runtime';
 import { PLANS } from '@/src/billing/policy';
 import { SANDBOX_PLANS } from '@/src/sandboxes/policy';
 import SandboxesClient from './sandboxes-client';
@@ -19,6 +20,7 @@ export default async function SandboxesPage({
 }) {
   const userId = await consoleUserId();
   if (!userId) redirect('/sign-in');
+  if (!sandboxesConfigured()) redirect('/console');
   const { new: create, drive } = await searchParams;
   const plans = (['developer', 'team'] as const).map((id) => ({
     name: id === 'developer' ? 'Developer' : 'Team',
