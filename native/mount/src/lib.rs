@@ -1918,6 +1918,10 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 || entry.name == ".."
                 || entry.name.contains('/')
                 || entry.name.contains('\\')
+                // The kernel fails a whole readdir (EIO) on a dirent name
+                // over NAME_MAX, and a NUL can never be a path component.
+                || entry.name.len() > 255
+                || entry.name.contains('\0')
             {
                 continue;
             }
@@ -1926,6 +1930,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             } else {
                 format!("{path}/{name}", name = entry.name)
             };
+            if !Self::valid_path(&child_path) {
+                continue;
+            }
             let kind = match entry.kind.as_str() {
                 "file" if entry.version_id.is_some() => FileType::RegularFile,
                 "directory" => FileType::Directory,
