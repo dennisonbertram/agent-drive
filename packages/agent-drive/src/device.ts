@@ -187,6 +187,8 @@ export async function deviceLogin(
       if (error instanceof ResponseTooLargeError) throw error;
       throw new NetworkError();
     }
+    // Any JSON value can arrive; only an object has fields to read.
+    if (!data || typeof data !== 'object') data = {};
     return { ok: response.ok, status: response.status, data };
   };
 
@@ -303,6 +305,9 @@ export async function deviceLogin(
         undefined,
         controller.signal,
       );
+      // A server or gateway error says nothing about the grant, so it is retried like a lost
+      // connection.
+      if (result.status >= 500) throw new NetworkError();
       failures = 0;
     } catch (error) {
       if (error instanceof ResponseTooLargeError) throw error;

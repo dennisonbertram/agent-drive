@@ -54,15 +54,23 @@ export function sanitizeDriveFolderName(name: string) {
     .normalize('NFC')
     .replace(/[\u0000-\u001f\u007f]/gu, '')
     .replace(/[/:\\]/gu, '-')
-    .trim()
-    .replace(/^\.+/u, '')
-    .trim();
+    .replace(/^[.\s]+/u, '')
+    .trimEnd();
+  return fitFolderName(cleaned);
+}
+
+function fitFolderName(base: string, suffix = '') {
+  // Suffixes are ASCII. Keep them intact and truncate only at code point boundaries.
+  const byteLimit = 255 - suffix.length;
   let result = '';
-  for (const character of Array.from(cleaned).slice(0, FOLDER_NAME_MAX)) {
-    if (Buffer.byteLength(result + character) > 255) break;
+  let bytes = 0;
+  let remaining = FOLDER_NAME_MAX - suffix.length;
+  for (const character of base) {
+    bytes += Buffer.byteLength(character);
+    if (bytes > byteLimit || remaining-- === 0) break;
     result += character;
   }
-  return result.trimEnd();
+  return result.trimEnd() + suffix;
 }
 
 /** APFS compares names case-insensitively after normalization: `Straße` equals `STRASSE`. */
@@ -79,9 +87,14 @@ export function assignDriveFolderNames(
   drives: MountDrive[],
   previous: Record<string, string> = {},
 ): Record<string, string> {
-  const base = (drive: MountDrive) => sanitizeDriveFolderName(drive.name);
-  const suffixed = (drive: MountDrive, length = 4) =>
-    `${base(drive) || 'Drive'} (${drive.id.slice(0, length)})`;
+  const suffixed = (drive: MountDrive, suffix: string) =>
+    fitFolderName(sanitizeDriveFolderName(drive.name) || 'Drive', ` (${suffix})`);
+  const candidates = (drive: MountDrive) => [
+    sanitizeDriveFolderName(drive.name),
+    ...[4, 8, 36].map((length) => suffixed(drive, drive.id.slice(0, length))),
+  ];
+  // Used only when other drives are literally named like every candidate above.
+  const numbered = (drive: MountDrive, n: string | number) => suffixed(drive, `${drive.id} ${n}`);
   const taken = new Set<string>();
   const result: Record<string, string> = {};
   const claim = (drive: MountDrive, name: string) => {
@@ -93,7 +106,8 @@ export function assignDriveFolderNames(
     const kept = previous[drive.id];
     if (
       kept !== undefined &&
-      (kept === base(drive) || kept === suffixed(drive)) &&
+      (candidates(drive).includes(kept) ||
+        kept === numbered(drive, / (\d{1,9})\)$/u.exec(kept)?.[1] ?? '')) &&
       kept !== '' &&
       !taken.has(apfsKey(kept))
     )
@@ -101,8 +115,10 @@ export function assignDriveFolderNames(
   }
   for (const drive of sorted) {
     if (result[drive.id] !== undefined) continue;
-    const candidates = [base(drive), suffixed(drive), suffixed(drive, 8), suffixed(drive, 36)];
-    claim(drive, candidates.find((name) => name && !taken.has(apfsKey(name)))!);
+    let name = candidates(drive).find((name) => name && !taken.has(apfsKey(name)));
+    for (let n = 2; name === undefined; n += 1)
+      if (!taken.has(apfsKey(numbered(drive, n)))) name = numbered(drive, n);
+    claim(drive, name);
   }
   return result;
 }
@@ -185,6 +201,8 @@ export function createDriveRouter(options: {
   const refreshMs = options.refreshMs ?? 30_000;
   const now = options.now ?? Date.now;
   const bridges = new Map<string, Promise<DriveBridge>>();
+  /** Bridges of hidden drives that are still closing; a drive reopens only after its old one. */
+  const closing = new Map<string, Promise<void>>();
   const driveCapabilities = new Map<string, Promise<MountCapabilities>>();
   /** Router trash page tokens: opaque to the helper, never a drive's own cursor. */
   const trashPages = new Map<string, { driveIds: string[]; index: number; cursor?: string }>();
@@ -201,9 +219,12 @@ export function createDriveRouter(options: {
   const capabilitiesFor = (driveId: string) => {
     let capabilities = driveCapabilities.get(driveId);
     if (!capabilities) {
-      capabilities = options.driveCapabilities?.(driveId) ?? Promise.resolve(options.capabilities);
-      driveCapabilities.set(driveId, capabilities);
-      capabilities.catch(() => driveCapabilities.delete(driveId));
+      const probed = options.driveCapabilities?.(driveId) ?? Promise.resolve(options.capabilities);
+      capabilities = probed;
+      driveCapabilities.set(driveId, probed);
+      probed.catch(() => {
+        if (driveCapabilities.get(driveId) === probed) driveCapabilities.delete(driveId);
+      });
     }
     return capabilities;
   };
@@ -211,11 +232,14 @@ export function createDriveRouter(options: {
   const bridgeFor = (driveId: string) => {
     let bridge = bridges.get(driveId);
     if (!bridge) {
-      bridge = capabilitiesFor(driveId).then((capabilities) =>
-        options.openBridge(driveId, capabilities),
-      );
-      bridges.set(driveId, bridge);
-      bridge.catch(() => bridges.delete(driveId));
+      const opening = (closing.get(driveId) ?? Promise.resolve())
+        .then(() => capabilitiesFor(driveId))
+        .then((capabilities) => options.openBridge(driveId, capabilities));
+      bridge = opening;
+      bridges.set(driveId, opening);
+      opening.catch(() => {
+        if (bridges.get(driveId) === opening) bridges.delete(driveId);
+      });
     }
     return bridge;
   };
@@ -228,10 +252,16 @@ export function createDriveRouter(options: {
       bridges.delete(driveId);
       handles.delete(driveId);
       driveCapabilities.delete(driveId);
-      void bridge
+      const closed = bridge
         .then((opened) => opened.close())
         .catch(() => undefined)
-        .finally(() => options.onDropped?.(driveId));
+        .then(async () => {
+          // A load in progress may be about to show the drive again, with its key just read.
+          await loading?.catch(() => undefined);
+          if (closing.get(driveId) === closed) closing.delete(driveId);
+          if (!drives.some((drive) => drive.id === driveId)) options.onDropped?.(driveId);
+        });
+      closing.set(driveId, closed);
     }
   };
 
@@ -294,7 +324,15 @@ export function createDriveRouter(options: {
     return drive ? { drive, path: slash < 0 ? '/' : path.slice(slash) } : undefined;
   };
 
-  const trackHandle = (driveId: string, op: unknown, handleId: string, result: unknown) => {
+  const trackHandle = (
+    driveId: string,
+    bridge: Promise<DriveBridge>,
+    op: unknown,
+    handleId: string,
+    result: unknown,
+  ) => {
+    // The drive was hidden and this bridge closed meanwhile; its handles are gone with it.
+    if (bridges.get(driveId) !== bridge) return;
     const ok = (result as { ok?: unknown } | undefined)?.ok === true;
     const open = handles.get(driveId) ?? new Set<string>();
     if (op === 'openWrite' && ok) open.add(handleId);
@@ -373,7 +411,7 @@ export function createDriveRouter(options: {
       const bridge = DRIVE_ID.test(driveId) && inner ? bridges.get(driveId) : undefined;
       if (!bridge) return failure(id, 'EBADF');
       const result = await (await bridge).request({ ...rpc, handleId: inner }, signal);
-      trackHandle(driveId, op, inner, result);
+      trackHandle(driveId, bridge, op, inner, result);
       return prefixResult(result, driveId);
     }
     if (typeof op !== 'string' || !PATH_OPS.has(op) || typeof rpc.path !== 'string')
@@ -408,14 +446,16 @@ export function createDriveRouter(options: {
       if (destination.drive.id !== target.drive.id) return failure(id, 'EXDEV');
       destinationPath = destination.path;
     }
-    const bridge = await bridgeFor(target.drive.id);
-    const result = await bridge.request(
+    const bridge = bridgeFor(target.drive.id);
+    const result = await (
+      await bridge
+    ).request(
       { ...rpc, path: target.path, ...(destinationPath ? { destinationPath } : {}) },
       signal,
     );
     const handleId = (result as { handleId?: unknown } | undefined)?.handleId;
     if (op === 'openWrite' && typeof handleId === 'string')
-      trackHandle(target.drive.id, op, handleId, result);
+      trackHandle(target.drive.id, bridge, op, handleId, result);
     return prefixResult(result, target.drive.id);
   }
 

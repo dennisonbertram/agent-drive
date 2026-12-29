@@ -13,7 +13,7 @@ import {
   unlink,
   writeFile,
 } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, tmpdir, uptime } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { defaultFinderSetupDeps, ENABLE_PROMPT, type ExecResult } from './mount-mac-install.js';
@@ -380,8 +380,12 @@ async function withLock<T>(deps: MountJobDeps, work: () => Promise<T>): Promise<
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
         const holder = Number((await readPrivate(paths.lock, deps.uid).catch(() => ''))?.trim());
+        // The file outlives a restart, after which its PID may belong to an unrelated process.
+        const written = await lstat(paths.lock).catch(() => undefined);
+        const beforeRestart =
+          written !== undefined && written.mtimeMs < Date.now() - uptime() * 1000;
         // ponytail: two racers can both clear the same stale lock; rare and only after a crash.
-        if (attempt === 0 && !deps.isAlive(holder)) {
+        if (attempt === 0 && (beforeRestart || !deps.isAlive(holder))) {
           await rm(paths.lock, { force: true });
           continue;
         }

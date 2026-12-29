@@ -480,6 +480,15 @@ export async function runJobs(
   /** An outcome needs operator action; watch mode must stop with its diagnosis. */
   let operatorActionFailure: Error | undefined;
 
+  /**
+   * Whether a time set at most `longest` ms ahead is still to come. One further ahead than that
+   * means the system clock was set back, so it counts as reached instead of stalling the work.
+   */
+  const stillAhead = (at: number, longest: number) => {
+    const left = at - Date.now();
+    return left > 0 && left <= longest;
+  };
+
   const enqueue = (submission: { id: string; versionId: string }) => {
     const { id, versionId } = submission;
     if (!JOB_ID.test(id) || isSettled(id)) return;
@@ -487,7 +496,7 @@ export async function runJobs(
     if (cool !== undefined) {
       // A newer submit event supersedes: the retry pins the latest version.
       cool.versionId = versionId;
-      if (cool.at > Date.now()) return;
+      if (stillAhead(cool.at, cool.delay)) return;
     }
     pending.set(id, { versionId });
   };
@@ -900,9 +909,9 @@ export async function runJobs(
   const drain = async () => {
     // Requeue ids whose backoff elapsed before taking new work. The backoff
     // entry stays so a failed retry keeps the grown delay.
-    const now = Date.now();
     for (const [id, cool] of backoff)
-      if (cool.at <= now && !isSettled(id)) pending.set(id, { versionId: cool.versionId });
+      if (!stillAhead(cool.at, cool.delay) && !isSettled(id))
+        pending.set(id, { versionId: cool.versionId });
     for (;;) {
       if (signal?.aborted) return;
       const next = pending.entries().next().value as [string, { versionId: string }] | undefined;
@@ -965,7 +974,10 @@ export async function runJobs(
 
   if (options.once) {
     await handler.assertReady?.();
-    await scan();
+    await scan().catch((error: unknown) => {
+      // A stopped request rejects with the stop's own reason, which is not a failure.
+      if (!signal?.aborted || error !== signal.reason) throw error;
+    });
     // Report the first discovery or acquisition failure instead of a false pass.
     if (firstError !== undefined && !signal?.aborted) throw firstError;
     return;
@@ -993,7 +1005,7 @@ export async function runJobs(
   for (;;) {
     if (signal?.aborted) return;
     try {
-      if (Date.now() >= nextReconcile) await reconcile();
+      if (!stillAhead(nextReconcile, rescanMs)) await reconcile();
       const page = await client.recent(driveId, undefined, PAGE_LIMIT, cursor ?? undefined, signal);
       const idle = page.items.length === 0;
       await follow(page, cursor ?? undefined);

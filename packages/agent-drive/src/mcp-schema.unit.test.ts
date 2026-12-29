@@ -64,4 +64,26 @@ describe('MCP tool contract', () => {
       await server.close();
     }
   });
+
+  it('answers with a valid tool result when the API sends an empty body', async () => {
+    const server = createMcpServer(
+      new AgentDriveClient({
+        apiUrl: 'http://127.0.0.1:3000',
+        apiKey: 'schema-test',
+        fetch: async () => new Response('', { status: 200 }),
+      }),
+    );
+    const client = new Client({ name: 'agent-drive-schema-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      expect(await client.callTool({ name: 'whoami', arguments: {} })).toEqual({
+        content: [{ type: 'text', text: 'null' }],
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 });
