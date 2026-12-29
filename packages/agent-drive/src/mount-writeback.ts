@@ -1683,6 +1683,14 @@ export async function createMountWriteback(
             const info = await lstat(dataPath);
             if (!info.isFile() || info.isSymbolicLink())
               throw new MountWritebackError('EIO', 'The staging file is unsafe.');
+            // No crash leaves an unsaved record like this, so it is damaged:
+            // trusting it would publish cut-off bytes or delete the only copy.
+            if (
+              ['dirty', 'uploading', 'uploaded'].includes(record.state) &&
+              record.pendingMutation === undefined &&
+              (info.size !== record.size || record.generation === record.committedGeneration)
+            )
+              throw new MountWritebackError('EIO', 'The writeback journal is damaged.');
             data = await open(dataPath, constants.O_RDWR | constants.O_NOFOLLOW);
             await data.chmod(0o600);
             if (record.pendingMutation && record.errorCode !== 'MANUAL_RECOVERY') {
