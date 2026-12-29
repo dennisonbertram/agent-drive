@@ -324,7 +324,15 @@ export function createDriveRouter(options: {
     return drive ? { drive, path: slash < 0 ? '/' : path.slice(slash) } : undefined;
   };
 
-  const trackHandle = (driveId: string, op: unknown, handleId: string, result: unknown) => {
+  const trackHandle = (
+    driveId: string,
+    bridge: Promise<DriveBridge>,
+    op: unknown,
+    handleId: string,
+    result: unknown,
+  ) => {
+    // The drive was hidden and this bridge closed meanwhile; its handles are gone with it.
+    if (bridges.get(driveId) !== bridge) return;
     const ok = (result as { ok?: unknown } | undefined)?.ok === true;
     const open = handles.get(driveId) ?? new Set<string>();
     if (op === 'openWrite' && ok) open.add(handleId);
@@ -403,7 +411,7 @@ export function createDriveRouter(options: {
       const bridge = DRIVE_ID.test(driveId) && inner ? bridges.get(driveId) : undefined;
       if (!bridge) return failure(id, 'EBADF');
       const result = await (await bridge).request({ ...rpc, handleId: inner }, signal);
-      trackHandle(driveId, op, inner, result);
+      trackHandle(driveId, bridge, op, inner, result);
       return prefixResult(result, driveId);
     }
     if (typeof op !== 'string' || !PATH_OPS.has(op) || typeof rpc.path !== 'string')
@@ -438,14 +446,16 @@ export function createDriveRouter(options: {
       if (destination.drive.id !== target.drive.id) return failure(id, 'EXDEV');
       destinationPath = destination.path;
     }
-    const bridge = await bridgeFor(target.drive.id);
-    const result = await bridge.request(
+    const bridge = bridgeFor(target.drive.id);
+    const result = await (
+      await bridge
+    ).request(
       { ...rpc, path: target.path, ...(destinationPath ? { destinationPath } : {}) },
       signal,
     );
     const handleId = (result as { handleId?: unknown } | undefined)?.handleId;
     if (op === 'openWrite' && typeof handleId === 'string')
-      trackHandle(target.drive.id, op, handleId, result);
+      trackHandle(target.drive.id, bridge, op, handleId, result);
     return prefixResult(result, target.drive.id);
   }
 
