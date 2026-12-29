@@ -601,7 +601,7 @@ export class AgentDriveClient {
         if (response.ok)
           throw new AgentDriveApiError(
             'internal_error',
-            response.status,
+            502,
             `The server at ${this.apiOrigin} did not answer with JSON. Check the API URL.`,
           );
       }
