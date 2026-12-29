@@ -1796,6 +1796,8 @@ export class AgentDriveClient {
         sourceReading = true;
         try {
           for (;;) {
+            // Cancelling releases the reader, so report the cancel rather than the released reader.
+            options.signal?.throwIfAborted();
             const result = await reader.read();
             if (result.done) {
               sourceComplete = true;
