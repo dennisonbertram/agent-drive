@@ -375,3 +375,51 @@ describe('spool', () => {
     expect(seen).toBeInstanceOf(AbortSignal);
   });
 });
+
+describe('a spool left by a crash or a reboot', () => {
+  it('retakes a lock whose pid now belongs to an unrelated live process', async () => {
+    const spool = await Spool.open(await tempDir());
+    await spool.add('1', bytes, meta('/p'));
+    const lock = join(spool.dir, 'drain.lock');
+    await mkdir(lock);
+    const yesterday = new Date(Date.now() - 86_400_000);
+    await writeFile(
+      join(lock, 'owner'),
+      JSON.stringify({ pid: process.pid, startedAt: yesterday.getTime(), token: 'crashed' }),
+    );
+    await utimes(lock, yesterday, yesterday);
+    const uploaded: string[] = [];
+    await drainer(spool, async (_d, path) => void uploaded.push(path)).finish(Date.now() + 500);
+    expect(uploaded).toEqual(['/p']);
+  });
+
+  it('keeps the lock fresh while it drains, so a long upload is not taken over', async () => {
+    const spool = await Spool.open(await tempDir());
+    await spool.add('1', bytes, meta('/p'));
+    const lock = join(spool.dir, 'drain.lock');
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let started!: () => void;
+      const uploading = new Promise<void>((resolve) => (started = resolve));
+      const slow = drainer(spool, async () => {
+        started();
+        await gate;
+      });
+      slow.kick();
+      await uploading;
+      const old = new Date(Date.now() - 700_000);
+      await utimes(lock, old, old);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(async () =>
+        expect(Date.now() - (await stat(lock)).mtimeMs).toBeLessThan(60_000),
+      );
+      release();
+      await slow.finish(Date.now() + 1000);
+      expect(await names(spool.dir)).toEqual(['invalid']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
