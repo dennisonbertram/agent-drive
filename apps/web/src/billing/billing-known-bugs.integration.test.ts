@@ -399,7 +399,8 @@ it('does not record a plan that a replayed Stripe reply did not apply', async ()
   expect(`price_${await planOf(id)}`).toBe(stripe.price);
 });
 
-it.fails('opens no checkout for an account that lost its login to a claim meanwhile', async () => {
+/** A login's empty account, and a claim link for a partner account that would replace it. */
+async function claimable() {
   const [own, partner] = [await account('free'), await account('free')];
   const user = `user_${randomUUID()}`;
   const token = randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', '').slice(0, 11);
@@ -414,6 +415,11 @@ it.fails('opens no checkout for an account that lost its login to a claim meanwh
     [partner, sha(token)],
   );
   stripe.customer = `cus_${randomUUID()}`;
+  return { own, user, token };
+}
+
+it('opens no checkout for an account that lost its login to a claim meanwhile', async () => {
+  const { own, user, token } = await claimable();
   let claim = '';
   stripe.onCustomerCreate = async () => {
     claim = (await confirmClaim(token, user)).state;
@@ -421,4 +427,16 @@ it.fails('opens no checkout for an account that lost its login to a claim meanwh
   const checkout = createCheckout(own, 'developer');
   await expect(checkout).rejects.toThrow();
   expect(claim).toBe('claimed');
+});
+
+it('opens no checkout when the claim came between the sign-in check and the checkout', async () => {
+  const { own, user, token } = await claimable();
+  expect((await confirmClaim(token, user)).state).toBe('claimed');
+  await expect(createCheckout(own, 'developer', user)).rejects.toMatchObject({ code: 'conflict' });
+});
+
+it('keeps the login on an account that has opened a checkout', async () => {
+  const { own, user, token } = await claimable();
+  expect(await createCheckout(own, 'developer', user)).toEqual({ url: 'https://pay.test' });
+  expect(await confirmClaim(token, user)).toEqual({ state: 'has_own', reason: 'paid' });
 });

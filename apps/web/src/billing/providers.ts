@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import Stripe from 'stripe';
 import { ApiError } from '../api/errors';
 import { getPool, withTransaction } from '../db/client';
@@ -540,14 +541,32 @@ function hasLiveSubscription(status: string | null) {
   return !!status && !['canceled', 'incomplete_expired'].includes(status);
 }
 
-export async function createCheckout(accountId: string, plan: 'developer' | 'team') {
+async function accountLogin(db: Pick<PoolClient, 'query'>, accountId: string) {
+  const { rows } = await db.query<{ login: string | null }>(
+    'SELECT external_clerk_user_id AS login FROM accounts WHERE id = $1',
+    [accountId],
+  );
+  return rows[0]?.login ?? null;
+}
+
+/** login is the signed-in user the account belongs to; without it, the account's login now. */
+export async function createCheckout(
+  accountId: string,
+  plan: 'developer' | 'team',
+  login?: string | null,
+) {
   if (!checkoutConfigured()) throw new ApiError('conflict', 'Paid checkout is not configured.');
+  login ??= await accountLogin(getPool(), accountId);
   const client = stripe();
   await validatePrices(client);
   const customer = await customerForAccount(accountId, client);
   const idempotencyKey = `checkout/v4/${accountId}/${plan}/${randomUUID()}`;
   const reserved = await withTransaction(async (db) => {
     const billing = await lockBillingAccount(db, accountId);
+    // A partner claim can take the login off an account that has no Stripe data yet. Once this
+    // transaction stores the reservation, claims refuse the account, so this check is the last.
+    if (login && (await accountLogin(db, accountId)) !== login)
+      throw new ApiError('conflict', 'Your login now opens another account. Reload this page.');
     const checkout = await db.query<{
       checkout_idempotency_key: string | null;
       checkout_session_id: string | null;
@@ -667,7 +686,7 @@ export async function createCheckout(accountId: string, plan: 'developer' | 'tea
         [accountId, reserved.idempotencyKey],
       );
     });
-    return createCheckout(accountId, plan);
+    return createCheckout(accountId, plan, login);
   }
   const price =
     plan === 'developer'
@@ -740,7 +759,7 @@ export async function createCheckout(accountId: string, plan: 'developer' | 'tea
           new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)),
         ],
       );
-      if (renewed.rowCount) return createCheckout(accountId, plan);
+      if (renewed.rowCount) return createCheckout(accountId, plan, login);
       throw new ApiError('conflict', 'Checkout changed during recovery. Please retry.');
     }
     throw error;
