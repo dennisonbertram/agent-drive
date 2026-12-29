@@ -100,10 +100,12 @@ export class Spool {
     for (const name of names) {
       const stale =
         name.endsWith('.tmp') ||
+        name.startsWith('drain.lock.') ||
         (name.endsWith('.adrv') && !sidecars.has(name.replace(/adrv$/u, 'json')));
       if (!stale) continue;
       const info = await stat(join(dir, name)).catch(() => undefined);
-      if (info && now - info.mtimeMs > HOUR) await rm(join(dir, name), { force: true });
+      if (info && now - info.mtimeMs > HOUR)
+        await rm(join(dir, name), { recursive: true, force: true });
     }
     return new Spool(dir, {
       capBytes: options.capBytes ?? SPOOL_CAP,
@@ -191,14 +193,18 @@ async function lockIsStale(lock: string) {
 async function takeLock(dir: string) {
   const lock = join(dir, 'drain.lock');
   const token = randomUUID();
+  const own = `${lock}.${token}.tmp`;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      await mkdir(lock, { mode: 0o700 });
+      // Rename a complete directory into place: a lock that exists without its owner could be
+      // moved aside by a rival mid-creation and then block every drainer until it ages out.
+      await mkdir(own, { mode: 0o700 });
       await writeFile(
-        join(lock, 'owner'),
+        join(own, 'owner'),
         JSON.stringify({ pid: process.pid, startedAt: Date.now(), token }),
         { mode: 0o600 },
       );
+      await rename(own, lock);
       const refresh = setInterval(() => {
         const now = new Date();
         void utimes(lock, now, now).catch(() => undefined);
@@ -207,11 +213,18 @@ async function takeLock(dir: string) {
       // Release only a lock that still carries our token.
       return async () => {
         clearInterval(refresh);
-        if ((await readOwner(lock))?.token === token)
-          await rm(lock, { recursive: true, force: true });
+        if ((await readOwner(lock))?.token !== token) return;
+        const released = await rename(lock, own).then(
+          () => own,
+          () => lock,
+        );
+        await rm(released, { recursive: true, force: true });
       };
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      await rm(own, { recursive: true, force: true });
+      // POSIX reports an existing lock as ENOTEMPTY or EEXIST, Windows as EPERM or EACCES.
+      const { code } = error as NodeJS.ErrnoException;
+      if (!['ENOTEMPTY', 'EEXIST', 'EPERM', 'EACCES'].includes(code ?? '')) throw error;
       if (!(await lockIsStale(lock))) return undefined;
       // Only one contender can rename the stale directory away; re-check what we moved.
       const moved = `${lock}.stale.${randomUUID()}`;
