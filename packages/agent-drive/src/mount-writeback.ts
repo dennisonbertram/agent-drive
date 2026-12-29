@@ -1710,6 +1710,20 @@ export async function createMountWriteback(
             // The session was never registered, so nothing else owns this
             // descriptor: close it on every recovery error path.
             await data?.close().catch(() => undefined);
+            // Cleanup deletes the staged copy, then the record. A crash in
+            // between leaves a record of saved or discarded bytes: finish it.
+            if (
+              !data &&
+              errno(error) === 'ENOENT' &&
+              (record.detached === true ||
+                (record.state === 'clean' &&
+                  record.generation === record.committedGeneration &&
+                  record.pendingMutation === undefined))
+            ) {
+              await unlinkJournalRecord(scopePath, scopeId, id).catch(() => undefined);
+              await releasePathLock(lock);
+              continue;
+            }
             await releasePathLock(lock);
             results.push({
               path: record.path,
