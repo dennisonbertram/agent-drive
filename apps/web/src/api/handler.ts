@@ -2851,6 +2851,8 @@ async function commitUploadIntent(
           : '';
       if (status === 412 || name === 'PreconditionFailed')
         throw new ApiError('conflict', 'The staged ciphertext changed before commit.');
+      // The reply may have been lost after storage made the copy, so clean it up as well.
+      copied = true;
       throw error;
     }
     copied = true;
@@ -3735,8 +3737,9 @@ async function derivedVersion(request: Request, auth: Auth, driveId: string, res
     // The destination key ends in a fresh random version id, so the copy can run unlocked.
     const versionId = randomUUID();
     const objectKey = `objects/${auth.accountId}/${driveId}/${versionId}`;
-    await copyObject(prepared.sourceObjectKey, objectKey);
+    // Set first: a copy whose reply was lost must be cleaned up too.
     copiedKey = objectKey;
+    await copyObject(prepared.sourceObjectKey, objectKey);
     const result = await withTransaction(async (client) => {
       // Pin the version the bytes were copied from, so the row matches the object even if a
       // concurrent write moved the file's current version in between.
