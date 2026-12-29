@@ -394,3 +394,39 @@ describe('Instabox live workspace transport', () => {
     expect(existsSync(own)).toBe(false);
   });
 });
+
+describe('Instabox session whose SSH process dies', () => {
+  it('fails the write instead of crashing the process with an unhandled EPIPE', async () => {
+    const fake = fakeInstabox();
+    const transport = createInstaboxLiveWorkspaceTransport({
+      sandboxId: 'm_synthetic',
+      root: '/work/project',
+      spawnProcess: fake.spawnFake,
+    });
+    const uncaught: unknown[] = [];
+    const onUncaught = (error: unknown) => void uncaught.push(error);
+    const existing = process.listeners('uncaughtException');
+    process.removeAllListeners('uncaughtException');
+    process.on('uncaughtException', onUncaught);
+    try {
+      await transport.ensureReady!();
+      const session = fake.children.at(-1)!;
+      session.stdin._write = (_chunk, _encoding, callback) =>
+        callback(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+      await expect(
+        transport.request({ id: 1, op: 'write', handleId: 'h', offset: 0, data: 'AAAA' }),
+      ).rejects.toThrow('EPIPE');
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(uncaught).toEqual([]);
+      // The next request opens a new session.
+      await expect(transport.request({ id: 2, op: 'list', path: '/' })).resolves.toMatchObject({
+        id: 2,
+        ok: true,
+      });
+    } finally {
+      process.off('uncaughtException', onUncaught);
+      for (const listener of existing) process.on('uncaughtException', listener);
+      await transport.close();
+    }
+  });
+});
