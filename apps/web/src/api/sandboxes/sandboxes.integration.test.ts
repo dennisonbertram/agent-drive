@@ -912,6 +912,34 @@ describe('ending access', () => {
     expect((await row(kept.id))!.status).toBe('starting');
   });
 
+  it('starts nothing for a key that was revoked while the request was running', async () => {
+    const owner = await fixture();
+    const { rows } = await pool.query<{ id: string }>(
+      'SELECT id FROM api_keys WHERE token_hash = $1',
+      [hash(owner.key)],
+    );
+    // The key is authenticated by now; encrypting the drive key is the last step before the insert.
+    const cipher = new InMemorySandboxCipher();
+    runtime.cipher = {
+      encrypt: async (...args: Parameters<typeof cipher.encrypt>) => {
+        await expectStatus(await consoleApi(owner.userId, 'DELETE', `keys/${rows[0]!.id}`), 200);
+        return cipher.encrypt(...args);
+      },
+    };
+    const response = await api(owner.key, 'POST', 'sandboxes', {
+      name: 'too-late',
+      driveId: owner.driveId,
+      keyMode: 'unattended_bundle',
+      unattendedDriveKey: driveSecret,
+    });
+    expect(response.status).toBe(401);
+    expect(fly.machines.size).toBe(0);
+    const left = await pool.query('SELECT 1 FROM sandboxes WHERE account_id = $1', [
+      owner.accountId,
+    ]);
+    expect(left.rowCount).toBe(0);
+  });
+
   it('will not delete unsaved files unless forced, and keeps the drive (TEST-011)', async () => {
     const owner = await fixture();
     const { id } = await create(owner, 'unsaved');
