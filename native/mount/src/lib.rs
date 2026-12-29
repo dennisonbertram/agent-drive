@@ -3880,6 +3880,13 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             reply.error(Errno::ENOTDIR);
             return;
         }
+        if offset == 0 {
+            // `rewinddir` must show the directory's current entries, so the
+            // handle starts its listing over instead of repeating its page.
+            if let Some(handle) = self.state.write().unwrap().directory_handles.get_mut(&fh.0) {
+                handle.started = false;
+            }
+        }
         let child_offset = offset.saturating_sub(2) as usize;
         let listing = match self.load_directory_page(fh, child_offset) {
             Ok(listing) => listing,
