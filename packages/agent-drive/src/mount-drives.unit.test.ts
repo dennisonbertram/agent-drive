@@ -528,6 +528,43 @@ describe('createDriveRouter', () => {
     expect(log).toEqual(['open', 'closing', 'closed', 'open']);
   });
 
+  it('closes a hidden drive even when an open finished after it was first hidden', async () => {
+    let drives: MountDrive[] = [{ id: A, name: 'A' }];
+    let clock = 0;
+    let finishOpen = () => {};
+    const closed: string[] = [];
+    const router = createDriveRouter({
+      loadDrives: async () => drives,
+      openBridge: async (driveId) => ({
+        request: async (input) => {
+          await new Promise<void>((resolveOpen) => (finishOpen = resolveOpen));
+          return { id: (input as { id: number }).id, ok: true, handleId: 'h1' };
+        },
+        close: async () => void closed.push(driveId),
+      }),
+      capabilities,
+      now: () => clock,
+    });
+    const show = async (next: MountDrive[]) => {
+      drives = next;
+      clock += 60_000;
+      await router.drives();
+      await new Promise((resolveTick) => setImmediate(resolveTick));
+    };
+    router.activate();
+    await show(drives);
+    const opening = router.request({ id: 1, op: 'openWrite', path: `/${A}/a.txt` });
+    await new Promise((resolveTick) => setImmediate(resolveTick));
+    await show([]);
+    finishOpen();
+    await opening;
+    expect(closed).toEqual([A]);
+    await show([{ id: A, name: 'A' }]);
+    await show([]);
+    // The handle of the first bridge must not keep the second one, with its key, open forever.
+    expect(closed).toEqual([A, A]);
+  });
+
   it('keeps the last drive list when a refresh fails', async () => {
     let fail = false;
     let clock = 0;
