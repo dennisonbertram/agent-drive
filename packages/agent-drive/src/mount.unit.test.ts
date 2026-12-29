@@ -4984,3 +4984,45 @@ process.stdin.on('data', (chunk) => {
     }
   });
 });
+
+describe('Linux mount helper that dies with a reply in flight', () => {
+  it('ends the mount with an error and closes the bridge', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agent-drive-mount-epipe-'));
+    const helper = join(root, 'helper');
+    // Asks for one large reply, then stops reading and exits while it is being written.
+    await writeFile(
+      helper,
+      '#!/bin/sh\nprintf \'{"id":1,"op":"list","path":"/"}\\n\'\nexec 0<&-\nsleep 0.3\nexit 3\n',
+      { mode: 0o755 },
+    );
+    const uncaught: unknown[] = [];
+    const onUncaught = (error: unknown) => void uncaught.push(error);
+    const existing = process.listeners('uncaughtException');
+    process.removeAllListeners('uncaughtException');
+    process.on('uncaughtException', onUncaught);
+    let closed = false;
+    try {
+      await expect(
+        runLinuxMountBridge(
+          join(root, 'mountpoint'),
+          () => ({
+            request: async () => {
+              await new Promise((resolve) => setTimeout(resolve, 50));
+              return { id: 1, ok: true, data: 'x'.repeat(500_000) } as never;
+            },
+            close: async () => {
+              closed = true;
+            },
+          }),
+          { helperPath: helper },
+        ),
+      ).rejects.toThrow();
+      expect(uncaught).toEqual([]);
+      expect(closed).toBe(true);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+      for (const listener of existing) process.on('uncaughtException', listener);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
