@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import {
   mkdir,
   mkdtemp,
@@ -463,5 +464,31 @@ describe('a saved trace whose ciphertext is damaged or unreadable', () => {
     let uploads = 0;
     await drainer(spool, async () => void uploads++).finish(Date.now() + 500);
     expect(uploads).toBe(1);
+  });
+});
+
+describe('the drain lock', () => {
+  it('never exists without its owner, which would block uploads for ten minutes', async () => {
+    // A rival that finds the lock half made can move it aside; the owner file is then never
+    // written and the moved-back directory blocks every drainer until it is ten minutes old.
+    const spool = await Spool.open(await tempDir());
+    await spool.add('1', bytes, meta('/p'));
+    const lock = join(spool.dir, 'drain.lock');
+    const now = Date.now.bind(Date);
+    let halfMade = 0;
+    // takeLock reads the clock for the owner record, so this looks at the disk at that moment.
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => {
+      if (existsSync(lock) && !existsSync(join(lock, 'owner'))) halfMade++;
+      return now();
+    });
+    let uploads = 0;
+    try {
+      await drainer(spool, async () => void uploads++).finish(now() + 1000);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(uploads).toBe(1);
+    expect(halfMade).toBe(0);
+    expect(await names(spool.dir)).toEqual(['invalid']);
   });
 });
