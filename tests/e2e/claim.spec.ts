@@ -20,6 +20,10 @@ const authSecret = () => {
 const database = new Pool({ connectionString: process.env.DATABASE_URL });
 const accountIds: string[] = [];
 
+// Keep this file in one worker: with fullyParallel a worker can run afterAll, close the shared pool,
+// then be given another test from this file.
+test.describe.configure({ mode: 'default' });
+
 test.afterAll(async () => {
   await database.query('DELETE FROM audit_events WHERE account_id = ANY($1::uuid[])', [accountIds]);
   await database.query('DELETE FROM accounts WHERE id = ANY($1::uuid[])', [accountIds]);
