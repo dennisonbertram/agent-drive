@@ -1,4 +1,5 @@
 import {
+  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -515,5 +516,26 @@ describe('safeRelativeDestination Windows path matrix', () => {
         resolve: () => 'D:\\other\\a.txt',
       }),
     ).toThrow(/escap|Refusing/iu);
+  });
+});
+
+describe('pull onto a filesystem that treats two remote names as one', () => {
+  it('keeps the first file and reports the second as failed', async () => {
+    const root = await tempDir();
+    try {
+      const { client } = fakeClient(async () => pageOf(['/a.txt', '/m.txt', '/A.txt']), {
+        getStreamBytes: (path) => new TextEncoder().encode(path),
+        onGetStream: async (path) => {
+          // A second name for the inode written as a.txt, as a case-insensitive disk shows it.
+          if (path === '/m.txt')
+            await link(join(root, 'a.txt'), join(root, 'A.txt')).catch(() => undefined);
+        },
+      });
+      const result = await pullDirectory(client, 'drive', '/', root, { overwrite: true });
+      expect(result).toMatchObject({ downloaded: 2, failed: 1, errors: [{ path: '/A.txt' }] });
+      expect(await readFile(join(root, 'A.txt'), 'utf8')).toBe('/a.txt');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
