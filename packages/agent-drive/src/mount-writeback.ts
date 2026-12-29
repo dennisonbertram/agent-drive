@@ -754,7 +754,14 @@ function serialized<T>(session: ActiveSession, operation: () => Promise<T>): Pro
   session.queue = new Promise<void>((resolveQueue) => {
     release = resolveQueue;
   });
-  return previous.then(operation).finally(release);
+  return previous
+    .then(() => {
+      // The handle may have closed while this operation waited. Running it now
+      // would write a journal record whose staged copy and path lock are gone.
+      if (session.closed) throw new MountWritebackError('EBADF', 'The write handle is closed.');
+      return operation();
+    })
+    .finally(release);
 }
 
 function attachRecovery(error: unknown, record: JournalRecord, dataPath: string): Error {
@@ -1833,7 +1840,9 @@ export async function createMountWriteback(
             return await releaseSession(session, false);
           });
           if (result.recoveryPath) failures.push(result.recoveryPath);
-        } catch {
+        } catch (error) {
+          // A close that was already running finished this session.
+          if (error instanceof MountWritebackError && error.code === 'EBADF') continue;
           failures.push(session.dataPath);
         }
       }
