@@ -201,6 +201,8 @@ export function createDriveRouter(options: {
   const refreshMs = options.refreshMs ?? 30_000;
   const now = options.now ?? Date.now;
   const bridges = new Map<string, Promise<DriveBridge>>();
+  /** Bridges of hidden drives that are still closing; a drive reopens only after its old one. */
+  const closing = new Map<string, Promise<void>>();
   const driveCapabilities = new Map<string, Promise<MountCapabilities>>();
   /** Router trash page tokens: opaque to the helper, never a drive's own cursor. */
   const trashPages = new Map<string, { driveIds: string[]; index: number; cursor?: string }>();
@@ -217,9 +219,12 @@ export function createDriveRouter(options: {
   const capabilitiesFor = (driveId: string) => {
     let capabilities = driveCapabilities.get(driveId);
     if (!capabilities) {
-      capabilities = options.driveCapabilities?.(driveId) ?? Promise.resolve(options.capabilities);
-      driveCapabilities.set(driveId, capabilities);
-      capabilities.catch(() => driveCapabilities.delete(driveId));
+      const probed = options.driveCapabilities?.(driveId) ?? Promise.resolve(options.capabilities);
+      capabilities = probed;
+      driveCapabilities.set(driveId, probed);
+      probed.catch(() => {
+        if (driveCapabilities.get(driveId) === probed) driveCapabilities.delete(driveId);
+      });
     }
     return capabilities;
   };
@@ -227,11 +232,14 @@ export function createDriveRouter(options: {
   const bridgeFor = (driveId: string) => {
     let bridge = bridges.get(driveId);
     if (!bridge) {
-      bridge = capabilitiesFor(driveId).then((capabilities) =>
-        options.openBridge(driveId, capabilities),
-      );
-      bridges.set(driveId, bridge);
-      bridge.catch(() => bridges.delete(driveId));
+      const opening = (closing.get(driveId) ?? Promise.resolve())
+        .then(() => capabilitiesFor(driveId))
+        .then((capabilities) => options.openBridge(driveId, capabilities));
+      bridge = opening;
+      bridges.set(driveId, opening);
+      opening.catch(() => {
+        if (bridges.get(driveId) === opening) bridges.delete(driveId);
+      });
     }
     return bridge;
   };
@@ -244,10 +252,16 @@ export function createDriveRouter(options: {
       bridges.delete(driveId);
       handles.delete(driveId);
       driveCapabilities.delete(driveId);
-      void bridge
+      const closed = bridge
         .then((opened) => opened.close())
         .catch(() => undefined)
-        .finally(() => options.onDropped?.(driveId));
+        .then(async () => {
+          // A load in progress may be about to show the drive again, with its key just read.
+          await loading?.catch(() => undefined);
+          if (closing.get(driveId) === closed) closing.delete(driveId);
+          if (!drives.some((drive) => drive.id === driveId)) options.onDropped?.(driveId);
+        });
+      closing.set(driveId, closed);
     }
   };
 
