@@ -5,6 +5,7 @@ import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
+import { processStripeWebhook } from '../billing/providers';
 import { handleConsoleApiRequest } from './handler';
 import { handleOAuthRequest } from './device';
 import { recordTransfer } from '../billing/ledger';
@@ -17,6 +18,42 @@ const pool = new Pool({
     process.env.DATABASE_URL ??
     'postgresql://agent_drive:agent_drive_local_only@localhost:5432/agent_drive',
 });
+const stripeMocks = vi.hoisted(() => ({ retrieve: vi.fn() }));
+vi.mock('stripe', () => ({
+  default: class StripeMock {
+    static errors = {};
+    webhooks = { constructEvent: (body: string) => JSON.parse(body) };
+    prices = {
+      retrieve: async (id: string) => ({
+        id,
+        active: true,
+        livemode: false,
+        currency: 'usd',
+        unit_amount: id === 'price_usage_fz' ? 1 : id === 'price_team_fz' ? 20000 : 2000,
+        billing_scheme: 'per_unit',
+        transform_quantity: null,
+        tiers_mode: null,
+        recurring:
+          id === 'price_usage_fz'
+            ? { interval: 'month', interval_count: 1, usage_type: 'metered', meter: 'mtr_fz' }
+            : { interval: 'month', interval_count: 1, usage_type: 'licensed' },
+      }),
+    };
+    billing = {
+      meters: {
+        retrieve: async () => ({
+          event_name: 'agent_drive_usage',
+          livemode: false,
+          default_aggregation: { formula: 'sum' },
+          customer_mapping: { type: 'by_id', event_payload_key: 'stripe_customer_id' },
+          value_settings: { event_payload_key: 'value' },
+          status: 'active',
+        }),
+      },
+    };
+    subscriptions = { retrieve: stripeMocks.retrieve };
+  },
+}));
 const origin = 'http://localhost:3100';
 process.env.AGENT_DRIVE_PUBLIC_URL = origin;
 
@@ -382,5 +419,116 @@ describe('device approve never grants other accounts drives or unlisted scopes (
       }
     }
     expect(approved).toBeGreaterThan(3);
+  });
+});
+
+describe('stripe webhooks converge under duplicate, reordered and concurrent delivery (seeded)', () => {
+  const accountId = randomUUID();
+  const customer = `cus_${randomUUID().replaceAll('-', '')}`;
+  beforeAll(async () => {
+    for (const [k, v] of Object.entries({
+      STRIPE_SECRET_KEY: 'sk_test_fz',
+      STRIPE_WEBHOOK_SECRET: 'whsec_fz',
+      STRIPE_DEVELOPER_PRICE_ID: 'price_developer_fz',
+      STRIPE_TEAM_PRICE_ID: 'price_team_fz',
+      STRIPE_USAGE_PRICE_ID: 'price_usage_fz',
+      STRIPE_METER_EVENT_NAME: 'agent_drive_usage',
+      AGENT_DRIVE_PUBLIC_URL: 'https://billing.example.test',
+    }))
+      vi.stubEnv(k, v);
+    await migrate(drizzle(pool), { migrationsFolder: resolve(process.cwd(), 'apps/web/drizzle') });
+    await pool.query('INSERT INTO accounts (id,name) VALUES ($1,$2)', [
+      accountId,
+      `fz-wh-${accountId}`,
+    ]);
+  });
+  afterAll(async () => {
+    await pool.query('DELETE FROM stripe_events WHERE id LIKE $1', [`evt_fz_${accountId}%`]);
+    await pool.query('DELETE FROM accounts WHERE id=$1', [accountId]);
+  });
+  it('final plan equals Stripe truth, every event is recorded once, no stale downgrade', async () => {
+    for (let seed = 1; seed <= 20; seed++) {
+      const r = prng(seed);
+      await pool.query('DELETE FROM billing_accounts WHERE account_id=$1', [accountId]);
+      await pool.query(
+        'INSERT INTO billing_accounts (account_id, stripe_customer_id) VALUES ($1,$2)',
+        [accountId, customer],
+      );
+      const sub = `sub_fz_${seed}`;
+      const states = [
+        { status: 'active', price: 'price_developer_fz' },
+        { status: 'active', price: 'price_team_fz' },
+        { status: 'canceled', price: 'price_developer_fz' },
+        { status: 'past_due', price: 'price_developer_fz' },
+      ];
+      const n = 3 + Math.floor(r() * 5);
+      const events = Array.from({ length: n }, (_, i) => ({
+        id: `evt_fz_${accountId}_${seed}_${i}`,
+        created: 1_900_000_000 + Math.floor(r() * 4),
+        i,
+      }));
+      const truth = pick(r, states);
+      stripeMocks.retrieve.mockImplementation(async () => ({
+        id: sub,
+        customer,
+        metadata: { accountId },
+        status: truth.status,
+        items: {
+          data: [
+            { id: 'si_a', price: { id: truth.price }, quantity: 1 },
+            { id: 'si_b', price: { id: 'price_usage_fz' }, quantity: 1 },
+          ],
+        },
+      }));
+      const body = (e: (typeof events)[number]) =>
+        JSON.stringify({
+          id: e.id,
+          created: e.created,
+          livemode: false,
+          type: 'customer.subscription.updated',
+          data: { object: { id: sub, customer, status: truth.status } },
+        });
+      const queue = [...events, ...events.filter(() => r() < 0.5)].sort(() => r() - 0.5);
+      const errors: string[] = [];
+      while (queue.length) {
+        const batch = queue.splice(0, 1 + Math.floor(r() * 3));
+        const out = await Promise.allSettled(
+          batch.map((e) => processStripeWebhook(body(e), 'sig')),
+        );
+        out.forEach((o, k) => {
+          if (o.status === 'rejected') {
+            const msg = String((o.reason as Error).message);
+            errors.push(msg);
+            if (!/concurrently|already has a different/u.test(msg))
+              throw new Error(`seed=${seed} unexpected: ${msg}`);
+            queue.push(batch[k]!); // Stripe retries a failed delivery
+          }
+        });
+        if (errors.length > 200) throw new Error(`seed=${seed} livelock ${errors.slice(-2)}`);
+      }
+      const acc = (
+        await pool.query(
+          'SELECT plan, subscription_status, stripe_subscription_id FROM billing_accounts WHERE account_id=$1',
+          [accountId],
+        )
+      ).rows[0];
+      const wantPlan =
+        truth.status === 'canceled'
+          ? 'free'
+          : truth.status === 'active'
+            ? truth.price === 'price_team_fz'
+              ? 'team'
+              : 'developer'
+            : 'free';
+      const rec = (
+        await pool.query('SELECT count(*)::int n FROM stripe_events WHERE id LIKE $1', [
+          `evt_fz_${accountId}_${seed}_%`,
+        ])
+      ).rows[0].n;
+      expect(rec, `seed=${seed}`).toBe(events.length);
+      if (truth.status !== 'past_due')
+        expect(acc.plan, `seed=${seed} truth=${JSON.stringify(truth)}`).toBe(wantPlan);
+      else expect(['free', 'developer'], `seed=${seed}`).toContain(acc.plan);
+    }
   });
 });
