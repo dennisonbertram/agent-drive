@@ -299,8 +299,9 @@ export function parseShareUrl(input: string, fallbackApiUrl = DEFAULT_API_URL): 
   return { origin, shareId, fileKey };
 }
 
-async function* streamChunks(stream: ReadableStream<Uint8Array>): AsyncIterable<Uint8Array> {
-  const reader = stream.getReader();
+async function* streamChunks(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): AsyncIterable<Uint8Array> {
   let exhausted = false;
   try {
     for (;;) {
@@ -944,7 +945,9 @@ async function fetchPublicShare(
     await cipherResponse.body?.cancel().catch(() => undefined);
     throw new Error(`Could not download shared ciphertext (${cipherResponse.status}).`);
   }
-  const cipherBody = cipherResponse.body;
+  // Lock the body now: fetch cancels an unlocked body once its Response is garbage collected,
+  // and a file download prepares its staging directory before the first read.
+  const cipherBody = cipherResponse.body.getReader();
   const plaintext = decryptWithFileKeyStream(
     streamChunks(cipherBody),
     parsed.fileKey,
