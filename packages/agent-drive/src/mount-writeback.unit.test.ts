@@ -2236,4 +2236,34 @@ describe('mount writeback journal protocol', () => {
     expect((await readdir(persisted.scopePath)).filter((name) => name !== '.locks')).toEqual([]);
     await journal.close();
   });
+
+  it.each([
+    ['a size that does not match the staged copy', { size: 2, generation: 1 }],
+    ['no edits despite its unsaved state', { size: 5, generation: 0 }],
+  ])('keeps the staged copy when a damaged journal claims %s', async (_name, fields) => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const persisted = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'base-version',
+        versionId: 'base-version',
+        state: 'dirty',
+        committedGeneration: 0,
+        ...fields,
+      },
+      'local',
+    );
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    expect(await journal.recover()).toMatchObject([{ state: 'pending' }]);
+    expect(fake.uploads).toHaveLength(0);
+    expect(await readFile(persisted.recoveryPath, 'utf8')).toBe('local');
+    await journal.close();
+  });
 });
