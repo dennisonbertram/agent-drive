@@ -236,6 +236,13 @@ export async function pullDirectory(
   let skipped = 0;
   let failed = 0;
   const errors: Array<{ path: string; message: string }> = [];
+  // The files this pull wrote, by inode, so a second remote name that the local filesystem
+  // treats as the same name (case, Unicode form) fails instead of replacing the first.
+  const written = new Map<string, string>();
+  const identityOf = async (path: string) => {
+    const info = await lstat(path, { bigint: true }).catch(() => undefined);
+    return info && info.ino !== 0n ? `${info.dev}:${info.ino}` : undefined;
+  };
   for (const item of planned) {
     options.signal?.throwIfAborted();
     try {
@@ -244,12 +251,20 @@ export async function pullDirectory(
       // not gain even an empty directory through the planted path.
       await assertConfinedRoot(transferRootGuard);
       await mkdir(dirname(item.local), { recursive: true });
+      const existing = await identityOf(item.local);
+      const other = existing === undefined ? undefined : written.get(existing);
+      if (other !== undefined)
+        throw new Error(
+          `This filesystem cannot hold both ${other} and ${item.remote}: their names are the same here. Kept ${other}.`,
+        );
       await getFile(client, driveId, item.remote, item.local, {
         overwrite: options.overwrite === true,
         confineRoot: transferRootGuard,
         ...(options.signal ? { signal: options.signal } : {}),
       });
       downloaded += 1;
+      const published = await identityOf(item.local);
+      if (published !== undefined) written.set(published, item.remote);
     } catch (error) {
       if (options.signal?.aborted) throw error;
       const code = (error as NodeJS.ErrnoException)?.code;

@@ -1989,6 +1989,9 @@ export async function runLinuxMountBridge(
     child = runningChild;
     if (!runningChild.stdin || !runningChild.stdout || !runningChild.stderr)
       throw new Error('Mount helper pipes are unavailable.');
+    // A helper that dies during a reply makes the pipe emit EPIPE. Without a listener that would
+    // end the process before the cleanup below; `send` already reports the failed write.
+    runningChild.stdin.on('error', () => undefined);
     // Forward native-helper diagnostics (including staged recovery paths
     // printed to stderr) to the parent process instead of draining them.
     runningChild.stderr.on('data', (chunk: Buffer) => {

@@ -38,7 +38,7 @@ type IgnoreRules = { files: Set<string>; directories: Set<string> };
 type ScannedFile = { path: string; relativePath: string; info: Stats };
 
 function within(root: string, path: string) {
-  return path === root || path.startsWith(root + sep);
+  return path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
 }
 
 // Canonical path; a missing tail is appended to the realpath of the nearest existing parent.
@@ -190,7 +190,11 @@ async function* streamFileInside(
     a.size === expected.size &&
     a.mtimeMs === expected.mtimeMs &&
     a.ctimeMs === expected.ctimeMs;
-  const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  // O_NONBLOCK: a FIFO that replaced the file after the scan is refused below instead of hanging.
+  const handle = await open(
+    path,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+  );
   const hash = createHash('sha256');
   try {
     if (!same(await handle.stat()) || !within(root, await realpath(dirname(path)))) throw changed();
@@ -392,9 +396,15 @@ export async function backupDirectory(
 
     // Save the manifest at most once every MANIFEST_SAVE_MS while uploading.
     let lastSave = 0;
-    const saveSoon = () => {
-      if (pendingSave || Date.now() - lastSave < MANIFEST_SAVE_MS) return;
-      pendingSave = saveManifest(manifestPath, loaded)
+    let queuedSave: Promise<void> | undefined;
+    const saveNow = () => {
+      // Callers that arrive while a save runs share the next one, which includes their change.
+      if (queuedSave) return queuedSave;
+      const save = (pendingSave ?? Promise.resolve())
+        .then(() => {
+          queuedSave = undefined;
+          return saveManifest(manifestPath, loaded);
+        })
         .then(undefined, (error: unknown) => {
           options.log?.(
             `failed to save the backup manifest: ${
@@ -404,8 +414,14 @@ export async function backupDirectory(
         })
         .finally(() => {
           lastSave = Date.now();
-          pendingSave = undefined;
+          if (pendingSave === save) pendingSave = undefined;
         });
+      queuedSave = pendingSave = save;
+      return save;
+    };
+    const saveSoon = () => {
+      if (pendingSave || Date.now() - lastSave < MANIFEST_SAVE_MS) return;
+      void saveNow();
     };
 
     // A key that does not belong to the drive fails every upload: stop the run and surface it.
@@ -430,6 +446,12 @@ export async function backupDirectory(
         if (!upload) {
           result.wouldUpload.push(remote);
           return;
+        }
+        if (previousHash !== undefined) {
+          // An upload can commit even when it reports an error or this process dies. Forget the
+          // old hash first, on disk too, so returning to the old content is never "unchanged".
+          delete loaded.files[file.relativePath];
+          await saveNow();
         }
         let uploadedHash: string | undefined;
         await putStreamAfterPriming(
