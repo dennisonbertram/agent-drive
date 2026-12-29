@@ -275,7 +275,7 @@ it.fails(
   },
 );
 
-it.fails('refreshes the other accounts when one disappears during the run', async () => {
+it('refreshes the other accounts when one disappears during the run', async () => {
   const [gone, other] = [await account('free'), await account('free')].sort() as [string, string];
   const claim = await pool.connect();
   try {
@@ -293,6 +293,24 @@ it.fails('refreshes the other accounts when one disappears during the run', asyn
     await run;
   } finally {
     claim.release();
+  }
+  const refreshed = await pool.query('SELECT 1 FROM billing_periods WHERE account_id = $1', [
+    other,
+  ]);
+  expect(refreshed.rowCount).toBe(1);
+});
+
+it('reports an account that cannot be refreshed after it refreshed the others', async () => {
+  const [broken, other] = [await account('free'), await account('free')].sort() as [string, string];
+  await billingSummary(broken);
+  await pool.query(
+    `UPDATE billing_periods SET rates = '{"drive":"not a number"}' WHERE account_id = $1`,
+    [broken],
+  );
+  try {
+    await expect(refreshPeriods()).rejects.toThrow('1 accounts could not be refreshed.');
+  } finally {
+    await pool.query('DELETE FROM accounts WHERE id = $1', [broken]);
   }
   const refreshed = await pool.query('SELECT 1 FROM billing_periods WHERE account_id = $1', [
     other,

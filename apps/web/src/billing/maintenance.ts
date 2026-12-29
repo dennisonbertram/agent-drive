@@ -7,6 +7,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { billingSummary, recordTransfer } from './ledger';
 import { parseS3Transfer } from './s3-log';
+import { ApiError } from '../api/errors';
 import { getPool } from '../db/client';
 import {
   emailConfigured,
@@ -680,6 +681,7 @@ async function ingestLogObject(
 }
 
 export async function refreshPeriods() {
+  const failures: unknown[] = [];
   let cursor: string | null = null;
   do {
     const result: { rows: Array<{ id: string }> } = await getPool().query<{ id: string }>(
@@ -687,16 +689,25 @@ export async function refreshPeriods() {
       [cursor],
     );
     for (const row of result.rows) {
-      await billingSummary(row.id);
-      const prior = await getPool().query<{ period_start: Date }>(
-        `SELECT period_start FROM billing_periods WHERE account_id=$1 AND period_start >= date_trunc('month',now()) - interval '1 month' AND period_start < date_trunc('month',now()) ORDER BY period_start`,
-        [row.id],
-      );
-      for (const period of prior.rows) await billingSummary(row.id, period.period_start);
+      try {
+        await billingSummary(row.id);
+        const prior = await getPool().query<{ period_start: Date }>(
+          `SELECT period_start FROM billing_periods WHERE account_id=$1 AND period_start >= date_trunc('month',now()) - interval '1 month' AND period_start < date_trunc('month',now()) ORDER BY period_start`,
+          [row.id],
+        );
+        for (const period of prior.rows) await billingSummary(row.id, period.period_start);
+      } catch (error) {
+        // Since the list was read, the account was removed or its deletion began: billingSummary
+        // answers not_found or conflict only for these. Deletion bills the account itself.
+        if (error instanceof ApiError && ['not_found', 'conflict'].includes(error.code)) continue;
+        failures.push(error);
+      }
     }
     cursor = result.rows.at(-1)?.id ?? null;
     if (result.rows.length < limit) break;
   } while (cursor);
+  if (failures.length)
+    throw new AggregateError(failures, `${failures.length} accounts could not be refreshed.`);
 }
 
 export type MaintenanceProviders = {
