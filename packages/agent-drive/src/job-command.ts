@@ -500,11 +500,9 @@ async function cleanWorkspace(workdir: string, owned: { dev: number; ino: number
       `the job workspace at ${workdir} was replaced or moved; find and remove the leftover workspace manually`,
     );
   try {
-    await rm(workdir, { recursive: true, force: true }).catch(async (error: unknown) => {
-      if (errCode(error) !== 'EACCES') throw error;
-      await makeDirectoriesWritable(workdir);
-      await rm(workdir, { recursive: true, force: true });
-    });
+    // Before rm, not after it fails: a failed rm rejects while its other deletions still run.
+    await makeDirectoriesWritable(workdir).catch(() => undefined);
+    await rm(workdir, { recursive: true, force: true });
   } catch (error) {
     throw new WorkspaceCleanupError(
       `could not remove the job workspace at ${workdir} (${errCode(error)}); remove it manually`,
