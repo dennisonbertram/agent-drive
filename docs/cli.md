@@ -549,7 +549,7 @@ receipt to retry; create and submit a new job ID for an intentional rerun.
 
 Most commands print one line of JSON on stdout (`connect --persist` prints two JSON lines: the saved definition and the running service state; `credentials status` also prints JSON). These commands print plain text instead: `login` (device flow), `check`, `get` (without `--output`), `backup`, `grant`, `account seal`, `skill install`, `credentials import`, `credentials export --recovery-file`, and `version`. `credentials export --stdout` and `credentials issue --stdout` write the bundle line to stdout with notes on stderr; `credentials confirm`, `credentials export --to 1password|clipboard|PATH`, and `credentials issue --to PATH` write notes only to stderr. `get --output -` writes raw file bytes to stdout. `mount` on macOS in a terminal prints one `Mounted <N> drives at <path>: <names>. ...` line (and `Tidied up N old Agent Drive locations.` when it removes old per-drive locations) and returns, leaving the mount running in the background; with `--foreground`, without a terminal and on Linux it runs in the foreground (macOS foreground mounts print `Mounted <N> drives at <path>: <names>.`). `mount status` prints one line, or one JSON object with `--json`, and exits 1 when not mounted. `unmount` prints one line. `offline add` and `offline remove` print one line and `offline list` prints one path per line, or one JSON object with `--json`. `jobs work` runs in the foreground with no stdout; `capture` inherits the wrapped command's streams; `mcp` speaks JSON-RPC over stdio. Notes, warnings and errors go to stderr. The CLI never prints the download URL or the wrapped file key.
 
-Exit code 0 means success. Any error prints a message to stderr and exits with code 1. API errors also print a hint where one applies (for example a conflict or a missing scope). `capture` exits with the wrapped command's exit code. Long-running commands (`mount`, `connect`, `jobs work`, and `sync`) exit with `130` on `SIGINT` and `143` on `SIGTERM`. See [Errors and limits](errors.md) for API error codes.
+Exit code 0 means success. Any error prints a message to stderr and exits with code 1. API errors also print a hint where one applies (for example a conflict or a missing scope). `capture` exits with the wrapped command's exit code. Long-running commands (`mount`, `connect`, `jobs work`, and `sync`) and downloads to a file (`get`, `pull` and `share get`, which first remove the partial file) exit with `130` on `SIGINT` and `143` on `SIGTERM`. See [Errors and limits](errors.md) for API error codes.
 
 ## Auth and identity
 
@@ -827,6 +827,6 @@ Starts the MCP server on stdio. It takes no flags. Add it to Claude Code with `c
 
 - `0`: success.
 - `1`: any failure, including API errors, conflicts, a failed `backup` file, an unusable login, or a failed `check`.
-- `130` / `143`: clean signal shutdown (`SIGINT` / `SIGTERM`) for `mount`, `connect`, `jobs work`, and `sync`.
+- `130` / `143`: clean signal shutdown (`SIGINT` / `SIGTERM`) for `mount`, `connect`, `jobs work`, `sync`, and downloads to a file (`get`, `pull`, `share get`).
 
 Errors print to stderr. See [Errors and limits](errors.md) for error codes, hints and limits.
