@@ -874,3 +874,26 @@ describe('backup after an upload whose result is unknown', () => {
     expect(remote.get('/p/a.txt')).toBe('A');
   });
 });
+
+describe('backup of the filesystem root', () => {
+  it('uploads files below /', async () => {
+    const { dir } = await fixture();
+    const target = await realpath(join(dir, 'src', 'sub'));
+    // Exclude every sibling on the way down, so the scan of / reaches only this folder.
+    const exclude: string[] = [];
+    let at = '/';
+    for (const part of target.split('/').slice(1)) {
+      for (const name of await readdir(at))
+        if (name !== part)
+          exclude.push(
+            join(at, name)
+              .slice(1)
+              .replace(/[^\w/.-]/gu, '?'),
+          );
+      at = join(at, part);
+    }
+    const { client, puts } = mock();
+    await backupDirectory(client, 'd', '/', '/p', { exclude });
+    expect(puts.map((put) => put.path)).toContain(`/p${target}/b.txt`);
+  });
+});
