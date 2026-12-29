@@ -13,7 +13,10 @@ export function tracePath(input: {
   suffix: string;
 }) {
   const model = sanitizeModel(input.model);
-  if (!input.at) return `/traces/${input.agent}/undated/${model}_${input.suffix}.json`;
+  // Years outside 0000-9999 print as "+275760-09-...", which is not a date folder.
+  const year = input.at?.getUTCFullYear();
+  if (!input.at || year === undefined || year < 0 || year > 9999)
+    return `/traces/${input.agent}/undated/${model}_${input.suffix}.json`;
   const iso = input.at.toISOString(); // 2026-11-08T12:00:01.123Z
   const date = iso.slice(0, 10);
   const time = `${iso.slice(11, 13)}${iso.slice(14, 16)}${iso.slice(17, 19)}.${iso.slice(20, 23)}Z`;
