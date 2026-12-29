@@ -1,5 +1,5 @@
-// Confirmed billing bugs that are not fixed yet. Each test states the right behavior and is marked
-// `it.fails`; when a bug is fixed its test starts to pass, vitest reports that, and `.fails` goes.
+// Billing bugs found by fuzzing. Each test states the right behavior. The ones marked `it.fails` are
+// not fixed yet; when one is fixed its test starts to pass, vitest reports that, and `.fails` goes.
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { Readable } from 'node:stream';
@@ -253,6 +253,9 @@ it('keeps the highest base price of a month in which the plan changed and then e
   expect(await billingSummary(id)).toMatchObject({ plan: 'free', totalCents: '20000' });
 });
 
+// Not fixed: billing_periods does not store when the plan changed, so a download whose log arrives
+// after the change cannot be told apart from one made after it. The fix needs a stored history of
+// plan changes for each month (time, plan and rates), and then egress priced from occurred_at.
 it.fails(
   'does not bill a Team download as Developer overage when its log arrives late',
   async () => {
@@ -274,6 +277,20 @@ it.fails(
     expect((await billingSummary(id)).overageCents).toBe('0');
   },
 );
+
+it.fails('keeps Developer download overage when its log arrives after an upgrade', async () => {
+  const id = await account('developer');
+  await billingSummary(id);
+  await pool.query("UPDATE billing_accounts SET plan = 'team' WHERE account_id = $1", [id]);
+  await billingSummary(id);
+  // 300 GiB, 200 GiB over Developer's 100, downloaded before the change and logged after it.
+  await pool.query(
+    `INSERT INTO billing_egress_events (id, account_id, object_key, bytes_sent, occurred_at)
+     VALUES ($1, $2, 'object', 300 * 1024::bigint ^ 3, date_trunc('month', now()))`,
+    [randomUUID(), id],
+  );
+  expect((await billingSummary(id)).overageCents).toBe('3000');
+});
 
 it('refreshes the other accounts when one disappears during the run', async () => {
   const [gone, other] = [await account('free'), await account('free')].sort() as [string, string];
