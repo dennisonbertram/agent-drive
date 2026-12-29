@@ -75,6 +75,7 @@ Limits and redaction:
 - The proxy holds at most 64 MiB of in-flight copies in memory. A request that would exceed that is still forwarded, but it is not captured (`not captured: memory`).
 - A request without the run secret, or with a wrong one, is refused with a 401 before it is handled and counts as `unauthorized` in the drop summary.
 - An upstream connection error returns 502 to the agent and is not captured.
+- A reply that ends early, because the agent canceled it or the connection broke, is not captured and counts as `interrupted`.
 
 **Prompts are stored.** Everything you send to the model, including any secret you paste into a prompt, is saved in the trace. It is encrypted with your drive key, but it is there. Never put secrets in paths or tags.
 

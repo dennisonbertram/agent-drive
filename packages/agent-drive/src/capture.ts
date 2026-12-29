@@ -436,7 +436,8 @@ export async function startProxy(options: ProxyOptions) {
       request.chunks = [];
       response.chunks = [];
       release();
-      if (res.headersSent) return void res.destroy();
+      // Too late for a 502, or the client is gone: 'close' reports it.
+      if (res.headersSent || res.destroyed) return void res.destroy();
       res.writeHead(502, { 'content-type': 'application/json' });
       res.end('{"error":"bad gateway"}');
       line(
@@ -460,6 +461,8 @@ export async function startProxy(options: ProxyOptions) {
       if (!res.writableFinished) {
         up.destroy();
         release();
+        drop('interrupted');
+        line(status || 499, 'not captured: interrupted');
       }
     });
     res.on('finish', () => {
