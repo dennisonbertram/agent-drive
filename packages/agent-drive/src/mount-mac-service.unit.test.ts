@@ -9,6 +9,7 @@ import {
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -256,6 +257,15 @@ describe('startMountJob', () => {
     await expect(startMountJob(fake.spec, fake.deps)).rejects.toThrow(/Another .* is running/u);
     expect(fake.verbs()).not.toContain('bootstrap');
     await writeFile(fake.paths.lock, '999999\n');
+    await expect(startMountJob(fake.spec, fake.deps)).resolves.toMatchObject({ state: 'mounted' });
+  });
+
+  it('clears a lock from before the last restart even when its PID is in use again', async () => {
+    const fake = await fakeLaunchd(mountedJob);
+    await mkdir(fake.paths.dir, { recursive: true, mode: 0o700 });
+    await writeFile(fake.paths.lock, `${process.pid}\n`);
+    const beforeRestart = new Date('2001-01-01');
+    await utimes(fake.paths.lock, beforeRestart, beforeRestart);
     await expect(startMountJob(fake.spec, fake.deps)).resolves.toMatchObject({ state: 'mounted' });
   });
 
