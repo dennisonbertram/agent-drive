@@ -1,5 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { AgentDriveApiError, type PutOptions } from './client.js';
 import { configPath } from './config.js';
@@ -120,8 +130,15 @@ export class Spool {
     if ((await this.usedBytes()) + ciphertext.byteLength > this.options.capBytes)
       throw new SpoolFullError();
     const adrv = join(this.dir, `${id}.adrv`);
-    await writeFile(adrv, ciphertext, { mode: 0o600, flag: 'wx' });
+    const handle = await open(adrv, 'wx', 0o600);
     try {
+      try {
+        await handle.writeFile(ciphertext);
+        // The sidecar promises complete ciphertext, so the bytes must reach the disk before it.
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
       await this.options.beforePublish?.();
       await writeFileSafely(join(this.dir, `${id}.json`), JSON.stringify(meta), {
         mode: 0o600,
@@ -386,13 +403,26 @@ export class Drainer {
       const id = name.slice(0, -5);
       let meta: SidecarMeta;
       let ciphertext: Buffer<ArrayBuffer>;
+      const sidecarPath = join(this.spool.dir, name);
       try {
-        const sidecar = await readFile(join(this.spool.dir, name), 'utf8');
+        const sidecar = await readFile(sidecarPath, 'utf8');
         if (!this.canContinue()) return;
         meta = JSON.parse(sidecar) as SidecarMeta;
         ciphertext = await readFile(join(this.spool.dir, `${id}.adrv`));
-      } catch {
+        if (meta.ciphertextSize !== ciphertext.byteLength)
+          throw new Error('the saved trace is incomplete');
+      } catch (error) {
         if (!this.canContinue()) return;
+        const { code, path } = error as NodeJS.ErrnoException;
+        // Another drainer already finished this one.
+        if (code === 'ENOENT' && path === sidecarPath) continue;
+        if (code !== undefined && code !== 'ENOENT') {
+          // A read error such as EMFILE or EIO says nothing about the trace: keep it queued.
+          this.options.log(
+            `capture warning: could not read a queued trace (${code}); it stays queued`,
+          );
+          continue;
+        }
         await this.moveToInvalid(id);
         continue;
       }
