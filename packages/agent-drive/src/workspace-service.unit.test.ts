@@ -663,3 +663,18 @@ describe('persistent workspace service definitions', () => {
     }
   });
 });
+
+describe('systemd unit paths that contain a dollar sign', () => {
+  // systemd.exec(5): "$" has no special meaning in Environment=, so "$$" stays two characters
+  // and the service gets a path that does not exist. ExecStart= does need "$$".
+  it.fails('keeps a single dollar in Environment=', () => {
+    const unit = renderWorkspaceService({
+      platform: 'linux',
+      cliPath: '/opt/cli.js',
+      nodePath: '/usr/bin/node',
+      configPath: '/home/alice$staff/config.json',
+      name: 'work',
+    });
+    expect(unit).toContain('Environment="AGENT_DRIVE_CONFIG=/home/alice$staff/config.json"');
+  });
+});
