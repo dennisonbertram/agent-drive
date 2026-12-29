@@ -392,25 +392,22 @@ async function persistRecord(scopePath: string, record: JournalRecord): Promise<
 }
 
 async function readRegularFile(path: string, maxBytes: number): Promise<Buffer> {
-  const info = await lstat(path);
-  if (!info.isFile() || info.isSymbolicLink() || info.size > maxBytes) {
-    throw new MountWritebackError('EIO', 'The writeback journal file is invalid.');
-  }
-  if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
-    throw new MountWritebackError(
-      'EACCES',
-      'The writeback journal is not owned by the current user.',
-    );
-  }
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  // Check the opened file, not the path: every journal update renames a new
+  // file into place, so a path checked first may name another file by now.
+  const file = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0),
+  );
   try {
-    const infoAfterOpen = await file.stat();
-    if (
-      !infoAfterOpen.isFile() ||
-      infoAfterOpen.dev !== info.dev ||
-      infoAfterOpen.ino !== info.ino
-    ) {
-      throw new MountWritebackError('EIO', 'The writeback journal file changed while opening.');
+    const info = await file.stat();
+    if (!info.isFile() || info.size > maxBytes) {
+      throw new MountWritebackError('EIO', 'The writeback journal file is invalid.');
+    }
+    if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
+      throw new MountWritebackError(
+        'EACCES',
+        'The writeback journal is not owned by the current user.',
+      );
     }
     await file.chmod(0o600);
     return await file.readFile();
@@ -1163,7 +1160,9 @@ export async function createMountWriteback(
           scopeId,
           id,
         );
-      } catch {
+      } catch (error) {
+        // Another file was closed after the folder was read.
+        if (errno(error) === 'ENOENT') continue;
         throw new MountWritebackError(
           'EIO',
           'An unreadable writeback journal must be recovered before opening files.',
@@ -1592,7 +1591,9 @@ export async function createMountWriteback(
         let record: JournalRecord;
         try {
           record = parseJournal(await readRegularFile(path, JOURNAL_MAX_BYTES), scopeId, id);
-        } catch {
+        } catch (error) {
+          // The file was saved and closed after the folder was read.
+          if (errno(error) === 'ENOENT' && (closedOnly || !sessions.has(id))) continue;
           results.push({ path: '', state: 'pending', recoveryPath: path, errorCode: 'EIO' });
           continue;
         }
@@ -1618,8 +1619,9 @@ export async function createMountWriteback(
           }
           try {
             record = parseJournal(await readRegularFile(path, JOURNAL_MAX_BYTES), scopeId, id);
-          } catch {
+          } catch (error) {
             await releasePathLock(lock);
+            if (errno(error) === 'ENOENT') continue;
             results.push({ path: '', state: 'pending', recoveryPath: path, errorCode: 'EIO' });
             continue;
           }
