@@ -4,6 +4,7 @@ import { getPool, TransactionCommitUnknownError, withTransaction } from '../db/c
 import { reverificationErrorResponse } from '@clerk/nextjs/server';
 import { plaintextSize } from '../../../../packages/agent-drive/src/crypto-format.ts';
 import { ApiError, errorFromDatabase, responseForError } from './errors';
+import { assertKeyLive } from './live-key';
 import {
   boundedSize,
   canonicalPath,
@@ -1217,9 +1218,10 @@ async function controlPlane(request: Request, auth: Auth, parts: string[], isCon
     const token = `adk_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
     const row = await withTransaction(async (client) => {
       let keyAgentId = agentId;
+      // Account row before the agent insert (see agent creation above).
+      await client.query('SELECT 1 FROM accounts WHERE id = $1 FOR KEY SHARE', [auth.accountId]);
+      await assertKeyLive(client, auth.keyId);
       if (agentName) {
-        // Account row before the agent insert (see agent creation above).
-        await client.query('SELECT 1 FROM accounts WHERE id = $1 FOR KEY SHARE', [auth.accountId]);
         try {
           keyAgentId = (
             await client.query(

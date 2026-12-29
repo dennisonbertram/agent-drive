@@ -522,6 +522,7 @@ function put(change: Partial<Row> = {}) {
 
 type Caller = Parameters<typeof sandboxEndpoint>[1];
 const manage: Caller = {
+  keyId: null,
   accountId: ACCOUNT,
   agentId: OWNER,
   scopes: ['manage'],
@@ -529,6 +530,7 @@ const manage: Caller = {
   driveIds: [],
 };
 const delegate = (change: Partial<Caller> = {}): Caller => ({
+  keyId: null,
   accountId: ACCOUNT,
   agentId: DELEGATE,
   scopes: ['read', 'write', 'delete', 'delegate'],

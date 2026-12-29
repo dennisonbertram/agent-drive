@@ -58,7 +58,7 @@ describe('sandboxEndpoint', () => {
     });
     return sandboxEndpoint(
       request,
-      { accountId: 'a', agentId: 'g', writePaths: [], driveIds: [driveId], ...auth },
+      { keyId: null, accountId: 'a', agentId: 'g', writePaths: [], driveIds: [driveId], ...auth },
       ['sandboxes'],
       new URL(request.url),
     );
@@ -123,6 +123,7 @@ describe('a delegate key on a sandbox of its drive', () => {
     return sandboxEndpoint(
       request,
       {
+        keyId: null,
         accountId: 'a',
         agentId: 'delegate',
         scopes: ['read', 'write', 'delete', 'delegate'],
