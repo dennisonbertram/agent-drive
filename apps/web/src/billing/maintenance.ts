@@ -550,11 +550,11 @@ async function ingestLogObject(
     contentRangeTotal ?? String(Number(request.ContentLength ?? 0) + Number(safeOffset)),
   );
 
+  // Lines are kept as latin1 strings, one character per byte, so their lengths are byte offsets in
+  // the object even when a line is not valid UTF-8.
   let pending = '';
-  let pendingBytes = 0;
   let discardCheckpointBytes = 0;
   let discardedLine = false;
-  const decoder = new TextDecoder();
   let linesSinceCheckpoint = 0;
   let objectBytesRead = 0;
   const checkpoint = async () => {
@@ -575,12 +575,14 @@ async function ingestLogObject(
     linesSinceCheckpoint = 0;
     discardCheckpointBytes = 0;
   };
-  const processLine = async (line: string, lineBytes: number) => {
-    if (lineBytes <= maxLogLineBytes) {
-      const transfer = parseS3Transfer(line.replace(/\r$/u, ''));
-      if (transfer) await recordTransfer(transfer);
-    }
-    safeOffset += BigInt(lineBytes + 1);
+  const recordLine = async (line: string) => {
+    const text = Buffer.from(line, 'latin1').toString('utf8');
+    const transfer = parseS3Transfer(text.replace(/\r$/u, ''));
+    if (transfer) await recordTransfer(transfer);
+  };
+  const processLine = async (line: string) => {
+    if (line.length <= maxLogLineBytes) await recordLine(line);
+    safeOffset += BigInt(line.length + 1);
     linesSinceCheckpoint += 1;
     if (linesSinceCheckpoint >= 100) await checkpoint();
   };
@@ -599,21 +601,19 @@ async function ingestLogObject(
     for await (const chunk of request.Body as AsyncIterable<Uint8Array>) {
       objectBytesRead += chunk.byteLength;
       budget.accountBytes(chunk.byteLength);
-      const decoded = decoder.decode(chunk, { stream: true });
-      let rest = pending + decoded;
+      let rest = pending + Buffer.from(chunk).toString('latin1');
       pending = '';
       let newline = rest.indexOf('\n');
       while (newline >= 0) {
         const segment = rest.slice(0, newline);
-        const segmentBytes = Buffer.byteLength(segment, 'utf8');
-        if (discardingLine || segmentBytes > maxLogLineBytes) {
-          safeOffset += BigInt(segmentBytes + 1);
+        if (discardingLine || segment.length > maxLogLineBytes) {
+          safeOffset += BigInt(segment.length + 1);
           discardingLine = false;
           discardedLine = true;
           linesSinceCheckpoint += 1;
           if (linesSinceCheckpoint >= 100) await checkpoint();
         } else {
-          await processLine(segment, segmentBytes);
+          await processLine(segment);
         }
         rest = rest.slice(newline + 1);
         newline = rest.indexOf('\n');
@@ -624,20 +624,16 @@ async function ingestLogObject(
       }
       if (newline >= 0) {
         pending = rest.slice(newline + 1);
-        pendingBytes = Buffer.byteLength(pending, 'utf8');
-      } else if (discardingLine || Buffer.byteLength(rest, 'utf8') > maxLogLineBytes) {
-        const discardedBytes = Buffer.byteLength(rest, 'utf8');
-        safeOffset += BigInt(discardedBytes);
-        discardCheckpointBytes += discardedBytes;
+      } else if (discardingLine || rest.length > maxLogLineBytes) {
+        safeOffset += BigInt(rest.length);
+        discardCheckpointBytes += rest.length;
         discardingLine = true;
         if (discardCheckpointBytes >= 512 * 1024) {
           await checkpoint();
           discardCheckpointBytes = 0;
         }
-        pendingBytes = 0;
       } else {
         pending = rest;
-        pendingBytes = Buffer.byteLength(pending, 'utf8');
       }
       if (!budget.canRead() || objectBytesRead >= objectReadLimit) {
         stoppedEarly = true;
@@ -650,25 +646,15 @@ async function ingestLogObject(
   }
   if (stoppedEarly) await cancelBody();
 
-  const decoderTail = decoder.decode();
-  if (decoderTail && discardingLine) {
-    const discardedBytes = Buffer.byteLength(decoderTail, 'utf8');
-    safeOffset += BigInt(discardedBytes);
-    discardCheckpointBytes += discardedBytes;
-  } else if (decoderTail) {
-    pending += decoderTail;
-    pendingBytes += Buffer.byteLength(decoderTail, 'utf8');
-  }
   if (
     (objectBytesRead < objectReadLimit && budget.canRead()) ||
     (totalBytes > 0n && safeOffset >= totalBytes)
   ) {
     if (discardingLine) {
       discardedLine = true;
-    } else if (pendingBytes > 0) {
-      const transfer = parseS3Transfer(pending.replace(/\r$/u, ''));
-      if (transfer) await recordTransfer(transfer);
-      safeOffset += BigInt(pendingBytes);
+    } else if (pending) {
+      await recordLine(pending);
+      safeOffset += BigInt(pending.length);
       linesSinceCheckpoint += 1;
     }
     await checkpoint();

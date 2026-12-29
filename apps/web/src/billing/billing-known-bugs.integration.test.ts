@@ -318,9 +318,14 @@ it('reports an account that cannot be refreshed after it refreshed the others', 
   expect(refreshed.rowCount).toBe(1);
 });
 
-it.fails(
-  'resumes a log object at the right byte after a line that is not valid UTF-8',
-  async () => {
+// The second case adds a line over the 1 MiB limit that the end of the first read cuts. It is skipped.
+it.each([
+  ['a line', 0],
+  ['an oversized line', 1_500_000],
+])(
+  'resumes a log object at the right byte after %s that is not valid UTF-8',
+  async (name, oversized) => {
+    await pool.query('DELETE FROM billing_log_scan_state WHERE source_hash = $1', [logSource]);
     const id = await account('developer');
     const one = async (sql: string, values: unknown[]) =>
       (await pool.query<{ id: string }>(`${sql} RETURNING id`, values)).rows[0]!.id;
@@ -337,7 +342,8 @@ it.fails(
     const log = Buffer.concat(
       Array.from({ length: 600 }, (_, n) =>
         Buffer.from(
-          `o known-bug-data [30/Oct/2026:10:03:00 +0000] 1.1.1.1 r ${id}-${n} REST.GET.OBJECT ` +
+          (oversized && n === 300 ? `${'\u00e9'.repeat(oversized)}\n` : '') +
+            `o known-bug-data [30/Oct/2026:10:03:00 +0000] 1.1.1.1 r ${id}-${n} REST.GET.OBJECT ` +
             `${encodeURIComponent(key)} "GET /x HTTP/1.1" 200 - 1 1 1 1 "-" "${'\u00e9'.repeat(9000)}" -\n`,
           'latin1',
         ),
@@ -350,7 +356,7 @@ it.fails(
           return {
             Contents: command.input.StartAfter
               ? []
-              : [{ Key: 'access/2020-01-01', ETag: 'etag', Size: log.length }],
+              : [{ Key: 'access/2020-01-01', ETag: name, Size: log.length }],
           } as never;
         const [, from, to] = /(\d+)-(\d+)/u.exec((command as GetObjectCommand).input.Range!)!;
         const part = log.subarray(Number(from), Number(to) + 1);
