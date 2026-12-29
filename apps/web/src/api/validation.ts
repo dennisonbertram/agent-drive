@@ -145,6 +145,10 @@ export function canonicalPath(value: unknown, name = 'path'): string {
   ) {
     throw new ApiError('validation_error', `${name} must be a canonical absolute POSIX path.`);
   }
+  // UTF-8 has no unpaired surrogates: Postgres would store U+FFFD, so different paths would become
+  // one file and a write to one would replace another.
+  if (/\p{Surrogate}/u.test(value))
+    throw new ApiError('validation_error', `${name} must be valid Unicode.`);
   return value;
 }
 
