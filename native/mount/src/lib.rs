@@ -1918,6 +1918,10 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 || entry.name == ".."
                 || entry.name.contains('/')
                 || entry.name.contains('\\')
+                // The kernel fails a whole readdir (EIO) on a dirent name
+                // over NAME_MAX, and a NUL can never be a path component.
+                || entry.name.len() > 255
+                || entry.name.contains('\0')
             {
                 continue;
             }
@@ -1926,6 +1930,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             } else {
                 format!("{path}/{name}", name = entry.name)
             };
+            if !Self::valid_path(&child_path) {
+                continue;
+            }
             let kind = match entry.kind.as_str() {
                 "file" if entry.version_id.is_some() => FileType::RegularFile,
                 "directory" => FileType::Directory,
@@ -10873,5 +10880,103 @@ mod tests {
         drop(busy);
         fs.bridge.lock().unwrap().poisoned = true;
         assert_eq!(fs.status().mount_health, "degraded");
+    }
+
+    // Seeded fuzz of the bridge framing: replies are generated from a model
+    // (good, malformed, oversized, wrong id) and delivered through a tiny
+    // BufReader so frames straddle fill_buf boundaries.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn fuzz_bridge_framing_stays_aligned_and_never_panics() {
+        let mut cases = 0;
+        for seed in 1..=300u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+            let steps = 1 + rng.below(8);
+            let mut stream = Vec::new();
+            // kind per step: 0 good, 1 malformed json, 2 oversized (with \n),
+            // 3 wrong id, 4 error reply
+            let mut kinds = Vec::new();
+            for step in 0..steps {
+                let id = step + 1;
+                let kind = rng.below(5);
+                kinds.push(kind);
+                match kind {
+                    0 => stream.extend_from_slice(format!("{{\"id\":{id},\"ok\":true}}\n").as_bytes()),
+                    1 => stream.extend_from_slice(b"{\"id\":\n"),
+                    2 => {
+                        let n = MAX_CONTROL_LINE_BYTES - 5 + rng.below(40) as usize;
+                        stream.extend_from_slice(format!("{{\"id\":{id},\"ok\":true,\"x\":\"").as_bytes());
+                        stream.extend(std::iter::repeat_n(b'a', n));
+                        stream.extend_from_slice(b"\"}\n");
+                    }
+                    3 => stream.extend_from_slice(format!("{{\"id\":{},\"ok\":true}}\n", id + 7).as_bytes()),
+                    _ => stream.extend_from_slice(
+                        format!("{{\"id\":{id},\"ok\":false,\"errno\":\"ENOENT\"}}\n").as_bytes(),
+                    ),
+                }
+            }
+            let cap = 1 + rng.below(70_000) as usize;
+            let reader = BufReader::with_capacity(cap, std::io::Cursor::new(stream));
+            let mut bridge = Bridge::new(reader, Vec::new());
+            let mut poisoned_seen = false;
+            for (i, kind) in kinds.iter().enumerate() {
+                let result = bridge.mkdir("/a");
+                cases += 1;
+                if poisoned_seen {
+                    assert!(matches!(result, Err(MountError::Poisoned)), "seed {seed} step {i}");
+                    continue;
+                }
+                match kind {
+                    0 => assert!(result.is_ok(), "seed {seed} step {i}: {result:?}"),
+                    4 => assert!(matches!(result, Err(MountError::Remote { .. })), "seed {seed} step {i}"),
+                    3 => {
+                        assert!(result.is_err(), "seed {seed} step {i}");
+                        poisoned_seen = true;
+                    }
+                    _ => {
+                        assert!(result.is_err(), "seed {seed} step {i}");
+                        // after an oversized/malformed complete frame the next
+                        // reply must still pair with its own request
+                        if bridge.poisoned {
+                            poisoned_seen = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cases > 500);
+    }
+
+    #[test]
+    fn listing_skips_names_the_kernel_would_reject_for_the_whole_directory() {
+        // A dirent name over NAME_MAX (255 bytes) makes the kernel fail the
+        // entire readdir with EIO, and a NUL cannot be a path component, so
+        // such entries must be dropped like other uninternable names.
+        let fs = status_fs("");
+        let long = "a".repeat(256);
+        let entries: Vec<Entry> = [long.as_str(), "nul\0name", "ok.txt"]
+            .iter()
+            .map(|name| {
+                serde_json::from_value(serde_json::json!({
+                    "name": name, "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v1"
+                }))
+                .unwrap()
+            })
+            .collect();
+        let (nodes, _) = fs.intern_entries("/", entries, None, true);
+        let names: Vec<_> = nodes.iter().map(|n| n.name.clone()).collect();
+        assert_eq!(names, ["ok.txt"]);
     }
 }
