@@ -2142,4 +2142,21 @@ describe('mount writeback journal protocol', () => {
     await journal.release(closing.handleId);
     await journal.close();
   });
+
+  it('refuses a write that was queued behind the close and keeps the path usable', async () => {
+    const root = await fixture();
+    const { client } = fakeClient({ baseVersionId: null });
+    const journal = await createMountWriteback({ client, driveId: 'drive-a', journalRoot: root });
+    const handle = await journal.openWrite('/doc.txt', null);
+    const closing = journal.release(handle.handleId);
+    const late = journal.write(handle.handleId, 0, new TextEncoder().encode('late'));
+    const lateResult = expect(late).rejects.toMatchObject({ code: 'EBADF' });
+    await expect(closing).resolves.toEqual({});
+    await lateResult;
+
+    const reopened = await journal.openWrite('/doc.txt', 'base-version').catch((error) => error);
+    expect(reopened).not.toMatchObject({ code: 'EBUSY' });
+    expect(await journal.recover()).toEqual([]);
+    await journal.close();
+  });
 });
