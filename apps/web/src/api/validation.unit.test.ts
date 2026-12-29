@@ -192,6 +192,13 @@ describe('assertDelegation', () => {
   });
 });
 
+describe('Unicode paths and database value errors', () => {
+  it('accepts the cursor that a page ending on a long multi-byte path returns', () => {
+    const last = { value: `/${'\u5199'.repeat(600)}`, id: '8fc84b3f-81b5-48b8-b22d-21f14859d0e3' };
+    expect(decodeCursor(encodeCursor(last), 'path')).toEqual(last);
+  });
+});
+
 describe('sealedSlotField', () => {
   it('accepts the canonical browser-seal fixture', () => {
     expect(sealedSlotField(SLOT_VECTOR.sealed)).toEqual(SLOT_VECTOR.sealed);
