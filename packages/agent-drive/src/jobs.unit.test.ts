@@ -1286,6 +1286,19 @@ describe('runJobs once', () => {
     expect(drive.calls.filter((call) => call === 'jobSubmissions')).toHaveLength(2);
   });
 
+  it('returns when a single pass is stopped while it waits for submissions', async () => {
+    const drive = new FakeDrive();
+    const controller = new AbortController();
+    // The CLI aborts with the signal's name, and a stopped request rejects with that reason.
+    drive.inject.set('jobSubmissions', () => {
+      controller.abort('SIGTERM');
+      return controller.signal.reason;
+    });
+    await expect(
+      runJobs(asClient(drive), DRIVE, async () => [], { once: true, signal: controller.signal }),
+    ).resolves.toBeUndefined();
+  });
+
   it('drains only the submissions visible in one pass', async () => {
     const drive = new FakeDrive();
     const client = asClient(drive);
