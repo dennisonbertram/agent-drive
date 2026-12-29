@@ -2159,4 +2159,57 @@ describe('mount writeback journal protocol', () => {
     expect(await journal.recover()).toEqual([]);
     await journal.close();
   });
+
+  it('saves later writes after the reply to an earlier commit was lost', async () => {
+    const root = await fixture();
+    // A server that enforces the base version, as the real one does.
+    let current = 'base-version';
+    const intents = new Map<string, Version>();
+    const saved: string[] = [];
+    const fake = fakeClient();
+    const conflict = () =>
+      Object.assign(new Error('conflict'), {
+        code: 'conflict',
+        status: 409,
+        state: 'changed',
+        currentVersionId: current,
+      });
+    Object.assign(fake.client, {
+      async putStream(
+        _drive: string,
+        path: string,
+        plaintext: AsyncIterable<Uint8Array>,
+        _size: number,
+        options: PutStreamOptions,
+      ) {
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of plaintext) chunks.push(chunk.slice());
+        const intent = `intent-${intents.size + 1}`;
+        await options.onIntent?.(intent);
+        await options.onUploadComplete?.(intent);
+        if (options.ifVersionId !== current) throw conflict();
+        const result = version(`version-${intents.size + 1}`, path);
+        intents.set(intent, result);
+        current = result.id;
+        saved.push(new TextDecoder().decode(joinBytes(chunks)));
+        if (intents.size === 1)
+          throw Object.assign(new Error('commit response lost'), { status: 502 });
+        return result;
+      },
+      replayCommit: async (_drive: string, intent: string) => intents.get(intent),
+    });
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    const handle = await journal.openWrite('/doc.txt', 'base-version');
+    await journal.write(handle.handleId, 0, new TextEncoder().encode('first'));
+    await expect(journal.flush(handle.handleId)).rejects.toMatchObject({ status: 502 });
+    await journal.write(handle.handleId, 0, new TextEncoder().encode('again'));
+    await expect(journal.flush(handle.handleId)).resolves.toMatchObject({ id: 'version-2' });
+    expect(saved).toEqual(['firstfghij', 'againfghij']);
+    await journal.release(handle.handleId);
+    await journal.close();
+  });
 });
