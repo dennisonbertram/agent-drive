@@ -1028,6 +1028,24 @@ export async function createMountWriteback(
         throw failure;
       }
     }
+    if (record.state === 'dirty' && record.intentId) {
+      // These edits followed an upload whose commit reply never arrived. That
+      // commit may have landed, so settle it first: otherwise its own version
+      // looks like someone else's change and every later save conflicts.
+      try {
+        const version = await options.client.replayCommit(options.driveId, record.intentId);
+        record.baseVersionId = version.id;
+        record.versionId = version.id;
+        delete record.allowTrashedCreate;
+      } catch (error) {
+        // A refused or expired intent never landed; the upload below still
+        // checks the base version. Any other failure leaves it unsettled.
+        const { status } = apiErrorDetails(error);
+        if (status !== 404 && status !== 409) throw attachRecovery(error, record, session.dataPath);
+      }
+      delete record.intentId;
+      await persistRecord(scopePath, record);
+    }
     if (record.state === 'uploading') {
       record.state = 'dirty';
       delete record.intentId;
