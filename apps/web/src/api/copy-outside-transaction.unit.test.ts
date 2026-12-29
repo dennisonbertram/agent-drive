@@ -340,6 +340,31 @@ describe('commitIntent', () => {
     expect(commitPut).not.toHaveBeenCalled();
   });
 
+  it.each(['staged object is already gone', 'precheck sees the committed file'])(
+    'returns the committed version when a concurrent commit finishes first and the %s',
+    async (seen) => {
+      // Replaces the row object: the row this request already read must stay uncommitted.
+      const committedMeanwhile = () => {
+        state.intent = { ...state.intent!, committed_version_id: ids.committedVersion };
+      };
+      if (seen.startsWith('staged'))
+        vi.mocked(objectInfo).mockImplementationOnce(async () => {
+          committedMeanwhile();
+          throw Object.assign(new Error('NotFound'), { name: 'NotFound' });
+        });
+      else
+        vi.mocked(putConflict).mockImplementationOnce(async () => {
+          committedMeanwhile();
+          throw new ApiError('conflict', 'The file already exists.', 409, { state: 'exists' });
+        });
+      const response = await commit();
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { version?: { id?: string } };
+      expect(body.version?.id).toBe(ids.committedVersion);
+      expect(copyObject).not.toHaveBeenCalled();
+    },
+  );
+
   it('keeps the copied object when the commit acknowledgement is lost', async () => {
     let transactions = 0;
     vi.mocked(withTransaction).mockImplementation(async (callback) => {
