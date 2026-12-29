@@ -1,5 +1,16 @@
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  truncate,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -421,5 +432,36 @@ describe('a spool left by a crash or a reboot', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('a saved trace whose ciphertext is damaged or unreadable', () => {
+  it('sets a cut-off ciphertext aside instead of uploading it as the trace', async () => {
+    const spool = await Spool.open(await tempDir());
+    await spool.add('1', bytes, meta('/p'));
+    await truncate(join(spool.dir, '1.adrv'), 1);
+    let uploads = 0;
+    await drainer(spool, async () => void uploads++).finish(Date.now() + 500);
+    expect(uploads).toBe(0);
+    expect(await spool.invalidCount()).toBe(1);
+  });
+
+  it('keeps a trace queued when reading it fails for a passing reason', async () => {
+    const spool = await Spool.open(await tempDir());
+    await spool.add('1', bytes, meta('/p'));
+    // A directory in place of the file gives EISDIR, an I/O error that is not ENOENT.
+    const path = join(spool.dir, '1.adrv');
+    await rename(path, `${path}.saved`);
+    await mkdir(path);
+    const logs: string[] = [];
+    await drainer(spool, async () => undefined, logs).finish(Date.now() + 500);
+    expect(await spool.invalidCount()).toBe(0);
+    expect((await spool.queued()).count).toBe(1);
+    expect(logs.join()).toContain('EISDIR');
+    await rm(path, { recursive: true });
+    await rename(`${path}.saved`, path);
+    let uploads = 0;
+    await drainer(spool, async () => void uploads++).finish(Date.now() + 500);
+    expect(uploads).toBe(1);
   });
 });
