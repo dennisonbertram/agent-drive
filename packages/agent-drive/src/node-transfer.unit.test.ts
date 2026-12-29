@@ -8,16 +8,35 @@ import {
   rm,
   stat,
   symlink,
+  truncate,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { AgentDriveApiError, type AgentDriveClient, type Version } from './client.js';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AgentDriveApiError, AgentDriveClient, type Version } from './client.js';
+import { generateDriveKey } from './crypto.js';
 import { getFile, putFile } from './node-transfer.js';
+import { answerKeyCheck } from './test-key-check-fetch.js';
+
+// Lets a test stand in for a filesystem without hard links (FAT/exFAT, some SMB/NFS/FUSE mounts).
+let refuseLinks = false;
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    link: async (from: string, to: string) => {
+      if (refuseLinks) throw Object.assign(new Error('EPERM: link'), { code: 'EPERM' });
+      return actual.link(from, to);
+    },
+  };
+});
 
 const directories: string[] = [];
 afterEach(async () => {
+  refuseLinks = false;
   await Promise.all(
     directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })),
   );
@@ -476,5 +495,76 @@ describe('Node file transfer helpers', () => {
     });
     expect(await readFile(destination, 'utf8')).toBe('existing');
     expect((await readdir(directory)).sort()).toEqual(['output']);
+  });
+
+  it('saves a new file on a filesystem without hard links, still never replacing one', async () => {
+    refuseLinks = true;
+    const directory = await fixture();
+    const destination = join(directory, 'output');
+    let downloads = 0;
+    const client = {
+      getStream: async () => {
+        downloads++;
+        return {
+          plaintext: (async function* () {
+            yield new TextEncoder().encode('contents');
+          })(),
+          plaintextBytes: 8,
+          version,
+          cancel: async () => {},
+        };
+      },
+    } as unknown as Pick<AgentDriveClient, 'getStream'>;
+
+    await getFile(client, 'drive', '/remote', destination);
+    expect(await readFile(destination, 'utf8')).toBe('contents');
+    expect(await readdir(directory)).toEqual(['output']);
+    expect((await stat(destination)).mode & 0o777).toBe(0o600);
+    expect(downloads).toBe(1);
+
+    // A file that appears while the download runs is kept.
+    const raced = join(directory, 'raced');
+    const racing = {
+      getStream: async () => {
+        await writeFile(raced, 'theirs');
+        return client.getStream('drive', '/remote');
+      },
+    } as unknown as Pick<AgentDriveClient, 'getStream'>;
+    await expect(getFile(racing, 'drive', '/remote', raced)).rejects.toThrow();
+    expect(await readFile(raced, 'utf8')).toBe('theirs');
+    expect((await readdir(directory)).sort()).toEqual(['output', 'raced']);
+  });
+
+  it('says that the file changed when it changes during the upload', async () => {
+    const directory = await fixture();
+    const source = join(directory, 'source');
+    await writeFile(source, new Uint8Array(6 * 1024 * 1024));
+    // Real storage over HTTP: the file shrinks once the upload has started.
+    const storage = createServer((request, response) => {
+      void truncate(source, 10).then(() => request.resume());
+      request.on('end', () => response.end());
+      request.on('error', () => undefined);
+    });
+    await new Promise<void>((resolve) => storage.listen(0, '127.0.0.1', resolve));
+    const uploadUrl = `http://127.0.0.1:${(storage.address() as AddressInfo).port}/object`;
+    const client = new AgentDriveClient({
+      apiUrl: 'http://localhost:3000',
+      apiKey: 'token',
+      driveKey: generateDriveKey(),
+      fetch: answerKeyCheck(async (input, init) => {
+        if (String(input) === uploadUrl) return fetch(input, init);
+        if (!String(input).endsWith('/put')) throw new Error('nothing may be committed');
+        const { ciphertextSize } = JSON.parse(String(init?.body)) as { ciphertextSize: number };
+        return Response.json({ intentId: 'i', uploadUrl, ciphertextSize });
+      }),
+    });
+    try {
+      await expect(putFile(client, 'drive', source, '/remote')).rejects.toThrow(
+        'File changed during upload; refusing to upload it.',
+      );
+    } finally {
+      storage.closeAllConnections();
+      await new Promise((resolve) => storage.close(resolve));
+    }
   });
 });
