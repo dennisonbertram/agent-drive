@@ -2574,6 +2574,30 @@ describe('signal and pacing', () => {
     }
   });
 
+  it('retries a backed-off job after the system clock is set back', async () => {
+    vi.useFakeTimers();
+    try {
+      const drive = new FakeDrive();
+      await seedSubmission(drive, 'job-clock', { viaSubmit: false });
+      drive.failures.set('put:/jobs/.agent-drive/claims/job-clock.json', 1);
+      const controller = new AbortController();
+      drive.pollHook = (call) => {
+        vi.setSystemTime(Date.now() + (call === 1 ? -86_400_000 : 10_000));
+        if (drive.status('job-clock') || call > 50) controller.abort();
+      };
+
+      await runJobs(asClient(drive), DRIVE, async () => [], {
+        once: false,
+        signal: controller.signal,
+        sleep: async () => {},
+      });
+
+      expect(drive.status('job-clock')?.state).toBe('done');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('retries a failed claim against the pinned submission version', async () => {
     const drive = new FakeDrive();
     const client = asClient(drive);
