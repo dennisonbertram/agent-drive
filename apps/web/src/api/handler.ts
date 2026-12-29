@@ -2731,6 +2731,20 @@ async function commitUploadIntent(
         ? { baseVersionId: row.base_version_id as string }
         : 'unconditional';
   };
+  // A concurrent request may commit this intent and delete the staging object at any point before
+  // the locks; this request then succeeds with that version, like any repeated commit.
+  const committedByAnother = async () => {
+    const committed = await getPool().query(
+      'SELECT committed_version_id FROM upload_intents WHERE id = $1',
+      [intentId],
+    );
+    if (!committed.rows[0]?.committed_version_id) return undefined;
+    const result = await getPool().query(
+      `SELECT v.*, f.path FROM versions v JOIN files f ON f.id = v.file_id WHERE v.id = $1`,
+      [committed.rows[0].committed_version_id],
+    );
+    return response({ version: rowVersion(result.rows[0] as Row) });
+  };
   // Cheap unlocked reads reject the common conflict and quota failures before the S3 copy,
   // so a rejected commit leaves nothing in objects/ to clean up. The FOR UPDATE in putConflict
   // is only a statement-scoped lock here; lockAndCheck re-runs the same checks under the
@@ -2747,6 +2761,10 @@ async function commitUploadIntent(
       }
     });
   const [staging, checks] = await Promise.allSettled([objectInfo(source.staging_key), precheck]);
+  if (staging.status === 'rejected' || checks.status === 'rejected') {
+    const committed = await committedByAnother();
+    if (committed) return committed;
+  }
   if (staging.status === 'rejected')
     throw new ApiError('conflict', 'The staged ciphertext is not available.');
   const { size, etag: stagedEtag } = staging.value;
@@ -2821,19 +2839,8 @@ async function commitUploadIntent(
     try {
       await copyObject(source.staging_key, finalKey, stagedEtag);
     } catch (error) {
-      // A concurrent request may have committed this intent and deleted the staging object.
-      const committed = (
-        await getPool().query('SELECT committed_version_id FROM upload_intents WHERE id = $1', [
-          intentId,
-        ])
-      ).rows[0] as Row | undefined;
-      if (committed?.committed_version_id) {
-        const result = await getPool().query(
-          `SELECT v.*, f.path FROM versions v JOIN files f ON f.id = v.file_id WHERE v.id = $1`,
-          [committed.committed_version_id],
-        );
-        return response({ version: rowVersion(result.rows[0] as Row) });
-      }
+      const committed = await committedByAnother();
+      if (committed) return committed;
       const status =
         typeof error === 'object' && error !== null && '$metadata' in error
           ? (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
