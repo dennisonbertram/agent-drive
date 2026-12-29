@@ -12,9 +12,11 @@ import {
   type FileHandle,
   lstat,
   mkdir,
+  chmod,
   mkdtemp,
   open,
   opendir,
+  readdir,
   rmdir,
   rm,
   stat,
@@ -498,7 +500,11 @@ async function cleanWorkspace(workdir: string, owned: { dev: number; ino: number
       `the job workspace at ${workdir} was replaced or moved; find and remove the leftover workspace manually`,
     );
   try {
-    await rm(workdir, { recursive: true, force: true });
+    await rm(workdir, { recursive: true, force: true }).catch(async (error: unknown) => {
+      if (errCode(error) !== 'EACCES') throw error;
+      await makeDirectoriesWritable(workdir);
+      await rm(workdir, { recursive: true, force: true });
+    });
   } catch (error) {
     throw new WorkspaceCleanupError(
       `could not remove the job workspace at ${workdir} (${errCode(error)}); remove it manually`,
@@ -517,6 +523,17 @@ async function cleanWorkspace(workdir: string, owned: { dev: number; ino: number
   throw new WorkspaceCleanupError(
     `the job workspace at ${workdir} still exists after cleanup; remove it manually`,
   );
+}
+
+/**
+ * Tools leave read-only directories in their HOME (Go's module cache does), and their entries
+ * cannot be removed until the directory is writable. Symlinks are never followed.
+ */
+async function makeDirectoriesWritable(directory: string): Promise<void> {
+  const entries = await readdir(directory, { withFileTypes: true });
+  await chmod(directory, 0o700);
+  for (const entry of entries)
+    if (entry.isDirectory()) await makeDirectoriesWritable(join(directory, entry.name));
 }
 
 type WorkerOutcome = {
