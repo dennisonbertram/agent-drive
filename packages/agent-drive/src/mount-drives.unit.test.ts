@@ -126,7 +126,7 @@ describe('drive folder names', () => {
       expect(names[A]).toBe(stem + 'a');
       expect(names[B]).toMatch(/ \(bbbb\)$/u);
       expect(Buffer.byteLength(names[B]!)).toBeLessThanOrEqual(255);
-      expect(Array.from(names[B]!)).toHaveLength(Math.min(stem.length + 7, 100));
+      expect(Array.from(names[B]!)).toHaveLength(stem.length === 83 ? 89 : 100);
     }
   });
 

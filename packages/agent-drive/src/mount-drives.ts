@@ -56,12 +56,21 @@ export function sanitizeDriveFolderName(name: string) {
     .replace(/[/:\\]/gu, '-')
     .replace(/^[.\s]+/u, '')
     .trimEnd();
+  return fitFolderName(cleaned);
+}
+
+function fitFolderName(base: string, suffix = '') {
+  // Suffixes are ASCII. Keep them intact and truncate only at code point boundaries.
+  const byteLimit = 255 - suffix.length;
   let result = '';
-  for (const character of Array.from(cleaned).slice(0, FOLDER_NAME_MAX)) {
-    if (Buffer.byteLength(result + character) > 255) break;
+  let bytes = 0;
+  let remaining = FOLDER_NAME_MAX - suffix.length;
+  for (const character of base) {
+    bytes += Buffer.byteLength(character);
+    if (bytes > byteLimit || remaining-- === 0) break;
     result += character;
   }
-  return result.trimEnd();
+  return result.trimEnd() + suffix;
 }
 
 /** APFS compares names case-insensitively after normalization: `Straße` equals `STRASSE`. */
@@ -80,7 +89,7 @@ export function assignDriveFolderNames(
 ): Record<string, string> {
   const base = (drive: MountDrive) => sanitizeDriveFolderName(drive.name);
   const suffixed = (drive: MountDrive, length = 4) =>
-    `${base(drive) || 'Drive'} (${drive.id.slice(0, length)})`;
+    fitFolderName(base(drive) || 'Drive', ` (${drive.id.slice(0, length)})`);
   const taken = new Set<string>();
   const result: Record<string, string> = {};
   const claim = (drive: MountDrive, name: string) => {
