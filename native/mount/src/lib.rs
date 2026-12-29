@@ -3184,9 +3184,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             .get(&fh)
             .cloned()
             .ok_or(libc::EBADF)?;
-        if !handle.writable {
-            return Err(libc::EACCES);
-        }
+        // The kernel has checked write access. A path truncate may borrow the
+        // staged handle of a file created with a read-only descriptor.
         if handle.node.read_only || !self.can_write_path(&handle.node.path) {
             return Err(libc::EACCES);
         }
