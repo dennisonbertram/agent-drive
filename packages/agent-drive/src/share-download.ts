@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { constants } from 'node:fs';
-import { link, lstat, open, realpath, rename, rmdir, stat, unlink } from 'node:fs/promises';
+import { link, lstat, open, realpath, rename, rmdir, stat } from 'node:fs/promises';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { isIP } from 'node:net';
@@ -14,9 +14,14 @@ import { plaintextSize } from './crypto-format.js';
 import { DEFAULT_API_URL } from './config.js';
 import { AgentDriveApiError, isLoopback, readJsonCapped, validateUrl } from './client.js';
 import {
+  abortError,
   assertDestinationUnchanged,
   destinationStat,
+  publishByExclusiveCopy,
+  sameIdentity,
+  unlinkIfSameFile,
   type DestinationSnapshot,
+  type FileIdentity,
 } from './node-transfer.js';
 import {
   assertDarwinFilePrivate,
@@ -957,44 +962,16 @@ async function fetchPublicShare(
   };
 }
 
-function abortError(signal: AbortSignal) {
-  return signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
-}
-
 function parentChangedError(directory: string) {
   return new Error(`Output directory changed during download: ${directory}`);
 }
 
-// Identities are compared as bigint: numeric Stats round 64-bit inode/device numbers above
-// 2^53 to doubles, so two distinct files could compare equal.
-type FileIdentity = { dev: bigint; ino: bigint };
 type DirectoryMarker = FileIdentity & {
   path: string;
   handle: Awaited<ReturnType<typeof open>>;
   /** False when the directory refused a hard link: publication then uses an exclusive copy. */
   linkSupported: boolean;
 };
-
-const sameIdentity = (entry: FileIdentity, id: FileIdentity) =>
-  entry.dev === id.dev && entry.ino === id.ino;
-
-// Unlinks `path` only while it still names the expected inode, so cleanup never deletes a
-// stale path that now holds someone else's file. lstat → unlink is not atomic: a same-UID
-// process can still relocate entries between the two calls (Node has no unlink-by-identity),
-// so this narrows that window rather than closing it. Returns false when the path is absent
-// (ENOENT) or names a different file — nothing is touched. Any other lstat or unlink error
-// propagates: an unreadable path is not proof the file is gone.
-async function unlinkIfSameFile(path: string, id: FileIdentity) {
-  const entry = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return undefined;
-    throw error;
-  });
-  if (!entry?.isFile() || !sameIdentity(entry, id)) return false;
-  await unlink(path).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== 'ENOENT') throw error;
-  });
-  return true;
-}
 
 // Wraps the primary failure when the directory marker it would otherwise have removed is left
 // behind, naming the marker so the user can delete it; the primary error stays the cause.
@@ -1073,63 +1050,6 @@ async function createDirectoryMarker(
     if (leftovers.length === 0) throw error;
     const report = new Error(
       `${(error as Error)?.message ?? String(error)} Additionally, these download marker files could not be removed; remove them manually: ${leftovers.join('; ')}`,
-    );
-    report.cause = error;
-    throw report;
-  }
-}
-
-// Publishes without hard links: creates the destination exclusively (O_EXCL, so an existing
-// path — including a symlink — is never replaced or followed) and copies the private staged
-// plaintext into it. On failure the partial file is truncated and removed while its path still
-// names the file this call created; a file that cannot be removed is named in the error.
-// `beforeWrite` runs after the empty file exists and before any plaintext is written into it;
-// an abort is honoured between chunks and after the final sync.
-async function publishByExclusiveCopy(
-  source: Awaited<ReturnType<typeof open>>,
-  destinationPath: string,
-  beforeWrite: (id: FileIdentity) => Promise<void>,
-  signal?: AbortSignal,
-): Promise<FileIdentity> {
-  const out = await open(
-    destinationPath,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
-    0o600,
-  );
-  let id: FileIdentity | undefined;
-  try {
-    const info = await out.stat({ bigint: true });
-    id = { dev: info.dev, ino: info.ino };
-    await beforeWrite(id);
-    const buffer = Buffer.allocUnsafe(1024 * 1024);
-    for (let position = 0; ; ) {
-      if (signal?.aborted) throw abortError(signal);
-      const { bytesRead } = await source.read(buffer, 0, buffer.length, position);
-      if (bytesRead === 0) break;
-      let offset = 0;
-      while (offset < bytesRead) {
-        const res = await out.write(buffer, offset, bytesRead - offset);
-        if (res.bytesWritten === 0) throw new Error('Short write while saving shared file.');
-        offset += res.bytesWritten;
-      }
-      position += bytesRead;
-    }
-    await out.sync();
-    if (signal?.aborted) throw abortError(signal);
-    await out.close();
-    return id;
-  } catch (error) {
-    await out.truncate(0).catch(() => undefined);
-    await out.close().catch(() => undefined);
-    let problem: string | undefined;
-    if (!id) problem = 'its identity could not be verified';
-    else
-      await unlinkIfSameFile(destinationPath, id).catch((cleanupError: Error) => {
-        problem = cleanupError.message;
-      });
-    if (problem === undefined) throw error;
-    const report = new Error(
-      `${(error as Error)?.message ?? String(error)} Additionally, the partial output file ${destinationPath} could not be removed (${problem}); remove it manually.`,
     );
     report.cause = error;
     throw report;
