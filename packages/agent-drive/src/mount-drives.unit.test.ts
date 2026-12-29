@@ -682,7 +682,8 @@ describe('legacy location cleanup', () => {
     const report = await tidyLegacyFinderLocations({
       helper,
       pendingDriveIds: [],
-      idleTimeoutMs: 300,
+      // Must outlast helper startup: a new script can take about 1 s to start on a busy Mac.
+      idleTimeoutMs: 3_000,
     });
     expect(report).toMatchObject({ removed: 1, preservedPaths: ['/kept'], incomplete: true });
     expect(describeTidyReport(report!).at(-1)).toContain('stopped before it finished');
