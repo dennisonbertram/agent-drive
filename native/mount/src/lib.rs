@@ -4109,10 +4109,18 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         offset: u64,
         data: &[u8],
         _write_flags: WriteFlags,
-        _flags: OpenFlags,
+        flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        // The kernel computes an append's offset from the size it last cached,
+        // which a remote change may have outdated; the open handle knows the
+        // real end of the file.
+        let end = (flags.0 & libc::O_APPEND != 0).then(|| {
+            let state = self.state.read().unwrap();
+            state.handles.get(&fh.0).map(|handle| handle.node.size)
+        });
+        let offset = end.flatten().unwrap_or(offset);
         if offset
             .checked_add(data.len() as u64)
             .is_none_or(|end| end > MAX_SAFE_INTEGER)
