@@ -2212,4 +2212,28 @@ describe('mount writeback journal protocol', () => {
     await journal.release(handle.handleId);
     await journal.close();
   });
+
+  it.each([
+    ['a clean file', { state: 'clean', generation: 1, committedGeneration: 1, versionId: 'v1' }],
+    ['a deleted file', { state: 'dirty', generation: 2, committedGeneration: 1, detached: true }],
+  ])('finishes a journal cleanup of %s that a crash interrupted', async (_name, fields) => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const persisted = await crashFixture(
+      root,
+      fake.client,
+      { path: '/doc.txt', baseVersionId: 'v1', size: 5, ...fields },
+      'local',
+    );
+    // Cleanup deletes the staged copy first and the journal record second.
+    await rm(persisted.recoveryPath);
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    expect(await journal.recover()).toEqual([]);
+    expect((await readdir(persisted.scopePath)).filter((name) => name !== '.locks')).toEqual([]);
+    await journal.close();
+  });
 });
