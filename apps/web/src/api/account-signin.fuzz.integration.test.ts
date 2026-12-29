@@ -5,6 +5,7 @@ import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
+import { validRedirectUri } from './oauth';
 import { drainOutboxes } from '../billing/maintenance';
 import { processStripeWebhook } from '../billing/providers';
 import { handleConsoleApiRequest } from './handler';
@@ -608,6 +609,55 @@ describe('meter outbox drains deliver each report once and lose none (seeded)', 
         rows.reduce((a, x) => a + BigInt(x.cents), 0n),
         `seed=${seed}`,
       ).toBe(total);
+    }
+  });
+});
+
+describe('redirect URI validation (seeded)', () => {
+  it('accepted URIs round-trip through URL with the same host and no credentials', () => {
+    const parts = [
+      'https://',
+      'http://',
+      'cursor://',
+      'javascript:',
+      'data:',
+      'http://localhost',
+      'http://127.0.0.1',
+      'http://[::1]',
+      '@',
+      ':',
+      '/',
+      '\\',
+      '#',
+      '%2f',
+      '.evil.com',
+      'a',
+      '\u0000',
+      ' ',
+      '\u2028',
+      '？',
+      '＠',
+      'é',
+      '..',
+      '?x=1',
+      'good.example',
+    ];
+    for (let seed = 1; seed <= 3000; seed++) {
+      const r = prng(seed);
+      const uri = Array.from({ length: 1 + Math.floor(r() * 6) }, () => pick(r, parts)).join('');
+      const ok = validRedirectUri(uri);
+      if (ok === null) continue;
+      const u = new URL(ok);
+      const ctx = `seed=${seed} uri=${JSON.stringify(uri)}`;
+      expect(ok, ctx).toBe(uri);
+      expect(u.username + u.password + u.hash, ctx).toBe('');
+      expect(/^(javascript|data|vbscript|file|blob|about):$/u.test(u.protocol), ctx).toBe(false);
+      if (u.protocol === 'http:')
+        expect(['localhost', '127.0.0.1', '[::1]'], ctx).toContain(u.hostname);
+      // a registered URI must keep its host after the code is appended
+      const redirected = new URL(ok);
+      redirected.searchParams.set('code', 'x');
+      expect(redirected.host, ctx).toBe(u.host);
     }
   });
 });
