@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { AgentDriveApiError, type PutOptions } from './client.js';
 import { configPath } from './config.js';
@@ -10,6 +10,7 @@ import { ensurePrivateStateDirectory } from './sync.js';
 
 const HOUR = 3_600_000;
 const LOCK_MAX_AGE = 600_000;
+const LOCK_REFRESH = 60_000;
 export const SPOOL_CAP = 512 * 1024 * 1024;
 
 export class SpoolFullError extends Error {
@@ -161,8 +162,11 @@ async function lockIsStale(lock: string) {
     Number.isInteger(owner.pid) &&
     typeof owner.startedAt === 'number' &&
     typeof owner.token === 'string'
-  )
-    return !pidAlive(owner.pid!);
+  ) {
+    if (!pidAlive(owner.pid!)) return true;
+    // A live pid may be an unrelated process that reused the number after a crash or a
+    // reboot. The real owner keeps the lock's mtime fresh, so fall through to its age.
+  }
   const info = await stat(lock).catch(() => undefined);
   return !info || Date.now() - info.mtimeMs > LOCK_MAX_AGE;
 }
@@ -178,8 +182,14 @@ async function takeLock(dir: string) {
         JSON.stringify({ pid: process.pid, startedAt: Date.now(), token }),
         { mode: 0o600 },
       );
+      const refresh = setInterval(() => {
+        const now = new Date();
+        void utimes(lock, now, now).catch(() => undefined);
+      }, LOCK_REFRESH);
+      refresh.unref();
       // Release only a lock that still carries our token.
       return async () => {
+        clearInterval(refresh);
         if ((await readOwner(lock))?.token === token)
           await rm(lock, { recursive: true, force: true });
       };
