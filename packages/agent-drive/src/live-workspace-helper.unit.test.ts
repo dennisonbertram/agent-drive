@@ -464,3 +464,20 @@ describe('live workspace embedded helper', () => {
     }
   });
 });
+
+describe('live workspace folder with a file name that is not UTF-8', () => {
+  // macOS refuses to create such a name.
+  it.skipIf(process.platform === 'darwin')('still lists the other files', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agent-drive-live-'));
+    roots.push(root);
+    await writeFile(join(root, 'ok.txt'), 'ok');
+    await writeFile(Buffer.concat([Buffer.from(`${root}/latin1-`), Buffer.from([0xe9])]), 'x');
+    const helper = await startHelper(root);
+    try {
+      const list = await helper.send({ id: 1, op: 'list', path: '/' });
+      expect(list).toMatchObject({ ok: true, entries: [{ name: 'ok.txt' }], nextCursor: null });
+    } finally {
+      await helper.stop();
+    }
+  });
+});
