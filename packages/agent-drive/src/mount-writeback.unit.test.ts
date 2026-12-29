@@ -27,6 +27,9 @@ import { createMountWriteback, MountWritebackConflictError } from './mount-write
 // handleId; the mock consumes it on the first matching write.
 const JOURNAL_FAIL_KEY = '__agentDriveTestFailJournalPersist__';
 
+// Runs once, just before the write-back opens the journal file at the given path.
+const beforeJournalOpen: { path?: string; run?: () => Promise<unknown> } = {};
+
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   const openFile = actual.open as unknown as (
@@ -35,6 +38,11 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return {
     ...actual,
     open: async (...args: unknown[]) => {
+      if (args[0] === beforeJournalOpen.path) {
+        const run = beforeJournalOpen.run;
+        delete beforeJournalOpen.path;
+        await run?.();
+      }
       const handle = await openFile(...args);
       const target = args[0];
       if (typeof target !== 'string' || !target.endsWith('.tmp')) return handle;
@@ -87,6 +95,7 @@ const version = (id: string, path = '/doc.txt'): Version => ({
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
   delete (globalThis as Record<string, unknown>)[JOURNAL_FAIL_KEY];
+  delete beforeJournalOpen.path;
   vi.restoreAllMocks();
 });
 
@@ -2090,5 +2099,47 @@ describe('mount writeback journal protocol', () => {
       { path: '/doc.txt', handleId: handle.handleId },
     ]);
     await journal.close().catch(() => undefined);
+  });
+
+  it('opens and lists files while the journal of another open file is being replaced', async () => {
+    const root = await fixture();
+    const { client } = fakeClient({ baseVersionId: null });
+    const journal = await createMountWriteback({ client, driveId: 'drive-a', journalRoot: root });
+    const busy = await journal.openWrite('/busy.txt', null);
+    const journalPath = join(journal.scopePath, `${busy.handleId}.json`);
+
+    // Each call replaces the journal file exactly once.
+    Object.assign(beforeJournalOpen, {
+      path: journalPath,
+      run: () => journal.detachIntent(busy.handleId),
+    });
+    const other = await journal.openWrite('/other.txt', null);
+    expect(beforeJournalOpen.path).toBeUndefined();
+
+    Object.assign(beforeJournalOpen, {
+      path: journalPath,
+      run: () => journal.cancelDetachIntent(busy.handleId),
+    });
+    expect((await journal.listStaged('/')).map(({ path }) => path)).toContain('/busy.txt');
+
+    await journal.release(other.handleId);
+    await journal.release(busy.handleId);
+    await journal.close();
+  });
+
+  it('opens a file while the journal of another file is being removed', async () => {
+    const root = await fixture();
+    const { client } = fakeClient({ baseVersionId: null });
+    const journal = await createMountWriteback({ client, driveId: 'drive-a', journalRoot: root });
+    const closing = await journal.openWrite('/closing.txt', null);
+    Object.assign(beforeJournalOpen, {
+      path: join(journal.scopePath, `${closing.handleId}.json`),
+      run: () => rm(join(journal.scopePath, `${closing.handleId}.json`)),
+    });
+    const other = await journal.openWrite('/other.txt', null);
+    expect(beforeJournalOpen.path).toBeUndefined();
+    await journal.release(other.handleId);
+    await journal.release(closing.handleId);
+    await journal.close();
   });
 });
