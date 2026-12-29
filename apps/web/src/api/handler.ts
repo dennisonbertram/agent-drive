@@ -2733,6 +2733,20 @@ async function commitUploadIntent(
         ? { baseVersionId: row.base_version_id as string }
         : 'unconditional';
   };
+  // A concurrent request may commit this intent and delete the staging object at any point before
+  // the locks; this request then succeeds with that version, like any repeated commit.
+  const committedByAnother = async () => {
+    const committed = await getPool().query(
+      'SELECT committed_version_id FROM upload_intents WHERE id = $1',
+      [intentId],
+    );
+    if (!committed.rows[0]?.committed_version_id) return undefined;
+    const result = await getPool().query(
+      `SELECT v.*, f.path FROM versions v JOIN files f ON f.id = v.file_id WHERE v.id = $1`,
+      [committed.rows[0].committed_version_id],
+    );
+    return response({ version: rowVersion(result.rows[0] as Row) });
+  };
   // Cheap unlocked reads reject the common conflict and quota failures before the S3 copy,
   // so a rejected commit leaves nothing in objects/ to clean up. The FOR UPDATE in putConflict
   // is only a statement-scoped lock here; lockAndCheck re-runs the same checks under the
@@ -2749,6 +2763,10 @@ async function commitUploadIntent(
       }
     });
   const [staging, checks] = await Promise.allSettled([objectInfo(source.staging_key), precheck]);
+  if (staging.status === 'rejected' || checks.status === 'rejected') {
+    const committed = await committedByAnother();
+    if (committed) return committed;
+  }
   if (staging.status === 'rejected')
     throw new ApiError('conflict', 'The staged ciphertext is not available.');
   const { size, etag: stagedEtag } = staging.value;
@@ -2823,19 +2841,8 @@ async function commitUploadIntent(
     try {
       await copyObject(source.staging_key, finalKey, stagedEtag);
     } catch (error) {
-      // A concurrent request may have committed this intent and deleted the staging object.
-      const committed = (
-        await getPool().query('SELECT committed_version_id FROM upload_intents WHERE id = $1', [
-          intentId,
-        ])
-      ).rows[0] as Row | undefined;
-      if (committed?.committed_version_id) {
-        const result = await getPool().query(
-          `SELECT v.*, f.path FROM versions v JOIN files f ON f.id = v.file_id WHERE v.id = $1`,
-          [committed.committed_version_id],
-        );
-        return response({ version: rowVersion(result.rows[0] as Row) });
-      }
+      const committed = await committedByAnother();
+      if (committed) return committed;
       const status =
         typeof error === 'object' && error !== null && '$metadata' in error
           ? (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
@@ -2846,6 +2853,8 @@ async function commitUploadIntent(
           : '';
       if (status === 412 || name === 'PreconditionFailed')
         throw new ApiError('conflict', 'The staged ciphertext changed before commit.');
+      // The reply may have been lost after storage made the copy, so clean it up as well.
+      copied = true;
       throw error;
     }
     copied = true;
@@ -3730,8 +3739,9 @@ async function derivedVersion(request: Request, auth: Auth, driveId: string, res
     // The destination key ends in a fresh random version id, so the copy can run unlocked.
     const versionId = randomUUID();
     const objectKey = `objects/${auth.accountId}/${driveId}/${versionId}`;
-    await copyObject(prepared.sourceObjectKey, objectKey);
+    // Set first: a copy whose reply was lost must be cleaned up too.
     copiedKey = objectKey;
+    await copyObject(prepared.sourceObjectKey, objectKey);
     const result = await withTransaction(async (client) => {
       // Pin the version the bytes were copied from, so the row matches the object even if a
       // concurrent write moved the file's current version in between.
@@ -4056,6 +4066,30 @@ export function handleConsoleApiRequest(
 
 const shareIdPattern = /^[A-Za-z0-9_-]{22}$/u;
 
+async function readShare(shareId: string) {
+  const result = await getPool().query(
+    `SELECT s.id, s.account_id, s.expires_at, s.revoked_at,
+            f.path, f.deleted_at, v.object_key, v.ciphertext_size, now() AS db_now
+       FROM shares s
+       JOIN files f ON f.id = s.file_id
+       JOIN versions v ON v.id = s.version_id AND v.file_id = f.id
+       JOIN drives d ON d.id = s.drive_id AND d.deleting_at IS NULL
+       JOIN accounts a ON a.id = s.account_id AND a.deleting_at IS NULL
+      WHERE s.id = $1`,
+    [shareId],
+  );
+  const row = result.rows[0] as Row | undefined;
+  if (!row) throw new ApiError('not_found', 'This share link does not exist.');
+  return row;
+}
+
+function assertShareOpen(row: Row) {
+  if (row.revoked_at) throw new ApiError('share_revoked', 'This share link has been revoked.');
+  if (new Date(row.expires_at).getTime() <= new Date(row.db_now).getTime())
+    throw new ApiError('share_expired', 'This share link has expired.');
+  if (row.deleted_at) throw new ApiError('share_unavailable', 'This file is no longer available.');
+}
+
 export async function handlePublicShareRequest(shareId: string, metadataOnly = false) {
   const context: RequestContext = { action: 'share.access', status: 500 };
   let auditEligible = false;
@@ -4063,25 +4097,9 @@ export async function handlePublicShareRequest(shareId: string, metadataOnly = f
   try {
     if (!shareIdPattern.test(shareId))
       throw new ApiError('not_found', 'This share link does not exist.');
-    const result = await getPool().query(
-      `SELECT s.id, s.account_id, s.expires_at, s.revoked_at,
-              f.path, f.deleted_at, v.object_key, v.ciphertext_size, now() AS db_now
-         FROM shares s
-         JOIN files f ON f.id = s.file_id
-         JOIN versions v ON v.id = s.version_id AND v.file_id = f.id
-         JOIN drives d ON d.id = s.drive_id AND d.deleting_at IS NULL
-         JOIN accounts a ON a.id = s.account_id AND a.deleting_at IS NULL
-        WHERE s.id = $1`,
-      [shareId],
-    );
-    const row = result.rows[0] as Row | undefined;
-    if (!row) throw new ApiError('not_found', 'This share link does not exist.');
+    const row = await readShare(shareId);
     context.accountId = row.account_id as string;
-    if (row.revoked_at) throw new ApiError('share_revoked', 'This share link has been revoked.');
-    if (new Date(row.expires_at).getTime() <= new Date(row.db_now).getTime())
-      throw new ApiError('share_expired', 'This share link has expired.');
-    if (row.deleted_at)
-      throw new ApiError('share_unavailable', 'This file is no longer available.');
+    assertShareOpen(row);
     // Record attempts against an active share, including operation-budget failures. Unknown,
     // revoked, expired, unavailable and rate-limited links must not create unbounded
     // per-request audit rows.
@@ -4104,6 +4122,8 @@ export async function handlePublicShareRequest(shareId: string, metadataOnly = f
         BigInt(row.ciphertext_size),
         () => presignedDownload(String(row.object_key), Math.min(60, remainingSeconds)),
       );
+      // The account lock can make this request wait; the link may have stopped working meanwhile.
+      assertShareOpen(await readShare(shareId));
       output = response({
         name: String(row.path).slice(String(row.path).lastIndexOf('/') + 1),
         ciphertextSize: Number(row.ciphertext_size),

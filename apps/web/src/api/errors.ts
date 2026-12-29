@@ -91,6 +91,12 @@ export function errorFromDatabase(error: unknown): ApiError {
       return new ApiError('validation_error', 'The referenced resource is invalid.');
     if (code === '23514')
       return new ApiError('validation_error', 'The request violates a data constraint.');
+    // Date.parse accepts more than Postgres does, for example "2026-12" in since.
+    if (code === '22007' || code === '22008')
+      return new ApiError('validation_error', 'A timestamp in the request is invalid.');
+    // A unique index entry holds about 2,700 bytes: a path of some 900 three-byte characters.
+    if (code === '54000')
+      return new ApiError('validation_error', 'A value in the request is too long to store.');
   }
   return error instanceof ApiError
     ? error

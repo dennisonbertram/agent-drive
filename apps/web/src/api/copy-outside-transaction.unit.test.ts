@@ -340,6 +340,39 @@ describe('commitIntent', () => {
     expect(commitPut).not.toHaveBeenCalled();
   });
 
+  it.each(['staged object is already gone', 'precheck sees the committed file'])(
+    'returns the committed version when a concurrent commit finishes first and the %s',
+    async (seen) => {
+      // Replaces the row object: the row this request already read must stay uncommitted.
+      const committedMeanwhile = () => {
+        state.intent = { ...state.intent!, committed_version_id: ids.committedVersion };
+      };
+      if (seen.startsWith('staged'))
+        vi.mocked(objectInfo).mockImplementationOnce(async () => {
+          committedMeanwhile();
+          throw Object.assign(new Error('NotFound'), { name: 'NotFound' });
+        });
+      else
+        vi.mocked(putConflict).mockImplementationOnce(async () => {
+          committedMeanwhile();
+          throw new ApiError('conflict', 'The file already exists.', 409, { state: 'exists' });
+        });
+      const response = await commit();
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { version?: { id?: string } };
+      expect(body.version?.id).toBe(ids.committedVersion);
+      expect(copyObject).not.toHaveBeenCalled();
+    },
+  );
+
+  it('deletes the copy when storage made it but the reply was lost', async () => {
+    vi.mocked(copyObject).mockRejectedValueOnce(new Error('socket hang up'));
+    const response = await commit();
+    expect(response.status).toBe(500);
+    expect(deletedObjectKeys()).toHaveLength(1);
+    expect(state.deletedKeys).not.toContain(state.intent!.staging_key);
+  });
+
   it('keeps the copied object when the commit acknowledgement is lost', async () => {
     let transactions = 0;
     vi.mocked(withTransaction).mockImplementation(async (callback) => {
@@ -447,6 +480,14 @@ describe('derivedVersion', () => {
     expect(state.copyCalls[0]!.depth).toBe(0);
     expect(state.copyCalls[0]!.source).toBe(state.sourceRow!.object_key);
     expect(state.copyCalls[0]!.target).toMatch(/^objects\//);
+  });
+
+  it('deletes the copy when storage made it but the reply was lost', async () => {
+    vi.mocked(copyObject).mockRejectedValueOnce(new Error('socket hang up'));
+    const response = await copy();
+    expect(response.status).toBe(500);
+    expect(deletedObjectKeys()).toHaveLength(1);
+    expect(state.deletedKeys).not.toContain(state.sourceRow!.object_key);
   });
 
   it('undeletes the current version without copying', async () => {

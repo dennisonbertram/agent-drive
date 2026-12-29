@@ -7,8 +7,8 @@ export const MAX_BODY_BYTES = 256 * 1024;
 export const MAX_QUERY_LENGTH = 16 * 1024;
 export const MAX_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024;
 export const MAX_PAGE_SIZE = 100;
-// A folder cursor holds one path of up to 1,024 characters (3 bytes each in UTF-8), base64url.
-export const MAX_CHILD_CURSOR = 6144;
+// A path cursor holds one path of up to 1,024 characters (3 bytes each in UTF-8), base64url.
+export const MAX_PATH_CURSOR = 6144;
 
 export function secureTransportAllowed(protocol: string, environment: string | undefined) {
   return environment !== 'production' || protocol === 'https:';
@@ -145,6 +145,10 @@ export function canonicalPath(value: unknown, name = 'path'): string {
   ) {
     throw new ApiError('validation_error', `${name} must be a canonical absolute POSIX path.`);
   }
+  // UTF-8 has no unpaired surrogates: Postgres would store U+FFFD, so different paths would become
+  // one file and a write to one would replace another.
+  if (/\p{Surrogate}/u.test(value))
+    throw new ApiError('validation_error', `${name} must be valid Unicode.`);
   return value;
 }
 
@@ -233,7 +237,7 @@ export function page(url: URL) {
     throw new ApiError('validation_error', `limit must be between 1 and ${MAX_PAGE_SIZE}.`);
   }
   const cursor = url.searchParams.get('cursor');
-  if (cursor && cursor.length > MAX_CHILD_CURSOR)
+  if (cursor && cursor.length > MAX_PATH_CURSOR)
     throw new ApiError('validation_error', 'cursor is too long.');
   return { limit: parsed, cursor: cursor ?? undefined };
 }
@@ -250,7 +254,7 @@ export function decodeCursor(
   childSort: ListSort = 'path',
 ): (CursorPayload & { bind?: string }) | undefined {
   if (!value) return undefined;
-  if (value.length > (kind === 'child' ? MAX_CHILD_CURSOR : 2048))
+  if (value.length > (kind === 'child' || kind === 'path' ? MAX_PATH_CURSOR : 2048))
     throw new ApiError('validation_error', 'cursor is too long.');
   try {
     if (kind === 'child') return decodeChildCursor(value, childSort);

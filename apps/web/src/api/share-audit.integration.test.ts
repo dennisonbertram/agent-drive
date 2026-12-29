@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { handlePublicShareRequest } from './handler';
 
 const pool = new Pool({
@@ -176,6 +176,54 @@ describe('public share audit volume', () => {
     } finally {
       if (previousLimit === undefined) delete process.env.SHARE_REQUESTS_PER_MINUTE;
       else process.env.SHARE_REQUESTS_PER_MINUTE = previousLimit;
+    }
+  });
+
+  it('refuses a download when the link is revoked while the request waits for the account', async () => {
+    const one = async (sql: string, params: unknown[]) =>
+      (await pool.query<{ id: string }>(sql, params)).rows[0]!.id;
+    const accountId = await one('INSERT INTO accounts (name) VALUES ($1) RETURNING id', [
+      `share-race-${randomUUID()}`,
+    ]);
+    accountIds.push(accountId);
+    const agentId = await one(
+      "INSERT INTO agents (account_id, name) VALUES ($1, 'race') RETURNING id",
+      [accountId],
+    );
+    const driveId = await one(
+      "INSERT INTO drives (account_id, name) VALUES ($1, 'race') RETURNING id",
+      [accountId],
+    );
+    const fileId = await one(
+      "INSERT INTO files (drive_id, path) VALUES ($1, '/race.txt') RETURNING id",
+      [driveId],
+    );
+    const versionId = await one(
+      `INSERT INTO versions (file_id, drive_id, object_key, ciphertext_size, wrapped_key, agent_id)
+       VALUES ($1, $2, $3, 1, 'synthetic', $4) RETURNING id`,
+      [fileId, driveId, `synthetic/${randomUUID()}`, agentId],
+    );
+    const id = await addShare(accountId, driveId, fileId, versionId, agentId);
+    const holder = await pool.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE', [accountId]);
+      const download = handlePublicShareRequest(id);
+      await vi.waitFor(async () => {
+        const waiting = await pool.query(
+          `SELECT 1 FROM pg_stat_activity
+            WHERE wait_event_type = 'Lock' AND query LIKE '%FROM accounts WHERE id = $1 FOR UPDATE%'`,
+        );
+        expect(waiting.rowCount).toBeGreaterThan(0);
+      });
+      await pool.query('UPDATE shares SET revoked_at = now() WHERE id = $1', [id]);
+      await holder.query('COMMIT');
+      const response = await download;
+      const body = (await response.json()) as { downloadUrl?: string; error?: { code: string } };
+      expect(body.downloadUrl).toBeUndefined();
+      expect(body.error?.code).toBe('share_revoked');
+    } finally {
+      holder.release();
     }
   });
 });
