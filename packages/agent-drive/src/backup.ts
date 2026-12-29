@@ -190,7 +190,11 @@ async function* streamFileInside(
     a.size === expected.size &&
     a.mtimeMs === expected.mtimeMs &&
     a.ctimeMs === expected.ctimeMs;
-  const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  // O_NONBLOCK: a FIFO that replaced the file after the scan is refused below instead of hanging.
+  const handle = await open(
+    path,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+  );
   const hash = createHash('sha256');
   try {
     if (!same(await handle.stat()) || !within(root, await realpath(dirname(path)))) throw changed();
