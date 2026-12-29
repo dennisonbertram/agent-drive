@@ -38,7 +38,7 @@ type IgnoreRules = { files: Set<string>; directories: Set<string> };
 type ScannedFile = { path: string; relativePath: string; info: Stats };
 
 function within(root: string, path: string) {
-  return path === root || path.startsWith(root + sep);
+  return path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
 }
 
 // Canonical path; a missing tail is appended to the realpath of the nearest existing parent.
