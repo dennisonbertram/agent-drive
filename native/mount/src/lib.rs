@@ -4660,6 +4660,8 @@ fn mountinfo_escape_path(path: &str) -> String {
 }
 
 #[cfg(test)]
+mod fuse_wire_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::BufReader;
