@@ -3504,7 +3504,11 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let Some(node) = self.node(ino) else {
             return Err(libc::ENOENT);
         };
-        if node.version_id.is_none() {
+        let renamed_over = {
+            let state = self.state.read().unwrap();
+            state.paths.get(&node.path).is_some_and(|current| *current != ino)
+        };
+        if node.version_id.is_none() || renamed_over {
             return Err(libc::ESTALE);
         }
         if !self.capabilities.supports("ackWrite") {
@@ -3989,6 +3993,13 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         };
         if node.kind != FileType::RegularFile {
             reply.error(Errno::EISDIR);
+            return;
+        }
+        // The name now belongs to another file. ESTALE makes the kernel look
+        // the path up again, and stops a reopen through /proc/self/fd from
+        // reading or overwriting that other file.
+        if node.ino != ino.0 {
+            reply.error(Errno::ESTALE);
             return;
         }
         let writable = flags.acc_mode() != OpenAccMode::O_RDONLY;
