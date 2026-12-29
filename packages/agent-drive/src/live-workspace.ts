@@ -757,6 +757,10 @@ export function createInstaboxLiveWorkspaceTransport(
             }
           }
         });
+        // Without listeners, an SSH process that dies during a write (EPIPE) would crash the whole
+        // mount. The write callback and 'close' already fail the pending requests.
+        session.stdin!.on('error', () => undefined);
+        session.on('error', () => undefined);
         session.once('close', (code, signalName) => {
           closedChildren.add(session);
           if (child === session) {
