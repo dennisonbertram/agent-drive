@@ -597,7 +597,13 @@ export class AgentDriveClient {
       try {
         body = JSON.parse(text);
       } catch {
-        body = undefined;
+        // A web page or proxy answered; without this, a delete or move would look done.
+        if (response.ok)
+          throw new AgentDriveApiError(
+            'internal_error',
+            response.status,
+            `The server at ${this.apiOrigin} did not answer with JSON. Check the API URL.`,
+          );
       }
     }
     if (!response.ok) {
