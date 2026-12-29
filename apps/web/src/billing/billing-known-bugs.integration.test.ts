@@ -13,6 +13,7 @@ import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 const stripe = vi.hoisted(() => ({
   price: 'price_developer',
   status: 'active',
+  endedAt: null as number | null,
   customer: '',
   subscription: '',
   replies: new Map<string, unknown>(),
@@ -41,6 +42,7 @@ vi.mock('stripe', async (original) => {
     id: stripe.subscription,
     customer: stripe.customer,
     status: stripe.status,
+    ended_at: stripe.endedAt,
     metadata: {},
     items: {
       data: [
@@ -175,7 +177,12 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   stripe.replies.clear();
-  Object.assign(stripe, { status: 'active', loseReply: false, onCustomerCreate: async () => {} });
+  Object.assign(stripe, {
+    status: 'active',
+    endedAt: null,
+    loseReply: false,
+    onCustomerCreate: async () => {},
+  });
 });
 afterAll(async () => {
   vi.unstubAllEnvs();
@@ -189,18 +196,61 @@ afterAll(async () => {
   await pool.end();
 });
 
+const monthStart = () => {
+  const now = new Date();
+  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) / 1000;
+};
+
 // Subscriptions renew at 00:00 UTC on the first, so a cancellation at period end always arrives in
-// the new month. billingState then opens that month with the old plan's price and keeps it.
-it.fails('charges nothing for a month that began after the subscription ended', async () => {
+// the new month.
+it('charges nothing for a month that began after the subscription ended', async () => {
   const id = await subscribed('team');
   await billingSummary(id);
   await pool.query(
     "UPDATE billing_periods SET period_start = period_start - interval '1 month' WHERE account_id = $1",
     [id],
   );
-  stripe.status = 'canceled';
+  Object.assign(stripe, { status: 'canceled', endedAt: monthStart() });
   await webhook('customer.subscription.deleted');
   expect(await billingSummary(id)).toMatchObject({ plan: 'free', totalCents: '0' });
+});
+
+it('charges only the new subscription when the old one ended before the month', async () => {
+  const id = await subscribed('team');
+  // The hourly job opens the month before the cancellation arrives.
+  await billingSummary(id);
+  const old = stripe.subscription;
+  const ended = { status: 'canceled', endedAt: monthStart(), price: 'price_team' };
+  Object.assign(stripe, ended);
+  await webhook('customer.subscription.deleted');
+  expect(await billingSummary(id)).toMatchObject({ plan: 'free', totalCents: '0' });
+
+  Object.assign(stripe, {
+    status: 'active',
+    endedAt: null,
+    price: 'price_developer',
+    subscription: `sub_${randomUUID()}`,
+  });
+  await webhook('customer.subscription.created');
+  expect(await billingSummary(id)).toMatchObject({ plan: 'developer', totalCents: '2000' });
+
+  // A late event for the old subscription must not remove the new one's price.
+  Object.assign(stripe, ended, { subscription: old });
+  await webhook('customer.subscription.deleted');
+  expect(await billingSummary(id)).toMatchObject({ plan: 'developer', totalCents: '2000' });
+});
+
+it('keeps the highest base price of a month in which the plan changed and then ended', async () => {
+  const id = await subscribed('developer');
+  await billingSummary(id);
+  for (const plan of ['team', 'developer']) {
+    stripe.price = `price_${plan}`;
+    await webhook('customer.subscription.updated');
+    expect(await billingSummary(id)).toMatchObject({ plan, totalCents: '20000' });
+  }
+  Object.assign(stripe, { status: 'canceled', endedAt: monthStart() + 1 });
+  await webhook('customer.subscription.deleted');
+  expect(await billingSummary(id)).toMatchObject({ plan: 'free', totalCents: '20000' });
 });
 
 it.fails(
