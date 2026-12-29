@@ -155,6 +155,17 @@ describe('drive folder names', () => {
     expect(names).toEqual({ [A]: 'Notes', [B]: 'notes (bbbb)', [C]: 'Drive (cccc)' });
   });
 
+  it('keeps a longer collision suffix when another drive disappears', () => {
+    const drive = { id: C, name: 'notes' };
+    const previous = assignDriveFolderNames([
+      { id: A, name: 'Notes' },
+      { id: B, name: 'Notes (cccc)' },
+      drive,
+    ]);
+    expect(previous[C]).toBe('notes (cccccccc)');
+    expect(assignDriveFolderNames([drive], previous)[C]).toBe(previous[C]);
+  });
+
   it('keeps chosen names stable across runs and picks up renames', () => {
     // B kept its suffixed name last run; a new drive A with the same name must not take it over.
     const previous = { [B]: 'Notes (bbbb)', [C]: 'Old name' };
