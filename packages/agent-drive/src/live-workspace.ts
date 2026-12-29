@@ -191,7 +191,9 @@ def list_page(request):
             info=os.fstat(fd); names=[]; total=0
             for name in sorted(os.listdir(fd)):
                 if name.startswith(STAGE_PREFIX): continue
-                total+=len(name.encode())
+                # JSON paths cannot name a file whose name is not UTF-8; hide it, not its folder.
+                try: total+=len(name.encode())
+                except UnicodeEncodeError: continue
                 if len(names)>=MAX_LIST_NAMES or total>MAX_LIST_BYTES: fail('EOVERFLOW')
                 names.append(name)
             listing_id=secrets.token_urlsafe(12)
