@@ -27,6 +27,9 @@ import { createMountWriteback, MountWritebackConflictError } from './mount-write
 // handleId; the mock consumes it on the first matching write.
 const JOURNAL_FAIL_KEY = '__agentDriveTestFailJournalPersist__';
 
+// Runs once, just before the write-back opens the journal file at the given path.
+const beforeJournalOpen: { path?: string; run?: () => Promise<unknown> } = {};
+
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   const openFile = actual.open as unknown as (
@@ -35,6 +38,11 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return {
     ...actual,
     open: async (...args: unknown[]) => {
+      if (args[0] === beforeJournalOpen.path) {
+        const run = beforeJournalOpen.run;
+        delete beforeJournalOpen.path;
+        await run?.();
+      }
       const handle = await openFile(...args);
       const target = args[0];
       if (typeof target !== 'string' || !target.endsWith('.tmp')) return handle;
@@ -87,6 +95,7 @@ const version = (id: string, path = '/doc.txt'): Version => ({
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
   delete (globalThis as Record<string, unknown>)[JOURNAL_FAIL_KEY];
+  delete beforeJournalOpen.path;
   vi.restoreAllMocks();
 });
 
@@ -2090,5 +2099,171 @@ describe('mount writeback journal protocol', () => {
       { path: '/doc.txt', handleId: handle.handleId },
     ]);
     await journal.close().catch(() => undefined);
+  });
+
+  it('opens and lists files while the journal of another open file is being replaced', async () => {
+    const root = await fixture();
+    const { client } = fakeClient({ baseVersionId: null });
+    const journal = await createMountWriteback({ client, driveId: 'drive-a', journalRoot: root });
+    const busy = await journal.openWrite('/busy.txt', null);
+    const journalPath = join(journal.scopePath, `${busy.handleId}.json`);
+
+    // Each call replaces the journal file exactly once.
+    Object.assign(beforeJournalOpen, {
+      path: journalPath,
+      run: () => journal.detachIntent(busy.handleId),
+    });
+    const other = await journal.openWrite('/other.txt', null);
+    expect(beforeJournalOpen.path).toBeUndefined();
+
+    Object.assign(beforeJournalOpen, {
+      path: journalPath,
+      run: () => journal.cancelDetachIntent(busy.handleId),
+    });
+    expect((await journal.listStaged('/')).map(({ path }) => path)).toContain('/busy.txt');
+
+    await journal.release(other.handleId);
+    await journal.release(busy.handleId);
+    await journal.close();
+  });
+
+  it('opens a file while the journal of another file is being removed', async () => {
+    const root = await fixture();
+    const { client } = fakeClient({ baseVersionId: null });
+    const journal = await createMountWriteback({ client, driveId: 'drive-a', journalRoot: root });
+    const closing = await journal.openWrite('/closing.txt', null);
+    Object.assign(beforeJournalOpen, {
+      path: join(journal.scopePath, `${closing.handleId}.json`),
+      run: () => rm(join(journal.scopePath, `${closing.handleId}.json`)),
+    });
+    const other = await journal.openWrite('/other.txt', null);
+    expect(beforeJournalOpen.path).toBeUndefined();
+    await journal.release(other.handleId);
+    await journal.release(closing.handleId);
+    await journal.close();
+  });
+
+  it('refuses a write that was queued behind the close and keeps the path usable', async () => {
+    const root = await fixture();
+    const { client } = fakeClient({ baseVersionId: null });
+    const journal = await createMountWriteback({ client, driveId: 'drive-a', journalRoot: root });
+    const handle = await journal.openWrite('/doc.txt', null);
+    const closing = journal.release(handle.handleId);
+    const late = journal.write(handle.handleId, 0, new TextEncoder().encode('late'));
+    const lateResult = expect(late).rejects.toMatchObject({ code: 'EBADF' });
+    await expect(closing).resolves.toEqual({});
+    await lateResult;
+
+    const reopened = await journal.openWrite('/doc.txt', 'base-version').catch((error) => error);
+    expect(reopened).not.toMatchObject({ code: 'EBUSY' });
+    expect(await journal.recover()).toEqual([]);
+    await journal.close();
+  });
+
+  it('saves later writes after the reply to an earlier commit was lost', async () => {
+    const root = await fixture();
+    // A server that enforces the base version, as the real one does.
+    let current = 'base-version';
+    const intents = new Map<string, Version>();
+    const saved: string[] = [];
+    const fake = fakeClient();
+    const conflict = () =>
+      Object.assign(new Error('conflict'), {
+        code: 'conflict',
+        status: 409,
+        state: 'changed',
+        currentVersionId: current,
+      });
+    Object.assign(fake.client, {
+      async putStream(
+        _drive: string,
+        path: string,
+        plaintext: AsyncIterable<Uint8Array>,
+        _size: number,
+        options: PutStreamOptions,
+      ) {
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of plaintext) chunks.push(chunk.slice());
+        const intent = `intent-${intents.size + 1}`;
+        await options.onIntent?.(intent);
+        await options.onUploadComplete?.(intent);
+        if (options.ifVersionId !== current) throw conflict();
+        const result = version(`version-${intents.size + 1}`, path);
+        intents.set(intent, result);
+        current = result.id;
+        saved.push(new TextDecoder().decode(joinBytes(chunks)));
+        if (intents.size === 1)
+          throw Object.assign(new Error('commit response lost'), { status: 502 });
+        return result;
+      },
+      replayCommit: async (_drive: string, intent: string) => intents.get(intent),
+    });
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    const handle = await journal.openWrite('/doc.txt', 'base-version');
+    await journal.write(handle.handleId, 0, new TextEncoder().encode('first'));
+    await expect(journal.flush(handle.handleId)).rejects.toMatchObject({ status: 502 });
+    await journal.write(handle.handleId, 0, new TextEncoder().encode('again'));
+    await expect(journal.flush(handle.handleId)).resolves.toMatchObject({ id: 'version-2' });
+    expect(saved).toEqual(['firstfghij', 'againfghij']);
+    await journal.release(handle.handleId);
+    await journal.close();
+  });
+
+  it.each([
+    ['a clean file', { state: 'clean', generation: 1, committedGeneration: 1, versionId: 'v1' }],
+    ['a deleted file', { state: 'dirty', generation: 2, committedGeneration: 1, detached: true }],
+  ])('finishes a journal cleanup of %s that a crash interrupted', async (_name, fields) => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const persisted = await crashFixture(
+      root,
+      fake.client,
+      { path: '/doc.txt', baseVersionId: 'v1', size: 5, ...fields },
+      'local',
+    );
+    // Cleanup deletes the staged copy first and the journal record second.
+    await rm(persisted.recoveryPath);
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    expect(await journal.recover()).toEqual([]);
+    expect((await readdir(persisted.scopePath)).filter((name) => name !== '.locks')).toEqual([]);
+    await journal.close();
+  });
+
+  it.each([
+    ['a size that does not match the staged copy', { size: 2, generation: 1 }],
+    ['no edits despite its unsaved state', { size: 5, generation: 0 }],
+  ])('keeps the staged copy when a damaged journal claims %s', async (_name, fields) => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const persisted = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'base-version',
+        versionId: 'base-version',
+        state: 'dirty',
+        committedGeneration: 0,
+        ...fields,
+      },
+      'local',
+    );
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    expect(await journal.recover()).toMatchObject([{ state: 'pending' }]);
+    expect(fake.uploads).toHaveLength(0);
+    expect(await readFile(persisted.recoveryPath, 'utf8')).toBe('local');
+    await journal.close();
   });
 });

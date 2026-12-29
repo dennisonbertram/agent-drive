@@ -392,25 +392,22 @@ async function persistRecord(scopePath: string, record: JournalRecord): Promise<
 }
 
 async function readRegularFile(path: string, maxBytes: number): Promise<Buffer> {
-  const info = await lstat(path);
-  if (!info.isFile() || info.isSymbolicLink() || info.size > maxBytes) {
-    throw new MountWritebackError('EIO', 'The writeback journal file is invalid.');
-  }
-  if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
-    throw new MountWritebackError(
-      'EACCES',
-      'The writeback journal is not owned by the current user.',
-    );
-  }
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  // Check the opened file, not the path: every journal update renames a new
+  // file into place, so a path checked first may name another file by now.
+  const file = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0),
+  );
   try {
-    const infoAfterOpen = await file.stat();
-    if (
-      !infoAfterOpen.isFile() ||
-      infoAfterOpen.dev !== info.dev ||
-      infoAfterOpen.ino !== info.ino
-    ) {
-      throw new MountWritebackError('EIO', 'The writeback journal file changed while opening.');
+    const info = await file.stat();
+    if (!info.isFile() || info.size > maxBytes) {
+      throw new MountWritebackError('EIO', 'The writeback journal file is invalid.');
+    }
+    if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
+      throw new MountWritebackError(
+        'EACCES',
+        'The writeback journal is not owned by the current user.',
+      );
     }
     await file.chmod(0o600);
     return await file.readFile();
@@ -757,7 +754,14 @@ function serialized<T>(session: ActiveSession, operation: () => Promise<T>): Pro
   session.queue = new Promise<void>((resolveQueue) => {
     release = resolveQueue;
   });
-  return previous.then(operation).finally(release);
+  return previous
+    .then(() => {
+      // The handle may have closed while this operation waited. Running it now
+      // would write a journal record whose staged copy and path lock are gone.
+      if (session.closed) throw new MountWritebackError('EBADF', 'The write handle is closed.');
+      return operation();
+    })
+    .finally(release);
 }
 
 function attachRecovery(error: unknown, record: JournalRecord, dataPath: string): Error {
@@ -1024,6 +1028,24 @@ export async function createMountWriteback(
         throw failure;
       }
     }
+    if (record.state === 'dirty' && record.intentId) {
+      // These edits followed an upload whose commit reply never arrived. That
+      // commit may have landed, so settle it first: otherwise its own version
+      // looks like someone else's change and every later save conflicts.
+      try {
+        const version = await options.client.replayCommit(options.driveId, record.intentId);
+        record.baseVersionId = version.id;
+        record.versionId = version.id;
+        delete record.allowTrashedCreate;
+      } catch (error) {
+        // A refused or expired intent never landed; the upload below still
+        // checks the base version. Any other failure leaves it unsettled.
+        const { status } = apiErrorDetails(error);
+        if (status !== 404 && status !== 409) throw attachRecovery(error, record, session.dataPath);
+      }
+      delete record.intentId;
+      await persistRecord(scopePath, record);
+    }
     if (record.state === 'uploading') {
       record.state = 'dirty';
       delete record.intentId;
@@ -1163,7 +1185,9 @@ export async function createMountWriteback(
           scopeId,
           id,
         );
-      } catch {
+      } catch (error) {
+        // Another file was closed after the folder was read.
+        if (errno(error) === 'ENOENT') continue;
         throw new MountWritebackError(
           'EIO',
           'An unreadable writeback journal must be recovered before opening files.',
@@ -1592,7 +1616,9 @@ export async function createMountWriteback(
         let record: JournalRecord;
         try {
           record = parseJournal(await readRegularFile(path, JOURNAL_MAX_BYTES), scopeId, id);
-        } catch {
+        } catch (error) {
+          // The file was saved and closed after the folder was read.
+          if (errno(error) === 'ENOENT' && (closedOnly || !sessions.has(id))) continue;
           results.push({ path: '', state: 'pending', recoveryPath: path, errorCode: 'EIO' });
           continue;
         }
@@ -1618,8 +1644,9 @@ export async function createMountWriteback(
           }
           try {
             record = parseJournal(await readRegularFile(path, JOURNAL_MAX_BYTES), scopeId, id);
-          } catch {
+          } catch (error) {
             await releasePathLock(lock);
+            if (errno(error) === 'ENOENT') continue;
             results.push({ path: '', state: 'pending', recoveryPath: path, errorCode: 'EIO' });
             continue;
           }
@@ -1656,6 +1683,14 @@ export async function createMountWriteback(
             const info = await lstat(dataPath);
             if (!info.isFile() || info.isSymbolicLink())
               throw new MountWritebackError('EIO', 'The staging file is unsafe.');
+            // No crash leaves an unsaved record like this, so it is damaged:
+            // trusting it would publish cut-off bytes or delete the only copy.
+            if (
+              ['dirty', 'uploading', 'uploaded'].includes(record.state) &&
+              record.pendingMutation === undefined &&
+              (info.size !== record.size || record.generation === record.committedGeneration)
+            )
+              throw new MountWritebackError('EIO', 'The writeback journal is damaged.');
             data = await open(dataPath, constants.O_RDWR | constants.O_NOFOLLOW);
             await data.chmod(0o600);
             if (record.pendingMutation && record.errorCode !== 'MANUAL_RECOVERY') {
@@ -1683,6 +1718,20 @@ export async function createMountWriteback(
             // The session was never registered, so nothing else owns this
             // descriptor: close it on every recovery error path.
             await data?.close().catch(() => undefined);
+            // Cleanup deletes the staged copy, then the record. A crash in
+            // between leaves a record of saved or discarded bytes: finish it.
+            if (
+              !data &&
+              errno(error) === 'ENOENT' &&
+              (record.detached === true ||
+                (record.state === 'clean' &&
+                  record.generation === record.committedGeneration &&
+                  record.pendingMutation === undefined))
+            ) {
+              await unlinkJournalRecord(scopePath, scopeId, id).catch(() => undefined);
+              await releasePathLock(lock);
+              continue;
+            }
             await releasePathLock(lock);
             results.push({
               path: record.path,
@@ -1831,7 +1880,9 @@ export async function createMountWriteback(
             return await releaseSession(session, false);
           });
           if (result.recoveryPath) failures.push(result.recoveryPath);
-        } catch {
+        } catch (error) {
+          // A close that was already running finished this session.
+          if (error instanceof MountWritebackError && error.code === 'EBADF') continue;
           failures.push(session.dataPath);
         }
       }
