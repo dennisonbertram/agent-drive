@@ -897,3 +897,28 @@ describe('backup of the filesystem root', () => {
     expect(puts.map((put) => put.path)).toContain(`/p${target}/b.txt`);
   });
 });
+
+describe('backup when a file turns into a FIFO after the scan', () => {
+  it('fails that file instead of waiting for a writer forever', async () => {
+    const { root } = await fixture();
+    const { client, puts } = mock();
+    const path = join(root, 'a.txt');
+    const run = backupDirectory(client, 'd', root, '/p', {
+      log: (line) => {
+        if (!line.startsWith('backup found')) return;
+        rmSync(path);
+        execFileSync('mkfifo', [path]);
+      },
+    });
+    let timer: NodeJS.Timeout | undefined;
+    const hung = new Promise((resolve) => (timer = setTimeout(() => resolve('hung'), 2000)));
+    const outcome = await Promise.race([run, hung]);
+    clearTimeout(timer);
+    if (outcome === 'hung') {
+      writeFileSync(path, 'x'); // release the blocked open
+      await run;
+    }
+    expect(outcome).toMatchObject({ uploaded: 1, failed: 1 });
+    expect(puts.map((put) => put.path)).toEqual(['/p/sub/b.txt']);
+  });
+});
