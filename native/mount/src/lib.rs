@@ -10951,4 +10951,25 @@ mod tests {
         }
         assert!(cases > 500);
     }
+
+    #[test]
+    fn listing_skips_names_the_kernel_would_reject_for_the_whole_directory() {
+        // A dirent name over NAME_MAX (255 bytes) makes the kernel fail the
+        // entire readdir with EIO, and a NUL cannot be a path component, so
+        // such entries must be dropped like other uninternable names.
+        let fs = status_fs("");
+        let long = "a".repeat(256);
+        let entries: Vec<Entry> = [long.as_str(), "nul\0name", "ok.txt"]
+            .iter()
+            .map(|name| {
+                serde_json::from_value(serde_json::json!({
+                    "name": name, "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v1"
+                }))
+                .unwrap()
+            })
+            .collect();
+        let (nodes, _) = fs.intern_entries("/", entries, None, true);
+        let names: Vec<_> = nodes.iter().map(|n| n.name.clone()).collect();
+        assert_eq!(names, ["ok.txt"]);
+    }
 }
