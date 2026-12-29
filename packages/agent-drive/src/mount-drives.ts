@@ -87,15 +87,14 @@ export function assignDriveFolderNames(
   drives: MountDrive[],
   previous: Record<string, string> = {},
 ): Record<string, string> {
-  const candidates = (drive: MountDrive) => {
-    const base = sanitizeDriveFolderName(drive.name);
-    return [
-      base,
-      ...[4, 8, 36].map((length) =>
-        fitFolderName(base || 'Drive', ` (${drive.id.slice(0, length)})`),
-      ),
-    ];
-  };
+  const suffixed = (drive: MountDrive, suffix: string) =>
+    fitFolderName(sanitizeDriveFolderName(drive.name) || 'Drive', ` (${suffix})`);
+  const candidates = (drive: MountDrive) => [
+    sanitizeDriveFolderName(drive.name),
+    ...[4, 8, 36].map((length) => suffixed(drive, drive.id.slice(0, length))),
+  ];
+  // Used only when other drives are literally named like every candidate above.
+  const numbered = (drive: MountDrive, n: string | number) => suffixed(drive, `${drive.id} ${n}`);
   const taken = new Set<string>();
   const result: Record<string, string> = {};
   const claim = (drive: MountDrive, name: string) => {
@@ -107,7 +106,8 @@ export function assignDriveFolderNames(
     const kept = previous[drive.id];
     if (
       kept !== undefined &&
-      candidates(drive).includes(kept) &&
+      (candidates(drive).includes(kept) ||
+        kept === numbered(drive, / (\d{1,9})\)$/u.exec(kept)?.[1] ?? '')) &&
       kept !== '' &&
       !taken.has(apfsKey(kept))
     )
@@ -115,7 +115,10 @@ export function assignDriveFolderNames(
   }
   for (const drive of sorted) {
     if (result[drive.id] !== undefined) continue;
-    claim(drive, candidates(drive).find((name) => name && !taken.has(apfsKey(name)))!);
+    let name = candidates(drive).find((name) => name && !taken.has(apfsKey(name)));
+    for (let n = 2; name === undefined; n += 1)
+      if (!taken.has(apfsKey(numbered(drive, n)))) name = numbered(drive, n);
+    claim(drive, name);
   }
   return result;
 }
