@@ -54,9 +54,8 @@ export function sanitizeDriveFolderName(name: string) {
     .normalize('NFC')
     .replace(/[\u0000-\u001f\u007f]/gu, '')
     .replace(/[/:\\]/gu, '-')
-    .trim()
-    .replace(/^\.+/u, '')
-    .trim();
+    .replace(/^[.\s]+/u, '')
+    .trimEnd();
   let result = '';
   for (const character of Array.from(cleaned).slice(0, FOLDER_NAME_MAX)) {
     if (Buffer.byteLength(result + character) > 255) break;
