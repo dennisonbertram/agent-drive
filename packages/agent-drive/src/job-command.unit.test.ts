@@ -716,6 +716,25 @@ describe('output collection', () => {
 });
 
 describe('workspace cleanup', () => {
+  it('removes read-only directories a tool leaves behind, such as the Go module cache', async () => {
+    const markerPath = join(await testDir(), 'marker.json');
+    const script = `
+      const fs = require('fs');
+      const module = process.env.HOME + '/go/pkg/mod/example.com/lib@v1.0.0';
+      fs.mkdirSync(module, { recursive: true });
+      fs.writeFileSync(module + '/lib.go', 'package lib', { mode: 0o444 });
+      fs.chmodSync(module, 0o555);
+      fs.chmodSync(module + '/..', 0o555);
+      fs.writeFileSync(process.argv[1], JSON.stringify({ cwd: process.cwd() }));
+      process.stdout.write('built');
+    `;
+    await expect(makeJobHandler(run(script, [markerPath]))(job(), freshSignal())).resolves.toEqual([
+      { name: 'result.md', bytes: Buffer.from('built') },
+    ]);
+    const { cwd } = JSON.parse(await readFile(markerPath, 'utf8')) as { cwd: string };
+    await expect(stat(cwd)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('surfaces a workspace the runner cannot remove as a fatal cleanup error', async () => {
     const dir = await testDir();
     const markerPath = join(dir, 'marker.json');
