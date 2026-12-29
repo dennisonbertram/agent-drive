@@ -87,9 +87,15 @@ export function assignDriveFolderNames(
   drives: MountDrive[],
   previous: Record<string, string> = {},
 ): Record<string, string> {
-  const base = (drive: MountDrive) => sanitizeDriveFolderName(drive.name);
-  const suffixed = (drive: MountDrive, length = 4) =>
-    fitFolderName(base(drive) || 'Drive', ` (${drive.id.slice(0, length)})`);
+  const candidates = (drive: MountDrive) => {
+    const base = sanitizeDriveFolderName(drive.name);
+    return [
+      base,
+      ...[4, 8, 36].map((length) =>
+        fitFolderName(base || 'Drive', ` (${drive.id.slice(0, length)})`),
+      ),
+    ];
+  };
   const taken = new Set<string>();
   const result: Record<string, string> = {};
   const claim = (drive: MountDrive, name: string) => {
@@ -101,7 +107,7 @@ export function assignDriveFolderNames(
     const kept = previous[drive.id];
     if (
       kept !== undefined &&
-      (kept === base(drive) || kept === suffixed(drive)) &&
+      candidates(drive).includes(kept) &&
       kept !== '' &&
       !taken.has(apfsKey(kept))
     )
@@ -109,8 +115,7 @@ export function assignDriveFolderNames(
   }
   for (const drive of sorted) {
     if (result[drive.id] !== undefined) continue;
-    const candidates = [base(drive), suffixed(drive), suffixed(drive, 8), suffixed(drive, 36)];
-    claim(drive, candidates.find((name) => name && !taken.has(apfsKey(name)))!);
+    claim(drive, candidates(drive).find((name) => name && !taken.has(apfsKey(name)))!);
   }
   return result;
 }
