@@ -20,6 +20,17 @@ describe('AgentDriveClient transport guards', () => {
     ).not.toThrow();
   });
 
+  it('fails when a successful answer is not JSON', async () => {
+    const client = new AgentDriveClient({
+      apiUrl: 'https://example.test',
+      apiKey: 'x',
+      fetch: async () => new Response('<!doctype html><title>Welcome</title>', { status: 200 }),
+    });
+    await expect(client.delete('d', '/a.txt')).rejects.toThrow(
+      'The server at https://example.test did not answer with JSON. Check the API URL.',
+    );
+  });
+
   it('keeps plaintext and both credentials away from the wrong endpoint', async () => {
     const calls: { url: string; init?: RequestInit }[] = [];
     const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
