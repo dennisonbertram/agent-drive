@@ -4,6 +4,8 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
+import { handleConsoleApiRequest } from './handler';
 import { handleOAuthRequest } from './device';
 import { recordTransfer } from '../billing/ledger';
 import { billingState } from '../billing/ledger';
@@ -263,5 +265,122 @@ describe('egress ledger conserves bytes under duplicate/concurrent/reordered eve
       const state = await withTransaction((c) => billingState(c, accountId));
       expect(state.current.egressBytes, `seed=${seed}`).toBe(inMonth);
     }
+  });
+});
+
+describe('device approve never grants other accounts drives or unlisted scopes (seeded)', () => {
+  const sfx = randomUUID().replaceAll('-', '_');
+  const users = [`fz_a_${sfx}`, `fz_b_${sfx}`];
+  const accounts: string[] = [];
+  const drives: string[][] = [[], []];
+  const pub = Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 9)]).toString('base64url');
+  const code = createHash('sha256')
+    .update(Buffer.from(pub, 'base64url'))
+    .digest('hex')
+    .slice(0, 16)
+    .replace(/(.{4})(?=.)/gu, '$1 ');
+  const call = (user: string, path: string, body?: unknown) =>
+    handleConsoleApiRequest(
+      new Request(`${origin}/api/console${path}`, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { origin, 'content-type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }),
+      user,
+    );
+  beforeAll(async () => {
+    vi.stubEnv('VERCEL', '1');
+    await migrate(drizzle(pool), { migrationsFolder: resolve(process.cwd(), 'apps/web/drizzle') });
+    for (const [i, u] of users.entries()) {
+      const id = ((await (await call(u, '/session')).json()) as { account: { id: string } }).account
+        .id;
+      accounts.push(id);
+      for (let d = 0; d < 2; d++)
+        drives[i]!.push(
+          (
+            await pool.query('INSERT INTO drives (account_id,name) VALUES ($1,$2) RETURNING id', [
+              id,
+              `d${d}`,
+            ])
+          ).rows[0].id,
+        );
+    }
+  });
+  afterAll(async () => {
+    await pool.query('DELETE FROM device_authorizations WHERE account_id = ANY($1::uuid[])', [
+      accounts,
+    ]);
+    await pool.query('DELETE FROM accounts WHERE id = ANY($1::uuid[])', [accounts]);
+  });
+  it('approved key drives are a subset of the approver drives; scopes are user scopes only', async () => {
+    let ip = 0;
+    let approved = 0;
+    for (let seed = 1; seed <= 40; seed++) {
+      const r = prng(seed);
+      const start = await handleOAuthRequest(
+        new Request(`${origin}/api/oauth/device_authorization`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-forwarded-for': `192.0.2.${(ip = (ip % 250) + 1)}`,
+          },
+          body: JSON.stringify({ client_name: `fz${seed}`, public_key: pub }),
+        }),
+      );
+      expect(start.status, `seed=${seed}`).toBe(200);
+      const st = (await start.json()) as { user_code: string; device_code: string };
+      const pool_ = [
+        ...drives[0]!,
+        ...drives[1]!,
+        ...drives[1]!.map((d) => d.toUpperCase()),
+        randomUUID(),
+        'x',
+        '',
+        null,
+        5,
+      ];
+      const ids = Array.from({ length: Math.floor(r() * 4) }, () =>
+        pick(r, r() < 0.6 ? pool_.slice(0, 6) : pool_),
+      );
+      const scopeP = [
+        'read',
+        'write',
+        'delete',
+        'share',
+        'manage',
+        'delegate',
+        '__proto__',
+        'READ',
+        'admin',
+        5,
+      ];
+      const scopes = Array.from({ length: 1 + Math.floor(r() * 3) }, () =>
+        pick(r, r() < 0.7 ? scopeP.slice(0, 4) : scopeP),
+      );
+      const res = await call(users[0]!, `/device/${st.user_code}/approve`, {
+        driveIds: ids,
+        scopes,
+        deviceVerification: code,
+      });
+      const ctx = `seed=${seed} ids=${JSON.stringify(ids)} scopes=${JSON.stringify(scopes)} status=${res.status}`;
+      expect(res.status, ctx).toBeLessThan(500);
+      const row = (
+        await pool.query(
+          'SELECT status, drive_ids, scopes, account_id FROM device_authorizations WHERE user_code=$1 ORDER BY created_at DESC',
+          [st.user_code],
+        )
+      ).rows[0];
+      if (res.status === 200) {
+        approved++;
+        expect(row.account_id, ctx).toBe(accounts[0]);
+        for (const d of row.drive_ids ?? []) expect(drives[0], ctx).toContain(d);
+        for (const sc of row.scopes ?? [])
+          expect(['read', 'write', 'delete', 'share'], ctx).toContain(sc);
+        expect(row.scopes?.length ?? 0, ctx).toBeGreaterThan(0);
+      } else {
+        expect(row.status, ctx).not.toBe('approved');
+      }
+    }
+    expect(approved).toBeGreaterThan(3);
   });
 });
