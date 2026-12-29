@@ -2456,6 +2456,20 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         );
         Ok(fh)
     }
+    /// The `staged:<handleId>` version of `node` while a local writer holds
+    /// edits, or a new file, it has not published. A reader opened now must
+    /// see those bytes, not the last committed version. A newer remote
+    /// version that a listing already installed keeps precedence.
+    fn unpublished_version(&self, node: &Node) -> Option<String> {
+        let state = self.state.read().unwrap();
+        let writers = state.handles.iter().filter(|(_, handle)| handle.node.ino == node.ino);
+        writers
+            .filter_map(|(fh, handle)| Some((*fh, handle.staged.as_ref()?)))
+            .find(|(fh, stage)| {
+                stage.dirty && !stage.detached && Self::cached_node_is_handles(&state, *fh, node)
+            })
+            .map(|(_, stage)| format!("{STAGED_VERSION_PREFIX}{}", stage.handle_id))
+    }
     fn update_recovery_path(&self, fh: u64, error: &MountError) {
         if let MountError::Remote {
             recovery_path,
@@ -2532,10 +2546,20 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             return Err(libc::EROFS);
         }
         let path = handle.node.path.clone();
+        // A reader of unpublished edits reads the stage itself while its
+        // writer is open; `remove_handle` then moves it to what was published.
+        let stage = version
+            .strip_prefix(STAGED_VERSION_PREFIX)
+            .filter(|_| Self::staged_version_live(&self.state.read().unwrap().handles, &handle.node.version_id));
         let mut bridge = self.bridge.lock().unwrap();
         while data.len() < target {
             let want = chunk.min(target - data.len());
-            match bridge.read(&path, version, offset + data.len() as u64, want) {
+            let position = offset + data.len() as u64;
+            let read = match stage {
+                Some(stage) => bridge.read_staged(stage, position, want).map(|(bytes, _)| bytes),
+                None => bridge.read(&path, version, position, want),
+            };
+            match read {
                 Ok(bytes) => {
                     let short = bytes.len() < want;
                     data.extend_from_slice(&bytes);
@@ -2860,7 +2884,21 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let released = {
             let mut state = self.state.write().unwrap();
             state.committed_attrs.remove(&fh);
-            state.handles.remove(&fh).map(|handle| handle.node.ino)
+            state.handles.remove(&fh).map(|closed| {
+                // Readers of this stage continue from the version it last
+                // published; its session is gone once the handle is. The
+                // bridge itself resolves a detached stage's last version.
+                let settled = |stage: &StagedFile| !stage.dirty && !stage.detached;
+                if let Some(stage) = closed.staged.filter(settled) {
+                    let staged = Some(format!("{STAGED_VERSION_PREFIX}{}", stage.handle_id));
+                    for reader in state.handles.values_mut() {
+                        if reader.node.version_id == staged && closed.node.version_id.is_some() {
+                            reader.node.version_id = closed.node.version_id.clone();
+                        }
+                    }
+                }
+                closed.node.ino
+            })
         };
         self.ack_locks.lock().unwrap().remove(&fh);
         if let Some(ino) = released {
@@ -3953,11 +3991,17 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             reply.error(Errno::EISDIR);
             return;
         }
+        let writable = flags.acc_mode() != OpenAccMode::O_RDONLY;
+        let mut node = node;
+        if !writable {
+            if let Some(version) = self.unpublished_version(&node) {
+                node.version_id = Some(version);
+            }
+        }
         if node.version_id.is_none() {
             reply.error(Errno::ESTALE);
             return;
         }
-        let writable = flags.acc_mode() != OpenAccMode::O_RDONLY;
         if writable {
             match self.open_write_handle(
                 node,
