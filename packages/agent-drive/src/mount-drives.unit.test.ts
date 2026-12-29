@@ -484,6 +484,50 @@ describe('createDriveRouter', () => {
     expect(closed.sort()).toEqual([A, B, C]);
   });
 
+  it('waits for a hidden drive to close before opening it again, and then keeps its key', async () => {
+    let drives: MountDrive[] = [{ id: A, name: 'A' }];
+    let clock = 0;
+    let finishClose = () => {};
+    const log: string[] = [];
+    const router = createDriveRouter({
+      loadDrives: async () => drives,
+      openBridge: async () => {
+        log.push('open');
+        return {
+          request: async (input) => ({ id: (input as { id: number }).id, ok: true }),
+          close: () =>
+            new Promise<void>((resolveClose) => {
+              log.push('closing');
+              finishClose = () => {
+                log.push('closed');
+                resolveClose();
+              };
+            }),
+        };
+      },
+      capabilities,
+      now: () => clock,
+      onDropped: () => log.push('dropped'),
+    });
+    const refresh = async () => {
+      clock += 60_000;
+      await router.drives();
+      await new Promise((resolveTick) => setImmediate(resolveTick));
+    };
+    router.activate();
+    await refresh();
+    drives = [];
+    await refresh();
+    drives = [{ id: A, name: 'A' }];
+    await refresh();
+    // Two bridges for one drive would both recover and upload the same journal.
+    expect(log).toEqual(['open', 'closing']);
+    finishClose();
+    expect(await router.request({ id: 1, op: 'list', path: `/${A}` })).toMatchObject({ ok: true });
+    // The drive is shown again, so its key must not be forgotten.
+    expect(log).toEqual(['open', 'closing', 'closed', 'open']);
+  });
+
   it('keeps the last drive list when a refresh fails', async () => {
     let fail = false;
     let clock = 0;
