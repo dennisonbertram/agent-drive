@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { SLOT_VECTOR } from '../console/account-key.vectors';
-import { ApiError } from './errors';
+import { ApiError, errorFromDatabase } from './errors';
 import {
   assertDelegation,
   canonicalPath,
@@ -202,6 +202,17 @@ describe('Unicode paths and database value errors', () => {
     for (const path of ['/a\ud800', '/\udc00/b', '/\ude00\ud83d'])
       expect(() => canonicalPath(path), JSON.stringify(path)).toThrow('valid Unicode');
     expect(canonicalPath('/\ud83d\ude00/\ufffd')).toBe('/\ud83d\ude00/\ufffd');
+  });
+
+  it.each([
+    ['22007', 'a date Postgres cannot read'],
+    ['22008', 'a date out of range'],
+    ['54000', 'a path too long to index'],
+  ])('reports %s (%s) as a 400', (code) => {
+    expect(errorFromDatabase(Object.assign(new Error('pg'), { code }))).toMatchObject({
+      code: 'validation_error',
+      status: 400,
+    });
   });
 });
 
