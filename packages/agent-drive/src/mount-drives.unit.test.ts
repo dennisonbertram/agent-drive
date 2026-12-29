@@ -102,6 +102,10 @@ afterEach(async () => {
 });
 
 describe('drive folder names', () => {
+  it('keeps folders visible when spaces separate leading dots', () => {
+    expect(sanitizeDriveFolderName('. .Notes')).toBe('Notes');
+  });
+
   it('makes a drive name safe for Finder', () => {
     expect(sanitizeDriveFolderName('  free-pi Claude Code  ')).toBe('free-pi Claude Code');
     expect(sanitizeDriveFolderName('a/b:c')).toBe('a-b-c');
