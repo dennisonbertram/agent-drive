@@ -303,6 +303,44 @@ describe('deviceLogin', () => {
     expect(r.out).toEqual([]);
   });
 
+  it('keeps polling through temporary server errors', async () => {
+    await setup();
+    const r = run((n) =>
+      n === 0
+        ? json(503, { error: { code: 'internal_error', message: 'Try again.' } })
+        : n === 1
+          ? new Response('<html>Bad gateway</html>', { status: 502 })
+          : json(200, { access_token: 't', drive_ids: [DD], new_drive_id: DD }),
+    );
+    await expect(r.promise).resolves.toMatchObject({ newDriveId: DD });
+    expect(r.sleeps).toEqual([5000, 5000, 5000]);
+  });
+
+  it('stops after five server errors in a row', async () => {
+    await setup();
+    const r = run(() => json(500, {}));
+    await expect(r.promise).rejects.toThrow(/Lost contact with Agent Drive/u);
+    expect(r.sleeps).toHaveLength(5);
+  });
+
+  it('reports a start response that is not a JSON object as an invalid grant', async () => {
+    await setup();
+    for (const [status, message] of [
+      [200, /invalid login grant/u],
+      [400, /refused the login request: 400/u],
+    ] as const)
+      await expect(
+        deviceLogin({
+          apiUrl: 'https://x.test/api',
+          name: 'bot',
+          machine: 'box',
+          fetch: (async () => json(status, null)) as unknown as typeof fetch,
+          log: () => undefined,
+          openBrowser: false,
+        }),
+      ).rejects.toThrow(message);
+  });
+
   it('reports an expired code from the server', async () => {
     await setup();
     const r = run(() => json(400, { error: 'expired_token' }));
