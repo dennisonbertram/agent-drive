@@ -117,6 +117,19 @@ describe('drive folder names', () => {
     expect(Buffer.byteLength(sanitizeDriveFolderName('é'.repeat(100)))).toBeLessThanOrEqual(255);
   });
 
+  it('reserves space for collision suffixes within Finder name limits', () => {
+    for (const stem of ['駅'.repeat(83), 'x'.repeat(99)]) {
+      const names = assignDriveFolderNames([
+        { id: A, name: stem + 'a' },
+        { id: B, name: stem + 'A' },
+      ]);
+      expect(names[A]).toBe(stem + 'a');
+      expect(names[B]).toMatch(/ \(bbbb\)$/u);
+      expect(Buffer.byteLength(names[B]!)).toBeLessThanOrEqual(255);
+      expect(Array.from(names[B]!)).toHaveLength(Math.min(stem.length + 7, 100));
+    }
+  });
+
   it('treats names APFS considers equal as a collision', () => {
     expect(
       assignDriveFolderNames([
