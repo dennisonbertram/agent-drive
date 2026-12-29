@@ -29,4 +29,13 @@ describe('trace paths', () => {
       '/traces/x/undated/unknown_abc123.json',
     );
   });
+
+  it('puts a timestamp outside years 0000-9999 in the undated folder', () => {
+    // toISOString() prints "+275760-09-13T..." there, which the slices below turned into
+    // "/traces/x/+275760-09/130000.00.Z_..." (a non-date folder and a garbled time).
+    for (const ms of [8.64e15, -8.64e15, Date.UTC(10000, 0, 1), Date.UTC(-1, 0, 1)])
+      expect(tracePath({ agent: 'x', model: null, at: new Date(ms), suffix: 's' })).toBe(
+        '/traces/x/undated/unknown_s.json',
+      );
+  });
 });
