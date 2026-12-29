@@ -974,7 +974,10 @@ export async function runJobs(
 
   if (options.once) {
     await handler.assertReady?.();
-    await scan();
+    await scan().catch((error: unknown) => {
+      // A stopped request rejects with the stop's own reason, which is not a failure.
+      if (!signal?.aborted || error !== signal.reason) throw error;
+    });
     // Report the first discovery or acquisition failure instead of a false pass.
     if (firstError !== undefined && !signal?.aborted) throw firstError;
     return;
