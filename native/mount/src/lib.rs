@@ -992,6 +992,11 @@ struct StagedFile {
     /// quarantines them for manual recovery instead.
     detached: bool,
 }
+/// The modification time of a change made through this mount.
+fn now_ms() -> i64 {
+    let since_epoch = std::time::SystemTime::now().duration_since(UNIX_EPOCH);
+    since_epoch.map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
 struct State {
     nodes: HashMap<u64, Node>,
     paths: HashMap<String, u64>,
@@ -2687,6 +2692,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             let mut state = self.state.write().unwrap();
             if let Some(current) = state.handles.get_mut(&fh) {
                 current.node.size = current.node.size.max(position);
+                current.node.mtime_ms = now_ms();
                 current.node.observed_at = Instant::now();
                 if let Some(stage) = current.staged.as_mut() {
                     stage.dirty = true;
@@ -3231,6 +3237,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let mut state = self.state.write().unwrap();
         let current = state.handles.get_mut(&fh).ok_or(libc::EBADF)?;
         current.node.size = new_size;
+        current.node.mtime_ms = now_ms();
         current.node.observed_at = Instant::now();
         if let Some(current_stage) = current.staged.as_mut() {
             current_stage.dirty = true;
@@ -4092,7 +4099,7 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             name: file_name,
             kind: FileType::RegularFile,
             size: 0,
-            mtime_ms: 0,
+            mtime_ms: now_ms(),
             version_id: None,
             read_only: false,
             observed_at: Instant::now(),
@@ -4302,7 +4309,7 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             name: file_name,
             kind: FileType::Directory,
             size: 0,
-            mtime_ms: 0,
+            mtime_ms: now_ms(),
             version_id: None,
             read_only: false,
             observed_at: Instant::now(),
