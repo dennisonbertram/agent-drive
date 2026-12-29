@@ -17,7 +17,11 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { webcrypto } from 'node:crypto';
 import { EventEmitter, getEventListeners } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Readable, Writable } from 'node:stream';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { seal } from './crypto-format.js';
 import { encodeBase64Url } from './crypto.js';
@@ -1858,6 +1862,36 @@ describe('downloadShareToFile publication', () => {
       throw synthetic('EPERM');
     };
   };
+
+  it('keeps a plain-HTTP body alive when the garbage collector runs before the first read', async () => {
+    const { ciphertext, fileKey } = await fixture('collected too early');
+    const server = createServer((request, response) => {
+      if (request.url === '/object') response.end(ciphertext);
+      else
+        response
+          .setHeader('content-type', 'application/json')
+          .end(JSON.stringify(metadataBody(ciphertext.length, `${origin}/object`)));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    setFlagsFromString('--expose-gc');
+    const collect = runInNewContext('gc') as () => void;
+    // fetch cancels an unlocked body once its Response has been collected.
+    privateDirectoryHooks.beforeEnsure = async () => {
+      for (let round = 0; round < 5; round++) {
+        await new Promise((resolve) => setImmediate(resolve));
+        collect();
+      }
+    };
+    try {
+      const out = join(await tempDir(), 'out.txt');
+      await downloadShareToFile(`${origin}/s/${SHARE_ID}#k=${fileKey}`, out, { apiUrl: origin });
+      expect(await readFile(out, 'utf8')).toBe('collected too early');
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
 
   it('publishes by exclusive copy when the output directory refuses hard links', async () => {
     const { url, ciphertext } = await fixture('copied without links');

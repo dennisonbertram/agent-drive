@@ -189,7 +189,7 @@ export async function pullDirectory(
   driveId: string,
   remotePrefix: string,
   localDir: string,
-  options: { overwrite?: boolean; dryRun?: boolean } = {},
+  options: { overwrite?: boolean; dryRun?: boolean; signal?: AbortSignal } = {},
 ) {
   const prefix = normalizeRemotePrefix(remotePrefix);
   const destinationRoot = await resolveDestinationRoot(localDir);
@@ -237,6 +237,7 @@ export async function pullDirectory(
   let failed = 0;
   const errors: Array<{ path: string; message: string }> = [];
   for (const item of planned) {
+    options.signal?.throwIfAborted();
     try {
       await ensureNoSymlinkAncestors(destinationRoot, item.local);
       // Verify root identity before any local mutation: a replaced root must
@@ -246,9 +247,11 @@ export async function pullDirectory(
       await getFile(client, driveId, item.remote, item.local, {
         overwrite: options.overwrite === true,
         confineRoot: transferRootGuard,
+        ...(options.signal ? { signal: options.signal } : {}),
       });
       downloaded += 1;
     } catch (error) {
+      if (options.signal?.aborted) throw error;
       const code = (error as NodeJS.ErrnoException)?.code;
       if (!options.overwrite && code === 'EEXIST') {
         skipped += 1;

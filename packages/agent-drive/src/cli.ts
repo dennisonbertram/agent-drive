@@ -899,6 +899,56 @@ async function runSandbox(raw: string[]) {
   }
 }
 
+/**
+ * Runs a download so that an interrupt aborts it and its own cleanup (removing staged plaintext)
+ * finishes before exit; a second signal exits at once. `toStdout` marks a download whose output
+ * is stdout itself.
+ */
+async function interruptible(run: (signal: AbortSignal) => Promise<void>, toStdout = false) {
+  const controller = new AbortController();
+  let interruptedBy: 'SIGINT' | 'SIGTERM' | undefined;
+  const onSignal = (signal: 'SIGINT' | 'SIGTERM') => {
+    if (interruptedBy) {
+      process.exit(signal === 'SIGINT' ? 130 : 143);
+      return;
+    }
+    interruptedBy = signal;
+    controller.abort(new DOMException(`Interrupted by ${signal}.`, 'AbortError'));
+  };
+  const onSigint = () => onSignal('SIGINT');
+  const onSigterm = () => onSignal('SIGTERM');
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
+  const signal = controller.signal;
+  let diagnostic: string | undefined;
+  try {
+    await run(signal);
+  } catch (error) {
+    if (!interruptedBy) throw error;
+    // The interrupt itself needs no message; anything else — a cleanup report naming
+    // leftover plaintext or a marker — is still shown. The exit status stays conventional.
+    if (error !== signal.reason)
+      diagnostic = `${error instanceof Error ? error.message : String(error)}\n`;
+  } finally {
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
+  }
+  if (!interruptedBy) return;
+  const status = interruptedBy === 'SIGINT' ? 130 : 143;
+  process.exitCode = status;
+  // Interrupted `--output -` whose reader stopped draining: the download has already
+  // cleaned up, but its last stdout write stays queued and would keep Node alive forever.
+  // Nothing else of this command is pending, so exit now — after the diagnostic (if any)
+  // has been handed to the OS, so exiting cannot truncate it.
+  if (toStdout && process.stdout.writableLength > 0) {
+    const pending = diagnostic;
+    if (pending !== undefined)
+      await new Promise<void>((resolve) => process.stderr.write(pending, () => resolve()));
+    process.exit(status);
+  }
+  if (diagnostic !== undefined) process.stderr.write(diagnostic);
+}
+
 async function run(command: string, raw: string[]) {
   // `sandbox exec` has a command of its own after `--`, like capture below.
   if (command === 'sandbox') return runSandbox(raw);
@@ -2011,25 +2061,7 @@ async function run(command: string, raw: string[]) {
       process.env.AGENT_DRIVE_API_URL ||
       (await loadConfig()).apiUrl ||
       DEFAULT_API_URL;
-    // An interrupt aborts the download so its own cleanup (scrub staged plaintext, remove the
-    // verified staging directory and marker) runs before exit; a second signal exits at once.
-    const controller = new AbortController();
-    let interruptedBy: 'SIGINT' | 'SIGTERM' | undefined;
-    const onSignal = (signal: 'SIGINT' | 'SIGTERM') => {
-      if (interruptedBy) {
-        process.exit(signal === 'SIGINT' ? 130 : 143);
-        return;
-      }
-      interruptedBy = signal;
-      controller.abort(new DOMException(`Interrupted by ${signal}.`, 'AbortError'));
-    };
-    const onSigint = () => onSignal('SIGINT');
-    const onSigterm = () => onSignal('SIGTERM');
-    process.on('SIGINT', onSigint);
-    process.on('SIGTERM', onSigterm);
-    const signal = controller.signal;
-    let diagnostic: string | undefined;
-    try {
+    await interruptible(async (signal) => {
       if (outputPath === '-') {
         await downloadShareToStream(shareUrl, process.stdout, { apiUrl, signal });
       } else if (outputPath) {
@@ -2044,31 +2076,7 @@ async function run(command: string, raw: string[]) {
         const text = await downloadShareToText(shareUrl, { apiUrl, signal });
         process.stdout.write(`${text}${text.endsWith('\n') ? '' : '\n'}`);
       }
-    } catch (error) {
-      if (!interruptedBy) throw error;
-      // The interrupt itself needs no message; anything else — a cleanup report naming
-      // leftover plaintext or a marker — is still shown. The exit status stays conventional.
-      if (error !== signal.reason)
-        diagnostic = `${error instanceof Error ? error.message : String(error)}\n`;
-    } finally {
-      process.off('SIGINT', onSigint);
-      process.off('SIGTERM', onSigterm);
-    }
-    if (interruptedBy) {
-      const status = interruptedBy === 'SIGINT' ? 130 : 143;
-      process.exitCode = status;
-      // Interrupted `--output -` whose reader stopped draining: the download has already
-      // cleaned up, but its last stdout write stays queued and would keep Node alive forever.
-      // Nothing else of this command is pending, so exit now — after the diagnostic (if any)
-      // has been handed to the OS, so exiting cannot truncate it.
-      if (outputPath === '-' && process.stdout.writableLength > 0) {
-        const pending = diagnostic;
-        if (pending !== undefined)
-          await new Promise<void>((resolve) => process.stderr.write(pending, () => resolve()));
-        process.exit(status);
-      }
-      if (diagnostic !== undefined) process.stderr.write(diagnostic);
-    }
+    }, outputPath === '-');
     return;
   }
   // Validate command name, subcommand, options, positionals, paths, and numeric values BEFORE
@@ -3297,18 +3305,21 @@ async function run(command: string, raw: string[]) {
     return output(await client.usage(args.values.drive?.[0]));
   }
   if (command === 'pull') {
-    const result = await pullDirectory(
-      client,
-      requiredDrive(args),
-      args.positionals[0]!,
-      args.positionals[1]!,
-      {
-        overwrite: args.values.overwrite === true,
-        dryRun: args.values['dry-run'] === true,
-      },
-    );
-    output(result);
-    if ('failed' in result && result.failed > 0) process.exitCode = 1;
+    await interruptible(async (signal) => {
+      const result = await pullDirectory(
+        client,
+        requiredDrive(args),
+        args.positionals[0]!,
+        args.positionals[1]!,
+        {
+          overwrite: args.values.overwrite === true,
+          dryRun: args.values['dry-run'] === true,
+          signal,
+        },
+      );
+      output(result);
+      if ('failed' in result && result.failed > 0) process.exitCode = 1;
+    });
     return;
   }
   if (
@@ -3458,18 +3469,21 @@ async function run(command: string, raw: string[]) {
   }
   if (command === 'get') {
     if (args.values.recursive) {
-      const result = await pullDirectory(
-        client,
-        requiredDrive(args),
-        args.positionals[0]!,
-        args.positionals[1]!,
-        {
-          overwrite: args.values.overwrite === true,
-          dryRun: args.values['dry-run'] === true,
-        },
-      );
-      output(result);
-      if ('failed' in result && result.failed > 0) process.exitCode = 1;
+      await interruptible(async (signal) => {
+        const result = await pullDirectory(
+          client,
+          requiredDrive(args),
+          args.positionals[0]!,
+          args.positionals[1]!,
+          {
+            overwrite: args.values.overwrite === true,
+            dryRun: args.values['dry-run'] === true,
+            signal,
+          },
+        );
+        output(result);
+        if ('failed' in result && result.failed > 0) process.exitCode = 1;
+      });
       return;
     }
     const remote = args.positionals[0];
@@ -3482,13 +3496,16 @@ async function run(command: string, raw: string[]) {
         });
         return;
       }
-      return output(
-        await getFile(client, requiredDrive(args), remote, outputPath, {
-          ...(args.values.version ? { versionId: args.values.version } : {}),
-          // --output has always replaced the file; a bare LOCAL never overwrites silently.
-          overwrite: Boolean(args.values.output),
-        }),
-      );
+      return interruptible(async (signal) => {
+        output(
+          await getFile(client, requiredDrive(args), remote, outputPath, {
+            ...(args.values.version ? { versionId: args.values.version } : {}),
+            // --output has always replaced the file; a bare LOCAL never overwrites silently.
+            overwrite: Boolean(args.values.output),
+            signal,
+          }),
+        );
+      });
     }
     const result = await client.getStream(requiredDrive(args), remote, {
       ...(args.values.version ? { versionId: args.values.version } : {}),
