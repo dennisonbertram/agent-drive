@@ -5,6 +5,7 @@ import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
+import { drainOutboxes } from '../billing/maintenance';
 import { processStripeWebhook } from '../billing/providers';
 import { handleConsoleApiRequest } from './handler';
 import { handleOAuthRequest } from './device';
@@ -529,6 +530,84 @@ describe('stripe webhooks converge under duplicate, reordered and concurrent del
       if (truth.status !== 'past_due')
         expect(acc.plan, `seed=${seed} truth=${JSON.stringify(truth)}`).toBe(wantPlan);
       else expect(['free', 'developer'], `seed=${seed}`).toContain(acc.plan);
+    }
+  });
+});
+
+describe('meter outbox drains deliver each report once and lose none (seeded)', () => {
+  const accountId = randomUUID();
+  beforeAll(async () => {
+    await migrate(drizzle(pool), { migrationsFolder: resolve(process.cwd(), 'apps/web/drizzle') });
+    await pool.query('INSERT INTO accounts (id,name) VALUES ($1,$2)', [
+      accountId,
+      `fz-meter-${accountId}`,
+    ]);
+  });
+  afterAll(async () => {
+    await pool.query('DELETE FROM billing_meter_reports WHERE account_id=$1', [accountId]);
+    await pool.query('DELETE FROM accounts WHERE id=$1', [accountId]);
+  });
+  it('concurrent drains with failing sends: no duplicate delivery after success, nothing lost', async () => {
+    for (let seed = 1; seed <= 8; seed++) {
+      const r = prng(seed);
+      await pool.query('DELETE FROM billing_meter_reports WHERE account_id=$1', [accountId]);
+      const ids: string[] = [];
+      let total = 0n;
+      for (let i = 0; i < 10; i++) {
+        const cents = 1n + BigInt(Math.floor(r() * 5000));
+        total += cents;
+        ids.push(
+          (
+            await pool.query(
+              "INSERT INTO billing_meter_reports (account_id,period_start,stripe_customer_id,cents,created_at) VALUES ($1,date_trunc('month',now()),'cus_fz',$2,now()) RETURNING id",
+              [accountId, cents.toString()],
+            )
+          ).rows[0].id,
+        );
+      }
+      const delivered = new Map<string, number>();
+      const sentCents = new Map<string, string>();
+      const failOnce = new Set(ids.filter(() => r() < 0.4));
+      const providers = {
+        meterDeliveryConfigured: () => true,
+        emailConfigured: () => false,
+        sendBillingEmail: async () => undefined as never,
+        sendMeterReport: (async (input: { id: string; cents: string }) => {
+          if (!ids.includes(input.id)) return undefined as never;
+          if (failOnce.has(input.id)) {
+            failOnce.delete(input.id);
+            throw new Error('boom');
+          }
+          delivered.set(input.id, (delivered.get(input.id) ?? 0) + 1);
+          sentCents.set(input.id, input.cents);
+          return undefined as never;
+        }) as never,
+      };
+      for (let round = 0; round < 3; round++) {
+        await Promise.all([
+          drainOutboxes(providers),
+          drainOutboxes(providers),
+          drainOutboxes(providers),
+        ]);
+      }
+      const rows = (
+        await pool.query(
+          'SELECT id, cents::text, reported_at FROM billing_meter_reports WHERE account_id=$1',
+          [accountId],
+        )
+      ).rows;
+      for (const [id, n] of delivered) expect(n, `seed=${seed} id=${id}`).toBe(1);
+      const reported = rows.filter((x) => x.reported_at);
+      expect(reported.length, `seed=${seed}`).toBe(delivered.size);
+      for (const x of reported) expect(sentCents.get(x.id), `seed=${seed}`).toBe(x.cents);
+      expect(reported.length + rows.filter((x) => !x.reported_at).length, `seed=${seed}`).toBe(
+        ids.length,
+      );
+      expect(reported.length, `seed=${seed} all delivered`).toBe(ids.length);
+      expect(
+        rows.reduce((a, x) => a + BigInt(x.cents), 0n),
+        `seed=${seed}`,
+      ).toBe(total);
     }
   });
 });
