@@ -155,6 +155,17 @@ describe('drive folder names', () => {
     expect(names).toEqual({ [A]: 'Notes', [B]: 'notes (bbbb)', [C]: 'Drive (cccc)' });
   });
 
+  it('assigns a stable folder even when literal names occupy every UUID suffix', () => {
+    const drive = { id: C, name: 'notes' };
+    const others = ['Notes', 'Notes (cccc)', 'Notes (cccccccc)', `Notes (${C})`].map((name, i) => ({
+      id: A.slice(0, -1) + i,
+      name,
+    }));
+    const names = assignDriveFolderNames([...others, drive]);
+    expect(new Set(Object.values(names).map((name) => name.toLowerCase())).size).toBe(5);
+    expect(assignDriveFolderNames([drive], names)[C]).toBe(names[C]);
+  });
+
   it('keeps a longer collision suffix when another drive disappears', () => {
     const drive = { id: C, name: 'notes' };
     const previous = assignDriveFolderNames([
