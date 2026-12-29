@@ -218,6 +218,8 @@ async function releaseTierChangeLease(accountId: string, revision: string, clear
  * 2. External Stripe calls outside tx: retrieve subscription and reconcile first — if Stripe
  *    already has the target price (e.g., crash after remote success), skip update and proceed to
  *    fenced completion; otherwise call subscriptions.update with the persisted idempotency key.
+ *    A reused key can replay the reply of an update that was since undone, so that reply is replaced
+ *    by a fresh read; if the target price is not there, start over with a new key.
  *    Deterministic 402 clears the intent; ambiguous failures release only the lease so retries
  *    reuse the persisted key and reconcile before repeating.
  * 3. Fenced completion tx: verify tier_change_revision still matches, snapshot billingState,
@@ -268,6 +270,7 @@ async function changeSubscriptionTier(
         portal: false as const,
         subscriptionId: billing.stripe_subscription_id,
         idempotencyKey: billing.tier_change_idempotency_key!,
+        reusedKey: true,
         revision: updated.rows[0]!.tier_change_revision,
       };
     }
@@ -287,6 +290,7 @@ async function changeSubscriptionTier(
         portal: false as const,
         subscriptionId: billing.stripe_subscription_id,
         idempotencyKey: null as string | null,
+        reusedKey: false,
         revision: updated.rows[0]!.tier_change_revision,
       };
     }
@@ -308,6 +312,7 @@ async function changeSubscriptionTier(
       portal: false as const,
       subscriptionId: billing.stripe_subscription_id,
       idempotencyKey: newKey,
+      reusedKey: false,
       revision: updated.rows[0]!.tier_change_revision,
     };
   });
@@ -392,6 +397,16 @@ async function changeSubscriptionTier(
         // reconcile from Stripe and reuse the same key.
         await releaseTierChangeLease(accountId, activeRevision, false);
         throw error;
+      }
+      if (claimed.reusedKey) {
+        updated = await client.subscriptions.retrieve(current.id);
+        const applied = updated.items.data.some(
+          (item) => (typeof item.price === 'string' ? item.price : item.price.id) === targetPrice,
+        );
+        if (!applied) {
+          await releaseTierChangeLease(accountId, activeRevision, true);
+          return changeSubscriptionTier(accountId, customer, plan, client);
+        }
       }
 
       if (

@@ -384,7 +384,7 @@ it.each([
   },
 );
 
-it.fails('does not record a plan that a replayed Stripe reply did not apply', async () => {
+it('does not record a plan that a replayed Stripe reply did not apply', async () => {
   const id = await subscribed('developer');
   // The upgrade reaches Stripe but its reply is lost, so the key is kept; the webhook applies it.
   stripe.loseReply = true;
