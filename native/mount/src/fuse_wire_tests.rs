@@ -304,6 +304,11 @@ impl Cloud {
             }
             "unlink" => {
                 let guard = text("ifVersionId");
+                // An earlier attempt deleted the file but lost its reply.
+                let stage = guard.strip_prefix("staged:").and_then(|id| self.sessions.get(id));
+                if stage.is_some_and(|open| open.detached) {
+                    return Ok(json!({}));
+                }
                 self.resolve_guard(&path, &guard)?;
                 self.files.remove(&path);
                 self.keep_parents(&path);
@@ -347,6 +352,12 @@ impl Cloud {
             Some(fault) => match request["op"].as_str().unwrap() {
                 "release" | "closeWrite" => self.apply(&request).and(Err("EIO")),
                 "openWrite" => Err("EIO"),
+                // The stage is published before the delete is refused.
+                "unlink" if fault == Fault::Refused => {
+                    let text = |key: &str| request[key].as_str().unwrap().to_owned();
+                    let _ = self.resolve_guard(&text("path"), &text("ifVersionId"));
+                    Err("EIO")
+                }
                 _ if fault == Fault::Refused => Err("EIO"),
                 _ => self.apply(&request).and(Err("EIO")),
             },
@@ -775,6 +786,10 @@ fn a_reader_of_unpublished_edits_reports_the_size_it_can_read() {
     let (mut kernel, writer) = start("/removed");
     let reader = kernel.open("/removed", RDONLY).unwrap();
     kernel.write(writer, 3, b"def", RDWR).unwrap();
+    check(&mut kernel, reader, b"abcdef");
+    // A failed fsync leaves the unlink to publish these bytes.
+    kernel.cloud().fault = Some(Fault::Refused);
+    assert_eq!(kernel.fsync(writer), Err(libc::EIO));
     kernel.remove(UNLINK, "/removed").unwrap();
     kernel.write(writer, 6, b"ghi", RDWR).unwrap();
     check(&mut kernel, reader, b"abcdefghi");
@@ -800,6 +815,29 @@ fn a_reader_of_unpublished_edits_reports_the_size_it_can_read() {
     let _ = kernel.call(RELEASE, writer.0, &words(&[writer.1, 0, 0]));
     assert_eq!(kernel.cloud().visible("/retried"), Some(Some(b"abcdef".to_vec())));
     check(&mut kernel, reader, b"abcdef");
+}
+/// The bridge publishes a stage before it deletes the file, and a failed
+/// reply does not say so. Later edits do not reach the reader.
+#[test]
+fn a_reader_keeps_its_size_after_an_unlink_with_an_unknown_outcome() {
+    for fault in [Fault::Refused, Fault::LostReply] {
+        let mut kernel = Kernel::mount();
+        let writer = kernel.create("/kept", RDWR).unwrap();
+        kernel.write(writer, 0, b"abc", RDWR).unwrap();
+        let reader = kernel.open("/kept", RDONLY).unwrap();
+        kernel.cloud().fault = Some(fault);
+        assert_eq!(kernel.remove(UNLINK, "/kept"), Err(libc::EIO));
+        kernel.write(writer, 3, b"def", RDWR).unwrap();
+        assert_eq!(kernel.getattr_open(reader).unwrap().size, 6);
+        if fault == Fault::Refused {
+            kernel.cloud().put("/kept", b"remote");
+        } else {
+            let _ = kernel.remove(UNLINK, "/kept");
+        }
+        let _ = kernel.close(writer);
+        assert_eq!(kernel.read(reader, 0, 99), Ok(b"abc".to_vec()));
+        assert_eq!(kernel.getattr_open(reader).unwrap().size, 3);
+    }
 }
 /// A write descriptor opened with `O_APPEND` after another machine grew the
 /// file: the kernel still computes offsets from the size it cached.
@@ -1088,8 +1126,14 @@ impl Fuzz {
         self.expect(got.as_ref().map_err(|error| *error), &[(!alive, libc::EBADF)]);
         if let Ok(got) = got {
             assert_eq!(got, want[offset.min(end)..end], "read of {}", self.held[at].path);
-            let size = self.kernel.getattr_open(file).unwrap().size;
-            assert_eq!(size, want.len() as u64, "size of {}", self.held[at].path);
+            // After a failure the mount may not know what a closed writer
+            // published last.
+            let session = self.held[at].session.as_ref();
+            let live = session.is_some_and(|id| self.kernel.cloud().sessions.contains_key(id));
+            if live || !self.faults {
+                let size = self.kernel.getattr_open(file).unwrap().size;
+                assert_eq!(size, want.len() as u64, "size of {}", self.held[at].path);
+            }
         }
     }
     fn close(&mut self, at: usize) {

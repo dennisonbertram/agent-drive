@@ -1008,6 +1008,11 @@ struct State {
     /// quarantined. A version id of `None` marks a file created through
     /// the handle that was never committed.
     committed_attrs: HashMap<u64, Node>,
+    /// Staged file handles that may have published bytes `committed_attrs`
+    /// does not describe: a request failed after the bridge could have
+    /// flushed the stage, and its reply does not say. Readers then keep the
+    /// attributes from their own open. The value says it was an unlink.
+    publish_unknown: HashMap<u64, bool>,
     /// Inodes whose cached attributes may not match the remote file after
     /// a publish with an unknown outcome. Inode attribute reads refresh
     /// them from a listing (or fail) instead of serving the cache.
@@ -1118,6 +1123,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 next_ino: 2,
                 handles: HashMap::new(),
                 committed_attrs: HashMap::new(),
+                publish_unknown: HashMap::new(),
                 unsettled: HashSet::new(),
                 unsaved: BTreeMap::new(),
                 directory_handles: HashMap::new(),
@@ -2855,6 +2861,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     || !Self::valid_path(&version.path)
                     || version.path != handle.node.path =>
             {
+                self.state.write().unwrap().publish_unknown.entry(fh).or_insert(false);
                 Err(committed_unusable(libc::EIO))
             }
             Ok(version) => {
@@ -2881,6 +2888,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 }
                 state.paths.insert(updated.1.path.clone(), updated.1.ino);
                 state.committed_attrs.insert(fh, updated.1.clone());
+                state.publish_unknown.remove(&fh);
                 state.unsettled.remove(&updated.1.ino);
                 state.unsaved.remove(&updated.1.path);
                 state.nodes.insert(updated.1.ino, updated.1);
@@ -2890,6 +2898,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 self.update_recovery_path(fh, &error);
                 self.record_unsaved(fh, Self::is_conflict(&error));
                 let refused = Self::publish_refused(&error);
+                if !refused {
+                    self.state.write().unwrap().publish_unknown.entry(fh).or_insert(false);
+                }
                 Err(PublishFailure {
                     errno: Self::errno(error),
                     refused,
@@ -2902,7 +2913,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         // the lock entry gone must also find the handle gone.
         let released = {
             let mut state = self.state.write().unwrap();
-            let committed = state.committed_attrs.remove(&fh);
+            let unknown = state.publish_unknown.remove(&fh);
+            let committed = state.committed_attrs.remove(&fh).filter(|_| unknown.is_none());
             state.handles.remove(&fh).map(|closed| {
                 // Readers of this stage continue from the version it last
                 // published; its session is gone once the handle is. The
@@ -3165,6 +3177,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                         state.unsaved.remove(&handle.node.path);
                         // Readers of the stage are left with these bytes.
                         state.committed_attrs.insert(fh, handle.node.clone());
+                        state.publish_unknown.remove(&fh);
                     }
                 }
                 Err(error)
@@ -3182,6 +3195,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 _ => {}
             }
             if let Err(error) = released {
+                if !Self::publish_refused(&error) {
+                    self.state.write().unwrap().publish_unknown.entry(fh).or_insert(false);
+                }
                 self.update_recovery_path(fh, &error);
                 release_error.get_or_insert_with(|| Self::errno(error));
             }
@@ -3272,8 +3288,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     /// that must never be recreated at the removed path.
     fn detach_staged_stage(&self, stage_id: &str) {
         let mut published = None;
-        let mut state = self.state.write().unwrap();
-        for handle in state.handles.values_mut() {
+        let mut guard = self.state.write().unwrap();
+        let state = &mut *guard;
+        for (fh, handle) in state.handles.iter_mut() {
             if let Some(stage) = handle
                 .staged
                 .as_mut()
@@ -3281,7 +3298,10 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             {
                 stage.dirty = false;
                 stage.detached = true;
-                published = Some((handle.node.size, handle.node.mtime_ms));
+                // After an earlier unlink with an unknown outcome, the bridge
+                // may report the removal without publishing newer edits.
+                let known = state.publish_unknown.get(fh) != Some(&true);
+                published = known.then_some((handle.node.size, handle.node.mtime_ms));
             }
         }
         // Once the writer closes, its readers are left with these bytes.
@@ -4473,7 +4493,19 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
                 self.remove_node_path(&path);
                 reply.ok();
             }
-            Err(error) => reply.error(Errno::from_i32(Self::errno(error))),
+            Err(error) => {
+                // The bridge flushes the stage before it asks for the delete.
+                if let Some(stage_id) = version_id.strip_prefix(STAGED_VERSION_PREFIX) {
+                    let mut guard = self.state.write().unwrap();
+                    let state = &mut *guard;
+                    let writer = state.handles.iter().find(|(_, handle)| {
+                        let stage = handle.staged.as_ref();
+                        stage.is_some_and(|stage| stage.dirty && stage.handle_id == stage_id)
+                    });
+                    state.publish_unknown.extend(writer.map(|(fh, _)| (*fh, true)));
+                }
+                reply.error(Errno::from_i32(Self::errno(error)));
+            }
         }
     }
     fn rename(
