@@ -590,6 +590,10 @@ impl Kernel {
     fn getattr(&mut self, ino: u64) -> Result<Attr, i32> {
         self.call(GETATTR, ino, &words(&[0, 0])).map(|reply| attr_at(&reply[16..]))
     }
+    /// Attributes asked through a descriptor, as for `lseek(SEEK_END)`.
+    fn getattr_open(&mut self, (ino, fh): (u64, u64)) -> Result<Attr, i32> {
+        self.call(GETATTR, ino, &words(&[1, fh])).map(|reply| attr_at(&reply[16..]))
+    }
     fn fsync(&mut self, (ino, fh): (u64, u64)) -> Result<(), i32> {
         self.call(FSYNC, ino, &words(&[fh, 0])).map(drop)
     }
@@ -742,6 +746,50 @@ fn a_reader_of_unpublished_edits_survives_the_writers_close_and_a_rename() {
     kernel.rename("/part", "/done").unwrap();
     assert_eq!(kernel.read(reader, 0, 9), Ok(b"hello".to_vec()));
     kernel.close(reader).unwrap();
+}
+/// A reader that sizes its reads by its descriptor must not miss bytes.
+#[test]
+fn a_reader_of_unpublished_edits_reports_the_size_it_can_read() {
+    let now = now_ms() as u64 / 1000;
+    let check = |kernel: &mut Kernel, reader, want: &[u8]| {
+        assert_eq!(kernel.read(reader, 0, 99), Ok(want.to_vec()));
+        let attr = kernel.getattr_open(reader).unwrap();
+        assert_eq!(attr.size, want.len() as u64);
+        assert!(attr.mtime >= now);
+    };
+    let start = |path: &str| {
+        let mut kernel = Kernel::mount();
+        let writer = kernel.create(path, RDWR).unwrap();
+        kernel.write(writer, 0, b"abc", RDWR).unwrap();
+        kernel.expire();
+        (kernel, writer)
+    };
+    let (mut kernel, writer) = start("/published");
+    let reader = kernel.open("/published", RDONLY).unwrap();
+    check(&mut kernel, reader, b"abc");
+    kernel.write(writer, 3, b"def", RDWR).unwrap();
+    check(&mut kernel, reader, b"abcdef");
+    kernel.close(writer).unwrap();
+    check(&mut kernel, reader, b"abcdef");
+
+    let (mut kernel, writer) = start("/removed");
+    let reader = kernel.open("/removed", RDONLY).unwrap();
+    kernel.write(writer, 3, b"def", RDWR).unwrap();
+    kernel.remove(UNLINK, "/removed").unwrap();
+    kernel.write(writer, 6, b"ghi", RDWR).unwrap();
+    check(&mut kernel, reader, b"abcdefghi");
+    kernel.close(writer).unwrap();
+    check(&mut kernel, reader, b"abcdef");
+
+    // The last edits are refused, so the reader is left with the fsync.
+    let (mut kernel, writer) = start("/refused");
+    kernel.fsync(writer).unwrap();
+    kernel.write(writer, 3, b"def", RDWR).unwrap();
+    let reader = kernel.open("/refused", RDONLY).unwrap();
+    check(&mut kernel, reader, b"abcdef");
+    kernel.cloud().put("/refused", b"remote");
+    assert_eq!(kernel.close(writer), Err(libc::ESTALE));
+    check(&mut kernel, reader, b"abc");
 }
 /// A write descriptor opened with `O_APPEND` after another machine grew the
 /// file: the kernel still computes offsets from the size it cached.
@@ -1003,6 +1051,8 @@ impl Fuzz {
         self.expect(got.as_ref().map_err(|error| *error), &[(!alive, libc::EBADF)]);
         if let Ok(got) = got {
             assert_eq!(got, want[offset.min(end)..end], "read of {}", self.held[at].path);
+            let size = self.kernel.getattr_open(file).unwrap().size;
+            assert_eq!(size, want.len() as u64, "size of {}", self.held[at].path);
         }
     }
     fn close(&mut self, at: usize) {

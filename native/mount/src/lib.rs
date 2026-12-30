@@ -2332,12 +2332,17 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     /// own view, otherwise the inode's.
     fn attributes_for(&self, ino: u64, fh: Option<u64>) -> Result<Node, i32> {
         let handle_view = fh.and_then(|fh| {
-            self.state
-                .read()
-                .unwrap()
-                .handles
-                .get(&fh)
-                .map(|handle| handle.node.clone())
+            let state = self.state.read().unwrap();
+            let mut node = state.handles.get(&fh)?.node.clone();
+            // A reader of a live stage reads its writer's bytes.
+            let stage = node.version_id.as_deref().and_then(|id| id.strip_prefix(STAGED_VERSION_PREFIX));
+            let writer = state.handles.values().find(|handle| {
+                stage.is_some() && handle.staged.as_ref().map(|own| own.handle_id.as_str()) == stage
+            });
+            if let Some(writer) = writer {
+                (node.size, node.mtime_ms) = (writer.node.size, writer.node.mtime_ms);
+            }
+            Some(node)
         });
         match handle_view {
             Some(node) => Ok(node),
@@ -2897,17 +2902,22 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         // the lock entry gone must also find the handle gone.
         let released = {
             let mut state = self.state.write().unwrap();
-            state.committed_attrs.remove(&fh);
+            let committed = state.committed_attrs.remove(&fh);
             state.handles.remove(&fh).map(|closed| {
                 // Readers of this stage continue from the version it last
                 // published; its session is gone once the handle is. The
-                // bridge itself resolves a detached stage's last version.
-                let settled = |stage: &StagedFile| !stage.dirty && !stage.detached;
-                if let Some(stage) = closed.staged.filter(settled) {
+                // bridge itself resolves the last version of a stage that is
+                // detached or whose newest edits were not published.
+                if let Some(stage) = closed.staged.filter(|stage| !stage.detached) {
                     let staged = Some(format!("{STAGED_VERSION_PREFIX}{}", stage.handle_id));
+                    let published = if stage.dirty { committed.as_ref() } else { Some(&closed.node) };
                     for reader in state.handles.values_mut() {
-                        if reader.node.version_id == staged && closed.node.version_id.is_some() {
-                            reader.node.version_id = closed.node.version_id.clone();
+                        if let Some(published) = published.filter(|_| reader.node.version_id == staged) {
+                            reader.node.size = published.size;
+                            reader.node.mtime_ms = published.mtime_ms;
+                            if !stage.dirty && published.version_id.is_some() {
+                                reader.node.version_id = published.version_id.clone();
+                            }
                         }
                     }
                 }
@@ -3259,7 +3269,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     /// still makes through the open descriptor belong to an unlinked file
     /// that must never be recreated at the removed path.
     fn detach_staged_stage(&self, stage_id: &str) {
-        for handle in self.state.write().unwrap().handles.values_mut() {
+        let mut published = None;
+        let mut state = self.state.write().unwrap();
+        for handle in state.handles.values_mut() {
             if let Some(stage) = handle
                 .staged
                 .as_mut()
@@ -3267,6 +3279,14 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             {
                 stage.dirty = false;
                 stage.detached = true;
+                published = Some((handle.node.size, handle.node.mtime_ms));
+            }
+        }
+        // Once the writer closes, its readers are left with these bytes.
+        let staged = Some(format!("{STAGED_VERSION_PREFIX}{stage_id}"));
+        for reader in state.handles.values_mut().filter(|handle| handle.node.version_id == staged) {
+            if let Some(attrs) = published {
+                (reader.node.size, reader.node.mtime_ms) = attrs;
             }
         }
     }
