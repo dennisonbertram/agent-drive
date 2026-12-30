@@ -992,6 +992,11 @@ struct StagedFile {
     /// quarantines them for manual recovery instead.
     detached: bool,
 }
+/// The modification time of a change made through this mount.
+fn now_ms() -> i64 {
+    let since_epoch = std::time::SystemTime::now().duration_since(UNIX_EPOCH);
+    since_epoch.map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
 struct State {
     nodes: HashMap<u64, Node>,
     paths: HashMap<String, u64>,
@@ -2463,6 +2468,20 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         );
         Ok(fh)
     }
+    /// The `staged:<handleId>` version of `node` while a local writer holds
+    /// edits, or a new file, it has not published. A reader opened now must
+    /// see those bytes, not the last committed version. A newer remote
+    /// version that a listing already installed keeps precedence.
+    fn unpublished_version(&self, node: &Node) -> Option<String> {
+        let state = self.state.read().unwrap();
+        let writers = state.handles.iter().filter(|(_, handle)| handle.node.ino == node.ino);
+        writers
+            .filter_map(|(fh, handle)| Some((*fh, handle.staged.as_ref()?)))
+            .find(|(fh, stage)| {
+                stage.dirty && !stage.detached && Self::cached_node_is_handles(&state, *fh, node)
+            })
+            .map(|(_, stage)| format!("{STAGED_VERSION_PREFIX}{}", stage.handle_id))
+    }
     fn update_recovery_path(&self, fh: u64, error: &MountError) {
         if let MountError::Remote {
             recovery_path,
@@ -2539,10 +2558,20 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             return Err(libc::EROFS);
         }
         let path = handle.node.path.clone();
+        // A reader of unpublished edits reads the stage itself while its
+        // writer is open; `remove_handle` then moves it to what was published.
+        let stage = version
+            .strip_prefix(STAGED_VERSION_PREFIX)
+            .filter(|_| Self::staged_version_live(&self.state.read().unwrap().handles, &handle.node.version_id));
         let mut bridge = self.bridge.lock().unwrap();
         while data.len() < target {
             let want = chunk.min(target - data.len());
-            match bridge.read(&path, version, offset + data.len() as u64, want) {
+            let position = offset + data.len() as u64;
+            let read = match stage {
+                Some(stage) => bridge.read_staged(stage, position, want).map(|(bytes, _)| bytes),
+                None => bridge.read(&path, version, position, want),
+            };
+            match read {
                 Ok(bytes) => {
                     let short = bytes.len() < want;
                     data.extend_from_slice(&bytes);
@@ -2670,6 +2699,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             let mut state = self.state.write().unwrap();
             if let Some(current) = state.handles.get_mut(&fh) {
                 current.node.size = current.node.size.max(position);
+                current.node.mtime_ms = now_ms();
                 current.node.observed_at = Instant::now();
                 if let Some(stage) = current.staged.as_mut() {
                     stage.dirty = true;
@@ -2867,7 +2897,21 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let released = {
             let mut state = self.state.write().unwrap();
             state.committed_attrs.remove(&fh);
-            state.handles.remove(&fh).map(|handle| handle.node.ino)
+            state.handles.remove(&fh).map(|closed| {
+                // Readers of this stage continue from the version it last
+                // published; its session is gone once the handle is. The
+                // bridge itself resolves a detached stage's last version.
+                let settled = |stage: &StagedFile| !stage.dirty && !stage.detached;
+                if let Some(stage) = closed.staged.filter(settled) {
+                    let staged = Some(format!("{STAGED_VERSION_PREFIX}{}", stage.handle_id));
+                    for reader in state.handles.values_mut() {
+                        if reader.node.version_id == staged && closed.node.version_id.is_some() {
+                            reader.node.version_id = closed.node.version_id.clone();
+                        }
+                    }
+                }
+                closed.node.ino
+            })
         };
         self.ack_locks.lock().unwrap().remove(&fh);
         if let Some(ino) = released {
@@ -3147,9 +3191,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             .get(&fh)
             .cloned()
             .ok_or(libc::EBADF)?;
-        if !handle.writable {
-            return Err(libc::EACCES);
-        }
+        // The kernel has checked write access. A path truncate may borrow the
+        // staged handle of a file created with a read-only descriptor.
         if handle.node.read_only || !self.can_write_path(&handle.node.path) {
             return Err(libc::EACCES);
         }
@@ -3200,6 +3243,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let mut state = self.state.write().unwrap();
         let current = state.handles.get_mut(&fh).ok_or(libc::EBADF)?;
         current.node.size = new_size;
+        current.node.mtime_ms = now_ms();
         current.node.observed_at = Instant::now();
         if let Some(current_stage) = current.staged.as_mut() {
             current_stage.dirty = true;
@@ -3473,7 +3517,11 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let Some(node) = self.node(ino) else {
             return Err(libc::ENOENT);
         };
-        if node.version_id.is_none() {
+        let renamed_over = {
+            let state = self.state.read().unwrap();
+            state.paths.get(&node.path).is_some_and(|current| *current != ino)
+        };
+        if node.version_id.is_none() || renamed_over {
             return Err(libc::ESTALE);
         }
         if !self.capabilities.supports("ackWrite") {
@@ -3845,6 +3893,13 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             reply.error(Errno::ENOTDIR);
             return;
         }
+        if offset == 0 {
+            // `rewinddir` must show the directory's current entries, so the
+            // handle starts its listing over instead of repeating its page.
+            if let Some(handle) = self.state.write().unwrap().directory_handles.get_mut(&fh.0) {
+                handle.started = false;
+            }
+        }
         let child_offset = offset.saturating_sub(2) as usize;
         let listing = match self.load_directory_page(fh, child_offset) {
             Ok(listing) => listing,
@@ -3960,11 +4015,24 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             reply.error(Errno::EISDIR);
             return;
         }
-        if node.version_id.is_none() {
+        // The name now belongs to another file. ESTALE makes the kernel look
+        // the path up again, and stops a reopen through /proc/self/fd from
+        // reading or overwriting that other file.
+        if node.ino != ino.0 {
             reply.error(Errno::ESTALE);
             return;
         }
         let writable = flags.acc_mode() != OpenAccMode::O_RDONLY;
+        let mut node = node;
+        if !writable {
+            if let Some(version) = self.unpublished_version(&node) {
+                node.version_id = Some(version);
+            }
+        }
+        if node.version_id.is_none() {
+            reply.error(Errno::ESTALE);
+            return;
+        }
         if writable {
             match self.open_write_handle(
                 node,
@@ -4037,7 +4105,7 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             name: file_name,
             kind: FileType::RegularFile,
             size: 0,
-            mtime_ms: 0,
+            mtime_ms: now_ms(),
             version_id: None,
             read_only: false,
             observed_at: Instant::now(),
@@ -4072,10 +4140,18 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         offset: u64,
         data: &[u8],
         _write_flags: WriteFlags,
-        _flags: OpenFlags,
+        flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        // The kernel computes an append's offset from the size it last cached,
+        // which a remote change may have outdated; the open handle knows the
+        // real end of the file.
+        let end = (flags.0 & libc::O_APPEND != 0).then(|| {
+            let state = self.state.read().unwrap();
+            state.handles.get(&fh.0).map(|handle| handle.node.size)
+        });
+        let offset = end.flatten().unwrap_or(offset);
         if offset
             .checked_add(data.len() as u64)
             .is_none_or(|end| end > MAX_SAFE_INTEGER)
@@ -4239,7 +4315,7 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             name: file_name,
             kind: FileType::Directory,
             size: 0,
-            mtime_ms: 0,
+            mtime_ms: now_ms(),
             version_id: None,
             read_only: false,
             observed_at: Instant::now(),
@@ -4295,6 +4371,16 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             return;
         }
         let _listing = self.list_lock.lock().unwrap();
+        // The drive does not know files that are still open and unpublished;
+        // removing their directory would let the close bring it back.
+        let inside = format!("{path}/");
+        if self.state.read().unwrap().handles.values().any(|handle| {
+            handle.node.path.starts_with(&inside)
+                && handle.staged.as_ref().is_some_and(|stage| !stage.detached)
+        }) {
+            reply.error(Errno::ENOTEMPTY);
+            return;
+        }
         match self.bridge.lock().unwrap().rmdir(&path) {
             Ok(()) => {
                 self.remove_node_path(&path);
@@ -4666,6 +4752,8 @@ fn mountinfo_escape_path(path: &str) -> String {
         .replace('\n', "\\012")
 }
 
+#[cfg(test)]
+mod fuse_wire_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

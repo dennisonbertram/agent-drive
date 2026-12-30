@@ -1371,6 +1371,26 @@ describe('mount bridge', () => {
       }
     });
 
+    it('is not left behind by an abandoned listing once the file is published', async () => {
+      let staged: unknown[] = [stagedEntry];
+      const { bridge } = await overlayBridge({
+        firstNextCursor: 'c1',
+        listStaged: async () => staged,
+      });
+      try {
+        // The reader stops after the first page. An fsync then publishes the
+        // file, which stays open, and the next listing runs to its end.
+        await bridge.request({ id: 'l1', op: 'list', path: '/docs' });
+        staged = [];
+        await bridge.request({ id: 'l2', op: 'list', path: '/docs' });
+        const last = await bridge.request({ id: 'l3', op: 'list', path: '/docs', cursor: 'c1' });
+        expect(last).toMatchObject({ ok: true, nextCursor: null });
+        expect(names(last)).toEqual([]);
+      } finally {
+        await bridge.close();
+      }
+    });
+
     it('is not cached by a page whose staged lookup was in flight during the close', async () => {
       let finishLookup!: (entries: unknown[]) => void;
       let calls = 0;
