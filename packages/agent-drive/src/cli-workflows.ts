@@ -237,11 +237,16 @@ export async function pullDirectory(
   let failed = 0;
   const errors: Array<{ path: string; message: string }> = [];
   // The files this pull wrote, by inode, so a second remote name that the local filesystem
-  // treats as the same name (case, Unicode form) fails instead of replacing the first.
+  // treats as the same name (case, Unicode form) fails instead of replacing the first. Where
+  // the filesystem reports no inode, the folded path stands in for it.
   const written = new Map<string, string>();
+  const foldedPath = (path: string) => path.normalize('NFC').toUpperCase();
   const identityOf = async (path: string) => {
-    const info = await lstat(path, { bigint: true }).catch(() => undefined);
-    return info && info.ino !== 0n ? `${info.dev}:${info.ino}` : undefined;
+    const info = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) =>
+      error.code === 'ENOENT' ? undefined : Promise.reject(error),
+    );
+    if (!info) return undefined;
+    return info.ino !== 0n ? `${info.dev}:${info.ino}` : foldedPath(path);
   };
   for (const item of planned) {
     options.signal?.throwIfAborted();
@@ -252,7 +257,10 @@ export async function pullDirectory(
       await assertConfinedRoot(transferRootGuard);
       await mkdir(dirname(item.local), { recursive: true });
       const existing = await identityOf(item.local);
-      const other = existing === undefined ? undefined : written.get(existing);
+      const other =
+        existing === undefined
+          ? undefined
+          : (written.get(existing) ?? written.get(foldedPath(item.local)));
       if (other !== undefined)
         throw new Error(
           `This filesystem cannot hold both ${other} and ${item.remote}: their names are the same here. Kept ${other}.`,
@@ -263,8 +271,8 @@ export async function pullDirectory(
         ...(options.signal ? { signal: options.signal } : {}),
       });
       downloaded += 1;
-      const published = await identityOf(item.local);
-      if (published !== undefined) written.set(published, item.remote);
+      const published = await identityOf(item.local).catch(() => undefined);
+      written.set(published ?? foldedPath(item.local), item.remote);
     } catch (error) {
       if (options.signal?.aborted) throw error;
       const code = (error as NodeJS.ErrnoException)?.code;

@@ -22,6 +22,28 @@ import {
   safeRelativeDestination,
 } from './cli-workflows.js';
 
+// Lets a test stand in for a filesystem without inode numbers, or make lstat fail for a path.
+const lstatHooks = vi.hoisted(() => ({
+  noInodes: false,
+  failOnce: undefined as string | undefined,
+}));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    lstat: (async (path: string, options?: { bigint?: boolean }) => {
+      if (lstatHooks.failOnce !== undefined && path.endsWith(lstatHooks.failOnce)) {
+        lstatHooks.failOnce = undefined;
+        throw Object.assign(new Error('EIO: lstat'), { code: 'EIO' });
+      }
+      const info = await actual.lstat(path, options as never);
+      if (lstatHooks.noInodes && info.isFile())
+        Object.defineProperty(info, 'ino', { value: options?.bigint ? 0n : 0 });
+      return info;
+    }) as typeof actual.lstat,
+  };
+});
+
 type ListedItem = { path: string };
 type FetchPage = (cursor?: string) => Promise<Page<ListedItem>>;
 
@@ -520,9 +542,14 @@ describe('safeRelativeDestination Windows path matrix', () => {
 });
 
 describe('pull onto a filesystem that treats two remote names as one', () => {
-  it('keeps the first file and reports the second as failed', async () => {
+  it.each([
+    ['', () => undefined],
+    [' without inode numbers', () => (lstatHooks.noInodes = true)],
+    [' when the check itself fails', () => (lstatHooks.failOnce = '/A.txt')],
+  ])('keeps the first file and reports the second as failed%s', async (_name, arrange) => {
     const root = await tempDir();
     try {
+      arrange();
       const { client } = fakeClient(async () => pageOf(['/a.txt', '/m.txt', '/A.txt']), {
         getStreamBytes: (path) => new TextEncoder().encode(path),
         onGetStream: async (path) => {
@@ -535,6 +562,8 @@ describe('pull onto a filesystem that treats two remote names as one', () => {
       expect(result).toMatchObject({ downloaded: 2, failed: 1, errors: [{ path: '/A.txt' }] });
       expect(await readFile(join(root, 'A.txt'), 'utf8')).toBe('/a.txt');
     } finally {
+      lstatHooks.noInodes = false;
+      lstatHooks.failOnce = undefined;
       await rm(root, { recursive: true, force: true });
     }
   });
