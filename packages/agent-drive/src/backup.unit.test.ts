@@ -22,6 +22,22 @@ import { AgentDriveApiError } from './client.js';
 import type { AgentDriveClient } from './client.js';
 import { backupDirectory } from './backup.js';
 
+// Makes the next manifest save fail, as a full or failing disk does.
+const disk = vi.hoisted(() => ({ failManifestSave: false }));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    rename: async (from: string, to: string) => {
+      if (disk.failManifestSave && /backup-[0-9a-f]+\.json$/u.test(to)) {
+        disk.failManifestSave = false;
+        throw Object.assign(new Error('EIO: rename'), { code: 'EIO' });
+      }
+      return actual.rename(from, to);
+    },
+  };
+});
+
 const dirs: string[] = [];
 afterEach(async () => {
   vi.unstubAllEnvs();
@@ -857,6 +873,25 @@ describe('backup after an upload whose result is unknown', () => {
     const result = await backupDirectory(client, 'd', root, '/p');
     expect(result.failed).toBe(0);
     expect(remote.get('/p/a.txt')).toBe('A');
+  });
+
+  it('does not replace a file while its old hash cannot be removed from the disk', async () => {
+    const { root } = await fixture();
+    const { client, puts } = mock();
+    await backupDirectory(client, 'd', root, '/p');
+    await writeFile(join(root, 'a.txt'), 'A2');
+    disk.failManifestSave = true;
+    expect(await backupDirectory(client, 'd', root, '/p')).toMatchObject({
+      uploaded: 0,
+      unchanged: 1,
+      failed: 1,
+    });
+    expect(puts).toHaveLength(2);
+    // The remote file was not touched, so its old content is still known to be backed up.
+    await writeFile(join(root, 'a.txt'), 'A');
+    expect(await backupDirectory(client, 'd', root, '/p')).toMatchObject({ unchanged: 2 });
+    await writeFile(join(root, 'a.txt'), 'A2');
+    expect(await backupDirectory(client, 'd', root, '/p')).toMatchObject({ uploaded: 1 });
   });
 
   it('uploads the old content again when the process died right after the upload', async () => {

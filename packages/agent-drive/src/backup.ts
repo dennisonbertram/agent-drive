@@ -327,7 +327,7 @@ export async function backupDirectory(
 
   const result = { uploaded: 0, unchanged: 0, failed: 0, wouldUpload: [] as string[] };
   let manifest: Manifest | undefined;
-  let pendingSave: Promise<void> | undefined;
+  let pendingSave: Promise<unknown> | undefined;
   try {
     // Scan first: the whole folder is walked before anything is uploaded.
     const ignored = options.gitignore
@@ -396,7 +396,8 @@ export async function backupDirectory(
 
     // Save the manifest at most once every MANIFEST_SAVE_MS while uploading.
     let lastSave = 0;
-    let queuedSave: Promise<void> | undefined;
+    let queuedSave: Promise<boolean> | undefined;
+    // Resolves to whether the manifest reached the disk.
     const saveNow = () => {
       // Callers that arrive while a save runs share the next one, which includes their change.
       if (queuedSave) return queuedSave;
@@ -405,13 +406,17 @@ export async function backupDirectory(
           queuedSave = undefined;
           return saveManifest(manifestPath, loaded);
         })
-        .then(undefined, (error: unknown) => {
-          options.log?.(
-            `failed to save the backup manifest: ${
-              error instanceof Error ? error.message : 'error'
-            }`,
-          );
-        })
+        .then(
+          () => true,
+          (error: unknown) => {
+            options.log?.(
+              `failed to save the backup manifest: ${
+                error instanceof Error ? error.message : 'error'
+              }`,
+            );
+            return false;
+          },
+        )
         .finally(() => {
           lastSave = Date.now();
           if (pendingSave === save) pendingSave = undefined;
@@ -451,7 +456,11 @@ export async function backupDirectory(
           // An upload can commit even when it reports an error or this process dies. Forget the
           // old hash first, on disk too, so returning to the old content is never "unchanged".
           delete loaded.files[file.relativePath];
-          await saveNow();
+          if (!(await saveNow())) {
+            // Nothing was uploaded, so the old hash still describes the remote file.
+            loaded.files[file.relativePath] = previousHash;
+            throw new Error('not uploaded because the backup manifest could not be saved');
+          }
         }
         let uploadedHash: string | undefined;
         await putStreamAfterPriming(
