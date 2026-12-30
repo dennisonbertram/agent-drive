@@ -266,4 +266,35 @@ describe('public share audit volume', () => {
     expect(body.error?.code).toBe('share_revoked');
     expect(countedBytes).toBe('0');
   });
+
+  it('signs a URL that ends with the link when the request waited for the account', async () => {
+    const share = await raceShare(6);
+    const { body } = await downloadDuring(
+      share,
+      () => new Promise((resume) => setTimeout(resume, 3000)),
+    );
+    const url = new URL(body.downloadUrl!);
+    const signed = url.searchParams
+      .get('X-Amz-Date')!
+      .replace(/^(\d{4})(\d\d)(\d\dT\d\d)(\d\d)(\d\dZ)$/u, '$1-$2-$3:$4:$5');
+    const ends = Date.parse(signed) + Number(url.searchParams.get('X-Amz-Expires')) * 1000;
+    const row = await pool.query<{ expires_at: Date }>(
+      'SELECT expires_at FROM shares WHERE id = $1',
+      [share.id],
+    );
+    expect(ends).toBeLessThanOrEqual(row.rows[0]!.expires_at.getTime());
+  });
+
+  it('refuses a download with less than a second left after the wait, and counts nothing', async () => {
+    const share = await raceShare(3600);
+    const { body, countedBytes } = await downloadDuring(share, () =>
+      pool.query(
+        "UPDATE shares SET expires_at = clock_timestamp() + interval '900 milliseconds' WHERE id = $1",
+        [share.id],
+      ),
+    );
+    expect(body.downloadUrl).toBeUndefined();
+    expect(body.error?.code).toBe('share_expired');
+    expect(countedBytes).toBe('0');
+  });
 });

@@ -4071,10 +4071,11 @@ export function handleConsoleApiRequest(
 
 const shareIdPattern = /^[A-Za-z0-9_-]{22}$/u;
 
+// clock_timestamp(), not now(): inside a transaction now() is the time before any lock wait.
 async function readShare(shareId: string, client: Pick<PoolClient, 'query'> = getPool()) {
   const result = await client.query(
     `SELECT s.id, s.account_id, s.expires_at, s.revoked_at,
-            f.path, f.deleted_at, v.object_key, v.ciphertext_size, now() AS db_now
+            f.path, f.deleted_at, v.object_key, v.ciphertext_size, clock_timestamp() AS db_now
        FROM shares s
        JOIN files f ON f.id = s.file_id
        JOIN versions v ON v.id = s.version_id AND v.file_id = f.id
@@ -4117,18 +4118,22 @@ export async function handlePublicShareRequest(shareId: string, metadataOnly = f
         expiresAt: row.expires_at,
       });
     } else {
-      const remainingSeconds = Math.floor(
-        (new Date(row.expires_at).getTime() - new Date(row.db_now).getTime()) / 1000,
-      );
-      if (remainingSeconds < 1)
-        throw new ApiError('share_expired', 'This share link is too close to expiry to download.');
       const downloadUrl = await authorizeDownload(
         String(row.account_id),
         BigInt(row.ciphertext_size),
         async () => {
           // Taking the account lock can wait; the link may have stopped working meanwhile. A throw
           // here rolls the authorization back, so a refused download uses no allowance.
-          assertShareOpen(await readShare(shareId, transactionClient()));
+          const current = await readShare(shareId, transactionClient());
+          assertShareOpen(current);
+          const remainingSeconds = Math.floor(
+            (new Date(current.expires_at).getTime() - new Date(current.db_now).getTime()) / 1000,
+          );
+          if (remainingSeconds < 1)
+            throw new ApiError(
+              'share_expired',
+              'This share link is too close to expiry to download.',
+            );
           return presignedDownload(String(row.object_key), Math.min(60, remainingSeconds));
         },
       );
