@@ -12,7 +12,6 @@ import {
   type FileHandle,
   lstat,
   mkdir,
-  chmod,
   mkdtemp,
   open,
   opendir,
@@ -525,13 +524,29 @@ async function cleanWorkspace(workdir: string, owned: { dev: number; ino: number
 
 /**
  * Tools leave read-only directories in their HOME (Go's module cache does), and their entries
- * cannot be removed until the directory is writable. Symlinks are never followed.
+ * cannot be removed until the directory is writable. Symlinks are never followed: the mode is
+ * changed through a handle, after checking that the parent path still names the parent.
  */
-async function makeDirectoriesWritable(directory: string): Promise<void> {
-  const entries = await readdir(directory, { withFileTypes: true });
-  await chmod(directory, 0o700);
-  for (const entry of entries)
-    if (entry.isDirectory()) await makeDirectoriesWritable(join(directory, entry.name));
+async function makeDirectoriesWritable(directory: string, parent?: Stats): Promise<void> {
+  const handle = await open(
+    directory,
+    constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0),
+  );
+  let info: Stats;
+  try {
+    info = await handle.stat();
+    if (parent) {
+      // O_NOFOLLOW covers only the last name; a swapped parent would lead somewhere else.
+      const now = await lstat(dirname(directory));
+      if (now.dev !== parent.dev || now.ino !== parent.ino) return;
+    }
+    await handle.chmod(0o700);
+  } finally {
+    await handle.close();
+  }
+  for (const entry of await readdir(directory, { withFileTypes: true }))
+    if (entry.isDirectory())
+      await makeDirectoriesWritable(join(directory, entry.name), info).catch(() => undefined);
 }
 
 type WorkerOutcome = {
