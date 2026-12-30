@@ -58,7 +58,6 @@ struct Cloud {
     tokens: HashMap<String, (String, String)>,
     next: u64,
     fault: Option<Fault>,
-    ops: Vec<String>,
     partial: Vec<u8>,
     responses: Vec<u8>,
 }
@@ -133,8 +132,12 @@ impl Cloud {
             (Some((id, session)), None) => (format!("staged:{id}"), session.data.len()),
             (None, None) => return None,
         };
+        // Edits made through the mount are recent, remote files are old.
+        let local = version.starts_with("staged:")
+            || self.tokens.values().any(|(_, published)| *published == version);
+        let mtime = if local { now_ms() } else { 5000 };
         Some(serde_json::json!({
-            "name": name, "kind": "file", "size": size, "mtimeMs": 5000, "versionId": version
+            "name": name, "kind": "file", "size": size, "mtimeMs": mtime, "versionId": version
         }))
     }
     /// What the mount must show at `path`: a directory, or a file's bytes.
@@ -337,11 +340,16 @@ impl Cloud {
     }
     fn answer(&mut self, line: &[u8]) {
         let request: serde_json::Value = serde_json::from_slice(line).unwrap();
-        self.ops.push(request["op"].as_str().unwrap().into());
         let fault = self.fault.take();
         let result = match fault {
-            Some(Fault::Refused) => Err("EIO"),
-            Some(Fault::LostReply) => self.apply(&request).and(Err("EIO")),
+            // The bridge retires a session whatever its close reports, and
+            // an open that failed left no session.
+            Some(fault) => match request["op"].as_str().unwrap() {
+                "release" | "closeWrite" => self.apply(&request).and(Err("EIO")),
+                "openWrite" => Err("EIO"),
+                _ if fault == Fault::Refused => Err("EIO"),
+                _ => self.apply(&request).and(Err("EIO")),
+            },
             None => self.apply(&request),
         };
         let mut response = match result {
@@ -504,6 +512,10 @@ impl Kernel {
     fn resolve(&mut self, path: &str) -> Result<Attr, i32> {
         let mut at = Attr { ino: ROOT_INO, size: 0, mtime: 0, mode: DIR };
         for name in path.split('/').filter(|part| !part.is_empty()) {
+            if at.mode & 0o170000 != DIR {
+                self.forget(at.ino);
+                return Err(libc::ENOENT);
+            }
             let next = self.lookup(at.ino, name);
             self.forget(at.ino);
             at = next?;
@@ -517,7 +529,10 @@ impl Kernel {
         f: impl FnOnce(&mut Self, u64, &str) -> Result<T, i32>,
     ) -> Result<T, i32> {
         let parent = self.resolve(parent_of(path))?;
-        let result = f(self, parent.ino, name_of(path));
+        let result = match parent.mode & 0o170000 {
+            DIR => f(self, parent.ino, name_of(path)),
+            _ => Err(libc::ENOENT),
+        };
         self.forget(parent.ino);
         result
     }
@@ -532,7 +547,14 @@ impl Kernel {
         self.call(OPEN, ino, &halves(&[flags as u32, 0])).map(|reply| u64_at(&reply, 0))
     }
     /// Open an existing file. The caller owns the inode's lookup reference.
+    /// Like the kernel, look the path up once more after ESTALE.
     fn open(&mut self, path: &str, flags: i32) -> Result<(u64, u64), i32> {
+        match self.open_once(path, flags) {
+            Err(libc::ESTALE) => self.open_once(path, flags),
+            result => result,
+        }
+    }
+    fn open_once(&mut self, path: &str, flags: i32) -> Result<(u64, u64), i32> {
         let ino = self.resolve(path)?.ino;
         match self.open_ino(ino, flags) {
             Ok(fh) => Ok((ino, fh)),
@@ -600,7 +622,11 @@ impl Kernel {
         result
     }
     fn opendir(&mut self, path: &str) -> Result<(u64, u64), i32> {
-        let ino = self.resolve(path)?.ino;
+        let Attr { ino, mode, .. } = self.resolve(path)?;
+        if mode & 0o170000 != DIR {
+            self.forget(ino);
+            return Err(libc::ENOTDIR);
+        }
         self.call(OPENDIR, ino, &words(&[0])).map(|reply| (ino, u64_at(&reply, 0)))
     }
     /// Entries from `offset` to the end, `size` reply bytes at a time.
@@ -796,4 +822,562 @@ fn a_directory_holding_an_open_new_file_is_not_empty() {
     kernel.remove(RMDIR, "/dir").unwrap();
     kernel.close(file).unwrap();
     assert_eq!(kernel.resolve("/dir").map(|attr| attr.size), Err(libc::ENOENT));
+}
+
+struct Random(u64);
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % limit
+    }
+    fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+        values[self.below(values.len())]
+    }
+}
+/// A descriptor a program holds, with what the bridge must know about it.
+struct Held {
+    file: (u64, u64),
+    path: String,
+    /// The bridge session a writer owns or a reader follows.
+    session: Option<String>,
+    writer: bool,
+    /// False for a file created through a read-only descriptor.
+    writable: bool,
+    /// What a reader must see once no session backs it.
+    pinned: Vec<u8>,
+    /// Its name was removed or taken over through this mount.
+    unnamed: bool,
+}
+/// One directory read in pieces while other operations change it.
+struct Listing {
+    dir: (u64, u64),
+    path: &'static str,
+    offset: u64,
+    seen: Vec<String>,
+    /// Names present the whole time, which must all be listed.
+    stable: BTreeSet<String>,
+}
+const DIRS: [&str; 4] = ["/", "/d", "/d/a", "/e"];
+const NAMES: [&str; 7] = ["a", "a.", "a-", "b", "B", "é", "c d"];
+struct Fuzz {
+    kernel: Kernel,
+    random: Random,
+    held: Vec<Held>,
+    listing: Option<Listing>,
+    faults: bool,
+    /// The last operation met an injected failure, so it may fail.
+    faulted: bool,
+    log: Vec<String>,
+}
+impl Fuzz {
+    fn path(&mut self) -> String {
+        let depth = 1 + self.random.below(DIRS.len());
+        let dir = DIRS[self.random.below(depth)];
+        format!("{}/{}", dir.trim_end_matches('/'), self.random.pick(&NAMES))
+    }
+    fn visible(&self, path: &str) -> Option<Option<Vec<u8>>> {
+        self.kernel.cloud().visible(path)
+    }
+    fn writer_open(&self, path: &str) -> bool {
+        self.kernel.cloud().sessions.values().any(|open| open.path == path && !open.detached)
+    }
+    /// A published version other than the one this session started from.
+    fn conflicts(&self, session: &str) -> bool {
+        let cloud = self.kernel.cloud();
+        cloud.sessions.get(session).is_none_or(|open| {
+            cloud.files.get(&open.path) != open.base.as_ref() || cloud.dirs.contains(&open.path)
+        })
+    }
+    fn alive(&self, held: &Held) -> bool {
+        self.kernel.fs.state.read().unwrap().handles.contains_key(&held.file.1)
+    }
+    fn newest_session(&self) -> String {
+        let cloud = self.kernel.cloud();
+        cloud.sessions.keys().max_by_key(|id| id[1..].parse::<u64>().unwrap()).unwrap().clone()
+    }
+    #[track_caller]
+    fn expect<T>(&mut self, result: Result<T, i32>, excuses: &[(bool, i32)]) {
+        let outcome = result.as_ref().map(|_| "ok");
+        self.log.push(format!("  {outcome:?}{}", if self.faulted { " (fault)" } else { "" }));
+        if let Err(error) = result {
+            assert!(
+                self.faulted || excuses.iter().any(|(holds, errno)| *holds && *errno == error),
+                "unexpected errno {error}"
+            );
+        } else {
+            assert!(self.faulted || !excuses.iter().any(|excuse| excuse.0), "expected {excuses:?}");
+        }
+    }
+    fn hold(&mut self, file: (u64, u64), path: String, writer: bool, seen: Option<Vec<u8>>) {
+        let session = if writer {
+            Some(self.newest_session())
+        } else {
+            let cloud = self.kernel.cloud();
+            let version = cloud.entry(&path).map(|entry| entry["versionId"].clone());
+            version.and_then(|id| Some(id.as_str()?.strip_prefix("staged:")?.to_owned()))
+        };
+        let pinned = seen.unwrap_or_default();
+        self.held.push(Held { file, path, session, writer, writable: writer, pinned, unnamed: false });
+    }
+    fn open(&mut self, path: String) {
+        self.log.push(format!("open {path}"));
+        let before = self.visible(&path);
+        let writer = self.random.below(2) == 0;
+        let missing_parent = !matches!(self.visible(parent_of(&path)), Some(None))
+            && parent_of(&path) != "/";
+        let Some(kind) = before else {
+            let flags = self.random.pick(&[RDONLY, RDWR, RDWR | libc::O_EXCL]);
+            let created = self.kernel.create(&path, flags);
+            let busy = self.writer_open(&path);
+            self.expect(created, &[(missing_parent, libc::ENOENT), (busy && created.is_err(), libc::EBUSY)]);
+            if let Ok(file) = created {
+                self.hold(file, path, true, None);
+                self.held.last_mut().unwrap().writable = flags != RDONLY;
+            }
+            return;
+        };
+        let directory = kind.is_none();
+        let busy = writer && self.writer_open(&path);
+        let opened = self.kernel.open(&path, if writer { RDWR } else { RDONLY });
+        // A second writer is refused with whichever errno describes the
+        // version it saw; only success would be wrong.
+        let refused = opened.err().filter(|_| busy).unwrap_or(0);
+        self.expect(opened, &[(directory, libc::EISDIR), (busy && !directory, refused)]);
+        // A reader may see either side of an unresolved conflict.
+        let staged = self.kernel.cloud().staged(&path).map(|(id, _)| id.clone());
+        if let (Ok(file), true) = (opened, staged.is_some_and(|id| self.conflicts(&id))) {
+            self.kernel.close(file).unwrap();
+        } else if let Ok(file) = opened {
+            self.hold(file, path, writer, kind);
+        }
+    }
+    fn change(&mut self, at: usize) {
+        self.log.push(format!("change {} {:?}", self.held[at].path, self.held[at].file));
+        let held = &self.held[at];
+        if !held.writable || !self.alive(held) {
+            return;
+        }
+        let (file, session) = (held.file, held.session.clone().unwrap());
+        let mut want = self.kernel.cloud().sessions[&session].data.clone();
+        let byte = b'a' + self.random.below(26) as u8;
+        let size = self.random.pick(&[0, 1, 5, 300, 9000]);
+        if self.random.below(4) == 0 {
+            let result = self.kernel.truncate(file.0, Some(file.1), size as u64);
+            want.resize(size, 0);
+            assert!(result.is_err() || result.unwrap().size == size as u64);
+            self.expect(result, &[]);
+        } else {
+            let append = self.random.below(3) == 0;
+            // An appending kernel may still hold an outdated file size.
+            let offset = self.random.pick(&[0, want.len(), want.len() / 2, 400]);
+            let start = if append { want.len() } else { offset };
+            let flags = if append { RDWR | libc::O_APPEND } else { RDWR };
+            let data = vec![byte; size.max(1)];
+            let result = self.kernel.write(file, offset as u64, &data, flags);
+            want.resize(want.len().max(start + data.len()), 0);
+            want[start..start + data.len()].copy_from_slice(&data);
+            self.expect(result, &[]);
+        }
+        self.kernel.getattr(ROOT_INO).unwrap();
+        if !self.faulted {
+            assert_eq!(self.kernel.cloud().sessions[&session].data, want);
+        }
+    }
+    fn check_read(&mut self, at: usize) {
+        self.log.push(format!("read {} {:?}", self.held[at].path, self.held[at].file));
+        let held = &self.held[at];
+        let want = match held.session.as_ref().and_then(|id| {
+            self.kernel.cloud().sessions.get(id).map(|session| session.data.clone())
+        }) {
+            Some(live) => live,
+            None if held.writer => return,
+            None => held.pinned.clone(),
+        };
+        let (file, alive) = (held.file, self.alive(held));
+        let offset = self.random.pick(&[0, 1, want.len(), want.len() / 2, want.len() + 9]);
+        let size = self.random.pick(&[1, 10, 65536]);
+        let end = (offset + size).min(want.len());
+        let got = self.kernel.read(file, offset as u64, size as u32);
+        self.expect(got.as_ref().map_err(|error| *error), &[(!alive, libc::EBADF)]);
+        if let Ok(got) = got {
+            assert_eq!(got, want[offset.min(end)..end], "read of {}", self.held[at].path);
+        }
+    }
+    fn close(&mut self, at: usize) {
+        self.log.push(format!("close {} {:?}", self.held[at].path, self.held[at].file));
+        let held = self.held.swap_remove(at);
+        let mut conflict = false;
+        let mut published = None;
+        if let Some(id) = held.session.as_ref().filter(|_| held.writer) {
+            let cloud = self.kernel.cloud();
+            if let Some(session) = cloud.sessions.get(id).cloned() {
+                published = Some(match cloud.tokens.get(id).filter(|_| session.detached) {
+                    Some((_, version)) => cloud.versions[version].clone(),
+                    None => session.data,
+                });
+                drop(cloud);
+                conflict = session.dirty && !session.detached && self.conflicts(id);
+            }
+        }
+        let alive = self.alive(&held);
+        let closed = self.kernel.close(held.file);
+        self.expect(closed, &[(!alive, libc::EBADF), (conflict, libc::ESTALE)]);
+        self.kernel.getattr(ROOT_INO).unwrap();
+        if held.writer {
+            let lost = conflict || !alive || self.faulted;
+            // Followers of edits that stayed local have nothing to read.
+            let (mut keep, mut drop_now) = (Vec::new(), Vec::new());
+            for mut reader in self.held.drain(..) {
+                if !reader.writer && reader.session == held.session {
+                    reader.session = None;
+                    reader.pinned = published.clone().unwrap_or_default();
+                    if lost { drop_now.push(reader) } else { keep.push(reader) }
+                } else {
+                    keep.push(reader);
+                }
+            }
+            self.held = keep;
+            for reader in drop_now {
+                self.kernel.close(reader.file).unwrap();
+            }
+        }
+    }
+    fn unlink(&mut self, path: &str) {
+        self.log.push(format!("unlink {path}"));
+        let before = self.visible(path);
+        let staged = self.kernel.cloud().staged(path).map(|(id, _)| id.clone());
+        let conflict = staged.is_some_and(|id| self.conflicts(&id));
+        let result = self.kernel.remove(UNLINK, path);
+        self.expect(
+            result,
+            &[
+                (before.is_none(), libc::ENOENT),
+                (matches!(before, Some(None)), libc::EISDIR),
+                (conflict && result.is_err(), libc::ESTALE),
+            ],
+        );
+        if result.is_ok() {
+            self.unname(path);
+        }
+    }
+    fn unname(&mut self, path: &str) {
+        for held in self.held.iter_mut().filter(|held| held.path == path) {
+            held.unnamed = true;
+        }
+    }
+    fn rename(&mut self, from: &str, to: &str) {
+        self.log.push(format!("rename {from} {to}"));
+        let (source, target) = (self.visible(from), self.visible(to));
+        let orphan = |path| {
+            let parent = parent_of(path);
+            parent != "/" && self.visible(parent) != Some(None)
+        };
+        let missing = source.is_none() || orphan(from) || orphan(to);
+        let directory = matches!(source, Some(None)) || matches!(target, Some(None));
+        let busy = self.writer_open(from) || self.writer_open(to);
+        let result = self.kernel.rename(from, to);
+        let plain = !missing && !directory && from != to;
+        self.expect(
+            result,
+            &[
+                (missing, libc::ENOENT),
+                (missing && result.is_err(), libc::ENOTDIR),
+                (!missing && directory && from != to, libc::EISDIR),
+                (plain && busy, libc::EBUSY),
+            ],
+        );
+        if result.is_ok() && from != to {
+            self.unname(to);
+            for held in self.held.iter_mut().filter(|held| held.path == from && !held.unnamed) {
+                held.path = to.into();
+            }
+        }
+    }
+    fn remote_change(&mut self, path: &str) {
+        self.log.push(format!("remote change {path}"));
+        let mut cloud = self.kernel.cloud();
+        let inside = format!("{path}/");
+        match self.random.below(4) {
+            0 => drop(cloud.files.remove(path)),
+            1 => {
+                cloud.files.remove(path);
+                cloud.dirs.insert(path.into());
+                cloud.keep_parents(path);
+            }
+            _ => {
+                cloud.files.retain(|file, _| !file.starts_with(&inside));
+                cloud.dirs.retain(|dir| dir != path && !dir.starts_with(&inside));
+                cloud.put(path, format!("remote {path}").as_bytes());
+            }
+        }
+        // A file above this path cannot hold it.
+        let mut parent = parent_of(path);
+        while parent != "/" {
+            cloud.files.remove(parent);
+            parent = parent_of(parent);
+        }
+        drop(cloud);
+        self.kernel.expire();
+    }
+    /// Read one more piece of a directory that changes between the pieces.
+    fn list_on(&mut self) {
+        let Some(mut listing) = self.listing.take() else {
+            let path = self.random.pick(&DIRS);
+            if let Ok(dir) = self.kernel.opendir(path) {
+                let stable = self.stable_names(path);
+                self.listing = Some(Listing { dir, path, offset: 0, seen: Vec::new(), stable });
+            }
+            return;
+        };
+        let size = self.random.pick(&[64, 100, 4096]);
+        match self.kernel.readdir_at(listing.dir, listing.offset, size) {
+            Ok(entries) if entries.is_empty() => {
+                self.kernel.closedir(listing.dir);
+                for name in &listing.stable {
+                    let name = name.trim_end_matches('/');
+                    let times = listing.seen.iter().filter(|seen| *seen == name).count();
+                    assert_eq!(times, 1, "{name} of {} in {:?}", listing.path, listing.seen);
+                }
+            }
+            Ok(entries) => {
+                listing.offset = entries.last().unwrap().1;
+                let names = entries.into_iter().map(|entry| entry.0);
+                listing.seen.extend(names.filter(|name| name != "." && name != ".."));
+                self.listing = Some(listing);
+            }
+            Err(error) => {
+                assert!(self.faulted, "readdir errno {error}");
+                self.kernel.closedir(listing.dir);
+            }
+        }
+    }
+    /// Names in a directory, where a file and a directory are different.
+    fn stable_names(&self, path: &str) -> BTreeSet<String> {
+        let slash = path.trim_end_matches('/');
+        let directory = |name: &str| self.visible(&format!("{slash}/{name}")) == Some(None);
+        let names = self.children(path).into_iter();
+        names.map(|name| if directory(&name) { name + "/" } else { name }).collect()
+    }
+    fn children(&self, path: &str) -> BTreeSet<String> {
+        self.kernel.cloud().children(path).iter().map(|child| name_of(child).into()).collect()
+    }
+    fn step(&mut self) {
+        let path = self.path();
+        self.faulted = self.faults && self.random.below(8) == 0;
+        if self.faulted {
+            let fault = self.random.pick(&[Fault::Refused, Fault::LostReply]);
+            self.kernel.cloud().fault = Some(fault);
+        }
+        let at = self.random.below(self.held.len().max(1));
+        match self.random.below(28) {
+            0..=4 if self.held.len() < 6 => self.open(path),
+            5..=9 if !self.held.is_empty() => self.change(at),
+            10..=12 if !self.held.is_empty() => self.check_read(at),
+            13..=14 if !self.held.is_empty() => self.close(at),
+            15 if !self.held.is_empty() && self.held[at].writer => {
+                let held = &self.held[at];
+                let (file, alive) = (held.file, self.alive(held));
+                let id = held.session.clone().unwrap();
+                let live = self.kernel.cloud().sessions.get(&id).cloned();
+                let conflict = live.is_some_and(|open| open.dirty && !open.detached)
+                    && self.conflicts(&id);
+                let result = self.kernel.fsync(file);
+                self.expect(result, &[(!alive, libc::EBADF), (conflict, libc::ESTALE)]);
+            }
+            16..=17 => self.unlink(&path),
+            18..=20 => {
+                let to = self.path();
+                self.rename(&path, &to);
+            }
+            21 => {
+                let path = self.random.pick(&DIRS[1..]);
+                self.log.push(format!("mkdir {path}"));
+                let exists = self.visible(path).is_some();
+                let orphan = parent_of(path) != "/"
+                    && !matches!(self.visible(parent_of(path)), Some(None));
+                let result = self.kernel.mkdir(path);
+                let (missing, file) = (orphan && result.is_err(), orphan && result.is_err());
+                self.expect(
+                    result.map(drop),
+                    &[(exists, libc::EEXIST), (missing, libc::ENOENT), (file, libc::ENOTDIR)],
+                );
+            }
+            22 => {
+                let path = self.random.pick(&DIRS[1..]);
+                self.log.push(format!("rmdir {path}"));
+                let before = self.visible(path);
+                let filled = !self.children(path).is_empty() || {
+                    let cloud = self.kernel.cloud();
+                    let inside = format!("{path}/");
+                    cloud.sessions.values().any(|s| !s.detached && s.path.starts_with(&inside))
+                };
+                let result = self.kernel.remove(RMDIR, path);
+                // The bridge reports the server's refusal as ESTALE.
+                let errno = result.err().unwrap_or(0);
+                self.expect(
+                    result,
+                    &[
+                        (before.is_none(), errno),
+                        (matches!(before, Some(Some(_))), libc::ENOTDIR),
+                        (matches!(before, Some(None)) && filled, errno),
+                    ],
+                );
+            }
+            23 => {
+                self.log.push(format!("truncate {path}"));
+                let size = self.random.pick(&[0, 3, 700]);
+                let before = self.visible(&path);
+                let file = matches!(before, Some(Some(_))).then(|| self.kernel.resolve(&path));
+                if let Some(Ok(attr)) = file {
+                    let result = self.kernel.truncate(attr.ino, None, size);
+                    self.kernel.forget(attr.ino);
+                    let conflict = self.writer_open(&path);
+                    let refused = result.map(drop).err().filter(|_| conflict).unwrap_or(0);
+                    self.kernel.getattr(ROOT_INO).unwrap();
+                    self.expect(result.map(drop), &[(refused != 0, refused)]);
+                    if result.is_ok() && !self.faulted && !conflict {
+                        assert_eq!(self.visible(&path).unwrap().unwrap().len() as u64, size);
+                    }
+                }
+            }
+            24 if !self.faulted => self.remote_change(&path),
+            25..=27 => self.list_on(),
+            _ => {}
+        }
+        self.kernel.getattr(ROOT_INO).unwrap();
+        self.kernel.cloud().fault = None;
+        if self.faulted {
+            self.kernel.expire();
+        }
+        self.faulted = false;
+        // A failed write retired its writer. The unpublished edits its
+        // readers followed are only in the recovery copy now.
+        while let Some(at) = self.held.iter().position(|held| {
+            let live = |id| self.kernel.cloud().sessions.contains_key(id);
+            !held.writer && held.session.as_ref().is_some_and(|id| !live(id))
+        }) {
+            let reader = self.held.swap_remove(at);
+            self.kernel.close(reader.file).unwrap();
+        }
+        if let Some(path) = self.listing.as_ref().map(|listing| listing.path) {
+            let now = self.stable_names(path);
+            self.listing.as_mut().unwrap().stable.retain(|name| now.contains(name));
+        }
+    }
+    /// The mount and the drive agree about every path.
+    fn check_namespace(&mut self, contents: bool) {
+        let mut inodes = HashMap::new();
+        for dir in DIRS {
+            if dir != "/" && !matches!(self.visible(dir), Some(None)) {
+                continue;
+            }
+            let mut listed = self.kernel.names(dir).unwrap();
+            listed.sort();
+            let want: Vec<String> = self.children(dir).into_iter().collect();
+            assert_eq!(listed, want, "listing of {dir}");
+            for name in NAMES.iter().chain(&["d", "e"]) {
+                let path = format!("{}/{name}", dir.trim_end_matches('/'));
+                let mut found = self.kernel.resolve(&path);
+                let mut want = self.visible(&path);
+                // While a local writer holds edits to a file that also changed
+                // remotely, the mount may show either side.
+                let staged = self.kernel.cloud().staged(&path).map(|(id, _)| id.clone());
+                if staged.is_some_and(|id| self.conflicts(&id)) {
+                    if let Ok(attr) = found {
+                        self.kernel.forget(attr.ino);
+                    }
+                    (found, want) = (Err(libc::ENOENT), None);
+                }
+                match (&want, &found) {
+                    (None, Err(libc::ENOENT)) => continue,
+                    (Some(None), Ok(attr)) if attr.mode & 0o170000 == DIR => {}
+                    (Some(Some(data)), Ok(attr))
+                        if attr.mode & 0o170000 == FILE && attr.size == data.len() as u64 => {}
+                    _ => panic!("{path}: drive {want:?}, mount {found:?}"),
+                }
+                let ino = found.unwrap().ino;
+                self.kernel.forget(ino);
+                assert_eq!(inodes.insert(ino, path.clone()), None, "shared inode of {path}");
+                if let Some(old) = self.held.iter().find(|held| held.unnamed && held.file.0 == ino) {
+                    panic!("{path} reuses the inode of the removed {}", old.path);
+                }
+                if let (true, Some(Some(data))) = (contents, want) {
+                    assert_eq!(self.kernel.contents(&path), Ok(data), "contents of {path}");
+                }
+            }
+        }
+    }
+}
+fn fuzz_sequence(seed: u64, steps: usize, faults: bool, kernel: Kernel) {
+    let random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut fuzz =
+        Fuzz { kernel, random, held: Vec::new(), listing: None, faults, faulted: false, log: Vec::new() };
+    let run = std::panic::AssertUnwindSafe(|| {
+        for step in 0..steps {
+            fuzz.step();
+            if step % 6 == 0 {
+                fuzz.check_namespace(step % 4 == 0);
+            }
+        }
+        while !fuzz.held.is_empty() {
+            fuzz.close(0);
+        }
+        if let Some(listing) = fuzz.listing.take() {
+            fuzz.kernel.closedir(listing.dir);
+        }
+        fuzz.check_namespace(true);
+        fuzz.kernel.assert_nothing_left("end of sequence");
+    });
+    if let Err(panic) = std::panic::catch_unwind(run) {
+        let recent = fuzz.log.len().saturating_sub(std::env::var("MOUNT_FUZZ_LOG").map_or(24, |lines| lines.parse().unwrap()));
+        eprintln!("mount fuzz seed {seed} (faults: {faults}):\n{}", fuzz.log[recent..].join("\n"));
+        std::panic::resume_unwind(panic);
+    }
+}
+fn seeds(count: u64) -> std::ops::Range<u64> {
+    // MOUNT_FUZZ_SEEDS=from..to replaces the fixed seeds for a longer run.
+    std::env::var("MOUNT_FUZZ_SEEDS")
+        .ok()
+        .and_then(|range| {
+            let (from, to) = range.split_once("..")?;
+            Some(from.parse().ok()?..to.parse().ok()?)
+        })
+        .unwrap_or(1..count + 1)
+}
+#[test]
+fn fuzz_operation_sequences_match_the_drive() {
+    for seed in seeds(25) {
+        fuzz_sequence(seed, 120, false, Kernel::mount());
+    }
+}
+#[test]
+fn fuzz_operation_sequences_survive_bridge_failures() {
+    for seed in seeds(25) {
+        fuzz_sequence(seed, 120, true, Kernel::mount());
+    }
+}
+/// The status socket publishes and inspects from its own threads.
+#[test]
+fn fuzz_operations_race_with_status_and_publishing() {
+    for seed in seeds(6) {
+        let kernel = Kernel::mount();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let threads: Vec<_> = (0..2)
+            .map(|publisher| {
+                let (fs, stop) = (kernel.fs.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        if publisher == 0 { fs.flush_all() } else { fs.status() };
+                    }
+                })
+            })
+            .collect();
+        fuzz_sequence(seed, 80, false, kernel);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
 }
