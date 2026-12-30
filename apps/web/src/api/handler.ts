@@ -2846,8 +2846,6 @@ async function commitUploadIntent(
     try {
       await copyObject(source.staging_key, finalKey, stagedEtag);
     } catch (error) {
-      const committed = await committedByAnother();
-      if (committed) return committed;
       const status =
         typeof error === 'object' && error !== null && '$metadata' in error
           ? (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
@@ -2856,10 +2854,13 @@ async function commitUploadIntent(
         typeof error === 'object' && error !== null && 'name' in error
           ? String((error as { name: unknown }).name)
           : '';
-      if (status === 412 || name === 'PreconditionFailed')
-        throw new ApiError('conflict', 'The staged ciphertext changed before commit.');
-      // The reply may have been lost after storage made the copy, so clean it up as well.
-      copied = true;
+      const changed = status === 412 || name === 'PreconditionFailed';
+      // Any other error can hide a copy that storage made. finalKey ends in this request's own
+      // random version id and no row has been written with it, so nothing else can refer to it.
+      if (!changed) await deleteObject(finalKey).catch(() => undefined);
+      const committed = await committedByAnother();
+      if (committed) return committed;
+      if (changed) throw new ApiError('conflict', 'The staged ciphertext changed before commit.');
       throw error;
     }
     copied = true;
