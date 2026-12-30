@@ -1,6 +1,11 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { PoolClient, QueryResultRow } from 'pg';
-import { getPool, TransactionCommitUnknownError, withTransaction } from '../db/client';
+import {
+  getPool,
+  transactionClient,
+  TransactionCommitUnknownError,
+  withTransaction,
+} from '../db/client';
 import { reverificationErrorResponse } from '@clerk/nextjs/server';
 import { plaintextSize } from '../../../../packages/agent-drive/src/crypto-format.ts';
 import { ApiError, errorFromDatabase, responseForError } from './errors';
@@ -4066,8 +4071,8 @@ export function handleConsoleApiRequest(
 
 const shareIdPattern = /^[A-Za-z0-9_-]{22}$/u;
 
-async function readShare(shareId: string) {
-  const result = await getPool().query(
+async function readShare(shareId: string, client: Pick<PoolClient, 'query'> = getPool()) {
+  const result = await client.query(
     `SELECT s.id, s.account_id, s.expires_at, s.revoked_at,
             f.path, f.deleted_at, v.object_key, v.ciphertext_size, now() AS db_now
        FROM shares s
@@ -4120,10 +4125,13 @@ export async function handlePublicShareRequest(shareId: string, metadataOnly = f
       const downloadUrl = await authorizeDownload(
         String(row.account_id),
         BigInt(row.ciphertext_size),
-        () => presignedDownload(String(row.object_key), Math.min(60, remainingSeconds)),
+        async () => {
+          // Taking the account lock can wait; the link may have stopped working meanwhile. A throw
+          // here rolls the authorization back, so a refused download uses no allowance.
+          assertShareOpen(await readShare(shareId, transactionClient()));
+          return presignedDownload(String(row.object_key), Math.min(60, remainingSeconds));
+        },
       );
-      // The account lock can make this request wait; the link may have stopped working meanwhile.
-      assertShareOpen(await readShare(shareId));
       output = response({
         name: String(row.path).slice(String(row.path).lastIndexOf('/') + 1),
         ciphertextSize: Number(row.ciphertext_size),
