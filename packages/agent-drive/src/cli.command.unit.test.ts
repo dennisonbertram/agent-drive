@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import { answerKeyCheck, isKeyCheckRequest } from './test-key-check-fetch.js';
 import { randomUUID, webcrypto } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -463,6 +463,59 @@ describe('sync interruption handling', () => {
       vi.doUnmock('./sync.js');
       vi.resetModules();
     }
+  });
+});
+
+describe('download interruption handling', () => {
+  it.each([
+    ['get', (out: string) => ['get', '/f.bin', join(out, 'f.bin'), '--drive', A]],
+    ['get --recursive', (out: string) => ['get', '/', out, '--recursive', '--drive', A]],
+    ['pull', (out: string) => ['pull', '/', out, '--drive', A]],
+  ])('removes the partial plaintext when %s is interrupted', async (_name, argv) => {
+    const out = await mkdtemp(join(tmpdir(), 'agent-drive-interrupt-'));
+    dirs.push(out);
+    const driveKey = one.keys[A]!;
+    const encrypted = await encryptFile(new Uint8Array(2 * 1024 * 1024), driveKey);
+    const before = new Set(process.listeners('SIGINT'));
+    let staged: string[] = [];
+    let downloads = 0;
+    const file = (path: string) => ({
+      id: randomUUID(),
+      version_id: randomUUID(),
+      path,
+      ciphertextSize: encrypted.ciphertext.byteLength,
+      wrappedKey: encrypted.wrappedKey,
+      downloadUrl: 'https://s3.test/object',
+    });
+    const r = await cli(argv(out), one, (path, init) => {
+      if (path.endsWith('/list')) return { items: [file('/f.bin'), file('/g.bin')] };
+      if (path.endsWith('/get')) return file('/f.bin');
+      if (!path.startsWith('storage')) return { accountKey: null };
+      downloads++;
+      let sent = false;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(encrypted.ciphertext.subarray(0, 1024 * 1024 + 100));
+              return;
+            }
+            await vi.waitFor(async () => expect((staged = await readdir(out)).length).toBe(1));
+            // Ctrl+C, delivered to the command's own handler and never to the test runner's.
+            for (const handler of process.listeners('SIGINT'))
+              if (!before.has(handler)) handler('SIGINT');
+            controller.error(init?.signal?.reason ?? new Error('the command ignored the signal'));
+          },
+        }),
+      );
+    });
+    expect(staged[0]).toMatch(/\.tmp$/u);
+    expect(r.exitCode).toBe(130);
+    expect(r.err).toBe('');
+    expect(downloads).toBe(1);
+    expect(await readdir(out)).toEqual([]);
+    expect(new Set(process.listeners('SIGINT'))).toEqual(before);
   });
 });
 

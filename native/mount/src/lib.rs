@@ -992,6 +992,11 @@ struct StagedFile {
     /// quarantines them for manual recovery instead.
     detached: bool,
 }
+/// The modification time of a change made through this mount.
+fn now_ms() -> i64 {
+    let since_epoch = std::time::SystemTime::now().duration_since(UNIX_EPOCH);
+    since_epoch.map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
 struct State {
     nodes: HashMap<u64, Node>,
     paths: HashMap<String, u64>,
@@ -1302,7 +1307,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     fn valid_path(path: &str) -> bool {
         path == "/"
             || (path.starts_with('/')
-                && path.len() <= 1024
+                // The API counts UTF-16 units, so a long non-Latin path is valid.
+                && path.encode_utf16().count() <= 1024
                 && !path.ends_with('/')
                 && !path.contains("//")
                 && !path.contains('\\')
@@ -1918,6 +1924,10 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 || entry.name == ".."
                 || entry.name.contains('/')
                 || entry.name.contains('\\')
+                // The kernel fails a whole readdir (EIO) on a dirent name
+                // over NAME_MAX, and a NUL can never be a path component.
+                || entry.name.len() > 255
+                || entry.name.contains('\0')
             {
                 continue;
             }
@@ -1926,6 +1936,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             } else {
                 format!("{path}/{name}", name = entry.name)
             };
+            if !Self::valid_path(&child_path) {
+                continue;
+            }
             let kind = match entry.kind.as_str() {
                 "file" if entry.version_id.is_some() => FileType::RegularFile,
                 "directory" => FileType::Directory,
@@ -2456,6 +2469,20 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         );
         Ok(fh)
     }
+    /// The `staged:<handleId>` version of `node` while a local writer holds
+    /// edits, or a new file, it has not published. A reader opened now must
+    /// see those bytes, not the last committed version. A newer remote
+    /// version that a listing already installed keeps precedence.
+    fn unpublished_version(&self, node: &Node) -> Option<String> {
+        let state = self.state.read().unwrap();
+        let writers = state.handles.iter().filter(|(_, handle)| handle.node.ino == node.ino);
+        writers
+            .filter_map(|(fh, handle)| Some((*fh, handle.staged.as_ref()?)))
+            .find(|(fh, stage)| {
+                stage.dirty && !stage.detached && Self::cached_node_is_handles(&state, *fh, node)
+            })
+            .map(|(_, stage)| format!("{STAGED_VERSION_PREFIX}{}", stage.handle_id))
+    }
     fn update_recovery_path(&self, fh: u64, error: &MountError) {
         if let MountError::Remote {
             recovery_path,
@@ -2532,10 +2559,20 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             return Err(libc::EROFS);
         }
         let path = handle.node.path.clone();
+        // A reader of unpublished edits reads the stage itself while its
+        // writer is open; `remove_handle` then moves it to what was published.
+        let stage = version
+            .strip_prefix(STAGED_VERSION_PREFIX)
+            .filter(|_| Self::staged_version_live(&self.state.read().unwrap().handles, &handle.node.version_id));
         let mut bridge = self.bridge.lock().unwrap();
         while data.len() < target {
             let want = chunk.min(target - data.len());
-            match bridge.read(&path, version, offset + data.len() as u64, want) {
+            let position = offset + data.len() as u64;
+            let read = match stage {
+                Some(stage) => bridge.read_staged(stage, position, want).map(|(bytes, _)| bytes),
+                None => bridge.read(&path, version, position, want),
+            };
+            match read {
                 Ok(bytes) => {
                     let short = bytes.len() < want;
                     data.extend_from_slice(&bytes);
@@ -2663,6 +2700,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             let mut state = self.state.write().unwrap();
             if let Some(current) = state.handles.get_mut(&fh) {
                 current.node.size = current.node.size.max(position);
+                current.node.mtime_ms = now_ms();
                 current.node.observed_at = Instant::now();
                 if let Some(stage) = current.staged.as_mut() {
                     stage.dirty = true;
@@ -2860,7 +2898,21 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let released = {
             let mut state = self.state.write().unwrap();
             state.committed_attrs.remove(&fh);
-            state.handles.remove(&fh).map(|handle| handle.node.ino)
+            state.handles.remove(&fh).map(|closed| {
+                // Readers of this stage continue from the version it last
+                // published; its session is gone once the handle is. The
+                // bridge itself resolves a detached stage's last version.
+                let settled = |stage: &StagedFile| !stage.dirty && !stage.detached;
+                if let Some(stage) = closed.staged.filter(settled) {
+                    let staged = Some(format!("{STAGED_VERSION_PREFIX}{}", stage.handle_id));
+                    for reader in state.handles.values_mut() {
+                        if reader.node.version_id == staged && closed.node.version_id.is_some() {
+                            reader.node.version_id = closed.node.version_id.clone();
+                        }
+                    }
+                }
+                closed.node.ino
+            })
         };
         self.ack_locks.lock().unwrap().remove(&fh);
         if let Some(ino) = released {
@@ -3140,9 +3192,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             .get(&fh)
             .cloned()
             .ok_or(libc::EBADF)?;
-        if !handle.writable {
-            return Err(libc::EACCES);
-        }
+        // The kernel has checked write access. A path truncate may borrow the
+        // staged handle of a file created with a read-only descriptor.
         if handle.node.read_only || !self.can_write_path(&handle.node.path) {
             return Err(libc::EACCES);
         }
@@ -3193,6 +3244,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let mut state = self.state.write().unwrap();
         let current = state.handles.get_mut(&fh).ok_or(libc::EBADF)?;
         current.node.size = new_size;
+        current.node.mtime_ms = now_ms();
         current.node.observed_at = Instant::now();
         if let Some(current_stage) = current.staged.as_mut() {
             current_stage.dirty = true;
@@ -3466,7 +3518,11 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         let Some(node) = self.node(ino) else {
             return Err(libc::ENOENT);
         };
-        if node.version_id.is_none() {
+        let renamed_over = {
+            let state = self.state.read().unwrap();
+            state.paths.get(&node.path).is_some_and(|current| *current != ino)
+        };
+        if node.version_id.is_none() || renamed_over {
             return Err(libc::ESTALE);
         }
         if !self.capabilities.supports("ackWrite") {
@@ -3838,6 +3894,13 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             reply.error(Errno::ENOTDIR);
             return;
         }
+        if offset == 0 {
+            // `rewinddir` must show the directory's current entries, so the
+            // handle starts its listing over instead of repeating its page.
+            if let Some(handle) = self.state.write().unwrap().directory_handles.get_mut(&fh.0) {
+                handle.started = false;
+            }
+        }
         let child_offset = offset.saturating_sub(2) as usize;
         let listing = match self.load_directory_page(fh, child_offset) {
             Ok(listing) => listing,
@@ -3953,11 +4016,24 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             reply.error(Errno::EISDIR);
             return;
         }
-        if node.version_id.is_none() {
+        // The name now belongs to another file. ESTALE makes the kernel look
+        // the path up again, and stops a reopen through /proc/self/fd from
+        // reading or overwriting that other file.
+        if node.ino != ino.0 {
             reply.error(Errno::ESTALE);
             return;
         }
         let writable = flags.acc_mode() != OpenAccMode::O_RDONLY;
+        let mut node = node;
+        if !writable {
+            if let Some(version) = self.unpublished_version(&node) {
+                node.version_id = Some(version);
+            }
+        }
+        if node.version_id.is_none() {
+            reply.error(Errno::ESTALE);
+            return;
+        }
         if writable {
             match self.open_write_handle(
                 node,
@@ -4030,7 +4106,7 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             name: file_name,
             kind: FileType::RegularFile,
             size: 0,
-            mtime_ms: 0,
+            mtime_ms: now_ms(),
             version_id: None,
             read_only: false,
             observed_at: Instant::now(),
@@ -4065,10 +4141,18 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
         offset: u64,
         data: &[u8],
         _write_flags: WriteFlags,
-        _flags: OpenFlags,
+        flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        // The kernel computes an append's offset from the size it last cached,
+        // which a remote change may have outdated; the open handle knows the
+        // real end of the file.
+        let end = (flags.0 & libc::O_APPEND != 0).then(|| {
+            let state = self.state.read().unwrap();
+            state.handles.get(&fh.0).map(|handle| handle.node.size)
+        });
+        let offset = end.flatten().unwrap_or(offset);
         if offset
             .checked_add(data.len() as u64)
             .is_none_or(|end| end > MAX_SAFE_INTEGER)
@@ -4232,7 +4316,7 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             name: file_name,
             kind: FileType::Directory,
             size: 0,
-            mtime_ms: 0,
+            mtime_ms: now_ms(),
             version_id: None,
             read_only: false,
             observed_at: Instant::now(),
@@ -4288,6 +4372,16 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             return;
         }
         let _listing = self.list_lock.lock().unwrap();
+        // The drive does not know files that are still open and unpublished;
+        // removing their directory would let the close bring it back.
+        let inside = format!("{path}/");
+        if self.state.read().unwrap().handles.values().any(|handle| {
+            handle.node.path.starts_with(&inside)
+                && handle.staged.as_ref().is_some_and(|stage| !stage.detached)
+        }) {
+            reply.error(Errno::ENOTEMPTY);
+            return;
+        }
         match self.bridge.lock().unwrap().rmdir(&path) {
             Ok(()) => {
                 self.remove_node_path(&path);
@@ -4660,6 +4754,8 @@ fn mountinfo_escape_path(path: &str) -> String {
 }
 
 #[cfg(test)]
+mod fuse_wire_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::BufReader;
@@ -4945,6 +5041,27 @@ mod tests {
                 "{p}"
             );
         }
+    }
+    #[test]
+    fn path_limit_counts_utf16_units_like_the_api() {
+        // 85 three-byte characters fill the 255-byte limit of one name.
+        let name = "\u{5b57}".repeat(85);
+        let folder = format!("/{name}").repeat(10);
+        let fs = status_fs("");
+        let entry = serde_json::from_value(serde_json::json!({
+            "name": name, "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v1"
+        }))
+        .unwrap();
+        let (nodes, _) = fs.intern_entries(&folder, vec![entry], None, true);
+        assert_eq!(nodes.len(), 1);
+
+        type Fs = DriveFs<std::io::Cursor<Vec<u8>>, Vec<u8>>;
+        // A character outside the basic plane counts as two units.
+        let wide = "\u{1f600}".repeat(50);
+        let longest = format!("{}/abc", format!("/{wide}").repeat(10)) + "/abcdefghi";
+        assert_eq!(longest.encode_utf16().count(), 1024);
+        assert!(Fs::valid_path(&longest));
+        assert!(!Fs::valid_path(&format!("{longest}j")));
     }
     #[test]
     fn mountinfo_paths_escape_whitespace_and_backslashes() {
@@ -10873,5 +10990,103 @@ mod tests {
         drop(busy);
         fs.bridge.lock().unwrap().poisoned = true;
         assert_eq!(fs.status().mount_health, "degraded");
+    }
+
+    // Seeded fuzz of the bridge framing: replies are generated from a model
+    // (good, malformed, oversized, wrong id) and delivered through a tiny
+    // BufReader so frames straddle fill_buf boundaries.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn fuzz_bridge_framing_stays_aligned_and_never_panics() {
+        let mut cases = 0;
+        for seed in 1..=300u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+            let steps = 1 + rng.below(8);
+            let mut stream = Vec::new();
+            // kind per step: 0 good, 1 malformed json, 2 oversized (with \n),
+            // 3 wrong id, 4 error reply
+            let mut kinds = Vec::new();
+            for step in 0..steps {
+                let id = step + 1;
+                let kind = rng.below(5);
+                kinds.push(kind);
+                match kind {
+                    0 => stream.extend_from_slice(format!("{{\"id\":{id},\"ok\":true}}\n").as_bytes()),
+                    1 => stream.extend_from_slice(b"{\"id\":\n"),
+                    2 => {
+                        let n = MAX_CONTROL_LINE_BYTES - 5 + rng.below(40) as usize;
+                        stream.extend_from_slice(format!("{{\"id\":{id},\"ok\":true,\"x\":\"").as_bytes());
+                        stream.extend(std::iter::repeat_n(b'a', n));
+                        stream.extend_from_slice(b"\"}\n");
+                    }
+                    3 => stream.extend_from_slice(format!("{{\"id\":{},\"ok\":true}}\n", id + 7).as_bytes()),
+                    _ => stream.extend_from_slice(
+                        format!("{{\"id\":{id},\"ok\":false,\"errno\":\"ENOENT\"}}\n").as_bytes(),
+                    ),
+                }
+            }
+            let cap = 1 + rng.below(70_000) as usize;
+            let reader = BufReader::with_capacity(cap, std::io::Cursor::new(stream));
+            let mut bridge = Bridge::new(reader, Vec::new());
+            let mut poisoned_seen = false;
+            for (i, kind) in kinds.iter().enumerate() {
+                let result = bridge.mkdir("/a");
+                cases += 1;
+                if poisoned_seen {
+                    assert!(matches!(result, Err(MountError::Poisoned)), "seed {seed} step {i}");
+                    continue;
+                }
+                match kind {
+                    0 => assert!(result.is_ok(), "seed {seed} step {i}: {result:?}"),
+                    4 => assert!(matches!(result, Err(MountError::Remote { .. })), "seed {seed} step {i}"),
+                    3 => {
+                        assert!(result.is_err(), "seed {seed} step {i}");
+                        poisoned_seen = true;
+                    }
+                    _ => {
+                        assert!(result.is_err(), "seed {seed} step {i}");
+                        // after an oversized/malformed complete frame the next
+                        // reply must still pair with its own request
+                        if bridge.poisoned {
+                            poisoned_seen = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cases > 500);
+    }
+
+    #[test]
+    fn listing_skips_names_the_kernel_would_reject_for_the_whole_directory() {
+        // A dirent name over NAME_MAX (255 bytes) makes the kernel fail the
+        // entire readdir with EIO, and a NUL cannot be a path component, so
+        // such entries must be dropped like other uninternable names.
+        let fs = status_fs("");
+        let long = "a".repeat(256);
+        let entries: Vec<Entry> = [long.as_str(), "nul\0name", "ok.txt"]
+            .iter()
+            .map(|name| {
+                serde_json::from_value(serde_json::json!({
+                    "name": name, "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v1"
+                }))
+                .unwrap()
+            })
+            .collect();
+        let (nodes, _) = fs.intern_entries("/", entries, None, true);
+        let names: Vec<_> = nodes.iter().map(|n| n.name.clone()).collect();
+        assert_eq!(names, ["ok.txt"]);
     }
 }

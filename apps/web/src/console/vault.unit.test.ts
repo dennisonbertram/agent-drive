@@ -345,6 +345,21 @@ describe('Vault', () => {
     expect(vault.fingerprint).toBe('');
   }, 30_000);
 
+  it('does not claim that no passphrase exists when Lock interrupts the first load', async () => {
+    const gate = deferred<unknown>();
+    const { vault } = makeVault({ ...base(), 'account-key': () => gate.promise });
+    const pending = vault.load();
+    // Another tab's "Lock this browser" or account switch reaches this tab mid-load.
+    vault.lock('manual');
+    gate.resolve({ accountKey: { ...record, createdAt: 'x', updatedAt: 'x' } });
+    await pending;
+    // 'none' would offer "Set up a passphrase" and hide the existing one until a reload.
+    expect(vault.status).toBe('error');
+    expect(vault.loadError).not.toBe('');
+    await vault.load();
+    expect(vault.status).toBe('locked');
+  }, 30_000);
+
   it('refreshes the account identity after clear instead of reusing the previous account', async () => {
     const otherRecord = (await createAccountKey(OTHER_ACCOUNT, PASSPHRASE)).record;
     let accountId = ACCOUNT;

@@ -98,10 +98,10 @@ describe('persistent workspace service definitions', () => {
     });
     expect(escaped).toContain('"/home/alice$$staff/node/bin/node"');
     expect(escaped).toContain(
-      'Environment="PATH=/home/alice$$staff/node/bin:/home/alice$$staff/.local/bin:',
+      'Environment="PATH=/home/alice$staff/node/bin:/home/alice$staff/.local/bin:',
     );
     expect(escaped).toContain(
-      'Environment="AGENT_DRIVE_INSTABOX_CLI=/home/alice$$staff/.local/bin/instabox"',
+      'Environment="AGENT_DRIVE_INSTABOX_CLI=/home/alice$staff/.local/bin/instabox"',
     );
   });
 
@@ -661,5 +661,20 @@ describe('persistent workspace service definitions', () => {
         DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
       });
     }
+  });
+});
+
+describe('systemd unit paths that contain a dollar sign', () => {
+  // systemd.exec(5): "$" has no special meaning in Environment=, so "$$" stays two characters
+  // and the service gets a path that does not exist. ExecStart= does need "$$".
+  it('keeps a single dollar in Environment=', () => {
+    const unit = renderWorkspaceService({
+      platform: 'linux',
+      cliPath: '/opt/cli.js',
+      nodePath: '/usr/bin/node',
+      configPath: '/home/alice$staff/config.json',
+      name: 'work',
+    });
+    expect(unit).toContain('Environment="AGENT_DRIVE_CONFIG=/home/alice$staff/config.json"');
   });
 });

@@ -1,5 +1,17 @@
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  truncate,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -373,5 +385,118 @@ describe('spool', () => {
       Date.now() + 1000,
     );
     expect(seen).toBeInstanceOf(AbortSignal);
+  });
+});
+
+describe('a spool left by a crash or a reboot', () => {
+  it.each([
+    ['retakes a lock whose pid now belongs to an unrelated live process', { refreshed: true }],
+    ['leaves an old lock of a live older release, which never refreshes it', {}],
+  ])('%s', async (_name, mark) => {
+    const spool = await Spool.open(await tempDir());
+    await spool.add('1', bytes, meta('/p'));
+    const lock = join(spool.dir, 'drain.lock');
+    await mkdir(lock);
+    const yesterday = new Date(Date.now() - 86_400_000);
+    await writeFile(
+      join(lock, 'owner'),
+      JSON.stringify({
+        pid: process.pid,
+        startedAt: yesterday.getTime(),
+        token: 'crashed',
+        ...mark,
+      }),
+    );
+    await utimes(lock, yesterday, yesterday);
+    const uploaded: string[] = [];
+    await drainer(spool, async (_d, path) => void uploaded.push(path)).finish(Date.now() + 500);
+    expect(uploaded).toEqual('refreshed' in mark ? ['/p'] : []);
+  });
+
+  it('keeps the lock fresh while it drains, so a long upload is not taken over', async () => {
+    const spool = await Spool.open(await tempDir());
+    await spool.add('1', bytes, meta('/p'));
+    const lock = join(spool.dir, 'drain.lock');
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let started!: () => void;
+      const uploading = new Promise<void>((resolve) => (started = resolve));
+      const slow = drainer(spool, async () => {
+        started();
+        await gate;
+      });
+      slow.kick();
+      await uploading;
+      const old = new Date(Date.now() - 700_000);
+      await utimes(lock, old, old);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(async () =>
+        expect(Date.now() - (await stat(lock)).mtimeMs).toBeLessThan(60_000),
+      );
+      release();
+      await slow.finish(Date.now() + 1000);
+      expect(await names(spool.dir)).toEqual(['invalid']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('a saved trace whose ciphertext is damaged or unreadable', () => {
+  it('sets a cut-off ciphertext aside instead of uploading it as the trace', async () => {
+    const spool = await Spool.open(await tempDir());
+    await spool.add('1', bytes, meta('/p'));
+    await truncate(join(spool.dir, '1.adrv'), 1);
+    let uploads = 0;
+    await drainer(spool, async () => void uploads++).finish(Date.now() + 500);
+    expect(uploads).toBe(0);
+    expect(await spool.invalidCount()).toBe(1);
+  });
+
+  it('keeps a trace queued when reading it fails for a passing reason', async () => {
+    const spool = await Spool.open(await tempDir());
+    await spool.add('1', bytes, meta('/p'));
+    // A directory in place of the file gives EISDIR, an I/O error that is not ENOENT.
+    const path = join(spool.dir, '1.adrv');
+    await rename(path, `${path}.saved`);
+    await mkdir(path);
+    const logs: string[] = [];
+    await drainer(spool, async () => undefined, logs).finish(Date.now() + 500);
+    expect(await spool.invalidCount()).toBe(0);
+    expect((await spool.queued()).count).toBe(1);
+    expect(logs.join()).toContain('EISDIR');
+    await rm(path, { recursive: true });
+    await rename(`${path}.saved`, path);
+    let uploads = 0;
+    await drainer(spool, async () => void uploads++).finish(Date.now() + 500);
+    expect(uploads).toBe(1);
+  });
+});
+
+describe('the drain lock', () => {
+  it('never exists without its owner, which would block uploads for ten minutes', async () => {
+    // A rival that finds the lock half made can move it aside; the owner file is then never
+    // written and the moved-back directory blocks every drainer until it is ten minutes old.
+    const spool = await Spool.open(await tempDir());
+    await spool.add('1', bytes, meta('/p'));
+    const lock = join(spool.dir, 'drain.lock');
+    const now = Date.now.bind(Date);
+    let halfMade = 0;
+    // takeLock reads the clock for the owner record, so this looks at the disk at that moment.
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => {
+      if (existsSync(lock) && !existsSync(join(lock, 'owner'))) halfMade++;
+      return now();
+    });
+    let uploads = 0;
+    try {
+      await drainer(spool, async () => void uploads++).finish(now() + 1000);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(uploads).toBe(1);
+    expect(halfMade).toBe(0);
+    expect(await names(spool.dir)).toEqual(['invalid']);
   });
 });

@@ -102,6 +102,10 @@ afterEach(async () => {
 });
 
 describe('drive folder names', () => {
+  it('keeps folders visible when spaces separate leading dots', () => {
+    expect(sanitizeDriveFolderName('. .Notes')).toBe('Notes');
+  });
+
   it('makes a drive name safe for Finder', () => {
     expect(sanitizeDriveFolderName('  free-pi Claude Code  ')).toBe('free-pi Claude Code');
     expect(sanitizeDriveFolderName('a/b:c')).toBe('a-b-c');
@@ -111,6 +115,19 @@ describe('drive folder names', () => {
     // The Finder extension rejects a backslash in a name.
     expect(sanitizeDriveFolderName('Research\\Archive')).toBe('Research-Archive');
     expect(Buffer.byteLength(sanitizeDriveFolderName('é'.repeat(100)))).toBeLessThanOrEqual(255);
+  });
+
+  it('reserves space for collision suffixes within Finder name limits', () => {
+    for (const stem of ['駅'.repeat(83), 'x'.repeat(99)]) {
+      const names = assignDriveFolderNames([
+        { id: A, name: stem + 'a' },
+        { id: B, name: stem + 'A' },
+      ]);
+      expect(names[A]).toBe(stem + 'a');
+      expect(names[B]).toMatch(/ \(bbbb\)$/u);
+      expect(Buffer.byteLength(names[B]!)).toBeLessThanOrEqual(255);
+      expect(Array.from(names[B]!)).toHaveLength(stem.length === 83 ? 89 : 100);
+    }
   });
 
   it('treats names APFS considers equal as a collision', () => {
@@ -136,6 +153,28 @@ describe('drive folder names', () => {
       { id: C, name: '' },
     ]);
     expect(names).toEqual({ [A]: 'Notes', [B]: 'notes (bbbb)', [C]: 'Drive (cccc)' });
+  });
+
+  it('assigns a stable folder even when literal names occupy every UUID suffix', () => {
+    const drive = { id: C, name: 'notes' };
+    const others = ['Notes', 'Notes (cccc)', 'Notes (cccccccc)', `Notes (${C})`].map((name, i) => ({
+      id: A.slice(0, -1) + i,
+      name,
+    }));
+    const names = assignDriveFolderNames([...others, drive]);
+    expect(new Set(Object.values(names).map((name) => name.toLowerCase())).size).toBe(5);
+    expect(assignDriveFolderNames([drive], names)[C]).toBe(names[C]);
+  });
+
+  it('keeps a longer collision suffix when another drive disappears', () => {
+    const drive = { id: C, name: 'notes' };
+    const previous = assignDriveFolderNames([
+      { id: A, name: 'Notes' },
+      { id: B, name: 'Notes (cccc)' },
+      drive,
+    ]);
+    expect(previous[C]).toBe('notes (cccccccc)');
+    expect(assignDriveFolderNames([drive], previous)[C]).toBe(previous[C]);
   });
 
   it('keeps chosen names stable across runs and picks up renames', () => {
@@ -443,6 +482,87 @@ describe('createDriveRouter', () => {
     expect(onDropped).toHaveBeenCalledWith(B);
     await router.close();
     expect(closed.sort()).toEqual([A, B, C]);
+  });
+
+  it('waits for a hidden drive to close before opening it again, and then keeps its key', async () => {
+    let drives: MountDrive[] = [{ id: A, name: 'A' }];
+    let clock = 0;
+    let finishClose = () => {};
+    const log: string[] = [];
+    const router = createDriveRouter({
+      loadDrives: async () => drives,
+      openBridge: async () => {
+        log.push('open');
+        return {
+          request: async (input) => ({ id: (input as { id: number }).id, ok: true }),
+          close: () =>
+            new Promise<void>((resolveClose) => {
+              log.push('closing');
+              finishClose = () => {
+                log.push('closed');
+                resolveClose();
+              };
+            }),
+        };
+      },
+      capabilities,
+      now: () => clock,
+      onDropped: () => log.push('dropped'),
+    });
+    const refresh = async () => {
+      clock += 60_000;
+      await router.drives();
+      await new Promise((resolveTick) => setImmediate(resolveTick));
+    };
+    router.activate();
+    await refresh();
+    drives = [];
+    await refresh();
+    drives = [{ id: A, name: 'A' }];
+    await refresh();
+    // Two bridges for one drive would both recover and upload the same journal.
+    expect(log).toEqual(['open', 'closing']);
+    finishClose();
+    expect(await router.request({ id: 1, op: 'list', path: `/${A}` })).toMatchObject({ ok: true });
+    // The drive is shown again, so its key must not be forgotten.
+    expect(log).toEqual(['open', 'closing', 'closed', 'open']);
+  });
+
+  it('closes a hidden drive even when an open finished after it was first hidden', async () => {
+    let drives: MountDrive[] = [{ id: A, name: 'A' }];
+    let clock = 0;
+    let finishOpen = () => {};
+    const closed: string[] = [];
+    const router = createDriveRouter({
+      loadDrives: async () => drives,
+      openBridge: async (driveId) => ({
+        request: async (input) => {
+          await new Promise<void>((resolveOpen) => (finishOpen = resolveOpen));
+          return { id: (input as { id: number }).id, ok: true, handleId: 'h1' };
+        },
+        close: async () => void closed.push(driveId),
+      }),
+      capabilities,
+      now: () => clock,
+    });
+    const show = async (next: MountDrive[]) => {
+      drives = next;
+      clock += 60_000;
+      await router.drives();
+      await new Promise((resolveTick) => setImmediate(resolveTick));
+    };
+    router.activate();
+    await show(drives);
+    const opening = router.request({ id: 1, op: 'openWrite', path: `/${A}/a.txt` });
+    await new Promise((resolveTick) => setImmediate(resolveTick));
+    await show([]);
+    finishOpen();
+    await opening;
+    expect(closed).toEqual([A]);
+    await show([{ id: A, name: 'A' }]);
+    await show([]);
+    // The handle of the first bridge must not keep the second one, with its key, open forever.
+    expect(closed).toEqual([A, A]);
   });
 
   it('keeps the last drive list when a refresh fails', async () => {

@@ -58,7 +58,8 @@ const filters = {
 class McpInputError extends Error {}
 
 function response(data: unknown, untrusted = false) {
-  const shown = publicOutput(data);
+  // An empty response body reads as undefined, which has no JSON text.
+  const shown = publicOutput(data ?? null);
   const value = untrusted ? { untrusted: true, trustNotice, data: shown } : shown;
   return { content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
 }

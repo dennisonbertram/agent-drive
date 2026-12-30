@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Pool, type PoolClient, type QueryResultRow } from 'pg';
 
 let pool: Pool | undefined;
@@ -24,6 +25,19 @@ export class TransactionCommitUnknownError extends Error {
   }
 }
 
+const activeClient = new AsyncLocalStorage<PoolClient>();
+
+/**
+ * The client of the withTransaction call this code runs inside, for a callback that is not handed
+ * one. A getPool() query there needs a second connection, which deadlocks when every other
+ * connection waits for a lock this transaction holds.
+ */
+export function transactionClient(): PoolClient {
+  const client = activeClient.getStore();
+  if (!client) throw new Error('No transaction is active.');
+  return client;
+}
+
 export async function withTransaction<T>(callback: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await getPool().connect();
   let phase: 'starting' | 'active' | 'committing' | 'committed' = 'starting';
@@ -31,7 +45,7 @@ export async function withTransaction<T>(callback: (client: PoolClient) => Promi
   try {
     await client.query('BEGIN');
     phase = 'active';
-    const result = await callback(client);
+    const result = await activeClient.run(client, () => callback(client));
     phase = 'committing';
     await client.query('COMMIT');
     phase = 'committed';

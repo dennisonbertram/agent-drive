@@ -65,6 +65,7 @@ const STALE_RECORD =
   'Your passphrase record looks older than one this tab already used. Reload the page.';
 const CHANGED = 'Your passphrase was changed elsewhere. Reload the page.';
 const SLOTS_FAILED = 'Couldn’t load your drives’ keys. Retry.';
+const LOAD_FAILED = 'Passphrase unlock could not be loaded. Try again.';
 const MAX_SLOT_PAGES = 100;
 
 /** The notice shown whenever deleting the browser-held key cannot be confirmed. */
@@ -176,7 +177,7 @@ export class Vault {
     // A first-ever load has nothing to go back to, so it falls back to a retryable error.
     this.beforeLoad ??=
       this.status === 'loading'
-        ? { status: 'error', loadError: 'Passphrase unlock could not be loaded. Try again.' }
+        ? { status: 'error', loadError: LOAD_FAILED }
         : { status: this.status, loadError: this.loadError };
     this.status = 'loading';
     this.loadError = '';
@@ -880,7 +881,10 @@ export class Vault {
     this.slots = new Map();
     this.slotRevisions = new Map();
     this.fetchingSlots = false;
-    this.status = this.record ? 'locked' : 'none';
+    this.beforeLoad = null;
+    // No account id means no load has finished: whether a passphrase exists is still unknown.
+    this.status = this.record ? 'locked' : this.accountId ? 'none' : 'error';
+    if (this.status === 'error') this.loadError ||= LOAD_FAILED;
     this.emit();
     this.deps.onLocked?.(reason);
   }

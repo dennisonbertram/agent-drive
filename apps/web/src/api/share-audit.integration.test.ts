@@ -3,8 +3,14 @@ import { resolve } from 'node:path';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { authorizeDownload } from '../billing/ledger';
 import { handlePublicShareRequest } from './handler';
+
+vi.mock('../billing/ledger', async (original) => {
+  const actual = await original<typeof import('../billing/ledger')>();
+  return { ...actual, authorizeDownload: vi.fn(actual.authorizeDownload) };
+});
 
 const pool = new Pool({
   connectionString:
@@ -177,5 +183,118 @@ describe('public share audit volume', () => {
       if (previousLimit === undefined) delete process.env.SHARE_REQUESTS_PER_MINUTE;
       else process.env.SHARE_REQUESTS_PER_MINUTE = previousLimit;
     }
+  });
+
+  /** A share of a one-byte file, on its own account, that expires in `seconds`. */
+  async function raceShare(seconds: number) {
+    const one = async (sql: string, params: unknown[]) =>
+      (await pool.query<{ id: string }>(sql, params)).rows[0]!.id;
+    const accountId = await one('INSERT INTO accounts (name) VALUES ($1) RETURNING id', [
+      `share-race-${randomUUID()}`,
+    ]);
+    accountIds.push(accountId);
+    const agentId = await one(
+      "INSERT INTO agents (account_id, name) VALUES ($1, 'race') RETURNING id",
+      [accountId],
+    );
+    const driveId = await one(
+      "INSERT INTO drives (account_id, name) VALUES ($1, 'race') RETURNING id",
+      [accountId],
+    );
+    const fileId = await one(
+      "INSERT INTO files (drive_id, path) VALUES ($1, '/race.txt') RETURNING id",
+      [driveId],
+    );
+    const versionId = await one(
+      `INSERT INTO versions (file_id, drive_id, object_key, ciphertext_size, wrapped_key, agent_id)
+       VALUES ($1, $2, $3, 1, 'synthetic', $4) RETURNING id`,
+      [fileId, driveId, `synthetic/${randomUUID()}`, agentId],
+    );
+    const id = await addShare(accountId, driveId, fileId, versionId, agentId);
+    await pool.query(
+      'UPDATE shares SET expires_at = clock_timestamp() + make_interval(secs => $2) WHERE id = $1',
+      [id, seconds],
+    );
+    return { id, accountId };
+  }
+
+  /** Downloads the share, running `meanwhile` while the authorization waits for the account lock. */
+  async function downloadDuring(
+    share: { id: string; accountId: string },
+    meanwhile: () => Promise<unknown>,
+  ) {
+    const actual = await vi.importActual<typeof import('../billing/ledger')>('../billing/ledger');
+    vi.mocked(authorizeDownload).mockImplementationOnce(async (...args) => {
+      const holder = await pool.connect();
+      try {
+        await holder.query('BEGIN');
+        await holder.query('SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE', [share.accountId]);
+        const authorized = actual.authorizeDownload(...args);
+        authorized.catch(() => undefined);
+        await vi.waitFor(async () => {
+          const waiting = await pool.query(
+            `SELECT 1 FROM pg_stat_activity
+              WHERE wait_event_type = 'Lock' AND query LIKE '%FROM accounts WHERE id = $1 FOR UPDATE%'`,
+          );
+          expect(waiting.rowCount).toBeGreaterThan(0);
+        });
+        await meanwhile();
+        await holder.query('COMMIT');
+        return await authorized;
+      } finally {
+        holder.release();
+      }
+    });
+    const response = await handlePublicShareRequest(share.id);
+    const counted = await pool.query<{ bytes: string }>(
+      `SELECT COALESCE(sum(authorized_egress_bytes), 0)::text AS bytes
+         FROM billing_periods WHERE account_id = $1`,
+      [share.accountId],
+    );
+    return {
+      body: (await response.json()) as { downloadUrl?: string; error?: { code: string } },
+      countedBytes: counted.rows[0]!.bytes,
+    };
+  }
+
+  it('refuses a download when the link is revoked while the request waits, and counts nothing', async () => {
+    const share = await raceShare(3600);
+    const { body, countedBytes } = await downloadDuring(share, () =>
+      pool.query('UPDATE shares SET revoked_at = now() WHERE id = $1', [share.id]),
+    );
+    expect(body.downloadUrl).toBeUndefined();
+    expect(body.error?.code).toBe('share_revoked');
+    expect(countedBytes).toBe('0');
+  });
+
+  it('signs a URL that ends with the link when the request waited for the account', async () => {
+    const share = await raceShare(6);
+    const { body } = await downloadDuring(
+      share,
+      () => new Promise((resume) => setTimeout(resume, 3000)),
+    );
+    const url = new URL(body.downloadUrl!);
+    const signed = url.searchParams
+      .get('X-Amz-Date')!
+      .replace(/^(\d{4})(\d\d)(\d\dT\d\d)(\d\d)(\d\dZ)$/u, '$1-$2-$3:$4:$5');
+    const ends = Date.parse(signed) + Number(url.searchParams.get('X-Amz-Expires')) * 1000;
+    const row = await pool.query<{ expires_at: Date }>(
+      'SELECT expires_at FROM shares WHERE id = $1',
+      [share.id],
+    );
+    expect(ends).toBeLessThanOrEqual(row.rows[0]!.expires_at.getTime());
+  });
+
+  it('refuses a download with less than a second left after the wait, and counts nothing', async () => {
+    const share = await raceShare(3600);
+    const { body, countedBytes } = await downloadDuring(share, () =>
+      pool.query(
+        "UPDATE shares SET expires_at = clock_timestamp() + interval '900 milliseconds' WHERE id = $1",
+        [share.id],
+      ),
+    );
+    expect(body.downloadUrl).toBeUndefined();
+    expect(body.error?.code).toBe('share_expired');
+    expect(countedBytes).toBe('0');
   });
 });

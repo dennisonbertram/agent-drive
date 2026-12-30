@@ -3,7 +3,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import zlib from 'node:zlib';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Drainer, Spool, type UploadClient } from './capture-spool.js';
 import { startProxy, type ProxyOptions } from './capture.js';
 import { CODEX_CAPTURE_TOKEN_HEADER } from './capture-codex.js';
@@ -678,5 +678,45 @@ describe('review fixes', () => {
     expect(up.seen[0]!.headers['x-other']).toBe('b');
     expect(r.headers['x-resp-hop']).toBeUndefined();
     expect(r.headers['x-keep']).toBe('1');
+  });
+});
+
+describe('an exchange that ends early', () => {
+  const partial = () =>
+    fakeUpstream((_q, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: 1\n\n');
+    });
+
+  it('logs and counts a streaming reply the client canceled', async () => {
+    const up = await partial();
+    const s = await setup(up.upstreams);
+    await new Promise<void>((resolve) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: s.proxy.port,
+          path: `/${s.proxy.secret}/anthropic/v1/messages`,
+          method: 'POST',
+        },
+        (res) => {
+          res.on('error', () => undefined);
+          res.once('data', () => {
+            req.destroy();
+            resolve();
+          });
+        },
+      );
+      req.on('error', () => undefined);
+      req.end('{}');
+    });
+    await vi.waitFor(() => expect(s.proxy.dropped.get('interrupted')).toBe(1));
+    expect(s.logs).toEqual([
+      expect.stringMatching(
+        /^capture: POST \/v1\/messages 200 \d+ms not captured: interrupted$/u,
+      ) as string,
+    ]);
+    expect(await s.proxy.summary()).toContain('1 not captured (interrupted 1)');
+    expect(s.proxy.reservedBytes).toBe(0);
   });
 });

@@ -16,12 +16,21 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 const filesystemTestHooks = vi.hoisted(() => ({
   alterOutputMtime: false,
   shortenOutputRead: false,
+  afterReaddir: undefined as undefined | ((directory: string, names: string[]) => Promise<void>),
 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...actual,
+    readdir: (async (path: string, options: { withFileTypes: true }) => {
+      const entries = await actual.readdir(path, options);
+      await filesystemTestHooks.afterReaddir?.(
+        path,
+        entries.map((entry) => entry.name),
+      );
+      return entries;
+    }) as unknown as typeof actual.readdir,
     open: async (...args: Parameters<typeof actual.open>) => {
       const path = args[0];
       const handle = await actual.open(...args);
@@ -716,6 +725,55 @@ describe('output collection', () => {
 });
 
 describe('workspace cleanup', () => {
+  it('removes read-only directories a tool leaves behind, such as the Go module cache', async () => {
+    const markerPath = join(await testDir(), 'marker.json');
+    const script = `
+      const fs = require('fs');
+      const module = process.env.HOME + '/go/pkg/mod/example.com/lib@v1.0.0';
+      fs.mkdirSync(module, { recursive: true });
+      fs.writeFileSync(module + '/lib.go', 'package lib', { mode: 0o444 });
+      fs.chmodSync(module, 0o555);
+      fs.chmodSync(module + '/..', 0o555);
+      fs.writeFileSync(process.argv[1], JSON.stringify({ cwd: process.cwd() }));
+      process.stdout.write('built');
+    `;
+    await expect(makeJobHandler(run(script, [markerPath]))(job(), freshSignal())).resolves.toEqual([
+      { name: 'result.md', bytes: Buffer.from('built') },
+    ]);
+    const { cwd } = JSON.parse(await readFile(markerPath, 'utf8')) as { cwd: string };
+    await expect(stat(cwd)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.each(['the folder just listed', 'an entry of it'])(
+    'does not change folders outside the workspace when %s becomes a symlink during cleanup',
+    async (swapped) => {
+      const outside = await testDir();
+      await mkdir(join(outside, 'child'));
+      await chmod(join(outside, 'child'), 0o755);
+      await chmod(outside, 0o755);
+      const script = `
+        require('fs').mkdirSync(process.env.HOME + '/parent/child', { recursive: true });
+        process.stdout.write('done');
+      `;
+      let swaps = 0;
+      filesystemTestHooks.afterReaddir = async (directory, names) => {
+        if (swaps || !names.includes('child')) return;
+        swaps++;
+        const target = swapped === 'an entry of it' ? join(directory, 'child') : directory;
+        await rename(target, `${target}-moved`);
+        await symlink(outside, target);
+      };
+      try {
+        await makeJobHandler(run(script))(job(), freshSignal());
+      } finally {
+        filesystemTestHooks.afterReaddir = undefined;
+      }
+      expect(swaps).toBe(1);
+      expect((await stat(outside)).mode & 0o777).toBe(0o755);
+      expect((await stat(join(outside, 'child'))).mode & 0o777).toBe(0o755);
+    },
+  );
+
   it('surfaces a workspace the runner cannot remove as a fatal cleanup error', async () => {
     const dir = await testDir();
     const markerPath = join(dir, 'marker.json');

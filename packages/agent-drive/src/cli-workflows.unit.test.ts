@@ -1,4 +1,5 @@
 import {
+  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -20,6 +21,28 @@ import {
   removeRecursive,
   safeRelativeDestination,
 } from './cli-workflows.js';
+
+// Lets a test stand in for a filesystem without inode numbers, or make lstat fail for a path.
+const lstatHooks = vi.hoisted(() => ({
+  noInodes: false,
+  failOnce: undefined as string | undefined,
+}));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    lstat: (async (path: string, options?: { bigint?: boolean }) => {
+      if (lstatHooks.failOnce !== undefined && path.endsWith(lstatHooks.failOnce)) {
+        lstatHooks.failOnce = undefined;
+        throw Object.assign(new Error('EIO: lstat'), { code: 'EIO' });
+      }
+      const info = await actual.lstat(path, options as never);
+      if (lstatHooks.noInodes && info.isFile())
+        Object.defineProperty(info, 'ino', { value: options?.bigint ? 0n : 0 });
+      return info;
+    }) as typeof actual.lstat,
+  };
+});
 
 type ListedItem = { path: string };
 type FetchPage = (cursor?: string) => Promise<Page<ListedItem>>;
@@ -515,5 +538,58 @@ describe('safeRelativeDestination Windows path matrix', () => {
         resolve: () => 'D:\\other\\a.txt',
       }),
     ).toThrow(/escap|Refusing/iu);
+  });
+});
+
+describe('pull interrupted while listing', () => {
+  it('passes the signal to every page and reports nothing, also for a dry run', async () => {
+    const root = await tempDir();
+    try {
+      const controller = new AbortController();
+      const reason = new Error('interrupted');
+      const signals: unknown[] = [];
+      const client = {
+        list: async (...args: Parameters<AgentDriveClient['list']>) => {
+          signals.push(args[5]);
+          if (args[3] === undefined) return pageOf(['/a.txt'], 'next');
+          controller.abort(reason);
+          return pageOf(['/b.txt']);
+        },
+      } as unknown as AgentDriveClient;
+      await expect(
+        pullDirectory(client, 'drive', '/', root, { dryRun: true, signal: controller.signal }),
+      ).rejects.toBe(reason);
+      expect(signals).toEqual([controller.signal, controller.signal]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('pull onto a filesystem that treats two remote names as one', () => {
+  it.each([
+    ['', () => undefined],
+    [' without inode numbers', () => (lstatHooks.noInodes = true)],
+    [' when the check itself fails', () => (lstatHooks.failOnce = '/A.txt')],
+  ])('keeps the first file and reports the second as failed%s', async (_name, arrange) => {
+    const root = await tempDir();
+    try {
+      arrange();
+      const { client } = fakeClient(async () => pageOf(['/a.txt', '/m.txt', '/A.txt']), {
+        getStreamBytes: (path) => new TextEncoder().encode(path),
+        onGetStream: async (path) => {
+          // A second name for the inode written as a.txt, as a case-insensitive disk shows it.
+          if (path === '/m.txt')
+            await link(join(root, 'a.txt'), join(root, 'A.txt')).catch(() => undefined);
+        },
+      });
+      const result = await pullDirectory(client, 'drive', '/', root, { overwrite: true });
+      expect(result).toMatchObject({ downloaded: 2, failed: 1, errors: [{ path: '/A.txt' }] });
+      expect(await readFile(join(root, 'A.txt'), 'utf8')).toBe('/a.txt');
+    } finally {
+      lstatHooks.noInodes = false;
+      lstatHooks.failOnce = undefined;
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

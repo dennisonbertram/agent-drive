@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { SLOT_VECTOR } from '../console/account-key.vectors';
-import { ApiError } from './errors';
+import { ApiError, errorFromDatabase } from './errors';
 import {
   assertDelegation,
   canonicalPath,
@@ -189,6 +189,30 @@ describe('assertDelegation', () => {
         'modified',
       ),
     ).toThrow(ApiError);
+  });
+});
+
+describe('Unicode paths and database value errors', () => {
+  it('accepts the cursor that a page ending on a long multi-byte path returns', () => {
+    const last = { value: `/${'\u5199'.repeat(600)}`, id: '8fc84b3f-81b5-48b8-b22d-21f14859d0e3' };
+    expect(decodeCursor(encodeCursor(last), 'path')).toEqual(last);
+  });
+
+  it('rejects a path with an unpaired surrogate, which UTF-8 would turn into another path', () => {
+    for (const path of ['/a\ud800', '/\udc00/b', '/\ude00\ud83d'])
+      expect(() => canonicalPath(path), JSON.stringify(path)).toThrow('valid Unicode');
+    expect(canonicalPath('/\ud83d\ude00/\ufffd')).toBe('/\ud83d\ude00/\ufffd');
+  });
+
+  it.each([
+    ['22007', 'a date Postgres cannot read'],
+    ['22008', 'a date out of range'],
+    ['54000', 'a path too long to index'],
+  ])('reports %s (%s) as a 400', (code) => {
+    expect(errorFromDatabase(Object.assign(new Error('pg'), { code }))).toMatchObject({
+      code: 'validation_error',
+      status: 400,
+    });
   });
 });
 

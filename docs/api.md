@@ -103,7 +103,7 @@ List routes return `{ "items": [...], "nextCursor": string | null }`.
 
 ## Route reference
 
-All paths are relative to `/api/v1`. `:id` is a drive ID (a UUID). File paths are canonical absolute POSIX paths: they start with `/`, are at most 1,024 characters, and contain no `//`, `.`, `..`, backslash or trailing `/`.
+All paths are relative to `/api/v1`. `:id` is a drive ID (a UUID). File paths are canonical absolute POSIX paths: they start with `/`, are at most 1,024 characters of valid Unicode, and contain no `//`, `.`, `..`, backslash or trailing `/`.
 
 | Method | Route                          | Scope                                            |
 | ------ | ------------------------------ | ------------------------------------------------ |
