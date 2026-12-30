@@ -557,6 +557,35 @@ describe('Node file transfer helpers', () => {
     },
   );
 
+  it('names the leftover file when cleanup fails after an interrupt', async () => {
+    const directory = await fixture();
+    const controller = new AbortController();
+    const reason = new DOMException('Interrupted by SIGINT.', 'AbortError');
+    let staged = '';
+    const client = {
+      getStream: async () => ({
+        plaintext: (async function* () {
+          yield new TextEncoder().encode('cont');
+          staged = (await readdir(directory))[0]!;
+          // Cleanup cannot find the file it made, so it cannot confirm that the plaintext is gone.
+          await rename(join(directory, staged), join(directory, 'elsewhere'));
+          controller.abort(reason);
+          throw reason;
+        })(),
+        plaintextBytes: 8,
+        version,
+        cancel: async () => {},
+      }),
+    } as unknown as Pick<AgentDriveClient, 'getStream'>;
+    const error = await getFile(client, 'drive', '/remote', join(directory, 'output'), {
+      signal: controller.signal,
+    }).catch((caught: unknown) => caught as Error);
+    // The CLI hides an error only when it is the abort reason itself.
+    expect(error).not.toBe(reason);
+    expect((error as Error).message).toContain('Interrupted by SIGINT.');
+    expect((error as Error).message).toContain(join(directory, staged));
+  });
+
   it('saves a new file on a filesystem without hard links, still never replacing one', async () => {
     refuseLinks = true;
     const directory = await fixture();

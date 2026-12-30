@@ -521,11 +521,14 @@ export async function getFile(
       // ambiguous filesystem state must not be retried into.
       if (created && !(await removeStagedFile(temporaryPath, stagedIdentity))) {
         const note = `Could not verify cleanup of staged file ${temporaryPath}; it may remain on disk.`;
-        if (error instanceof Error) {
+        // A DOMException, such as an interrupt's abort reason, has a read-only message.
+        if (error instanceof Error && !(error instanceof DOMException)) {
           error.message = `${error.message} ${note}`;
           throw error;
         }
-        throw new Error(`${String(error)} ${note}`);
+        throw new Error(`${error instanceof Error ? error.message : String(error)} ${note}`, {
+          cause: error,
+        });
       }
       const code = (error as NodeJS.ErrnoException)?.code;
       const terminalApiFailure =
