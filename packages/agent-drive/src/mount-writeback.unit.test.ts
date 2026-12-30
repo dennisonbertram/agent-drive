@@ -2240,6 +2240,7 @@ describe('mount writeback journal protocol', () => {
   it.each([
     ['a size that does not match the staged copy', { size: 2, generation: 1 }],
     ['no edits despite its unsaved state', { size: 5, generation: 0 }],
+    ['an unfinished download despite its edits', { size: 5, generation: 1, state: 'hydrating' }],
   ])('keeps the staged copy when a damaged journal claims %s', async (_name, fields) => {
     const root = await fixture();
     const fake = fakeClient();
@@ -2264,6 +2265,140 @@ describe('mount writeback journal protocol', () => {
     expect(await journal.recover()).toMatchObject([{ state: 'pending' }]);
     expect(fake.uploads).toHaveLength(0);
     expect(await readFile(persisted.recoveryPath, 'utf8')).toBe('local');
+    await journal.close();
+  });
+
+  describe('later edits after an upload with an unknown outcome', () => {
+    async function editAfterFailedSave(
+      baseVersionId: string | null,
+      replayError: Record<string, unknown>,
+      failBeforeUpload = false,
+    ) {
+      const root = await fixture();
+      const fake = fakeClient();
+      const saved: string[] = [];
+      let puts = 0;
+      Object.assign(fake.client, {
+        async putStream(
+          _drive: string,
+          path: string,
+          plaintext: AsyncIterable<Uint8Array>,
+          _size: number,
+          options: PutStreamOptions,
+        ) {
+          const chunks: Uint8Array[] = [];
+          for await (const chunk of plaintext) chunks.push(chunk.slice());
+          puts += 1;
+          await options.onIntent?.(`intent-${puts}`);
+          if (puts === 1 && failBeforeUpload)
+            throw Object.assign(new Error('upload failed'), { status: 503 });
+          await options.onUploadComplete?.(`intent-${puts}`);
+          if (puts === 1) throw Object.assign(new Error('reply lost'), { status: 502 });
+          saved.push(new TextDecoder().decode(joinBytes(chunks)));
+          return version(`version-${puts}`, path);
+        },
+        async replayCommit() {
+          throw Object.assign(new Error('synthetic'), replayError);
+        },
+      });
+      const journal = await createMountWriteback({
+        client: fake.client,
+        driveId: 'drive-a',
+        journalRoot: root,
+      });
+      const handle = await journal.openWrite(
+        '/doc.txt',
+        baseVersionId,
+        undefined,
+        baseVersionId !== null,
+        baseVersionId === null,
+      );
+      await journal.write(handle.handleId, 0, new TextEncoder().encode('first'));
+      await expect(journal.flush(handle.handleId)).rejects.toThrow();
+      await journal.write(handle.handleId, 0, new TextEncoder().encode('again'));
+      return { journal, handle, saved };
+    }
+    const forgotten = { status: 404, code: 'not_found' };
+
+    it.each([
+      ['a create the server has forgotten', null, forgotten],
+      [
+        'a create that met another file',
+        null,
+        { status: 409, code: 'conflict', state: 'exists', currentVersionId: 'theirs' },
+      ],
+      [
+        'a save over a changed file',
+        'base-version',
+        { status: 409, code: 'conflict', state: 'changed', currentVersionId: 'theirs' },
+      ],
+    ])('stay local after %s', async (_name, base, replayError) => {
+      const { journal, handle, saved } = await editAfterFailedSave(base, replayError);
+      const expected = { code: 'ESTALE', recoveryPath: handle.recoveryPath };
+      await expect(journal.flush(handle.handleId)).rejects.toMatchObject(expected);
+      // Writing more must not turn the refusal into a new upload.
+      await journal.write(handle.handleId, 0, new TextEncoder().encode('third'));
+      await expect(journal.flush(handle.handleId)).rejects.toMatchObject(expected);
+      await journal.release(handle.handleId);
+      expect(await journal.recover()).toMatchObject([{ path: '/doc.txt', state: 'conflict' }]);
+      expect(saved).toEqual([]);
+      expect(await readFile(handle.recoveryPath, 'utf8')).toBe('third');
+      await journal.close();
+    });
+
+    it.each([
+      ['a versioned save the server has forgotten', 'base-version', forgotten, false],
+      ['an expired create', null, { status: 409, code: 'conflict' }, false],
+      ['a create whose upload never finished', null, forgotten, true],
+    ])('are saved after %s', async (_name, base, replayError, failBeforeUpload) => {
+      const { journal, handle, saved } = await editAfterFailedSave(
+        base,
+        replayError,
+        failBeforeUpload,
+      );
+      await expect(journal.flush(handle.handleId)).resolves.toMatchObject({ id: 'version-2' });
+      expect(saved).toEqual(['again']);
+      await journal.release(handle.handleId);
+      await journal.close();
+    });
+  });
+
+  it.each([
+    [
+      'an unapplied write',
+      {
+        pendingMutation: { kind: 'write', offset: 0, data: Buffer.from('kept').toString('base64') },
+      },
+    ],
+    ['a manual-recovery marker', { errorCode: 'MANUAL_RECOVERY' }],
+  ])('reports a deleted file journal with %s but no staged copy', async (_name, fields) => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const persisted = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'v1',
+        state: 'dirty',
+        size: 5,
+        generation: 2,
+        committedGeneration: 1,
+        detached: true,
+        ...fields,
+      },
+      'local',
+    );
+    await rm(persisted.recoveryPath);
+    const journalPath = persisted.recoveryPath.replace(/data$/u, 'json');
+    const before = await readFile(journalPath, 'utf8');
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    expect(await journal.recover()).toMatchObject([{ path: '/doc.txt', state: 'pending' }]);
+    expect(await readFile(journalPath, 'utf8')).toBe(before);
     await journal.close();
   });
 });
