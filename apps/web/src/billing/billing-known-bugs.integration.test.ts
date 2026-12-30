@@ -240,6 +240,25 @@ it('charges only the new subscription when the old one ended before the month', 
   expect(await billingSummary(id)).toMatchObject({ plan: 'developer', totalCents: '2000' });
 });
 
+it('drops unsent overage of a month that began after the subscription ended', async () => {
+  const id = await subscribed('developer');
+  await billingSummary(id);
+  // The hourly job queued one report and sent another before the cancellation arrived.
+  await pool.query(
+    `INSERT INTO billing_meter_reports
+       (account_id, period_start, stripe_customer_id, cents, first_attempt_at)
+     VALUES ($1, to_timestamp($2), $3, 25, NULL), ($1, to_timestamp($2), $3, 7, now())`,
+    [id, monthStart(), stripe.customer],
+  );
+  Object.assign(stripe, { status: 'canceled', endedAt: monthStart() });
+  await webhook('customer.subscription.deleted');
+  const left = await pool.query<{ cents: string }>(
+    'SELECT cents::text AS cents FROM billing_meter_reports WHERE account_id = $1',
+    [id],
+  );
+  expect(left.rows).toEqual([{ cents: '7' }]);
+});
+
 it('keeps the highest base price of a month in which the plan changed and then ended', async () => {
   const id = await subscribed('developer');
   await billingSummary(id);

@@ -231,6 +231,7 @@ async function changeSubscriptionTier(
   customer: string,
   plan: 'developer' | 'team',
   client: Stripe,
+  expectedSubscriptionId?: string,
 ): Promise<{ updated?: true; portal?: true }> {
   const targetPrice =
     plan === 'developer'
@@ -244,6 +245,9 @@ async function changeSubscriptionTier(
     }
     if (!billing.stripe_subscription_id) {
       throw new ApiError('conflict', 'The paid subscription is not available for update.');
+    }
+    if (expectedSubscriptionId && billing.stripe_subscription_id !== expectedSubscriptionId) {
+      throw new ApiError('conflict', 'Your subscription changed. Reload the page and try again.');
     }
     if (!['active', 'trialing'].includes(billing.subscription_status ?? '')) {
       return { portal: true as const };
@@ -406,7 +410,7 @@ async function changeSubscriptionTier(
         );
         if (!applied) {
           await releaseTierChangeLease(accountId, activeRevision, true);
-          return changeSubscriptionTier(accountId, customer, plan, client);
+          return changeSubscriptionTier(accountId, customer, plan, client, claimed.subscriptionId);
         }
       }
 
@@ -1153,19 +1157,25 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
       // A cancellation at period end takes effect at 00:00 UTC on the first, so its event arrives in
       // a month Stripe never charged, which billingState has opened with the old plan's price. Every
       // month that began after the subscription (or its last paid period) ended costs nothing.
-      if (terminalStatus)
+      if (terminalStatus) {
+        const ended = Math.min(
+          subscription.ended_at ?? Infinity,
+          baseItems[0]!.current_period_end ?? Infinity,
+        );
         await db.query(
           `UPDATE billing_periods
               SET plan = 'free', base_cents = 0, earned_cents = 0, baseline_cents = 0
             WHERE account_id = $1 AND period_start >= to_timestamp($2)`,
-          [
-            accountId,
-            Math.min(
-              subscription.ended_at ?? Infinity,
-              baseItems[0]!.current_period_end ?? Infinity,
-            ),
-          ],
+          [accountId, ended],
         );
+        // Overage queued for such a month was never owed, and it would be subtracted from what a
+        // new subscription owes. A report that may have reached Stripe stays on record.
+        await db.query(
+          `DELETE FROM billing_meter_reports
+            WHERE account_id = $1 AND period_start >= to_timestamp($2) AND first_attempt_at IS NULL`,
+          [accountId, ended],
+        );
+      }
       const plan = terminalStatus
         ? 'free'
         : ['active', 'trialing'].includes(subscription.status)
