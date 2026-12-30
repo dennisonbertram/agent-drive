@@ -304,6 +304,11 @@ impl Cloud {
             }
             "unlink" => {
                 let guard = text("ifVersionId");
+                // An earlier attempt deleted the file but lost its reply.
+                let stage = guard.strip_prefix("staged:").and_then(|id| self.sessions.get(id));
+                if stage.is_some_and(|open| open.detached) {
+                    return Ok(json!({}));
+                }
                 self.resolve_guard(&path, &guard)?;
                 self.files.remove(&path);
                 self.keep_parents(&path);
@@ -347,6 +352,12 @@ impl Cloud {
             Some(fault) => match request["op"].as_str().unwrap() {
                 "release" | "closeWrite" => self.apply(&request).and(Err("EIO")),
                 "openWrite" => Err("EIO"),
+                // The stage is published before the delete is refused.
+                "unlink" if fault == Fault::Refused => {
+                    let text = |key: &str| request[key].as_str().unwrap().to_owned();
+                    let _ = self.resolve_guard(&text("path"), &text("ifVersionId"));
+                    Err("EIO")
+                }
                 _ if fault == Fault::Refused => Err("EIO"),
                 _ => self.apply(&request).and(Err("EIO")),
             },
@@ -590,6 +601,10 @@ impl Kernel {
     fn getattr(&mut self, ino: u64) -> Result<Attr, i32> {
         self.call(GETATTR, ino, &words(&[0, 0])).map(|reply| attr_at(&reply[16..]))
     }
+    /// Attributes asked through a descriptor, as for `lseek(SEEK_END)`.
+    fn getattr_open(&mut self, (ino, fh): (u64, u64)) -> Result<Attr, i32> {
+        self.call(GETATTR, ino, &words(&[1, fh])).map(|reply| attr_at(&reply[16..]))
+    }
     fn fsync(&mut self, (ino, fh): (u64, u64)) -> Result<(), i32> {
         self.call(FSYNC, ino, &words(&[fh, 0])).map(drop)
     }
@@ -743,6 +758,87 @@ fn a_reader_of_unpublished_edits_survives_the_writers_close_and_a_rename() {
     assert_eq!(kernel.read(reader, 0, 9), Ok(b"hello".to_vec()));
     kernel.close(reader).unwrap();
 }
+/// A reader that sizes its reads by its descriptor must not miss bytes.
+#[test]
+fn a_reader_of_unpublished_edits_reports_the_size_it_can_read() {
+    let now = now_ms() as u64 / 1000;
+    let check = |kernel: &mut Kernel, reader, want: &[u8]| {
+        assert_eq!(kernel.read(reader, 0, 99), Ok(want.to_vec()));
+        let attr = kernel.getattr_open(reader).unwrap();
+        assert_eq!(attr.size, want.len() as u64);
+        assert!(attr.mtime >= now);
+    };
+    let start = |path: &str| {
+        let mut kernel = Kernel::mount();
+        let writer = kernel.create(path, RDWR).unwrap();
+        kernel.write(writer, 0, b"abc", RDWR).unwrap();
+        kernel.expire();
+        (kernel, writer)
+    };
+    let (mut kernel, writer) = start("/published");
+    let reader = kernel.open("/published", RDONLY).unwrap();
+    check(&mut kernel, reader, b"abc");
+    kernel.write(writer, 3, b"def", RDWR).unwrap();
+    check(&mut kernel, reader, b"abcdef");
+    kernel.close(writer).unwrap();
+    check(&mut kernel, reader, b"abcdef");
+
+    let (mut kernel, writer) = start("/removed");
+    let reader = kernel.open("/removed", RDONLY).unwrap();
+    kernel.write(writer, 3, b"def", RDWR).unwrap();
+    check(&mut kernel, reader, b"abcdef");
+    // A failed fsync leaves the unlink to publish these bytes.
+    kernel.cloud().fault = Some(Fault::Refused);
+    assert_eq!(kernel.fsync(writer), Err(libc::EIO));
+    kernel.remove(UNLINK, "/removed").unwrap();
+    kernel.write(writer, 6, b"ghi", RDWR).unwrap();
+    check(&mut kernel, reader, b"abcdefghi");
+    kernel.close(writer).unwrap();
+    check(&mut kernel, reader, b"abcdef");
+
+    // The last edits are refused, so the reader is left with the fsync.
+    let (mut kernel, writer) = start("/refused");
+    kernel.fsync(writer).unwrap();
+    kernel.write(writer, 3, b"def", RDWR).unwrap();
+    let reader = kernel.open("/refused", RDONLY).unwrap();
+    check(&mut kernel, reader, b"abcdef");
+    kernel.cloud().put("/refused", b"remote");
+    assert_eq!(kernel.close(writer), Err(libc::ESTALE));
+    check(&mut kernel, reader, b"abc");
+
+    // The flush of the last close fails, then the bridge's release publishes.
+    let (mut kernel, writer) = start("/retried");
+    kernel.fsync(writer).unwrap();
+    kernel.write(writer, 3, b"def", RDWR).unwrap();
+    let reader = kernel.open("/retried", RDONLY).unwrap();
+    kernel.cloud().fault = Some(Fault::Refused);
+    let _ = kernel.call(RELEASE, writer.0, &words(&[writer.1, 0, 0]));
+    assert_eq!(kernel.cloud().visible("/retried"), Some(Some(b"abcdef".to_vec())));
+    check(&mut kernel, reader, b"abcdef");
+}
+/// The bridge publishes a stage before it deletes the file, and a failed
+/// reply does not say so. Later edits do not reach the reader.
+#[test]
+fn a_reader_keeps_its_size_after_an_unlink_with_an_unknown_outcome() {
+    for fault in [Fault::Refused, Fault::LostReply] {
+        let mut kernel = Kernel::mount();
+        let writer = kernel.create("/kept", RDWR).unwrap();
+        kernel.write(writer, 0, b"abc", RDWR).unwrap();
+        let reader = kernel.open("/kept", RDONLY).unwrap();
+        kernel.cloud().fault = Some(fault);
+        assert_eq!(kernel.remove(UNLINK, "/kept"), Err(libc::EIO));
+        kernel.write(writer, 3, b"def", RDWR).unwrap();
+        assert_eq!(kernel.getattr_open(reader).unwrap().size, 6);
+        if fault == Fault::Refused {
+            kernel.cloud().put("/kept", b"remote");
+        } else {
+            let _ = kernel.remove(UNLINK, "/kept");
+        }
+        let _ = kernel.close(writer);
+        assert_eq!(kernel.read(reader, 0, 99), Ok(b"abc".to_vec()));
+        assert_eq!(kernel.getattr_open(reader).unwrap().size, 3);
+    }
+}
 /// A write descriptor opened with `O_APPEND` after another machine grew the
 /// file: the kernel still computes offsets from the size it cached.
 #[test]
@@ -821,6 +917,33 @@ fn a_directory_holding_an_open_new_file_is_not_empty() {
     kernel.remove(UNLINK, "/dir/new").unwrap();
     kernel.remove(RMDIR, "/dir").unwrap();
     kernel.close(file).unwrap();
+    assert_eq!(kernel.resolve("/dir").map(|attr| attr.size), Err(libc::ENOENT));
+}
+/// Another machine deleted the last file while it is open here, unedited.
+#[test]
+fn a_clean_writer_does_not_keep_its_removed_directory() {
+    let open_then_delete_remotely = |edited: bool| {
+        let mut kernel = Kernel::mount();
+        kernel.mkdir("/dir").unwrap();
+        kernel.save("/dir/file", b"abc");
+        let writer = kernel.open("/dir/file", RDWR).unwrap();
+        if edited {
+            kernel.write(writer, 0, b"x", RDWR).unwrap();
+        }
+        kernel.cloud().files.remove("/dir/file");
+        kernel.expire();
+        (kernel, writer)
+    };
+    let (mut kernel, writer) = open_then_delete_remotely(true);
+    assert_eq!(kernel.remove(RMDIR, "/dir"), Err(libc::ENOTEMPTY));
+    assert_eq!(kernel.close(writer), Err(libc::ESTALE));
+
+    let (mut kernel, writer) = open_then_delete_remotely(false);
+    kernel.remove(RMDIR, "/dir").unwrap();
+    // A later edit has no file to update and must not bring the path back.
+    kernel.write(writer, 0, b"x", RDWR).unwrap();
+    assert_eq!(kernel.close(writer), Err(libc::ESTALE));
+    kernel.expire();
     assert_eq!(kernel.resolve("/dir").map(|attr| attr.size), Err(libc::ENOENT));
 }
 
@@ -1003,6 +1126,14 @@ impl Fuzz {
         self.expect(got.as_ref().map_err(|error| *error), &[(!alive, libc::EBADF)]);
         if let Ok(got) = got {
             assert_eq!(got, want[offset.min(end)..end], "read of {}", self.held[at].path);
+            // After a failure the mount may not know what a closed writer
+            // published last.
+            let session = self.held[at].session.as_ref();
+            let live = session.is_some_and(|id| self.kernel.cloud().sessions.contains_key(id));
+            if live || !self.faults {
+                let size = self.kernel.getattr_open(file).unwrap().size;
+                assert_eq!(size, want.len() as u64, "size of {}", self.held[at].path);
+            }
         }
     }
     fn close(&mut self, at: usize) {
@@ -1211,7 +1342,8 @@ impl Fuzz {
                 let filled = !self.children(path).is_empty() || {
                     let cloud = self.kernel.cloud();
                     let inside = format!("{path}/");
-                    cloud.sessions.values().any(|s| !s.detached && s.path.starts_with(&inside))
+                    let mut unpublished = cloud.sessions.values().filter(|s| s.dirty && !s.detached);
+                    unpublished.any(|session| session.path.starts_with(&inside))
                 };
                 let result = self.kernel.remove(RMDIR, path);
                 // The bridge reports the server's refusal as ESTALE.

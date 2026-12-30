@@ -1008,6 +1008,11 @@ struct State {
     /// quarantined. A version id of `None` marks a file created through
     /// the handle that was never committed.
     committed_attrs: HashMap<u64, Node>,
+    /// Staged file handles that may have published bytes `committed_attrs`
+    /// does not describe: a request failed after the bridge could have
+    /// flushed the stage, and its reply does not say. Readers then keep the
+    /// attributes from their own open. The value says it was an unlink.
+    publish_unknown: HashMap<u64, bool>,
     /// Inodes whose cached attributes may not match the remote file after
     /// a publish with an unknown outcome. Inode attribute reads refresh
     /// them from a listing (or fail) instead of serving the cache.
@@ -1118,6 +1123,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 next_ino: 2,
                 handles: HashMap::new(),
                 committed_attrs: HashMap::new(),
+                publish_unknown: HashMap::new(),
                 unsettled: HashSet::new(),
                 unsaved: BTreeMap::new(),
                 directory_handles: HashMap::new(),
@@ -2332,12 +2338,17 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     /// own view, otherwise the inode's.
     fn attributes_for(&self, ino: u64, fh: Option<u64>) -> Result<Node, i32> {
         let handle_view = fh.and_then(|fh| {
-            self.state
-                .read()
-                .unwrap()
-                .handles
-                .get(&fh)
-                .map(|handle| handle.node.clone())
+            let state = self.state.read().unwrap();
+            let mut node = state.handles.get(&fh)?.node.clone();
+            // A reader of a live stage reads its writer's bytes.
+            let stage = node.version_id.as_deref().and_then(|id| id.strip_prefix(STAGED_VERSION_PREFIX));
+            let writer = state.handles.values().find(|handle| {
+                stage.is_some() && handle.staged.as_ref().map(|own| own.handle_id.as_str()) == stage
+            });
+            if let Some(writer) = writer {
+                (node.size, node.mtime_ms) = (writer.node.size, writer.node.mtime_ms);
+            }
+            Some(node)
         });
         match handle_view {
             Some(node) => Ok(node),
@@ -2850,6 +2861,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     || !Self::valid_path(&version.path)
                     || version.path != handle.node.path =>
             {
+                self.state.write().unwrap().publish_unknown.entry(fh).or_insert(false);
                 Err(committed_unusable(libc::EIO))
             }
             Ok(version) => {
@@ -2876,6 +2888,7 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 }
                 state.paths.insert(updated.1.path.clone(), updated.1.ino);
                 state.committed_attrs.insert(fh, updated.1.clone());
+                state.publish_unknown.remove(&fh);
                 state.unsettled.remove(&updated.1.ino);
                 state.unsaved.remove(&updated.1.path);
                 state.nodes.insert(updated.1.ino, updated.1);
@@ -2885,6 +2898,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 self.update_recovery_path(fh, &error);
                 self.record_unsaved(fh, Self::is_conflict(&error));
                 let refused = Self::publish_refused(&error);
+                if !refused {
+                    self.state.write().unwrap().publish_unknown.entry(fh).or_insert(false);
+                }
                 Err(PublishFailure {
                     errno: Self::errno(error),
                     refused,
@@ -2897,17 +2913,23 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
         // the lock entry gone must also find the handle gone.
         let released = {
             let mut state = self.state.write().unwrap();
-            state.committed_attrs.remove(&fh);
+            let unknown = state.publish_unknown.remove(&fh);
+            let committed = state.committed_attrs.remove(&fh).filter(|_| unknown.is_none());
             state.handles.remove(&fh).map(|closed| {
                 // Readers of this stage continue from the version it last
                 // published; its session is gone once the handle is. The
-                // bridge itself resolves a detached stage's last version.
-                let settled = |stage: &StagedFile| !stage.dirty && !stage.detached;
-                if let Some(stage) = closed.staged.filter(settled) {
+                // bridge itself resolves the last version of a stage that is
+                // detached or whose newest edits were not published.
+                if let Some(stage) = closed.staged.filter(|stage| !stage.detached) {
                     let staged = Some(format!("{STAGED_VERSION_PREFIX}{}", stage.handle_id));
+                    let published = if stage.dirty { committed.as_ref() } else { Some(&closed.node) };
                     for reader in state.handles.values_mut() {
-                        if reader.node.version_id == staged && closed.node.version_id.is_some() {
-                            reader.node.version_id = closed.node.version_id.clone();
+                        if let Some(published) = published.filter(|_| reader.node.version_id == staged) {
+                            reader.node.size = published.size;
+                            reader.node.mtime_ms = published.mtime_ms;
+                            if !stage.dirty && published.version_id.is_some() {
+                                reader.node.version_id = published.version_id.clone();
+                            }
                         }
                     }
                 }
@@ -3153,6 +3175,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     let mut state = self.state.write().unwrap();
                     if let Some(handle) = handle.as_ref() {
                         state.unsaved.remove(&handle.node.path);
+                        // Readers of the stage are left with these bytes.
+                        state.committed_attrs.insert(fh, handle.node.clone());
+                        state.publish_unknown.remove(&fh);
                     }
                 }
                 Err(error)
@@ -3170,6 +3195,9 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                 _ => {}
             }
             if let Err(error) = released {
+                if !Self::publish_refused(&error) {
+                    self.state.write().unwrap().publish_unknown.entry(fh).or_insert(false);
+                }
                 self.update_recovery_path(fh, &error);
                 release_error.get_or_insert_with(|| Self::errno(error));
             }
@@ -3259,7 +3287,10 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     /// still makes through the open descriptor belong to an unlinked file
     /// that must never be recreated at the removed path.
     fn detach_staged_stage(&self, stage_id: &str) {
-        for handle in self.state.write().unwrap().handles.values_mut() {
+        let mut published = None;
+        let mut guard = self.state.write().unwrap();
+        let state = &mut *guard;
+        for (fh, handle) in state.handles.iter_mut() {
             if let Some(stage) = handle
                 .staged
                 .as_mut()
@@ -3267,6 +3298,17 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
             {
                 stage.dirty = false;
                 stage.detached = true;
+                // After an earlier unlink with an unknown outcome, the bridge
+                // may report the removal without publishing newer edits.
+                let known = state.publish_unknown.get(fh) != Some(&true);
+                published = known.then_some((handle.node.size, handle.node.mtime_ms));
+            }
+        }
+        // Once the writer closes, its readers are left with these bytes.
+        let staged = Some(format!("{STAGED_VERSION_PREFIX}{stage_id}"));
+        for reader in state.handles.values_mut().filter(|handle| handle.node.version_id == staged) {
+            if let Some(attrs) = published {
+                (reader.node.size, reader.node.mtime_ms) = attrs;
             }
         }
     }
@@ -4372,12 +4414,13 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             return;
         }
         let _listing = self.list_lock.lock().unwrap();
-        // The drive does not know files that are still open and unpublished;
-        // removing their directory would let the close bring it back.
+        // The drive does not know edits and new files that are still open and
+        // unpublished; removing their directory would let the close bring it
+        // back. A clean stage publishes nothing, so the server decides.
         let inside = format!("{path}/");
         if self.state.read().unwrap().handles.values().any(|handle| {
             handle.node.path.starts_with(&inside)
-                && handle.staged.as_ref().is_some_and(|stage| !stage.detached)
+                && handle.staged.as_ref().is_some_and(|stage| stage.dirty && !stage.detached)
         }) {
             reply.error(Errno::ENOTEMPTY);
             return;
@@ -4450,7 +4493,19 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
                 self.remove_node_path(&path);
                 reply.ok();
             }
-            Err(error) => reply.error(Errno::from_i32(Self::errno(error))),
+            Err(error) => {
+                // The bridge flushes the stage before it asks for the delete.
+                if let Some(stage_id) = version_id.strip_prefix(STAGED_VERSION_PREFIX) {
+                    let mut guard = self.state.write().unwrap();
+                    let state = &mut *guard;
+                    let writer = state.handles.iter().find(|(_, handle)| {
+                        let stage = handle.staged.as_ref();
+                        stage.is_some_and(|stage| stage.dirty && stage.handle_id == stage_id)
+                    });
+                    state.publish_unknown.extend(writer.map(|(fh, _)| (*fh, true)));
+                }
+                reply.error(Errno::from_i32(Self::errno(error)));
+            }
         }
     }
     fn rename(
