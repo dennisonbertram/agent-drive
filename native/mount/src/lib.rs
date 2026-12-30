@@ -1307,7 +1307,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
     fn valid_path(path: &str) -> bool {
         path == "/"
             || (path.starts_with('/')
-                && path.len() <= 1024
+                // The API counts UTF-16 units, so a long non-Latin path is valid.
+                && path.encode_utf16().count() <= 1024
                 && !path.ends_with('/')
                 && !path.contains("//")
                 && !path.contains('\\')
@@ -5040,6 +5041,27 @@ mod tests {
                 "{p}"
             );
         }
+    }
+    #[test]
+    fn path_limit_counts_utf16_units_like_the_api() {
+        // 85 three-byte characters fill the 255-byte limit of one name.
+        let name = "\u{5b57}".repeat(85);
+        let folder = format!("/{name}").repeat(10);
+        let fs = status_fs("");
+        let entry = serde_json::from_value(serde_json::json!({
+            "name": name, "kind": "file", "size": 1, "mtimeMs": 1, "versionId": "v1"
+        }))
+        .unwrap();
+        let (nodes, _) = fs.intern_entries(&folder, vec![entry], None, true);
+        assert_eq!(nodes.len(), 1);
+
+        type Fs = DriveFs<std::io::Cursor<Vec<u8>>, Vec<u8>>;
+        // A character outside the basic plane counts as two units.
+        let wide = "\u{1f600}".repeat(50);
+        let longest = format!("{}/abc", format!("/{wide}").repeat(10)) + "/abcdefghi";
+        assert_eq!(longest.encode_utf16().count(), 1024);
+        assert!(Fs::valid_path(&longest));
+        assert!(!Fs::valid_path(&format!("{longest}j")));
     }
     #[test]
     fn mountinfo_paths_escape_whitespace_and_backslashes() {
