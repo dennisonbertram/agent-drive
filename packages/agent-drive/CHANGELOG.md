@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.8.1 (2026-12-29)
+
+This release fixes bugs found by fuzzing the CLI, mounts, backup and trace capture.
+
+**Files that could be lost or wrong**
+
+- **Backup**: a file could be reported as unchanged while the drive held different content, after an upload whose reply was lost or a manifest that could not be saved. `backup` now forgets the old hash before it uploads, and a file fails if that cannot be saved.
+- **`pull --overwrite`**: two remote names that are the same name on your disk, such as `README.md` and `readme.md` on a Mac, no longer replace each other. The first is kept and the second is reported as failed.
+- **Linux mounts, appending**: a program that adds to the end of a file no longer overwrites bytes that another machine had just added.
+- **Mounts, lost replies**: when the reply to a save is lost, later saves of the open file work instead of failing as conflicts. If the outcome of a new file's save cannot be found out, its edits are kept in a recovery file.
+- **Mounts, recovery**: damaged recovery records no longer cause unsaved edits to be deleted.
+- **Linux mounts, replaced files**: reopening a file that was replaced no longer reads or overwrites the new one.
+
+**Interrupting and downloads**
+
+- Ctrl-C during `get` or `pull` removes the partly decrypted file and exits with 130 (143 for SIGTERM). `pull` also stops while it is still listing files.
+- `get` and `pull` save to drives without hard links, such as FAT and exFAT.
+- `login` keeps waiting for approval through temporary server errors, up to five in a row.
+- An answer from the server that is not JSON is now an error instead of being read as success.
+
+**Mounts and live workspaces**
+
+- Linux: other programs can read a file that is still being written, new and edited files show the right time, folder listings refresh after a rewind and no longer repeat files, and one name over 255 bytes no longer hides a whole folder.
+- Linux: a folder can be removed when only deleted files in it are still open, and is kept while a new file in it is not saved yet.
+- A dropped SSH connection no longer crashes a live workspace, and a mount helper that dies no longer crashes `mount`.
+- A lock left from before a restart no longer blocks `mount` and `unmount`.
+- macOS: Finder folder names stay the same when drives are added or removed. A folder name over 100 characters is renamed once.
+
+**Backup, traces and jobs**
+
+- `backup` works on `/`, and no longer hangs on a file that was replaced by a named pipe.
+- A leftover lock no longer blocks trace uploads, and queued traces are checked before upload.
+- `jobs work` no longer stops when a job leaves read-only folders behind.
+
 ## 0.8.0 (2026-12-27)
 
 - **Linux mounts no longer overwrite a restored file with deleted data**: when a file was deleted while a program still had it open, later writes or crash recovery could upload the old program's bytes to the deleted path, bringing the file back or replacing a copy restored from Trash. A deleted file now stays deleted. If a delete fails without a clear answer, the mount checks the server before the next save, and unsaved edits it cannot publish are kept in a recovery file.
