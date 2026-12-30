@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { lstat, open, link, realpath, rename, rm } from 'node:fs/promises';
+import { lstat, open, link, realpath, rename, rm, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
@@ -75,7 +75,7 @@ export type GetFileOptions = GetOptions & {
   confineRoot?: ConfinedRoot;
 };
 
-function abortError(signal: AbortSignal) {
+export function abortError(signal: AbortSignal) {
   return signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
 }
 
@@ -253,6 +253,138 @@ async function removeStagedFile(
   }
 }
 
+// Identities are compared as bigint: numeric Stats round 64-bit inode/device numbers above
+// 2^53 to doubles, so two distinct files could compare equal.
+export type FileIdentity = { dev: bigint; ino: bigint };
+
+export const sameIdentity = (entry: FileIdentity, id: FileIdentity) =>
+  entry.dev === id.dev && entry.ino === id.ino;
+
+// Unlinks `path` only while it still names the expected inode, so cleanup never deletes a
+// stale path that now holds someone else's file. lstat → unlink is not atomic: a same-UID
+// process can still relocate entries between the two calls (Node has no unlink-by-identity),
+// so this narrows that window rather than closing it. Returns false when the path is absent
+// (ENOENT) or names a different file — nothing is touched. Any other lstat or unlink error
+// propagates: an unreadable path is not proof the file is gone.
+export async function unlinkIfSameFile(path: string, id: FileIdentity) {
+  const entry = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (!entry?.isFile() || !sameIdentity(entry, id)) return false;
+  await unlink(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  return true;
+}
+
+// Publishes without hard links: creates the destination exclusively (O_EXCL, so an existing
+// path — including a symlink — is never replaced or followed) and copies the private staged
+// plaintext into it. On failure the partial file is truncated and removed while its path still
+// names the file this call created; a file that cannot be removed is named in the error.
+// `beforeWrite` runs after the empty file exists and before any plaintext is written into it;
+// an abort is honoured between chunks and after the final sync.
+export async function publishByExclusiveCopy(
+  source: Awaited<ReturnType<typeof open>>,
+  destinationPath: string,
+  beforeWrite: (id: FileIdentity) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<FileIdentity> {
+  const out = await open(
+    destinationPath,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+    0o600,
+  );
+  let id: FileIdentity | undefined;
+  try {
+    const info = await out.stat({ bigint: true });
+    id = { dev: info.dev, ino: info.ino };
+    await beforeWrite(id);
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    for (let position = 0; ; ) {
+      if (signal?.aborted) throw abortError(signal);
+      const { bytesRead } = await source.read(buffer, 0, buffer.length, position);
+      if (bytesRead === 0) break;
+      let offset = 0;
+      while (offset < bytesRead) {
+        const res = await out.write(buffer, offset, bytesRead - offset);
+        if (res.bytesWritten === 0) throw new Error('Short write while saving shared file.');
+        offset += res.bytesWritten;
+      }
+      position += bytesRead;
+    }
+    await out.sync();
+    if (signal?.aborted) throw abortError(signal);
+    await out.close();
+    return id;
+  } catch (error) {
+    await out.truncate(0).catch(() => undefined);
+    await out.close().catch(() => undefined);
+    let problem: string | undefined;
+    if (!id) problem = 'its identity could not be verified';
+    else
+      await unlinkIfSameFile(destinationPath, id).catch((cleanupError: Error) => {
+        problem = cleanupError.message;
+      });
+    if (problem === undefined) throw error;
+    const report = new Error(
+      `${(error as Error)?.message ?? String(error)} Additionally, the partial output file ${destinationPath} could not be removed (${problem}); remove it manually.`,
+    );
+    report.cause = error;
+    throw report;
+  }
+}
+
+/**
+ * Publish the verified staged file as a new file where hard links are not available. An empty
+ * placeholder claims the name without replacing anything, then the staged file is renamed over
+ * it, so the final name never holds part of a file.
+ */
+async function renameOverPlaceholder(
+  temporaryPath: string,
+  staged: { dev: number; ino: number },
+  outputPath: string,
+  options: Pick<GetFileOptions, 'confineRoot' | 'signal'>,
+) {
+  const placeholder = await open(
+    outputPath,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+    0o600,
+  );
+  let id: FileIdentity | undefined;
+  // Still the empty file created above: not replaced, and not written to by another program.
+  const isOurs = async () => {
+    const entry = await lstat(outputPath, { bigint: true });
+    return id !== undefined && entry.isFile() && entry.size === 0n && sameIdentity(entry, id);
+  };
+  try {
+    try {
+      id = await placeholder.stat({ bigint: true });
+    } finally {
+      await placeholder.close();
+    }
+    if (options.confineRoot) await assertConfinedToRoot(options.confineRoot, outputPath);
+    const source = await lstat(temporaryPath);
+    if (!source.isFile() || source.dev !== staged.dev || source.ino !== staged.ino)
+      throw destinationChangedError('The staged file changed during download.');
+    if (options.signal?.aborted) throw abortError(options.signal);
+    if (!(await isOurs())) throw destinationChangedError();
+    await rename(temporaryPath, outputPath);
+  } catch (error) {
+    try {
+      if (await isOurs()) await unlink(outputPath);
+      else if (!id) throw new Error('its identity could not be verified');
+    } catch (cleanupError) {
+      if ((cleanupError as NodeJS.ErrnoException).code !== 'ENOENT')
+        throw new Error(
+          `${(error as Error).message} Additionally, the empty file ${outputPath} could not be removed (${(cleanupError as Error).message}); remove it manually.`,
+          { cause: error },
+        );
+    }
+    throw error;
+  }
+}
+
 /** Download to a private temporary file, then atomically publish only a fully verified result. */
 export async function getFile(
   client: GetClient,
@@ -296,6 +428,8 @@ export async function getFile(
     let stagedIdentity: { dev: number; ino: number; dir: string } | undefined;
     let stream: Awaited<ReturnType<GetClient['getStream']>> | undefined;
     let abortListener: (() => void) | undefined;
+    // Downloading again cannot help once the complete file is being moved into place.
+    let publishing = false;
     try {
       await assertDestinationUnchanged(outputPath, existingDestination);
 
@@ -367,8 +501,15 @@ export async function getFile(
         await rename(temporaryPath, outputPath);
       } else {
         // A hard link publishes a new file without replacing a path created during the download.
-        await link(temporaryPath, outputPath);
-        await rm(temporaryPath);
+        try {
+          await link(temporaryPath, outputPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw error;
+          // FAT/exFAT and some SMB, NFS and FUSE mounts have no hard links.
+          publishing = true;
+          await renameOverPlaceholder(temporaryPath, stagedIdentity, outputPath, options);
+        }
+        if (!publishing) await rm(temporaryPath);
       }
       created = false;
       return stream.version;
@@ -380,11 +521,14 @@ export async function getFile(
       // ambiguous filesystem state must not be retried into.
       if (created && !(await removeStagedFile(temporaryPath, stagedIdentity))) {
         const note = `Could not verify cleanup of staged file ${temporaryPath}; it may remain on disk.`;
-        if (error instanceof Error) {
+        // A DOMException, such as an interrupt's abort reason, has a read-only message.
+        if (error instanceof Error && !(error instanceof DOMException)) {
           error.message = `${error.message} ${note}`;
           throw error;
         }
-        throw new Error(`${String(error)} ${note}`);
+        throw new Error(`${error instanceof Error ? error.message : String(error)} ${note}`, {
+          cause: error,
+        });
       }
       const code = (error as NodeJS.ErrnoException)?.code;
       const terminalApiFailure =
@@ -394,6 +538,7 @@ export async function getFile(
       const unpinnedLatestFailedBeforeSelection = !versionId && !stream;
       if (
         attempt === retries ||
+        publishing ||
         code === 'EEXIST' ||
         terminalApiFailure ||
         terminalDestinationChange ||

@@ -1286,6 +1286,19 @@ describe('runJobs once', () => {
     expect(drive.calls.filter((call) => call === 'jobSubmissions')).toHaveLength(2);
   });
 
+  it('returns when a single pass is stopped while it waits for submissions', async () => {
+    const drive = new FakeDrive();
+    const controller = new AbortController();
+    // The CLI aborts with the signal's name, and a stopped request rejects with that reason.
+    drive.inject.set('jobSubmissions', () => {
+      controller.abort('SIGTERM');
+      return controller.signal.reason;
+    });
+    await expect(
+      runJobs(asClient(drive), DRIVE, async () => [], { once: true, signal: controller.signal }),
+    ).resolves.toBeUndefined();
+  });
+
   it('drains only the submissions visible in one pass', async () => {
     const drive = new FakeDrive();
     const client = asClient(drive);
@@ -2569,6 +2582,30 @@ describe('signal and pacing', () => {
       // Delays double per failure (2, 4, 8): a reset would retry every ~2 ticks.
       expect(gaps[1]).toBeGreaterThan(gaps[0]!);
       expect(gaps[2]).toBeGreaterThan(gaps[1]!);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries a backed-off job after the system clock is set back', async () => {
+    vi.useFakeTimers();
+    try {
+      const drive = new FakeDrive();
+      await seedSubmission(drive, 'job-clock', { viaSubmit: false });
+      drive.failures.set('put:/jobs/.agent-drive/claims/job-clock.json', 1);
+      const controller = new AbortController();
+      drive.pollHook = (call) => {
+        vi.setSystemTime(Date.now() + (call === 1 ? -86_400_000 : 10_000));
+        if (drive.status('job-clock') || call > 50) controller.abort();
+      };
+
+      await runJobs(asClient(drive), DRIVE, async () => [], {
+        once: false,
+        signal: controller.signal,
+        sleep: async () => {},
+      });
+
+      expect(drive.status('job-clock')?.state).toBe('done');
     } finally {
       vi.useRealTimers();
     }

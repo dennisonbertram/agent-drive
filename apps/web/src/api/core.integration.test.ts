@@ -1985,6 +1985,41 @@ describe('Phase 1 core API', () => {
     expect((await request('/whoami', key.token)).status).toBe(401);
   });
 
+  it('mints no key for a key that was revoked while the request was running', async () => {
+    const agent = await json(
+      await request('/agents', manageToken, 'POST', { name: `late-${randomUUID()}` }),
+    );
+    const grant = { agentId: agent.id, label: 'late', driveIds: [], scopes: ['manage'] };
+    const parent = await json(await request('/keys', manageToken, 'POST', grant));
+    const child = `late-child-${randomUUID()}`;
+    // Holds the lock that every revocation takes, so the request waits after it authenticated.
+    const revoker = await pool.connect();
+    try {
+      await revoker.query('BEGIN');
+      await revoker.query(
+        `SELECT 1 FROM accounts
+          WHERE id = (SELECT account_id FROM api_keys WHERE id = $1) FOR UPDATE`,
+        [parent.id],
+      );
+      const minting = request('/keys', parent.token, 'POST', { ...grant, label: child });
+      await vi.waitFor(async () => {
+        const waiting = await pool.query(
+          `SELECT 1 FROM pg_stat_activity
+            WHERE pg_backend_pid() <> pid AND wait_event_type = 'Lock' AND datname = current_database()`,
+        );
+        expect(waiting.rowCount).toBeGreaterThan(0);
+      });
+      await revoker.query('UPDATE api_keys SET revoked_at = now() WHERE id = $1', [parent.id]);
+      await revoker.query('COMMIT');
+      expect((await minting).status).toBe(401);
+    } finally {
+      await revoker.query('ROLLBACK');
+      revoker.release();
+    }
+    const left = await pool.query('SELECT 1 FROM api_keys WHERE label = $1', [child]);
+    expect(left.rowCount).toBe(0);
+  });
+
   it('lets a delegate key issue a narrower key for a new agent and refuses wider grants, existing names, and agentId', async () => {
     const agentId = (
       await json(await request('/agents', manageToken, 'POST', { name: `issuer-${randomUUID()}` }))

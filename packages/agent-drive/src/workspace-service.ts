@@ -118,6 +118,11 @@ function systemdArg(value: string): string {
     .replaceAll('"', '\\"')}"`;
 }
 
+/** Environment= expands specifiers but not variables, so a dollar there stays single. */
+function systemdEnvironment(value: string): string {
+  return `Environment=${systemdArg(value).replaceAll('$$', () => '$')}`;
+}
+
 function servicePath(nodePath: string, instaboxPath?: string): string {
   const directories = [dirname(nodePath), ...(instaboxPath ? [dirname(instaboxPath)] : [])];
   if (directories.some((directory) => directory.includes(':')))
@@ -243,9 +248,11 @@ function isOwnedDefinition(
   // credential registry. Require the exact config path, including for legacy files.
   if (platform === 'linux') {
     const hasNameMarker = lines.includes(ownerMarker(platform, name));
-    const hasConfigPath = lines.includes(
-      `Environment=${systemdArg(`AGENT_DRIVE_CONFIG=${resolve(configPath)}`)}`,
-    );
+    const config = `AGENT_DRIVE_CONFIG=${resolve(configPath)}`;
+    // Releases up to 0.8.0 doubled a dollar here; still recognize the units they installed.
+    const hasConfigPath =
+      lines.includes(systemdEnvironment(config)) ||
+      lines.includes(`Environment=${systemdArg(config)}`);
     const registryMarker = registryOwnerMarker(configPath);
     const registryMarkers = lines.filter((line) =>
       line.startsWith('# agent-drive-workspace-service-registry:'),
@@ -339,11 +346,9 @@ export function renderWorkspaceService(
     `Description=Agent Drive persistent mount ${options.name}`,
     '',
     '[Service]',
-    `Environment=${systemdArg(`PATH=${path}`)}`,
-    `Environment=${systemdArg(`AGENT_DRIVE_CONFIG=${configFilePath}`)}`,
-    ...(instaboxPath
-      ? [`Environment=${systemdArg(`AGENT_DRIVE_INSTABOX_CLI=${instaboxPath}`)}`]
-      : []),
+    systemdEnvironment(`PATH=${path}`),
+    systemdEnvironment(`AGENT_DRIVE_CONFIG=${configFilePath}`),
+    ...(instaboxPath ? [systemdEnvironment(`AGENT_DRIVE_INSTABOX_CLI=${instaboxPath}`)] : []),
     'Type=simple',
     `ExecStart=${[nodePath, options.cliPath, 'mount', '--name', options.name].map(systemdArg).join(' ')}`,
     'Restart=on-failure',

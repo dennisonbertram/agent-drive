@@ -41,6 +41,7 @@ import {
 } from '../../sandboxes/runtime';
 import { deriveReplayState, signSandboxTicket, TICKET_SECONDS } from '../../sandboxes/ticket';
 import { ApiError } from '../errors';
+import { assertKeyLive } from '../live-key';
 import {
   assertDelegation,
   decodeCursor,
@@ -59,6 +60,7 @@ import {
 const SIZE = 'shared-2x-4g';
 
 type Caller = {
+  keyId: string | null;
   accountId: string;
   agentId: string;
   scopes: string[];
@@ -567,6 +569,7 @@ async function createSandbox(request: Request, auth: Caller) {
   try {
     created = await withTransaction(async (client) => {
       await lockBillingAccount(client, accountId);
+      await assertKeyLive(client, auth.keyId);
       const earlier = await findReplay(client, auth, input, key);
       if (earlier) return { id: earlier, replayed: true };
       await insertSandbox(client, auth, input, {

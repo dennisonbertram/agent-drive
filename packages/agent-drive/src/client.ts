@@ -597,7 +597,13 @@ export class AgentDriveClient {
       try {
         body = JSON.parse(text);
       } catch {
-        body = undefined;
+        // A web page or proxy answered; without this, a delete or move would look done.
+        if (response.ok)
+          throw new AgentDriveApiError(
+            'internal_error',
+            502,
+            `The server at ${this.apiOrigin} did not answer with JSON. Check the API URL.`,
+          );
       }
     }
     if (!response.ok) {
@@ -1358,6 +1364,8 @@ export class AgentDriveClient {
       rejectUpload = reject;
     });
     uploadFinished.catch(() => {});
+    // fetch reports a failing body as a bare "fetch failed"; keep the reason to report instead.
+    let sourceFailure: { error: unknown } | undefined;
     const uploadBody = new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
@@ -1367,6 +1375,7 @@ export class AgentDriveClient {
             controller.close();
           } else controller.enqueue(next.value);
         } catch (error) {
+          sourceFailure = { error };
           rejectUpload(error);
           controller.error(error);
         }
@@ -1385,7 +1394,9 @@ export class AgentDriveClient {
       },
       duplex: 'half',
       ...(options.signal ? { signal: options.signal } : {}),
-    } as RequestInit);
+    } as RequestInit).catch((error: unknown) => {
+      throw sourceFailure ? sourceFailure.error : error;
+    });
     await uploadFinished;
     await options.onUploadComplete?.(intent.intentId);
     return this.replayCommit(driveId, intent.intentId, options);
@@ -1791,6 +1802,8 @@ export class AgentDriveClient {
         sourceReading = true;
         try {
           for (;;) {
+            // Cancelling releases the reader, so report the cancel rather than the released reader.
+            options.signal?.throwIfAborted();
             const result = await reader.read();
             if (result.done) {
               sourceComplete = true;

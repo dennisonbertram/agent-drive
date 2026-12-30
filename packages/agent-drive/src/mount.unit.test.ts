@@ -1371,6 +1371,26 @@ describe('mount bridge', () => {
       }
     });
 
+    it('is not left behind by an abandoned listing once the file is published', async () => {
+      let staged: unknown[] = [stagedEntry];
+      const { bridge } = await overlayBridge({
+        firstNextCursor: 'c1',
+        listStaged: async () => staged,
+      });
+      try {
+        // The reader stops after the first page. An fsync then publishes the
+        // file, which stays open, and the next listing runs to its end.
+        await bridge.request({ id: 'l1', op: 'list', path: '/docs' });
+        staged = [];
+        await bridge.request({ id: 'l2', op: 'list', path: '/docs' });
+        const last = await bridge.request({ id: 'l3', op: 'list', path: '/docs', cursor: 'c1' });
+        expect(last).toMatchObject({ ok: true, nextCursor: null });
+        expect(names(last)).toEqual([]);
+      } finally {
+        await bridge.close();
+      }
+    });
+
     it('is not cached by a page whose staged lookup was in flight during the close', async () => {
       let finishLookup!: (entries: unknown[]) => void;
       let calls = 0;
@@ -4981,6 +5001,48 @@ process.stdin.on('data', (chunk) => {
     } finally {
       await bridge.close().catch(() => undefined);
       await writeback.close().catch(() => undefined);
+    }
+  });
+});
+
+describe('Linux mount helper that dies with a reply in flight', () => {
+  it('ends the mount with an error and closes the bridge', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agent-drive-mount-epipe-'));
+    const helper = join(root, 'helper');
+    // Asks for one large reply, then stops reading and exits while it is being written.
+    await writeFile(
+      helper,
+      '#!/bin/sh\nprintf \'{"id":1,"op":"list","path":"/"}\\n\'\nexec 0<&-\nsleep 0.3\nexit 3\n',
+      { mode: 0o755 },
+    );
+    const uncaught: unknown[] = [];
+    const onUncaught = (error: unknown) => void uncaught.push(error);
+    const existing = process.listeners('uncaughtException');
+    process.removeAllListeners('uncaughtException');
+    process.on('uncaughtException', onUncaught);
+    let closed = false;
+    try {
+      await expect(
+        runLinuxMountBridge(
+          join(root, 'mountpoint'),
+          () => ({
+            request: async () => {
+              await new Promise((resolve) => setTimeout(resolve, 50));
+              return { id: 1, ok: true, data: 'x'.repeat(500_000) } as never;
+            },
+            close: async () => {
+              closed = true;
+            },
+          }),
+          { helperPath: helper },
+        ),
+      ).rejects.toThrow();
+      expect(uncaught).toEqual([]);
+      expect(closed).toBe(true);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+      for (const listener of existing) process.on('uncaughtException', listener);
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

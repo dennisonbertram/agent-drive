@@ -1,5 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { AgentDriveApiError, type PutOptions } from './client.js';
 import { configPath } from './config.js';
@@ -10,6 +20,7 @@ import { ensurePrivateStateDirectory } from './sync.js';
 
 const HOUR = 3_600_000;
 const LOCK_MAX_AGE = 600_000;
+const LOCK_REFRESH = 60_000;
 export const SPOOL_CAP = 512 * 1024 * 1024;
 
 export class SpoolFullError extends Error {
@@ -89,10 +100,12 @@ export class Spool {
     for (const name of names) {
       const stale =
         name.endsWith('.tmp') ||
+        name.startsWith('drain.lock.') ||
         (name.endsWith('.adrv') && !sidecars.has(name.replace(/adrv$/u, 'json')));
       if (!stale) continue;
       const info = await stat(join(dir, name)).catch(() => undefined);
-      if (info && now - info.mtimeMs > HOUR) await rm(join(dir, name), { force: true });
+      if (info && now - info.mtimeMs > HOUR)
+        await rm(join(dir, name), { recursive: true, force: true });
     }
     return new Spool(dir, {
       capBytes: options.capBytes ?? SPOOL_CAP,
@@ -119,8 +132,15 @@ export class Spool {
     if ((await this.usedBytes()) + ciphertext.byteLength > this.options.capBytes)
       throw new SpoolFullError();
     const adrv = join(this.dir, `${id}.adrv`);
-    await writeFile(adrv, ciphertext, { mode: 0o600, flag: 'wx' });
+    const handle = await open(adrv, 'wx', 0o600);
     try {
+      try {
+        await handle.writeFile(ciphertext);
+        // The sidecar promises complete ciphertext, so the bytes must reach the disk before it.
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
       await this.options.beforePublish?.();
       await writeFileSafely(join(this.dir, `${id}.json`), JSON.stringify(meta), {
         mode: 0o600,
@@ -148,6 +168,7 @@ async function readOwner(lock: string) {
       pid: number;
       startedAt: number;
       token: string;
+      refreshed: boolean;
     }>;
   } catch {
     return undefined;
@@ -161,8 +182,13 @@ async function lockIsStale(lock: string) {
     Number.isInteger(owner.pid) &&
     typeof owner.startedAt === 'number' &&
     typeof owner.token === 'string'
-  )
-    return !pidAlive(owner.pid!);
+  ) {
+    if (!pidAlive(owner.pid!)) return true;
+    // Older releases never refresh their lock, so its age says nothing about a live owner.
+    if (owner.refreshed !== true) return false;
+    // A live pid may be an unrelated process that reused the number after a crash or a
+    // reboot. The real owner keeps the lock's mtime fresh, so fall through to its age.
+  }
   const info = await stat(lock).catch(() => undefined);
   return !info || Date.now() - info.mtimeMs > LOCK_MAX_AGE;
 }
@@ -170,21 +196,38 @@ async function lockIsStale(lock: string) {
 async function takeLock(dir: string) {
   const lock = join(dir, 'drain.lock');
   const token = randomUUID();
+  const own = `${lock}.${token}.tmp`;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      await mkdir(lock, { mode: 0o700 });
+      // Rename a complete directory into place: a lock that exists without its owner could be
+      // moved aside by a rival mid-creation and then block every drainer until it ages out.
+      await mkdir(own, { mode: 0o700 });
       await writeFile(
-        join(lock, 'owner'),
-        JSON.stringify({ pid: process.pid, startedAt: Date.now(), token }),
+        join(own, 'owner'),
+        JSON.stringify({ pid: process.pid, startedAt: Date.now(), token, refreshed: true }),
         { mode: 0o600 },
       );
+      await rename(own, lock);
+      const refresh = setInterval(() => {
+        const now = new Date();
+        void utimes(lock, now, now).catch(() => undefined);
+      }, LOCK_REFRESH);
+      refresh.unref();
       // Release only a lock that still carries our token.
       return async () => {
-        if ((await readOwner(lock))?.token === token)
-          await rm(lock, { recursive: true, force: true });
+        clearInterval(refresh);
+        if ((await readOwner(lock))?.token !== token) return;
+        const released = await rename(lock, own).then(
+          () => own,
+          () => lock,
+        );
+        await rm(released, { recursive: true, force: true });
       };
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      await rm(own, { recursive: true, force: true });
+      // POSIX reports an existing lock as ENOTEMPTY or EEXIST, Windows as EPERM or EACCES.
+      const { code } = error as NodeJS.ErrnoException;
+      if (!['ENOTEMPTY', 'EEXIST', 'EPERM', 'EACCES'].includes(code ?? '')) throw error;
       if (!(await lockIsStale(lock))) return undefined;
       // Only one contender can rename the stale directory away; re-check what we moved.
       const moved = `${lock}.stale.${randomUUID()}`;
@@ -376,13 +419,26 @@ export class Drainer {
       const id = name.slice(0, -5);
       let meta: SidecarMeta;
       let ciphertext: Buffer<ArrayBuffer>;
+      const sidecarPath = join(this.spool.dir, name);
       try {
-        const sidecar = await readFile(join(this.spool.dir, name), 'utf8');
+        const sidecar = await readFile(sidecarPath, 'utf8');
         if (!this.canContinue()) return;
         meta = JSON.parse(sidecar) as SidecarMeta;
         ciphertext = await readFile(join(this.spool.dir, `${id}.adrv`));
-      } catch {
+        if (meta.ciphertextSize !== ciphertext.byteLength)
+          throw new Error('the saved trace is incomplete');
+      } catch (error) {
         if (!this.canContinue()) return;
+        const { code, path } = error as NodeJS.ErrnoException;
+        // Another drainer already finished this one.
+        if (code === 'ENOENT' && path === sidecarPath) continue;
+        if (code !== undefined && code !== 'ENOENT') {
+          // A read error such as EMFILE or EIO says nothing about the trace: keep it queued.
+          this.options.log(
+            `capture warning: could not read a queued trace (${code}); it stays queued`,
+          );
+          continue;
+        }
         await this.moveToInvalid(id);
         continue;
       }

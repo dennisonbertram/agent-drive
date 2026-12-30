@@ -127,7 +127,7 @@ See [Files, versions and sync](files-and-sync.md) for how versions work.
 
 ## CLI exit codes and common messages
 
-The CLI exits 0 on success and 1 on any failure. Messages go to stderr. `agent-drive backup` exits 1 if any file failed. `agent-drive capture -- COMMAND` passes through the exit code of COMMAND. Long-running commands (`mount`, `connect`, `jobs work`, `sync`) exit 130 on `SIGINT` and 143 on `SIGTERM`.
+The CLI exits 0 on success and 1 on any failure. Messages go to stderr. `agent-drive backup` exits 1 if any file failed. `agent-drive capture -- COMMAND` passes through the exit code of COMMAND. Long-running commands (`mount`, `connect`, `jobs work`, `sync`) and downloads to a file (`get`, `pull`, `share get`) exit 130 on `SIGINT` and 143 on `SIGTERM`.
 
 For an API error, the CLI prints the message, a hint for conflicts, a login hint for missing scopes, `Upgrade: <url>` for 402, and `Retry after: <n> seconds` for 429.
 

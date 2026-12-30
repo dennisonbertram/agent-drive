@@ -6,6 +6,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rename,
@@ -20,6 +21,22 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentDriveApiError } from './client.js';
 import type { AgentDriveClient } from './client.js';
 import { backupDirectory } from './backup.js';
+
+// Makes the next manifest save fail, as a full or failing disk does.
+const disk = vi.hoisted(() => ({ failManifestSave: false }));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    rename: async (from: string, to: string) => {
+      if (disk.failManifestSave && /backup-[0-9a-f]+\.json$/u.test(to)) {
+        disk.failManifestSave = false;
+        throw Object.assign(new Error('EIO: rename'), { code: 'EIO' });
+      }
+      return actual.rename(from, to);
+    },
+  };
+});
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -820,5 +837,123 @@ describe('backup with a key that does not match the drive', () => {
     expect(manifests).toHaveLength(1);
     const saved = JSON.parse(await readFile(join(dir, 'cfg', manifests[0]!), 'utf8'));
     expect(Object.keys(saved.files ?? {})).toEqual([]);
+  });
+});
+
+describe('backup after an upload whose result is unknown', () => {
+  /** A drive that stores v2 of a.txt and then calls `afterCommit`. */
+  async function interrupted(afterCommit: (state: string) => Promise<void>) {
+    const { dir, root } = await fixture();
+    const remote = new Map<string, string>();
+    let hook = false;
+    const client = {
+      apiOrigin: 'https://x.test',
+      putStream: async (_d: string, path: string, source: AsyncIterable<Uint8Array>) => {
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of source) chunks.push(chunk);
+        remote.set(path, Buffer.concat(chunks).toString());
+        if (hook) await afterCommit(join(dir, 'cfg', 'config.json.state'));
+        return { id: 'v' };
+      },
+    } as unknown as AgentDriveClient;
+    await backupDirectory(client, 'd', root, '/p');
+    await writeFile(join(root, 'a.txt'), 'A2');
+    hook = true;
+    await backupDirectory(client, 'd', root, '/p');
+    hook = false;
+    expect(remote.get('/p/a.txt')).toBe('A2');
+    return { dir, root, remote, client };
+  }
+
+  it('uploads the old content again when the response of the new upload was lost', async () => {
+    const { root, remote, client } = await interrupted(async () => {
+      throw new Error('socket hang up');
+    });
+    await writeFile(join(root, 'a.txt'), 'A');
+    const result = await backupDirectory(client, 'd', root, '/p');
+    expect(result.failed).toBe(0);
+    expect(remote.get('/p/a.txt')).toBe('A');
+  });
+
+  it('does not replace a file while its old hash cannot be removed from the disk', async () => {
+    const { root } = await fixture();
+    const { client, puts } = mock();
+    await backupDirectory(client, 'd', root, '/p');
+    await writeFile(join(root, 'a.txt'), 'A2');
+    disk.failManifestSave = true;
+    expect(await backupDirectory(client, 'd', root, '/p')).toMatchObject({
+      uploaded: 0,
+      unchanged: 1,
+      failed: 1,
+    });
+    expect(puts).toHaveLength(2);
+    // The remote file was not touched, so its old content is still known to be backed up.
+    await writeFile(join(root, 'a.txt'), 'A');
+    expect(await backupDirectory(client, 'd', root, '/p')).toMatchObject({ unchanged: 2 });
+    await writeFile(join(root, 'a.txt'), 'A2');
+    expect(await backupDirectory(client, 'd', root, '/p')).toMatchObject({ uploaded: 1 });
+  });
+
+  it('uploads the old content again when the process died right after the upload', async () => {
+    const onDisk = new Map<string, string>();
+    const { root, remote, client } = await interrupted(async (state) => {
+      for (const name of await readdir(state))
+        if (name.endsWith('.json'))
+          onDisk.set(join(state, name), await readFile(join(state, name), 'utf8'));
+    });
+    // What a killed process leaves behind is the manifest as it was at that moment.
+    expect(onDisk.size).toBe(1);
+    for (const [path, manifest] of onDisk) await writeFile(path, manifest);
+    await writeFile(join(root, 'a.txt'), 'A');
+    await backupDirectory(client, 'd', root, '/p');
+    expect(remote.get('/p/a.txt')).toBe('A');
+  });
+});
+
+describe('backup of the filesystem root', () => {
+  it('uploads files below /', async () => {
+    const { dir } = await fixture();
+    const target = await realpath(join(dir, 'src', 'sub'));
+    // Exclude every sibling on the way down, so the scan of / reaches only this folder.
+    const exclude: string[] = [];
+    let at = '/';
+    for (const part of target.split('/').slice(1)) {
+      for (const name of await readdir(at))
+        if (name !== part)
+          exclude.push(
+            join(at, name)
+              .slice(1)
+              .replace(/[^\w/.-]/gu, '?'),
+          );
+      at = join(at, part);
+    }
+    const { client, puts } = mock();
+    await backupDirectory(client, 'd', '/', '/p', { exclude });
+    expect(puts.map((put) => put.path)).toContain(`/p${target}/b.txt`);
+  });
+});
+
+describe('backup when a file turns into a FIFO after the scan', () => {
+  it('fails that file instead of waiting for a writer forever', async () => {
+    const { root } = await fixture();
+    const { client, puts } = mock();
+    const path = join(root, 'a.txt');
+    const run = backupDirectory(client, 'd', root, '/p', {
+      log: (line) => {
+        if (!line.startsWith('backup found')) return;
+        rmSync(path);
+        execFileSync('mkfifo', [path]);
+      },
+    });
+    let timer: NodeJS.Timeout | undefined;
+    const hung = new Promise((resolve) => (timer = setTimeout(() => resolve('hung'), 2000)));
+    const outcome = await Promise.race([run, hung]);
+    clearTimeout(timer);
+    if (outcome === 'hung') {
+      writeFileSync(path, 'x'); // release the blocked open
+      await run;
+    }
+    expect(outcome).toMatchObject({ uploaded: 1, failed: 1 });
+    expect(puts.map((put) => put.path)).toEqual(['/p/sub/b.txt']);
   });
 });
