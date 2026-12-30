@@ -774,13 +774,14 @@ export async function createMountBridge(
       if (!cachedEntry || cachedEntry.kind !== 'directory' || entry.kind === 'directory')
         metadataCache.set(childPath, { entry, expiresAt: Date.now() + METADATA_CACHE_TTL_MS });
     }
+    // A listing that stopped early may have left candidates for this cursor.
+    if (page.nextCursor) listingStates.delete(`${path}\0${page.nextCursor}`);
     if (page.nextCursor && candidates.size > 0) {
       const now = Date.now();
       for (const [key, value] of listingStates) {
         if (value.expiresAt <= now) listingStates.delete(key);
       }
       const nextKey = `${path}\0${page.nextCursor}`;
-      listingStates.delete(nextKey);
       listingStates.set(nextKey, { candidates, expiresAt: now + LISTING_STATE_TTL_MS });
       while (listingStates.size > MAX_ACTIVE_LISTING_STATES) {
         const oldest = listingStates.keys().next().value;
