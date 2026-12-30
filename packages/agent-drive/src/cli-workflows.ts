@@ -198,8 +198,16 @@ export async function pullDirectory(
   // snapshot and never recomputes-and-adopts a swapped-in replacement.
   const rootGuard = await snapshotConfinedRoot(destinationRoot);
   const all = await collectAllPages((cursor) =>
-    client.list(driveId, prefix === '/' ? undefined : prefix, 100, cursor),
+    client.list(
+      driveId,
+      prefix === '/' ? undefined : prefix,
+      100,
+      cursor,
+      undefined,
+      options.signal,
+    ),
   );
+  options.signal?.throwIfAborted();
   if (all.truncated || all.nextCursor) {
     throw new IncompleteListingError(
       'Remote listing is incomplete; refusing to report a partial backup.',

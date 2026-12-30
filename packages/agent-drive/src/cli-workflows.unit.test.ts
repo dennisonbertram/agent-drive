@@ -541,6 +541,31 @@ describe('safeRelativeDestination Windows path matrix', () => {
   });
 });
 
+describe('pull interrupted while listing', () => {
+  it('passes the signal to every page and reports nothing, also for a dry run', async () => {
+    const root = await tempDir();
+    try {
+      const controller = new AbortController();
+      const reason = new Error('interrupted');
+      const signals: unknown[] = [];
+      const client = {
+        list: async (...args: Parameters<AgentDriveClient['list']>) => {
+          signals.push(args[5]);
+          if (args[3] === undefined) return pageOf(['/a.txt'], 'next');
+          controller.abort(reason);
+          return pageOf(['/b.txt']);
+        },
+      } as unknown as AgentDriveClient;
+      await expect(
+        pullDirectory(client, 'drive', '/', root, { dryRun: true, signal: controller.signal }),
+      ).rejects.toBe(reason);
+      expect(signals).toEqual([controller.signal, controller.signal]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('pull onto a filesystem that treats two remote names as one', () => {
   it.each([
     ['', () => undefined],
