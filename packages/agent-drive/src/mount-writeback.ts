@@ -713,9 +713,13 @@ async function applyPendingMutation(session: ActiveSession): Promise<void> {
   };
   delete committed.pendingMutation;
   delete committed.errorCode;
+  // Only a finished upload is ever committed, so an unfinished one has no
+  // outcome to settle before the next save.
+  if (session.record.state === 'uploading') delete committed.intentId;
   await persistRecord(dirname(session.journalPath), committed);
   session.record.generation = committed.generation;
   session.record.state = committed.state;
+  if (committed.intentId === undefined) delete session.record.intentId;
   delete session.record.pendingMutation;
   delete session.record.errorCode;
 }
@@ -1038,10 +1042,25 @@ export async function createMountWriteback(
         record.versionId = version.id;
         delete record.allowTrashedCreate;
       } catch (error) {
-        // A refused or expired intent never landed; the upload below still
-        // checks the base version. Any other failure leaves it unsettled.
-        const { status } = apiErrorDetails(error);
-        if (status !== 404 && status !== 409) throw attachRecovery(error, record, session.dataPath);
+        const { status, code, state } = apiErrorDetails(error);
+        const conflict = status === 409 && code === 'conflict';
+        // An expired intent never landed. A missing one may have: the server
+        // forgets old intents, committed or not. An upload that names its base
+        // version is still safe, but a create could bring back a file that was
+        // deleted since, so its edits stay local.
+        if (!(conflict && state === undefined) && !(status === 404 && record.baseVersionId)) {
+          const failure =
+            status === 404
+              ? new MountWritebackConflictError(record.path, session.dataPath)
+              : attachRecovery(error, record, session.dataPath);
+          if (status === 404) {
+            record.state = 'conflict';
+            record.errorCode = 'ESTALE';
+            delete record.conflictVersionId;
+          }
+          if (record.state === 'conflict') await persistRecord(scopePath, record);
+          throw failure;
+        }
       }
       delete record.intentId;
       await persistRecord(scopePath, record);
