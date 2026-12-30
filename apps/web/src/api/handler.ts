@@ -2308,7 +2308,7 @@ async function consoleEndpoint(
     const plan = stringField(body, 'plan', { required: true, max: 16 });
     if (plan !== 'developer' && plan !== 'team')
       throw new ApiError('validation_error', 'plan must be developer or team.');
-    return response(await createCheckout(auth.accountId, plan));
+    return response(await createCheckout(auth.accountId, plan, auth.userId));
   }
   if (
     parts.length === 2 &&

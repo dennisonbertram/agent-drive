@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import Stripe from 'stripe';
 import { ApiError } from '../api/errors';
 import { getPool, withTransaction } from '../db/client';
@@ -218,6 +219,8 @@ async function releaseTierChangeLease(accountId: string, revision: string, clear
  * 2. External Stripe calls outside tx: retrieve subscription and reconcile first — if Stripe
  *    already has the target price (e.g., crash after remote success), skip update and proceed to
  *    fenced completion; otherwise call subscriptions.update with the persisted idempotency key.
+ *    A reused key can replay the reply of an update that was since undone, so that reply is replaced
+ *    by a fresh read; if the target price is not there, start over with a new key.
  *    Deterministic 402 clears the intent; ambiguous failures release only the lease so retries
  *    reuse the persisted key and reconcile before repeating.
  * 3. Fenced completion tx: verify tier_change_revision still matches, snapshot billingState,
@@ -228,6 +231,7 @@ async function changeSubscriptionTier(
   customer: string,
   plan: 'developer' | 'team',
   client: Stripe,
+  expectedSubscriptionId?: string,
 ): Promise<{ updated?: true; portal?: true }> {
   const targetPrice =
     plan === 'developer'
@@ -241,6 +245,9 @@ async function changeSubscriptionTier(
     }
     if (!billing.stripe_subscription_id) {
       throw new ApiError('conflict', 'The paid subscription is not available for update.');
+    }
+    if (expectedSubscriptionId && billing.stripe_subscription_id !== expectedSubscriptionId) {
+      throw new ApiError('conflict', 'Your subscription changed. Reload the page and try again.');
     }
     if (!['active', 'trialing'].includes(billing.subscription_status ?? '')) {
       return { portal: true as const };
@@ -268,6 +275,7 @@ async function changeSubscriptionTier(
         portal: false as const,
         subscriptionId: billing.stripe_subscription_id,
         idempotencyKey: billing.tier_change_idempotency_key!,
+        reusedKey: true,
         revision: updated.rows[0]!.tier_change_revision,
       };
     }
@@ -287,6 +295,7 @@ async function changeSubscriptionTier(
         portal: false as const,
         subscriptionId: billing.stripe_subscription_id,
         idempotencyKey: null as string | null,
+        reusedKey: false,
         revision: updated.rows[0]!.tier_change_revision,
       };
     }
@@ -308,6 +317,7 @@ async function changeSubscriptionTier(
       portal: false as const,
       subscriptionId: billing.stripe_subscription_id,
       idempotencyKey: newKey,
+      reusedKey: false,
       revision: updated.rows[0]!.tier_change_revision,
     };
   });
@@ -392,6 +402,16 @@ async function changeSubscriptionTier(
         // reconcile from Stripe and reuse the same key.
         await releaseTierChangeLease(accountId, activeRevision, false);
         throw error;
+      }
+      if (claimed.reusedKey) {
+        updated = await client.subscriptions.retrieve(current.id);
+        const applied = updated.items.data.some(
+          (item) => (typeof item.price === 'string' ? item.price : item.price.id) === targetPrice,
+        );
+        if (!applied) {
+          await releaseTierChangeLease(accountId, activeRevision, true);
+          return changeSubscriptionTier(accountId, customer, plan, client, claimed.subscriptionId);
+        }
       }
 
       if (
@@ -525,14 +545,32 @@ function hasLiveSubscription(status: string | null) {
   return !!status && !['canceled', 'incomplete_expired'].includes(status);
 }
 
-export async function createCheckout(accountId: string, plan: 'developer' | 'team') {
+async function accountLogin(db: Pick<PoolClient, 'query'>, accountId: string) {
+  const { rows } = await db.query<{ login: string | null }>(
+    'SELECT external_clerk_user_id AS login FROM accounts WHERE id = $1',
+    [accountId],
+  );
+  return rows[0]?.login ?? null;
+}
+
+/** login is the signed-in user the account belongs to; without it, the account's login now. */
+export async function createCheckout(
+  accountId: string,
+  plan: 'developer' | 'team',
+  login?: string | null,
+) {
   if (!checkoutConfigured()) throw new ApiError('conflict', 'Paid checkout is not configured.');
+  login ??= await accountLogin(getPool(), accountId);
   const client = stripe();
   await validatePrices(client);
   const customer = await customerForAccount(accountId, client);
   const idempotencyKey = `checkout/v4/${accountId}/${plan}/${randomUUID()}`;
   const reserved = await withTransaction(async (db) => {
     const billing = await lockBillingAccount(db, accountId);
+    // A partner claim can take the login off an account that has no Stripe data yet. Once this
+    // transaction stores the reservation, claims refuse the account, so this check is the last.
+    if (login && (await accountLogin(db, accountId)) !== login)
+      throw new ApiError('conflict', 'Your login now opens another account. Reload this page.');
     const checkout = await db.query<{
       checkout_idempotency_key: string | null;
       checkout_session_id: string | null;
@@ -652,7 +690,7 @@ export async function createCheckout(accountId: string, plan: 'developer' | 'tea
         [accountId, reserved.idempotencyKey],
       );
     });
-    return createCheckout(accountId, plan);
+    return createCheckout(accountId, plan, login);
   }
   const price =
     plan === 'developer'
@@ -725,7 +763,7 @@ export async function createCheckout(accountId: string, plan: 'developer' | 'tea
           new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)),
         ],
       );
-      if (renewed.rowCount) return createCheckout(accountId, plan);
+      if (renewed.rowCount) return createCheckout(accountId, plan, login);
       throw new ApiError('conflict', 'Checkout changed during recovery. Please retry.');
     }
     throw error;
@@ -1116,6 +1154,28 @@ export async function processStripeWebhook(rawBody: string, signature: string | 
         return 'done' as const;
       }
       await billingState(db, accountId);
+      // A cancellation at period end takes effect at 00:00 UTC on the first, so its event arrives in
+      // a month Stripe never charged, which billingState has opened with the old plan's price. Every
+      // month that began after the subscription (or its last paid period) ended costs nothing.
+      if (terminalStatus) {
+        const ended = Math.min(
+          subscription.ended_at ?? Infinity,
+          baseItems[0]!.current_period_end ?? Infinity,
+        );
+        await db.query(
+          `UPDATE billing_periods
+              SET plan = 'free', base_cents = 0, earned_cents = 0, baseline_cents = 0
+            WHERE account_id = $1 AND period_start >= to_timestamp($2)`,
+          [accountId, ended],
+        );
+        // Overage queued for such a month was never owed, and it would be subtracted from what a
+        // new subscription owes. A report that may have reached Stripe stays on record.
+        await db.query(
+          `DELETE FROM billing_meter_reports
+            WHERE account_id = $1 AND period_start >= to_timestamp($2) AND first_attempt_at IS NULL`,
+          [accountId, ended],
+        );
+      }
       const plan = terminalStatus
         ? 'free'
         : ['active', 'trialing'].includes(subscription.status)

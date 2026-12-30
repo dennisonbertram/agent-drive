@@ -7,6 +7,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { billingSummary, recordTransfer } from './ledger';
 import { parseS3Transfer } from './s3-log';
+import { ApiError } from '../api/errors';
 import { getPool } from '../db/client';
 import {
   emailConfigured,
@@ -549,11 +550,11 @@ async function ingestLogObject(
     contentRangeTotal ?? String(Number(request.ContentLength ?? 0) + Number(safeOffset)),
   );
 
+  // Lines are kept as latin1 strings, one character per byte, so their lengths are byte offsets in
+  // the object even when a line is not valid UTF-8.
   let pending = '';
-  let pendingBytes = 0;
   let discardCheckpointBytes = 0;
   let discardedLine = false;
-  const decoder = new TextDecoder();
   let linesSinceCheckpoint = 0;
   let objectBytesRead = 0;
   const checkpoint = async () => {
@@ -574,12 +575,14 @@ async function ingestLogObject(
     linesSinceCheckpoint = 0;
     discardCheckpointBytes = 0;
   };
-  const processLine = async (line: string, lineBytes: number) => {
-    if (lineBytes <= maxLogLineBytes) {
-      const transfer = parseS3Transfer(line.replace(/\r$/u, ''));
-      if (transfer) await recordTransfer(transfer);
-    }
-    safeOffset += BigInt(lineBytes + 1);
+  const recordLine = async (line: string) => {
+    const text = Buffer.from(line, 'latin1').toString('utf8');
+    const transfer = parseS3Transfer(text.replace(/\r$/u, ''));
+    if (transfer) await recordTransfer(transfer);
+  };
+  const processLine = async (line: string) => {
+    if (line.length <= maxLogLineBytes) await recordLine(line);
+    safeOffset += BigInt(line.length + 1);
     linesSinceCheckpoint += 1;
     if (linesSinceCheckpoint >= 100) await checkpoint();
   };
@@ -598,21 +601,19 @@ async function ingestLogObject(
     for await (const chunk of request.Body as AsyncIterable<Uint8Array>) {
       objectBytesRead += chunk.byteLength;
       budget.accountBytes(chunk.byteLength);
-      const decoded = decoder.decode(chunk, { stream: true });
-      let rest = pending + decoded;
+      let rest = pending + Buffer.from(chunk).toString('latin1');
       pending = '';
       let newline = rest.indexOf('\n');
       while (newline >= 0) {
         const segment = rest.slice(0, newline);
-        const segmentBytes = Buffer.byteLength(segment, 'utf8');
-        if (discardingLine || segmentBytes > maxLogLineBytes) {
-          safeOffset += BigInt(segmentBytes + 1);
+        if (discardingLine || segment.length > maxLogLineBytes) {
+          safeOffset += BigInt(segment.length + 1);
           discardingLine = false;
           discardedLine = true;
           linesSinceCheckpoint += 1;
           if (linesSinceCheckpoint >= 100) await checkpoint();
         } else {
-          await processLine(segment, segmentBytes);
+          await processLine(segment);
         }
         rest = rest.slice(newline + 1);
         newline = rest.indexOf('\n');
@@ -623,20 +624,16 @@ async function ingestLogObject(
       }
       if (newline >= 0) {
         pending = rest.slice(newline + 1);
-        pendingBytes = Buffer.byteLength(pending, 'utf8');
-      } else if (discardingLine || Buffer.byteLength(rest, 'utf8') > maxLogLineBytes) {
-        const discardedBytes = Buffer.byteLength(rest, 'utf8');
-        safeOffset += BigInt(discardedBytes);
-        discardCheckpointBytes += discardedBytes;
+      } else if (discardingLine || rest.length > maxLogLineBytes) {
+        safeOffset += BigInt(rest.length);
+        discardCheckpointBytes += rest.length;
         discardingLine = true;
         if (discardCheckpointBytes >= 512 * 1024) {
           await checkpoint();
           discardCheckpointBytes = 0;
         }
-        pendingBytes = 0;
       } else {
         pending = rest;
-        pendingBytes = Buffer.byteLength(pending, 'utf8');
       }
       if (!budget.canRead() || objectBytesRead >= objectReadLimit) {
         stoppedEarly = true;
@@ -649,25 +646,15 @@ async function ingestLogObject(
   }
   if (stoppedEarly) await cancelBody();
 
-  const decoderTail = decoder.decode();
-  if (decoderTail && discardingLine) {
-    const discardedBytes = Buffer.byteLength(decoderTail, 'utf8');
-    safeOffset += BigInt(discardedBytes);
-    discardCheckpointBytes += discardedBytes;
-  } else if (decoderTail) {
-    pending += decoderTail;
-    pendingBytes += Buffer.byteLength(decoderTail, 'utf8');
-  }
   if (
     (objectBytesRead < objectReadLimit && budget.canRead()) ||
     (totalBytes > 0n && safeOffset >= totalBytes)
   ) {
     if (discardingLine) {
       discardedLine = true;
-    } else if (pendingBytes > 0) {
-      const transfer = parseS3Transfer(pending.replace(/\r$/u, ''));
-      if (transfer) await recordTransfer(transfer);
-      safeOffset += BigInt(pendingBytes);
+    } else if (pending) {
+      await recordLine(pending);
+      safeOffset += BigInt(pending.length);
       linesSinceCheckpoint += 1;
     }
     await checkpoint();
@@ -680,6 +667,7 @@ async function ingestLogObject(
 }
 
 export async function refreshPeriods() {
+  const failures: unknown[] = [];
   let cursor: string | null = null;
   do {
     const result: { rows: Array<{ id: string }> } = await getPool().query<{ id: string }>(
@@ -687,16 +675,25 @@ export async function refreshPeriods() {
       [cursor],
     );
     for (const row of result.rows) {
-      await billingSummary(row.id);
-      const prior = await getPool().query<{ period_start: Date }>(
-        `SELECT period_start FROM billing_periods WHERE account_id=$1 AND period_start >= date_trunc('month',now()) - interval '1 month' AND period_start < date_trunc('month',now()) ORDER BY period_start`,
-        [row.id],
-      );
-      for (const period of prior.rows) await billingSummary(row.id, period.period_start);
+      try {
+        await billingSummary(row.id);
+        const prior = await getPool().query<{ period_start: Date }>(
+          `SELECT period_start FROM billing_periods WHERE account_id=$1 AND period_start >= date_trunc('month',now()) - interval '1 month' AND period_start < date_trunc('month',now()) ORDER BY period_start`,
+          [row.id],
+        );
+        for (const period of prior.rows) await billingSummary(row.id, period.period_start);
+      } catch (error) {
+        // Since the list was read, the account was removed or its deletion began: billingSummary
+        // answers not_found or conflict only for these. Deletion bills the account itself.
+        if (error instanceof ApiError && ['not_found', 'conflict'].includes(error.code)) continue;
+        failures.push(error);
+      }
     }
     cursor = result.rows.at(-1)?.id ?? null;
     if (result.rows.length < limit) break;
   } while (cursor);
+  if (failures.length)
+    throw new AggregateError(failures, `${failures.length} accounts could not be refreshed.`);
 }
 
 export type MaintenanceProviders = {
