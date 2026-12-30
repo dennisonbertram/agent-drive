@@ -790,6 +790,16 @@ fn a_reader_of_unpublished_edits_reports_the_size_it_can_read() {
     kernel.cloud().put("/refused", b"remote");
     assert_eq!(kernel.close(writer), Err(libc::ESTALE));
     check(&mut kernel, reader, b"abc");
+
+    // The flush of the last close fails, then the bridge's release publishes.
+    let (mut kernel, writer) = start("/retried");
+    kernel.fsync(writer).unwrap();
+    kernel.write(writer, 3, b"def", RDWR).unwrap();
+    let reader = kernel.open("/retried", RDONLY).unwrap();
+    kernel.cloud().fault = Some(Fault::Refused);
+    let _ = kernel.call(RELEASE, writer.0, &words(&[writer.1, 0, 0]));
+    assert_eq!(kernel.cloud().visible("/retried"), Some(Some(b"abcdef".to_vec())));
+    check(&mut kernel, reader, b"abcdef");
 }
 /// A write descriptor opened with `O_APPEND` after another machine grew the
 /// file: the kernel still computes offsets from the size it cached.

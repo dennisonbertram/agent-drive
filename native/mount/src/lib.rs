@@ -3163,6 +3163,8 @@ impl<R: BufRead + Send, W: Write + Send> DriveFs<R, W> {
                     let mut state = self.state.write().unwrap();
                     if let Some(handle) = handle.as_ref() {
                         state.unsaved.remove(&handle.node.path);
+                        // Readers of the stage are left with these bytes.
+                        state.committed_attrs.insert(fh, handle.node.clone());
                     }
                 }
                 Err(error)
