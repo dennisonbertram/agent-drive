@@ -373,6 +373,26 @@ describe('commitIntent', () => {
     expect(state.deletedKeys).not.toContain(state.intent!.staging_key);
   });
 
+  it.each([
+    ['deletes its own copy when the reply was lost', new Error('socket hang up'), 1],
+    [
+      'deletes nothing after a definite 412',
+      Object.assign(new Error('precondition'), { name: 'PreconditionFailed' }),
+      0,
+    ],
+  ])('returns a concurrent commit and %s', async (_name, failure, deletions) => {
+    vi.mocked(copyObject).mockImplementationOnce(async (source, target, etag) => {
+      state.copyCalls.push({ source, target, etag, depth: state.openTransactions });
+      state.intent!.committed_version_id = ids.committedVersion;
+      throw failure;
+    });
+    const response = await commit();
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { version?: { id?: string } };
+    expect(body.version?.id).toBe(ids.committedVersion);
+    expect(deletedObjectKeys()).toEqual(deletions ? [state.copyCalls[0]!.target] : []);
+  });
+
   it('keeps the copied object when the commit acknowledgement is lost', async () => {
     let transactions = 0;
     vi.mocked(withTransaction).mockImplementation(async (callback) => {
