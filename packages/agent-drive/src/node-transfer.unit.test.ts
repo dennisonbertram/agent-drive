@@ -10,6 +10,7 @@ import {
   symlink,
   truncate,
   writeFile,
+  type FileHandle,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,10 +24,16 @@ import { answerKeyCheck } from './test-key-check-fetch.js';
 
 // Lets a test stand in for a filesystem without hard links (FAT/exFAT, some SMB/NFS/FUSE mounts).
 let refuseLinks = false;
+let afterOpen: ((path: string, handle: FileHandle) => void) | undefined;
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const handle = await actual.open(...args);
+      afterOpen?.(String(args[0]), handle);
+      return handle;
+    },
     link: async (from: string, to: string) => {
       if (refuseLinks) throw Object.assign(new Error('EPERM: link'), { code: 'EPERM' });
       return actual.link(from, to);
@@ -37,6 +44,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 const directories: string[] = [];
 afterEach(async () => {
   refuseLinks = false;
+  afterOpen = undefined;
   await Promise.all(
     directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })),
   );
@@ -496,6 +504,58 @@ describe('Node file transfer helpers', () => {
     expect(await readFile(destination, 'utf8')).toBe('existing');
     expect((await readdir(directory)).sort()).toEqual(['output']);
   });
+
+  const contentsClient = {
+    getStream: async () => ({
+      plaintext: (async function* () {
+        yield new TextEncoder().encode('contents');
+      })(),
+      plaintextBytes: 8,
+      version,
+      cancel: async () => {},
+    }),
+  } as unknown as Pick<AgentDriveClient, 'getStream'>;
+
+  it('never holds part of a file under its final name without hard links', async () => {
+    refuseLinks = true;
+    const directory = await fixture();
+    const destination = join(directory, 'output');
+    let partialWrites = 0;
+    afterOpen = (path, handle) => {
+      if (path !== destination) return;
+      const write = handle.write.bind(handle) as (...args: unknown[]) => Promise<unknown>;
+      handle.write = (async (...args: unknown[]) => {
+        partialWrites++;
+        return write(...args);
+      }) as typeof handle.write;
+    };
+    await getFile(contentsClient, 'drive', '/remote', destination);
+    expect(await readFile(destination, 'utf8')).toBe('contents');
+    expect(partialWrites).toBe(0);
+  });
+
+  it.each(['replaces', 'writes to'])(
+    'keeps the file of a program that %s the new name before publication without hard links',
+    async (action) => {
+      refuseLinks = true;
+      const directory = await fixture();
+      const destination = join(directory, 'output');
+      afterOpen = (path, handle) => {
+        if (path !== destination) return;
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          if (action === 'replaces') await rm(destination);
+          await writeFile(destination, 'theirs');
+        };
+      };
+      await expect(getFile(contentsClient, 'drive', '/remote', destination)).rejects.toThrow(
+        /changed/u,
+      );
+      expect(await readFile(destination, 'utf8')).toBe('theirs');
+      expect(await readdir(directory)).toEqual(['output']);
+    },
+  );
 
   it('saves a new file on a filesystem without hard links, still never replacing one', async () => {
     refuseLinks = true;

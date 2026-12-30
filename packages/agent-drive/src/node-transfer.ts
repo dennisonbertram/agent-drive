@@ -335,31 +335,53 @@ export async function publishByExclusiveCopy(
   }
 }
 
-/** Publish the verified staged file as a new file where hard links are not available. */
-async function copyStagedFile(
+/**
+ * Publish the verified staged file as a new file where hard links are not available. An empty
+ * placeholder claims the name without replacing anything, then the staged file is renamed over
+ * it, so the final name never holds part of a file.
+ */
+async function renameOverPlaceholder(
   temporaryPath: string,
   staged: { dev: number; ino: number },
   outputPath: string,
   options: Pick<GetFileOptions, 'confineRoot' | 'signal'>,
 ) {
-  const source = await open(temporaryPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  const placeholder = await open(
+    outputPath,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+    0o600,
+  );
+  let id: FileIdentity | undefined;
+  // Still the empty file created above: not replaced, and not written to by another program.
+  const isOurs = async () => {
+    const entry = await lstat(outputPath, { bigint: true });
+    return id !== undefined && entry.isFile() && entry.size === 0n && sameIdentity(entry, id);
+  };
   try {
-    const info = await source.stat();
-    if (info.dev !== staged.dev || info.ino !== staged.ino)
+    try {
+      id = await placeholder.stat({ bigint: true });
+    } finally {
+      await placeholder.close();
+    }
+    if (options.confineRoot) await assertConfinedToRoot(options.confineRoot, outputPath);
+    const source = await lstat(temporaryPath);
+    if (!source.isFile() || source.dev !== staged.dev || source.ino !== staged.ino)
       throw destinationChangedError('The staged file changed during download.');
-    await publishByExclusiveCopy(
-      source,
-      outputPath,
-      async (id) => {
-        if (options.confineRoot) await assertConfinedToRoot(options.confineRoot, outputPath);
-        const entry = await lstat(outputPath, { bigint: true });
-        if (!entry.isFile() || !sameIdentity(entry, id)) throw destinationChangedError();
-      },
-      options.signal,
-    );
-  } finally {
-    // Only read from, so a close error must not fail a file that is already in place.
-    await source.close().catch(() => undefined);
+    if (options.signal?.aborted) throw abortError(options.signal);
+    if (!(await isOurs())) throw destinationChangedError();
+    await rename(temporaryPath, outputPath);
+  } catch (error) {
+    try {
+      if (await isOurs()) await unlink(outputPath);
+      else if (!id) throw new Error('its identity could not be verified');
+    } catch (cleanupError) {
+      if ((cleanupError as NodeJS.ErrnoException).code !== 'ENOENT')
+        throw new Error(
+          `${(error as Error).message} Additionally, the empty file ${outputPath} could not be removed (${(cleanupError as Error).message}); remove it manually.`,
+          { cause: error },
+        );
+    }
+    throw error;
   }
 }
 
@@ -406,8 +428,8 @@ export async function getFile(
     let stagedIdentity: { dev: number; ino: number; dir: string } | undefined;
     let stream: Awaited<ReturnType<GetClient['getStream']>> | undefined;
     let abortListener: (() => void) | undefined;
-    // Downloading again cannot help once the complete file is being copied into place.
-    let copying = false;
+    // Downloading again cannot help once the complete file is being moved into place.
+    let publishing = false;
     try {
       await assertDestinationUnchanged(outputPath, existingDestination);
 
@@ -484,10 +506,10 @@ export async function getFile(
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw error;
           // FAT/exFAT and some SMB, NFS and FUSE mounts have no hard links.
-          copying = true;
-          await copyStagedFile(temporaryPath, stagedIdentity, outputPath, options);
+          publishing = true;
+          await renameOverPlaceholder(temporaryPath, stagedIdentity, outputPath, options);
         }
-        await rm(temporaryPath);
+        if (!publishing) await rm(temporaryPath);
       }
       created = false;
       return stream.version;
@@ -513,7 +535,7 @@ export async function getFile(
       const unpinnedLatestFailedBeforeSelection = !versionId && !stream;
       if (
         attempt === retries ||
-        copying ||
+        publishing ||
         code === 'EEXIST' ||
         terminalApiFailure ||
         terminalDestinationChange ||
