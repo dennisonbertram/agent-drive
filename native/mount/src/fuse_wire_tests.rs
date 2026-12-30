@@ -871,6 +871,33 @@ fn a_directory_holding_an_open_new_file_is_not_empty() {
     kernel.close(file).unwrap();
     assert_eq!(kernel.resolve("/dir").map(|attr| attr.size), Err(libc::ENOENT));
 }
+/// Another machine deleted the last file while it is open here, unedited.
+#[test]
+fn a_clean_writer_does_not_keep_its_removed_directory() {
+    let open_then_delete_remotely = |edited: bool| {
+        let mut kernel = Kernel::mount();
+        kernel.mkdir("/dir").unwrap();
+        kernel.save("/dir/file", b"abc");
+        let writer = kernel.open("/dir/file", RDWR).unwrap();
+        if edited {
+            kernel.write(writer, 0, b"x", RDWR).unwrap();
+        }
+        kernel.cloud().files.remove("/dir/file");
+        kernel.expire();
+        (kernel, writer)
+    };
+    let (mut kernel, writer) = open_then_delete_remotely(true);
+    assert_eq!(kernel.remove(RMDIR, "/dir"), Err(libc::ENOTEMPTY));
+    assert_eq!(kernel.close(writer), Err(libc::ESTALE));
+
+    let (mut kernel, writer) = open_then_delete_remotely(false);
+    kernel.remove(RMDIR, "/dir").unwrap();
+    // A later edit has no file to update and must not bring the path back.
+    kernel.write(writer, 0, b"x", RDWR).unwrap();
+    assert_eq!(kernel.close(writer), Err(libc::ESTALE));
+    kernel.expire();
+    assert_eq!(kernel.resolve("/dir").map(|attr| attr.size), Err(libc::ENOENT));
+}
 
 struct Random(u64);
 impl Random {
@@ -1261,7 +1288,8 @@ impl Fuzz {
                 let filled = !self.children(path).is_empty() || {
                     let cloud = self.kernel.cloud();
                     let inside = format!("{path}/");
-                    cloud.sessions.values().any(|s| !s.detached && s.path.starts_with(&inside))
+                    let mut unpublished = cloud.sessions.values().filter(|s| s.dirty && !s.detached);
+                    unpublished.any(|session| session.path.starts_with(&inside))
                 };
                 let result = self.kernel.remove(RMDIR, path);
                 // The bridge reports the server's refusal as ESTALE.

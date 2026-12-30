@@ -4392,12 +4392,13 @@ impl<R: BufRead + Send + 'static, W: Write + Send + 'static> Filesystem for Driv
             return;
         }
         let _listing = self.list_lock.lock().unwrap();
-        // The drive does not know files that are still open and unpublished;
-        // removing their directory would let the close bring it back.
+        // The drive does not know edits and new files that are still open and
+        // unpublished; removing their directory would let the close bring it
+        // back. A clean stage publishes nothing, so the server decides.
         let inside = format!("{path}/");
         if self.state.read().unwrap().handles.values().any(|handle| {
             handle.node.path.starts_with(&inside)
-                && handle.staged.as_ref().is_some_and(|stage| !stage.detached)
+                && handle.staged.as_ref().is_some_and(|stage| stage.dirty && !stage.detached)
         }) {
             reply.error(Errno::ENOTEMPTY);
             return;
