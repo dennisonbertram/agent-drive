@@ -1685,8 +1685,16 @@ export async function createMountWriteback(
           // An interrupted hydration is disposable only when it carries no
           // pending data: a retained mutation or MANUAL_RECOVERY marker
           // means the stage bytes may be the sole copy of local edits.
-          if (
+          // Any other progress in the record means its state is damaged.
+          const freshHydration =
             record.state === 'hydrating' &&
+            record.size === 0 &&
+            record.generation === 0 &&
+            record.committedGeneration === -1 &&
+            record.versionId === undefined &&
+            record.intentId === undefined;
+          if (
+            freshHydration &&
             record.producerComplete !== false &&
             record.pendingMutation === undefined &&
             record.errorCode !== 'MANUAL_RECOVERY'
@@ -1705,9 +1713,10 @@ export async function createMountWriteback(
             // No crash leaves an unsaved record like this, so it is damaged:
             // trusting it would publish cut-off bytes or delete the only copy.
             if (
-              ['dirty', 'uploading', 'uploaded'].includes(record.state) &&
               record.pendingMutation === undefined &&
-              (info.size !== record.size || record.generation === record.committedGeneration)
+              ((record.state === 'hydrating' && !freshHydration) ||
+                (['dirty', 'uploading', 'uploaded'].includes(record.state) &&
+                  (info.size !== record.size || record.generation === record.committedGeneration)))
             )
               throw new MountWritebackError('EIO', 'The writeback journal is damaged.');
             data = await open(dataPath, constants.O_RDWR | constants.O_NOFOLLOW);

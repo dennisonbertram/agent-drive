@@ -2240,6 +2240,7 @@ describe('mount writeback journal protocol', () => {
   it.each([
     ['a size that does not match the staged copy', { size: 2, generation: 1 }],
     ['no edits despite its unsaved state', { size: 5, generation: 0 }],
+    ['an unfinished download despite its edits', { size: 5, generation: 1, state: 'hydrating' }],
   ])('keeps the staged copy when a damaged journal claims %s', async (_name, fields) => {
     const root = await fixture();
     const fake = fakeClient();
