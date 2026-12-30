@@ -168,6 +168,7 @@ async function readOwner(lock: string) {
       pid: number;
       startedAt: number;
       token: string;
+      refreshed: boolean;
     }>;
   } catch {
     return undefined;
@@ -183,6 +184,8 @@ async function lockIsStale(lock: string) {
     typeof owner.token === 'string'
   ) {
     if (!pidAlive(owner.pid!)) return true;
+    // Older releases never refresh their lock, so its age says nothing about a live owner.
+    if (owner.refreshed !== true) return false;
     // A live pid may be an unrelated process that reused the number after a crash or a
     // reboot. The real owner keeps the lock's mtime fresh, so fall through to its age.
   }
@@ -201,7 +204,7 @@ async function takeLock(dir: string) {
       await mkdir(own, { mode: 0o700 });
       await writeFile(
         join(own, 'owner'),
-        JSON.stringify({ pid: process.pid, startedAt: Date.now(), token }),
+        JSON.stringify({ pid: process.pid, startedAt: Date.now(), token, refreshed: true }),
         { mode: 0o600 },
       );
       await rename(own, lock);

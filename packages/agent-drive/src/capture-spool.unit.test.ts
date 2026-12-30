@@ -389,7 +389,10 @@ describe('spool', () => {
 });
 
 describe('a spool left by a crash or a reboot', () => {
-  it('retakes a lock whose pid now belongs to an unrelated live process', async () => {
+  it.each([
+    ['retakes a lock whose pid now belongs to an unrelated live process', { refreshed: true }],
+    ['leaves an old lock of a live older release, which never refreshes it', {}],
+  ])('%s', async (_name, mark) => {
     const spool = await Spool.open(await tempDir());
     await spool.add('1', bytes, meta('/p'));
     const lock = join(spool.dir, 'drain.lock');
@@ -397,12 +400,17 @@ describe('a spool left by a crash or a reboot', () => {
     const yesterday = new Date(Date.now() - 86_400_000);
     await writeFile(
       join(lock, 'owner'),
-      JSON.stringify({ pid: process.pid, startedAt: yesterday.getTime(), token: 'crashed' }),
+      JSON.stringify({
+        pid: process.pid,
+        startedAt: yesterday.getTime(),
+        token: 'crashed',
+        ...mark,
+      }),
     );
     await utimes(lock, yesterday, yesterday);
     const uploaded: string[] = [];
     await drainer(spool, async (_d, path) => void uploaded.push(path)).finish(Date.now() + 500);
-    expect(uploaded).toEqual(['/p']);
+    expect(uploaded).toEqual('refreshed' in mark ? ['/p'] : []);
   });
 
   it('keeps the lock fresh while it drains, so a long upload is not taken over', async () => {
