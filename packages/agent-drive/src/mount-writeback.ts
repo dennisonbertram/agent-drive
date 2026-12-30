@@ -1742,10 +1742,10 @@ export async function createMountWriteback(
             if (
               !data &&
               errno(error) === 'ENOENT' &&
+              record.pendingMutation === undefined &&
+              record.errorCode !== 'MANUAL_RECOVERY' &&
               (record.detached === true ||
-                (record.state === 'clean' &&
-                  record.generation === record.committedGeneration &&
-                  record.pendingMutation === undefined))
+                (record.state === 'clean' && record.generation === record.committedGeneration))
             ) {
               await unlinkJournalRecord(scopePath, scopeId, id).catch(() => undefined);
               await releasePathLock(lock);

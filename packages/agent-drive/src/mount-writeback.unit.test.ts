@@ -2361,4 +2361,43 @@ describe('mount writeback journal protocol', () => {
       await journal.close();
     });
   });
+
+  it.each([
+    [
+      'an unapplied write',
+      {
+        pendingMutation: { kind: 'write', offset: 0, data: Buffer.from('kept').toString('base64') },
+      },
+    ],
+    ['a manual-recovery marker', { errorCode: 'MANUAL_RECOVERY' }],
+  ])('reports a deleted file journal with %s but no staged copy', async (_name, fields) => {
+    const root = await fixture();
+    const fake = fakeClient();
+    const persisted = await crashFixture(
+      root,
+      fake.client,
+      {
+        path: '/doc.txt',
+        baseVersionId: 'v1',
+        state: 'dirty',
+        size: 5,
+        generation: 2,
+        committedGeneration: 1,
+        detached: true,
+        ...fields,
+      },
+      'local',
+    );
+    await rm(persisted.recoveryPath);
+    const journalPath = persisted.recoveryPath.replace(/data$/u, 'json');
+    const before = await readFile(journalPath, 'utf8');
+    const journal = await createMountWriteback({
+      client: fake.client,
+      driveId: 'drive-a',
+      journalRoot: root,
+    });
+    expect(await journal.recover()).toMatchObject([{ path: '/doc.txt', state: 'pending' }]);
+    expect(await readFile(journalPath, 'utf8')).toBe(before);
+    await journal.close();
+  });
 });
