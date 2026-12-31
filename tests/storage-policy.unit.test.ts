@@ -39,17 +39,33 @@ describe('production storage policy', () => {
       ExpirationInDays: 1,
       NoncurrentVersionExpiration: { NoncurrentDays: 1 },
     });
-    expect(bucket.CorsConfiguration.CorsRules[0].AllowedOrigins).toEqual([{ Ref: 'PublicOrigin' }]);
+    expect(bucket.CorsConfiguration.CorsRules[0].AllowedOrigins).toEqual({
+      'Fn::If': [
+        'HasPartnerOrigin',
+        [{ Ref: 'PublicOrigin' }, { Ref: 'PartnerOrigin' }],
+        [{ Ref: 'PublicOrigin' }],
+      ],
+    });
     expect(bucket.CorsConfiguration.CorsRules[0].AllowedMethods).toEqual(['GET', 'HEAD', 'PUT']);
+    expect(bucket.CorsConfiguration.CorsRules[0].AllowedHeaders).toEqual([
+      'content-type',
+      'range',
+      'x-amz-*',
+    ]);
     const origin = new RegExp(`^(?:${template.Parameters.PublicOrigin.AllowedPattern})$`);
+    const partnerOrigin = new RegExp(`^(?:${template.Parameters.PartnerOrigin.AllowedPattern})$`);
     expect(origin.test('https://drive.example.com')).toBe(true);
+    expect(partnerOrigin.test('')).toBe(true);
+    expect(partnerOrigin.test('https://freepi.ai')).toBe(true);
     for (const value of [
       '*',
       'http://drive.example.com',
       'https://drive.example.com/',
       'https://*.example.com',
-    ])
+    ]) {
       expect(origin.test(value)).toBe(false);
+      expect(partnerOrigin.test(value)).toBe(false);
+    }
   });
 
   it('restricts runtime access to application prefixes and log reads', () => {
