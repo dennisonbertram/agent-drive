@@ -23,10 +23,15 @@ export const DISCLOSURE = {
   noRates:
     'Overage rates have not been published for this deployment. Paid checkout stays disabled until billing is fully configured.',
   downloads:
-    'Downloads are measured from observed storage logs, not just issued links. Logs can arrive late, and an issued link can be reused until it expires. Spending caps block new writes; they are not guaranteed invoice or network-traffic ceilings.',
+    'Downloads are measured from observed storage logs, not just issued links. Logs can arrive late, and an issued link can be reused until it expires.',
+  spendingCap: 'Spending caps block new writes; they are not guaranteed invoice ceilings.',
 };
 
 export const egressNotMetered = () => process.env.S3_EGRESS_METERING === 'none';
+
+/** How downloads are measured only matters where they are charged. */
+export const usageCaption = (notMetered: boolean) =>
+  notMetered ? DISCLOSURE.spendingCap : `${DISCLOSURE.downloads} ${DISCLOSURE.spendingCap}`;
 
 export function pricingMarkdown(origin: string): string {
   const notMetered = egressNotMetered();
@@ -64,7 +69,7 @@ export function pricingMarkdown(origin: string): string {
   } else {
     lines.push(DISCLOSURE.noRates);
   }
-  lines.push('', DISCLOSURE.downloads);
+  lines.push('', usageCaption(notMetered));
   lines.push('', `Sign up: ${origin}/sign-up`, '');
   return lines.join('\n');
 }

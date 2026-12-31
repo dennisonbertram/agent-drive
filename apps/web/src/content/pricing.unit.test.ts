@@ -19,6 +19,12 @@ describe('pricing rates', () => {
     expect(md).toContain('Usage is metered in GB of 1,073,741,824 bytes (2^30).');
     expect(md).toContain('5 GB stored ciphertext');
     expect(md).not.toMatch(/5\.37|107\.37|1\.1 TB/);
+    expect(md).toContain('Downloads are measured');
+    process.env.S3_EGRESS_METERING = 'none';
+    const free = pricingMarkdown('https://x.test');
+    expect(free).toContain('- Extra GB downloaded: Not charged');
+    expect(free).not.toContain('Downloads are measured');
+    expect(free).toContain('Spending caps block new writes');
     expect(DISCLOSURE.usage.join(' ')).toContain('1,073,741,824 bytes');
   });
 });

@@ -13,6 +13,7 @@ import {
   egressNotMetered as egressNotMeteredEnv,
   pricingJsonLd,
   publishedRates,
+  usageCaption,
 } from '@/src/content/pricing';
 import '../../styles/account.css';
 
@@ -21,7 +22,7 @@ export const dynamic = 'force-dynamic';
 export const metadata: Metadata = {
   title: 'Pricing | Agent Drive',
   description:
-    'Agent Drive plans and limits: a free plan to start, paid plans for more drives, storage and downloads. Client-side encryption on every plan.',
+    'Agent Drive plans and limits: a free plan to start, paid plans for more drives, storage and API operations. Client-side encryption on every plan.',
   alternates: { canonical: '/pricing', types: { 'text/markdown': '/pricing.md' } },
   openGraph: {
     title: 'Pricing | Agent Drive',
@@ -122,7 +123,7 @@ export default async function PricingPage() {
               ) : (
                 <p>{DISCLOSURE.noRates}</p>
               )}
-              <p className="billing-caption">{DISCLOSURE.downloads}</p>
+              <p className="billing-caption">{usageCaption(egressNotMetered)}</p>
             </div>
           </section>
           <section className="feature-grid" aria-label="Your data and access">
