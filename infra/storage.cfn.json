@@ -9,7 +9,16 @@
       "AllowedPattern": "https://[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?",
       "Description": "Exact HTTPS application origin, without a trailing slash or wildcard."
     },
+    "PartnerOrigin": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "^$|^https://[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?$",
+      "Description": "Optional exact HTTPS partner origin (e.g. https://freepi.ai) allowed to transfer ciphertext via presigned URLs."
+    },
     "LogRetentionDays": { "Type": "Number", "Default": 90, "MinValue": 1, "MaxValue": 3650 }
+  },
+  "Conditions": {
+    "HasPartnerOrigin": { "Fn::Not": [{ "Fn::Equals": [{ "Ref": "PartnerOrigin" }, ""] }] }
   },
   "Resources": {
     "LogsBucket": {
@@ -105,10 +114,16 @@
         "CorsConfiguration": {
           "CorsRules": [
             {
-              "AllowedOrigins": [{ "Ref": "PublicOrigin" }],
+              "AllowedOrigins": {
+                "Fn::If": [
+                  "HasPartnerOrigin",
+                  [{ "Ref": "PublicOrigin" }, { "Ref": "PartnerOrigin" }],
+                  [{ "Ref": "PublicOrigin" }]
+                ]
+              },
               "AllowedMethods": ["GET", "HEAD", "PUT"],
-              "AllowedHeaders": ["content-type", "x-amz-*"],
-              "ExposedHeaders": ["ETag", "Content-Length"],
+              "AllowedHeaders": ["content-type", "range", "x-amz-*"],
+              "ExposedHeaders": ["ETag", "Content-Length", "Content-Range"],
               "MaxAge": 3600
             }
           ]
